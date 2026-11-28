@@ -536,6 +536,18 @@ enum TemporaryArgs {
 /// promises. Scan the whole argument list instead and reject combinations
 /// this mode cannot honour.
 fn temporary_args(args: &[String]) -> Result<TemporaryArgs, String> {
+    // Only a top-level invocation can be a temporary chat. `pantheon run
+    // --say "--temporary"` is a prompt value, not this mode.
+    let first = match args.get(1) {
+        Some(word) => word.as_str(),
+        None => return Ok(TemporaryArgs::Absent),
+    };
+    if !matches!(
+        first,
+        "--temporary" | "--profile" | "-p" | "--agent" | "--resume" | "-r"
+    ) {
+        return Ok(TemporaryArgs::Absent);
+    }
     // Leave every other invocation untouched: this parser must not turn an
     // unrelated flag error into a temporary-mode error.
     if !args.iter().skip(1).any(|word| word == "--temporary") {
@@ -1144,15 +1156,22 @@ pub fn run() {
     // process env var that is not already set (exports always win).
     // Custom endpoints from config are registered before any verb runs.
     crate::config::init_env_and_catalog(&data_dir());
+    // A temporary chat is a whole-process mode: no on-disk ledger, no
+    // memory backend. Decide that before the logger is pointed at the data
+    // dir, or the first turn still writes `<data_dir>/logs/agent.log`.
+    let temporary = temporary_args(&args);
     // Point the logger at the data dir before any verb runs, so a failure in
     // setup is already recorded by the time anyone goes looking. Level comes
     // from PANTHEON_LOG_LEVEL and defaults to INFO, because a DEBUG default
-    // would fill the disk with records nobody reads.
-    let level = std::env::var("PANTHEON_LOG_LEVEL")
-        .ok()
-        .and_then(|v| pantheon_api::logging::Level::parse(&v))
-        .unwrap_or(pantheon_api::logging::Level::Info);
-    pantheon_api::logging::init(&data_dir(), level);
+    // would fill the disk with records nobody reads. Temporary chats skip
+    // this entirely: their promise is that no durable trace is written.
+    if !matches!(&temporary, Ok(TemporaryArgs::Start { .. })) {
+        let level = std::env::var("PANTHEON_LOG_LEVEL")
+            .ok()
+            .and_then(|v| pantheon_api::logging::Level::parse(&v))
+            .unwrap_or(pantheon_api::logging::Level::Info);
+        pantheon_api::logging::init(&data_dir(), level);
+    }
     if args.len() < 2 {
         // The TUI is the terminal interface. There is no second interactive
         // surface and no line-based fallback: if this cannot open, it says so
@@ -1171,7 +1190,7 @@ pub fn run() {
     // memory backend. It must be decided before any session is constructed.
     // Parse the whole argv, not just argv[1], so `--profile` cannot smuggle
     // a durable session past the flag.
-    match temporary_args(&args) {
+    match temporary {
         Ok(TemporaryArgs::Start { prompt, profile }) => {
             crate::entry::run_temporary(prompt, profile);
             return;
@@ -2283,6 +2302,14 @@ mod run_args_tests {
         assert!(temporary_args(&argv(&["--temporary", "--resume", "r"])).is_err());
         assert!(temporary_args(&argv(&["--temporary", "--profile"])).is_err());
         assert!(temporary_args(&argv(&["--temporary", "--wat"])).is_err());
+    }
+
+    #[test]
+    fn temporary_inside_a_prompt_is_not_a_mode() {
+        assert_eq!(
+            temporary_args(&argv(&["run", "--say", "--temporary"])),
+            Ok(TemporaryArgs::Absent)
+        );
     }
 
     #[test]

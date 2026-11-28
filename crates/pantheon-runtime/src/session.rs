@@ -5104,7 +5104,7 @@ Extracted:
         // main view; absence of an optional capability is not even
         // collected (see the web_search and computer_use blocks).
         let mut tool_diags: Vec<String> = Vec::new();
-        let safewrite_dir = self.supervisor.data_dir().join("safewrite");
+        let safewrite_dir = self.supervisor.state_dir().join("safewrite");
         // Tool-group enablement, snapshotted once per build so the whole
         // registry agrees on one answer. A disabled group never
         // registers: it cannot appear in the model's tool list.
@@ -5218,21 +5218,26 @@ Extracted:
         // approval), so a standing job is proposed, not quietly created.
         pantheon_tools::schedule_tool::register(
             &mut reg,
-            self.supervisor.data_dir().to_path_buf(),
+            self.supervisor.state_dir().to_path_buf(),
         );
         // Media generation: one image per call, saved under `<data_dir>/images`.
         // `media.generate` is approval in the coder preset, so the prompt is
-        // shown before the provider is billed.
-        pantheon_tools::image_tool::register(
-            &mut reg,
-            self.supervisor.data_dir().to_path_buf(),
-        );
-        // High-resolution pass as its own action: enlarging is a different
-        // intent from making, and the redraw can alter fine detail.
-        pantheon_tools::image_tool::register_upscale(
-            &mut reg,
-            self.supervisor.data_dir().to_path_buf(),
-        );
+        // shown before the provider is billed. Temporary chats skip it: the
+        // image tool writes its output and its ledger bookkeeping into the
+        // install directory, which is exactly the durable residue this mode
+        // promises not to create.
+        if !self.supervisor.is_ephemeral() {
+            pantheon_tools::image_tool::register(
+                &mut reg,
+                self.supervisor.data_dir().to_path_buf(),
+            );
+            // High-resolution pass as its own action: enlarging is a different
+            // intent from making, and the redraw can alter fine detail.
+            pantheon_tools::image_tool::register_upscale(
+                &mut reg,
+                self.supervisor.data_dir().to_path_buf(),
+            );
+        }
         // Structured UI: the agent-facing `render_ui` capture tool. Always
         // registered - rendering is not a privileged operation (morally a
         // fancier assistant message). The turn loop intercepts calls
@@ -5245,16 +5250,16 @@ Extracted:
 
         let n_builtin = reg.names().len();
         if tools.code_intel {
-            let undo_state = self.supervisor.data_dir().join("git_undo");
+            let undo_state = self.supervisor.state_dir().join("git_undo");
             pantheon_tools::gitundo_tools::register_gitundo(&mut reg, undo_state);
             pantheon_tools::lsp_tools::register_lsp(&mut reg);
             pantheon_tools::worktree_tools::register_worktrees(
                 &mut reg,
-                self.supervisor.data_dir().to_path_buf(),
+                self.supervisor.state_dir().to_path_buf(),
             );
             pantheon_tools::codegraph_tools::register_codegraph(
                 &mut reg,
-                self.supervisor.data_dir().to_path_buf(),
+                self.supervisor.state_dir().to_path_buf(),
             );
         }
         let n_codeintel = reg.names().len() - n_builtin;
@@ -5500,7 +5505,7 @@ Extracted:
                         ))),
                         // Screenshots are confined here: the agent tool
                         // may only write under this directory.
-                        screenshot_dir: Some(self.supervisor.data_dir().join("screenshots")),
+                        screenshot_dir: Some(self.supervisor.state_dir().join("screenshots")),
                     },
                 ) {
                     Ok(()) => reg.names().len() - before,

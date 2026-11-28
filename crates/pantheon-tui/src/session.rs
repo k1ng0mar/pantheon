@@ -3490,6 +3490,11 @@ impl TuiState {
     /// turn. Runs after `apply_verify_gate`, so gate findings are counted in
     /// the same pass that shows them.
     pub fn record_recurrences(&mut self) {
+        // Temporary chats write no durable state, including this failure
+        // ledger. The in-memory transcript still shows the gate card.
+        if self.temporary {
+            return;
+        }
         let path = crate::terminal::data_dir().join(recurrence::FILE);
         let occurrences = recurrence::turn_occurrences(&self.session_id, &self.blocks);
         recurrence::append(&path, &occurrences);

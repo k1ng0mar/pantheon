@@ -189,6 +189,11 @@ struct SupervisorInner {
     /// before that indexing falls back to the local hashing embedder.
     embedder: std::sync::Mutex<Option<std::sync::Arc<pantheon_providers::embeddings::EmbedClient>>>,
     data_dir: PathBuf,
+    /// Where tools put their own state (safewrite journals, codegraph cache,
+    /// screenshots, git-undo snapshots). Equal to `data_dir` for a durable
+    /// session; a throwaway directory for a temporary chat, so a temp turn
+    /// cannot leave tool residue in the real data dir.
+    state_dir: PathBuf,
     lease_id: String,
     /// Live observers (TUI, gateway, tests). Called after each successful
     /// ledger append. Registration is via `register_observer` on the
@@ -206,6 +211,18 @@ struct SupervisorInner {
     /// plain `emit` still exists. A map, not a slot: a `/btw` background turn
     /// and the foreground turn can be in flight together.
     writer: std::sync::Mutex<HashMap<String, pantheon_storage::WriterClaim>>,
+    /// Removes the temporary state dir when the last supervisor handle drops.
+    /// Declared last so it is dropped after the tools that hold paths into it.
+    ephemeral_state: Option<TempStateDir>,
+}
+
+/// Owns a throwaway state directory and deletes it on drop.
+struct TempStateDir(PathBuf);
+
+impl Drop for TempStateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Holds a run lease until the work scope exits.  Dropping the guard is the
@@ -336,24 +353,32 @@ impl Supervisor {
         )?);
         let lease_id = format!("lease_{}_{}", std::process::id(), new_run_id());
         let supervisor = Self::from_stores(
+            data_dir.clone(),
             data_dir,
             ledger,
             operations,
             leases,
             search,
             lease_id,
+            None,
         );
         supervisor.startup_recovery();
         Ok(supervisor)
     }
 
+    /// One factory for both constructors: durable and ephemeral differ only in
+    /// which stores and paths they pass, and duplicating the literal is how the
+    /// two drift.
+    #[allow(clippy::too_many_arguments)]
     fn from_stores(
         data_dir: PathBuf,
+        state_dir: PathBuf,
         ledger: Ledger,
         operations: OperationStore,
         leases: RunLeaseStore,
         search: Arc<pantheon_storage::search::SessionSearch>,
         lease_id: String,
+        ephemeral_state: Option<TempStateDir>,
     ) -> Self {
         Self {
             inner: Arc::new(SupervisorInner {
@@ -361,6 +386,7 @@ impl Supervisor {
                 operations,
                 leases,
                 data_dir,
+                state_dir,
                 lease_id,
                 search,
                 embedder: std::sync::Mutex::new(None),
@@ -368,6 +394,7 @@ impl Supervisor {
                 elicitations: std::sync::Mutex::new(HashMap::new()),
                 next_elicitation: AtomicU64::new(1),
                 writer: std::sync::Mutex::new(HashMap::new()),
+                ephemeral_state,
             }),
         }
     }
@@ -382,13 +409,22 @@ impl Supervisor {
         let leases = RunLeaseStore::open_in_memory()?;
         let search = std::sync::Arc::new(pantheon_storage::search::SessionSearch::open_in_memory()?);
         let lease_id = format!("ephemeral_{}_{}", std::process::id(), new_run_id());
+        let state_dir = std::env::temp_dir().join(format!(
+            "pantheon-ephemeral-state-{}-{}",
+            std::process::id(),
+            new_run_id()
+        ));
+        std::fs::create_dir_all(&state_dir).map_err(|e| rerr("RT_MKDIR", e.to_string()))?;
+        let ephemeral_state = Some(TempStateDir(state_dir.clone()));
         Ok(Self::from_stores(
             data_dir,
+            state_dir,
             ledger,
             operations,
             leases,
             search,
             lease_id,
+            ephemeral_state,
         ))
     }
 
@@ -479,6 +515,17 @@ impl Supervisor {
     }
     pub fn data_dir(&self) -> &PathBuf {
         &self.inner.data_dir
+    }
+
+    /// Where tools write their own state. Same as `data_dir` for durable
+    /// sessions, a throwaway directory for temporary chats.
+    pub fn state_dir(&self) -> &PathBuf {
+        &self.inner.state_dir
+    }
+
+    /// True for a temporary-chat supervisor whose state dir is throwaway.
+    pub fn is_ephemeral(&self) -> bool {
+        self.inner.ephemeral_state.is_some()
     }
 
     /// The stable lease identity owned by this supervisor handle.
@@ -1865,6 +1912,22 @@ mod tests {
             )),
             "ephemeral ledger should still hold the live transcript"
         );
+    }
+
+    #[test]
+    fn ephemeral_state_dir_is_removed_on_drop() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let dir = root.path().join("data");
+        let state_dir = {
+            let sup = Supervisor::open_ephemeral(dir.clone()).expect("ephemeral supervisor");
+            assert!(sup.is_ephemeral());
+            sup.state_dir().clone()
+        };
+        assert!(
+            !state_dir.exists(),
+            "ephemeral state dir survived the supervisor"
+        );
+        assert!(!dir.exists(), "ephemeral mode created the durable data dir");
     }
 
     /// Regression test for the FTS `chunk_id` TOCTOU race: the chunk for an event must

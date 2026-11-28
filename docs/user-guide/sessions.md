@@ -24,7 +24,7 @@ Open a specific conversation from the shell: `pantheon --resume [id]`.
 
 ## Temporary chats
 
-`pantheon --temporary [prompt]` starts a chat whose ledger, search index and memory exist only in that process. `/temp` switches an open session the same way. When the process ends, the conversation is gone: there is no transcript to resume and no summary claiming one was saved. Temporary chats still read your config, skills and provider setup; they just never write a session to disk.
+`pantheon --temporary [prompt]` starts a chat whose ledger, search index and memory exist only in that process. `/temp` switches an open session the same way. When the process ends, the conversation is gone: there is no transcript to resume and no summary claiming one was saved. Temporary chats still read your config, skills and provider setup; they just never write a session to disk. Tools whose output is durable install state, such as image generation, are left out of a temporary chat.
 
 ## Saying yes or no
 
