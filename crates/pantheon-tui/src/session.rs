@@ -5991,8 +5991,11 @@ fn composer_variant_spans(state: &TuiState, th: &theme::Theme, max_w: usize) -> 
     let provider_shown = provider_display(provider);
     let model_display = capitalise_first(model);
     // Base design: effort is omitted entirely when off, never shown
-    // as " - " or "off".
-    let effort = state.effort.clone();
+    // as " - " or as a bare "off" next to the model.
+    let effort = state
+        .effort
+        .clone()
+        .filter(|level| !level.eq_ignore_ascii_case("off"));
     let effort_len = effort.as_ref().map(|e| e.chars().count()).unwrap_or(0);
     let profile: String = state.variant.trim().to_string();
     // Fixed cells around the (possibly truncated) model: each present
@@ -16147,7 +16150,8 @@ mod picker_render_tests {
 
     #[test]
     fn unified_composer_carries_provider_row_inside_box() {
-        let s = test_state();
+        let mut s = test_state();
+        s.effort = Some("off".to_string());
         let lines = render_to_string(render_input_block, &s);
         let text = lines.join("\n");
         assert!(
@@ -16155,9 +16159,13 @@ mod picker_render_tests {
             "composer missing provider: {text}"
         );
         assert!(text.contains("? Commands"), "composer missing hint: {text}");
+        let provider_row = lines
+            .iter()
+            .find(|l| l.contains("Provider:"))
+            .expect("provider row");
         assert!(
-            !text.contains(" - "),
-            "effort must be omitted when off, not shown as '-': {text}"
+            !provider_row.contains("off"),
+            "effort off must be hidden, not rendered: {provider_row}"
         );
         // The provider row sits INSIDE the box: between the top and
         // bottom borders, not on a separate footer line below it.
