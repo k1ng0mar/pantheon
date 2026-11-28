@@ -2872,23 +2872,12 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub fn new(
-        data_dir: std::path::PathBuf,
-        policy: Policy,
-        model_policy: ModelPolicy,
-        secrets: SecretsBroker,
-    ) -> Result<Self, PantheonError> {
-        // The operator's selected memory backend: native SQLite by
-        // default, a registry provider when one is configured. A backend
-        // that fails to open degrades to no memory rather than
-        // pretending a backend is active - and the failure is reported
-        // loudly here, so an outage is never discovered as "the agent
-        // forgot everything". A corrupt `memory-backend.toml` is the
-        // same: `open_selected` errors on it instead of silently
-        // reading the native store, and the error is surfaced here via
-        // `unavailable_message` before degrading to no memory.
-        let (memory, memory_backend_name) = match pantheon_memory::load_selection_result(&data_dir)
-        {
+    /// Open the operator's selected memory backend. A failure degrades to no
+    /// memory rather than pretending a backend is active, and is reported
+    /// loudly so an outage is never discovered as "the agent forgot
+    /// everything". A corrupt `memory-backend.toml` behaves the same way.
+    fn open_memory_backend(data_dir: &std::path::Path) -> (Option<Arc<dyn MemoryBackend>>, String) {
+        match pantheon_memory::load_selection_result(data_dir) {
             Err(e) => {
                 let sel = pantheon_memory::BackendSelection {
                     name: "corrupt memory-backend.toml".into(),
@@ -2899,7 +2888,7 @@ impl Session {
             }
             Ok(memory_selection) => {
                 let name = memory_selection.name.clone();
-                let memory = match pantheon_memory::open_selected(&data_dir) {
+                let memory = match pantheon_memory::open_selected(data_dir) {
                     Ok(mem) => Some(mem),
                     Err(e) => {
                         eprintln!(
@@ -2911,8 +2900,48 @@ impl Session {
                 };
                 (memory, name)
             }
+        }
+    }
+
+    pub fn new(
+        data_dir: std::path::PathBuf,
+        policy: Policy,
+        model_policy: ModelPolicy,
+        secrets: SecretsBroker,
+    ) -> Result<Self, PantheonError> {
+        Self::new_inner(data_dir, policy, model_policy, secrets, false)
+    }
+
+    /// A session with no durable state: the ledger, operation store, leases
+    /// and search index all live in this process, and no memory backend is
+    /// attached. Dropping the session destroys the transcript. Used by
+    /// `pantheon --temporary`.
+    pub fn new_temporary(
+        data_dir: std::path::PathBuf,
+        policy: Policy,
+        model_policy: ModelPolicy,
+        secrets: SecretsBroker,
+    ) -> Result<Self, PantheonError> {
+        Self::new_inner(data_dir, policy, model_policy, secrets, true)
+    }
+
+    fn new_inner(
+        data_dir: std::path::PathBuf,
+        policy: Policy,
+        model_policy: ModelPolicy,
+        secrets: SecretsBroker,
+        temporary: bool,
+    ) -> Result<Self, PantheonError> {
+        let (memory, memory_backend_name) = if temporary {
+            (None, "temporary".to_string())
+        } else {
+            Self::open_memory_backend(&data_dir)
         };
-        let sup = Supervisor::open(data_dir.clone())?;
+        let sup = if temporary {
+            Supervisor::open_ephemeral(data_dir.clone())?
+        } else {
+            Supervisor::open(data_dir.clone())?
+        };
         // Config-file values, resolved once at construction from a
         // single load (the permission mode and the provider timeout
         // share it). Absent or unparseable permission mode reads as
@@ -13440,6 +13469,61 @@ mod depth_directive_tests {
         s.set_depth_directives(true);
         s.set_reasoning(ReasoningLevel::Max).unwrap();
         assert_eq!(s.reasoning_for_turn("think hard"), ReasoningLevel::Max);
+    }
+}
+
+#[cfg(test)]
+mod temporary_session_tests {
+    use super::*;
+
+    fn model_policy() -> ModelPolicy {
+        ModelPolicy {
+            reasoning_budget: None,
+            reasoning: pantheon_api::model::ReasoningLevel::default(),
+            default: pantheon_api::model::DefaultModel {
+                provider: "local".into(),
+                model: "default".into(),
+                key_env: None,
+            },
+            fallbacks: pantheon_api::model::FallbackChain { fallbacks: vec![] },
+            auxiliaries: vec![],
+        }
+    }
+
+    #[test]
+    fn temporary_session_attaches_no_memory_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::new_temporary(
+            dir.path().to_path_buf(),
+            Policy::coder(),
+            model_policy(),
+            SecretsBroker::from_system_env(),
+        )
+        .expect("temporary session");
+        assert!(session.memory.is_none(), "temp mode attached a memory backend");
+    }
+
+    #[test]
+    fn temporary_session_never_creates_a_ledger_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::new_temporary(
+            dir.path().to_path_buf(),
+            Policy::coder(),
+            model_policy(),
+            SecretsBroker::from_system_env(),
+        )
+        .expect("temporary session");
+        session
+            .supervisor
+            .ledger()
+            .append(&Event::RunStarted {
+                run_id: "temp-run".into(),
+            })
+            .expect("append run");
+        assert!(
+            !dir.path().join("ledger.db").exists(),
+            "temporary session created ledger.db"
+        );
     }
 }
 

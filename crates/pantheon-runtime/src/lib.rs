@@ -354,6 +354,33 @@ impl Supervisor {
         Ok(supervisor)
     }
 
+    /// A supervisor for a temporary chat: identical runtime, but every store
+    /// lives only in this process. Dropping the session destroys the transcript.
+    /// `data_dir` is still carried for config and skill lookups; it is never
+    /// created or written to.
+    pub fn open_ephemeral(data_dir: PathBuf) -> Result<Self, PantheonError> {
+        let ledger = Ledger::open_in_memory()?;
+        let operations = OperationStore::open_in_memory()?;
+        let leases = RunLeaseStore::open_in_memory()?;
+        let search = std::sync::Arc::new(pantheon_storage::search::SessionSearch::open_in_memory()?);
+        let lease_id = format!("ephemeral_{}_{}", std::process::id(), new_run_id());
+        Ok(Self {
+            inner: Arc::new(SupervisorInner {
+                ledger,
+                operations,
+                leases,
+                data_dir,
+                lease_id,
+                search,
+                embedder: std::sync::Mutex::new(None),
+                observers: std::sync::Mutex::new(Vec::new()),
+                elicitations: std::sync::Mutex::new(HashMap::new()),
+                next_elicitation: AtomicU64::new(1),
+                writer: std::sync::Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
     /// Data dirs this process has already run startup recovery for.
     /// `Supervisor::open` happens per RPC in the AG-UI path and all over
     /// the TUI; the crash-orphan sweep is a once-per-process-per-dir
@@ -1792,6 +1819,46 @@ mod tests {
         ));
         let sup = Supervisor::open(dir.clone()).expect("test supervisor opens");
         (sup, dir)
+    }
+
+    /// Temporary chats must not leave a ledger on disk. The whole point of
+    /// the mode is that leaving the session destroys the transcript.
+    #[test]
+    fn ephemeral_supervisor_never_creates_a_ledger_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-ephemeral-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sup = Supervisor::open_ephemeral(dir.clone()).expect("ephemeral supervisor");
+        let run_id = new_run_id();
+        sup.ledger()
+            .append(&Event::RunStarted {
+                run_id: run_id.clone(),
+            })
+            .expect("append run start");
+        sup.ledger()
+            .append(&Event::UserMessage {
+                run_id: run_id.clone(),
+                text: "temporary secret".into(),
+            })
+            .expect("append user message");
+
+        assert!(
+            !dir.join("ledger.db").exists(),
+            "ephemeral mode wrote ledger.db to disk"
+        );
+        let replay = sup.ledger().replay(&run_id).expect("replay ephemeral run");
+        assert!(
+            replay.iter().any(|e| matches!(
+                &e.event,
+                Event::UserMessage { text, .. } if text == "temporary secret"
+            )),
+            "ephemeral ledger should still hold the live transcript"
+        );
     }
 
     /// Regression test for the FTS `chunk_id` TOCTOU race: the chunk for an event must
