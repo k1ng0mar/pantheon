@@ -2933,7 +2933,7 @@ impl Session {
         temporary: bool,
     ) -> Result<Self, PantheonError> {
         let (memory, memory_backend_name) = if temporary {
-            (None, "temporary".to_string())
+            (None, String::new())
         } else {
             Self::open_memory_backend(&data_dir)
         };

@@ -22,6 +22,7 @@ as an alias. A typo exits with code 2 and a suggestion.
 ```sh
 pantheon                      # open the app (needs a real terminal)
 pantheon --resume [id]        # open the app on a past conversation
+pantheon --temporary [prompt] # in-memory chat; nothing is written to disk
 pantheon --help | --version
 ```
 

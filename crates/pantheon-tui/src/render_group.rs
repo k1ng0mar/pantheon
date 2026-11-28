@@ -5251,9 +5251,16 @@ pub mod session_summary {
                     )),
                 ]);
             }
+            out.push(Line::from(""));
+            // A temporary run has no resumable session id, so printing
+            // one would invite a `--resume` attempt that cannot work.
+            if !self.temporary {
+                out.push(Line::from(vec![
+                    label("Session:"),
+                    value(self.session_id.clone()),
+                ]));
+            }
             out.extend([
-                Line::from(""),
-                Line::from(vec![label("Session:"), value(self.session_id.clone())]),
                 Line::from(vec![
                     label("Title:"),
                     value(self.title.clone().unwrap_or_else(|| "untitled".to_string())),
@@ -5277,35 +5284,22 @@ pub mod session_summary {
         }
 
         /// Plain text for stdout after the TUI shuts down. Same layout, no
-        /// ANSI - the terminal is already restored at that point.
+        /// ANSI - the terminal is already restored at that point. Derived
+        /// from `lines()` so the TUI and stdout can never drift apart.
         pub fn to_plain_text(&self) -> String {
-            let title = self.title.as_deref().unwrap_or("untitled");
-            let (header, goodbye) = if self.temporary {
-                (
-                    "Temporary chat:\n  Nothing was saved and there is no session to resume.\n"
-                        .to_string(),
-                    "Goodbye. The temporary chat is gone.",
-                )
-            } else {
-                (
-                    format!(
-                        "Resume this session with:\n  pantheon --resume {}\n  pantheon -r {} \"your next message\"\n  The conversation transcript will reopen with the session.\n",
-                        self.session_id, self.session_id
-                    ),
-                    "Goodbye. Your session is saved.",
-                )
-            };
-            format!(
-                "{header}\n{:<16}{}\n{:<16}{}\n{:<16}{}\n{:<16}{}\n\n{goodbye}\n",
-                "Session:",
-                self.session_id,
-                "Title:",
-                title,
-                "Duration:",
-                fmt_session_duration(self.duration),
-                "Messages:",
-                self.messages_value(),
-            )
+            let mut out = self
+                .lines(&Theme::pantheon())
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push('\n');
+            out
         }
     }
 
@@ -5368,6 +5362,7 @@ pub mod session_summary {
             assert!(!t.contains("pantheon --resume"), "got:\n{t}");
             assert!(t.contains("temporary chat"), "got:\n{t}");
             assert!(!t.contains("session is saved"), "got:\n{t}");
+            assert!(!t.contains("Session:"), "got:\n{t}");
         }
 
         #[test]

@@ -515,14 +515,60 @@ fn classify_first_arg(argv: &[String]) -> FirstArg {
     FirstArg::Unknown(first.to_string())
 }
 
-/// `pantheon --temporary [prompt]`: start an in-memory session. The outer
-/// `Option` says whether the flag was present; the inner one is the optional
-/// first prompt, matching `--resume <id> [prompt]`.
-fn temporary_prompt(args: &[String]) -> Option<Option<String>> {
-    if args.get(1).map(String::as_str) != Some("--temporary") {
-        return None;
+/// `pantheon --temporary [prompt]`: start an in-memory session.
+#[derive(Debug, PartialEq, Eq)]
+enum TemporaryArgs {
+    /// The flag was not present.
+    Absent,
+    /// The flag was present, with an optional first prompt and profile.
+    Start {
+        prompt: Option<String>,
+        profile: Option<String>,
+    },
+}
+
+/// Parse the top-level flags that can appear alongside `--temporary`.
+///
+/// The old parser only looked at `argv[1]`, so `pantheon --profile work
+/// --temporary` fell through to the profile branch and opened a durable
+/// session, while `pantheon --temporary --profile work` sent `"--profile
+/// work"` to the model as the prompt. Both are the opposite of what the flag
+/// promises. Scan the whole argument list instead and reject combinations
+/// this mode cannot honour.
+fn temporary_args(args: &[String]) -> Result<TemporaryArgs, String> {
+    // Leave every other invocation untouched: this parser must not turn an
+    // unrelated flag error into a temporary-mode error.
+    if !args.iter().skip(1).any(|word| word == "--temporary") {
+        return Ok(TemporaryArgs::Absent);
     }
-    Some((args.len() > 2).then(|| args[2..].join(" ")))
+    let mut profile = None;
+    let mut prompt = Vec::new();
+    let mut words = args.iter().skip(1);
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--temporary" => {}
+            "--profile" | "-p" | "--agent" => {
+                let name = words
+                    .next()
+                    .ok_or_else(|| format!("{word} needs a profile name"))?;
+                if name.starts_with('-') {
+                    return Err(format!("{word} needs a profile name, got {name:?}"));
+                }
+                profile = Some(name.clone());
+            }
+            "--resume" | "-r" => {
+                return Err("--temporary cannot be combined with --resume".into());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("--temporary does not support {other:?}"));
+            }
+            other => prompt.push(other.to_string()),
+        }
+    }
+    Ok(TemporaryArgs::Start {
+        prompt: (!prompt.is_empty()).then(|| prompt.join(" ")),
+        profile,
+    })
 }
 
 /// Tiny Levenshtein distance over chars (verbs are ASCII; no new deps).
@@ -1123,9 +1169,19 @@ pub fn run() {
     }
     // A temporary chat is a whole-process mode: no on-disk ledger, no
     // memory backend. It must be decided before any session is constructed.
-    if let Some(prompt) = temporary_prompt(&args) {
-        crate::entry::run_temporary(prompt);
-        return;
+    // Parse the whole argv, not just argv[1], so `--profile` cannot smuggle
+    // a durable session past the flag.
+    match temporary_args(&args) {
+        Ok(TemporaryArgs::Start { prompt, profile }) => {
+            crate::entry::run_temporary(prompt, profile);
+            return;
+        }
+        Ok(TemporaryArgs::Absent) => {}
+        Err(message) => {
+            eprintln!("pantheon: {message}");
+            eprintln!("pantheon: for a temporary chat use `pantheon --temporary [prompt]`.");
+            std::process::exit(2);
+        }
     }
     // `-r` is the short form of `--resume`. Remaining argv words form an
     // optional continuation message, allowing a quoted string or shell words.
@@ -2180,20 +2236,53 @@ mod run_args_tests {
     #[test]
     fn temporary_flag_is_recognized_with_optional_prompt() {
         assert_eq!(
-            temporary_prompt(&argv(&["--temporary"])),
-            Some(None),
+            temporary_args(&argv(&["--temporary"])),
+            Ok(TemporaryArgs::Start {
+                prompt: None,
+                profile: None
+            }),
             "flag with no prompt"
         );
         assert_eq!(
-            temporary_prompt(&argv(&["--temporary", "hello", "world"])),
-            Some(Some("hello world".to_string())),
+            temporary_args(&argv(&["--temporary", "hello", "world"])),
+            Ok(TemporaryArgs::Start {
+                prompt: Some("hello world".to_string()),
+                profile: None
+            }),
             "remaining words form the first prompt"
         );
         assert_eq!(
-            temporary_prompt(&argv(&["--resume", "r"])),
-            None,
+            temporary_args(&argv(&["--resume", "r"])),
+            Ok(TemporaryArgs::Absent),
             "unrelated flags must not start a temporary session"
         );
+    }
+
+    #[test]
+    fn temporary_flag_wins_over_profile_regardless_of_order() {
+        assert_eq!(
+            temporary_args(&argv(&["--profile", "work", "--temporary"])),
+            Ok(TemporaryArgs::Start {
+                prompt: None,
+                profile: Some("work".to_string())
+            }),
+            "profile before the flag must not open a durable session"
+        );
+        assert_eq!(
+            temporary_args(&argv(&["--temporary", "--profile", "work", "hi"])),
+            Ok(TemporaryArgs::Start {
+                prompt: Some("hi".to_string()),
+                profile: Some("work".to_string())
+            }),
+            "profile name must not leak into the prompt"
+        );
+    }
+
+    #[test]
+    fn temporary_rejects_combinations_it_cannot_honour() {
+        assert!(temporary_args(&argv(&["--temporary", "--resume", "r"])).is_err());
+        assert!(temporary_args(&argv(&["--temporary", "--profile"])).is_err());
+        assert!(temporary_args(&argv(&["--temporary", "--wat"])).is_err());
     }
 
     #[test]

@@ -335,7 +335,27 @@ impl Supervisor {
             &data_dir.join("ledger.db"),
         )?);
         let lease_id = format!("lease_{}_{}", std::process::id(), new_run_id());
-        let supervisor = Self {
+        let supervisor = Self::from_stores(
+            data_dir,
+            ledger,
+            operations,
+            leases,
+            search,
+            lease_id,
+        );
+        supervisor.startup_recovery();
+        Ok(supervisor)
+    }
+
+    fn from_stores(
+        data_dir: PathBuf,
+        ledger: Ledger,
+        operations: OperationStore,
+        leases: RunLeaseStore,
+        search: Arc<pantheon_storage::search::SessionSearch>,
+        lease_id: String,
+    ) -> Self {
+        Self {
             inner: Arc::new(SupervisorInner {
                 ledger,
                 operations,
@@ -349,9 +369,7 @@ impl Supervisor {
                 next_elicitation: AtomicU64::new(1),
                 writer: std::sync::Mutex::new(HashMap::new()),
             }),
-        };
-        supervisor.startup_recovery();
-        Ok(supervisor)
+        }
     }
 
     /// A supervisor for a temporary chat: identical runtime, but every store
@@ -364,21 +382,14 @@ impl Supervisor {
         let leases = RunLeaseStore::open_in_memory()?;
         let search = std::sync::Arc::new(pantheon_storage::search::SessionSearch::open_in_memory()?);
         let lease_id = format!("ephemeral_{}_{}", std::process::id(), new_run_id());
-        Ok(Self {
-            inner: Arc::new(SupervisorInner {
-                ledger,
-                operations,
-                leases,
-                data_dir,
-                lease_id,
-                search,
-                embedder: std::sync::Mutex::new(None),
-                observers: std::sync::Mutex::new(Vec::new()),
-                elicitations: std::sync::Mutex::new(HashMap::new()),
-                next_elicitation: AtomicU64::new(1),
-                writer: std::sync::Mutex::new(HashMap::new()),
-            }),
-        })
+        Ok(Self::from_stores(
+            data_dir,
+            ledger,
+            operations,
+            leases,
+            search,
+            lease_id,
+        ))
     }
 
     /// Data dirs this process has already run startup recovery for.
@@ -1825,14 +1836,8 @@ mod tests {
     /// the mode is that leaving the session destroys the transcript.
     #[test]
     fn ephemeral_supervisor_never_creates_a_ledger_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-ephemeral-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let dir = root.path().join("data");
         let sup = Supervisor::open_ephemeral(dir.clone()).expect("ephemeral supervisor");
         let run_id = new_run_id();
         sup.ledger()
@@ -1851,6 +1856,7 @@ mod tests {
             !dir.join("ledger.db").exists(),
             "ephemeral mode wrote ledger.db to disk"
         );
+        assert!(!dir.exists(), "ephemeral mode created the durable data dir");
         let replay = sup.ledger().replay(&run_id).expect("replay ephemeral run");
         assert!(
             replay.iter().any(|e| matches!(

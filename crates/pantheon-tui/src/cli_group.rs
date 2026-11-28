@@ -902,12 +902,16 @@ pub mod entry {
 
     /// `pantheon --temporary [prompt]`: same terminal product, but the
     /// session's ledger and memory live only in this process.
-    pub fn run_temporary(prompt: Option<String>) {
+    pub fn run_temporary(prompt: Option<String>, profile: Option<String>) {
         let data_dir = crate::terminal::data_dir();
         if !is_configured(&data_dir) {
             eprintln!("pantheon: nothing is configured yet, so there is no session to open.");
             eprintln!("pantheon: run `pantheon setup` first.");
             std::process::exit(1);
+        }
+        if let Some(name) = profile.as_deref() {
+            super::validate_profile(&data_dir, name);
+            pantheon_api::config::set_profile_override(Some(name.to_string()));
         }
         launch(data_dir, None, prompt, true);
     }
@@ -928,19 +932,7 @@ pub mod entry {
             eprintln!("pantheon: run `pantheon setup` first.");
             std::process::exit(1);
         }
-        match crate::config::Config::load(&data_dir) {
-            Ok(cfg) => {
-                if let Err(e) = cfg.resolve_profile(Some(name)) {
-                    eprintln!("pantheon: --profile {name:?}: {e}");
-                    eprintln!("pantheon: fix: declare [agents.{name}] in config.toml");
-                    std::process::exit(2);
-                }
-            }
-            Err(e) => {
-                eprintln!("pantheon: cannot read config: {e}");
-                std::process::exit(1);
-            }
-        }
+        super::validate_profile(&data_dir, name);
         pantheon_api::config::set_profile_override(Some(name.to_string()));
         run();
     }
@@ -1026,6 +1018,27 @@ pub mod entry {
             std::process::exit(1);
         }
         std::process::exit(0);
+    }
+}
+
+/// Validate a named agent profile before a session opens.
+///
+/// The session path folds resolution failures into the anonymous fallback, so
+/// an unknown name would otherwise open the wrong agent silently. Both
+/// `--profile` and `--temporary --profile` share this check.
+fn validate_profile(data_dir: &std::path::Path, name: &str) {
+    match crate::config::Config::load(data_dir) {
+        Ok(cfg) => {
+            if let Err(e) = cfg.resolve_profile(Some(name)) {
+                eprintln!("pantheon: --profile {name:?}: {e}");
+                eprintln!("pantheon: fix: declare [agents.{name}] in config.toml");
+                std::process::exit(2);
+            }
+        }
+        Err(e) => {
+            eprintln!("pantheon: cannot read config: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

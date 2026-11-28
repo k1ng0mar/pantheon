@@ -38,6 +38,7 @@ Visual primitives shared by every family:
 |---|---|---|---|
 | BOOTING | process start | ASCII splash: embedded temple logo (60-col art ≥64 cols, 44-col art below; styled PANTHEON wordmark beneath), init steps ticking (config, providers, tools, memory) | READY on success; ERROR screen on failure |
 | NEW | first `pantheon` run, no session | splash, empty transcript, welcome line, input focused | INPUT on first keystroke |
+| TEMPORARY | `pantheon --temporary` or `/temp` | same interface, header marks the chat as temporary; no resume command in the exit summary | INPUT; process exit discards the transcript |
 | RESTORED | session exists on disk | transcript replayed from ledger, banner "resumed run {id}" | READY |
 | RESUME | `/resume` or `pantheon --resume [id]` | session picker if ambiguous, then RESTORED | READY |
 | INPUT | user typing | input box focused, cursor visible | RUNNING on Enter |

@@ -8203,9 +8203,20 @@ pub fn run_tui_session_with(
     let _ = state.img.clear_painted();
     execute!(stdout, LeaveAlternateScreen, DisableMouseCapture)?;
     if state.restart_temporary {
+        // Exec skips `Drop for Session`, so the queued `on_session_end` hook
+        // would never fire. Drain the queue with a short budget; the full
+        // drop path still uses 30s.
+        let _ = session
+            .hook_dispatcher
+            .drain(std::time::Duration::from_millis(500));
         let exe = std::env::current_exe()?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--temporary");
+        // `--profile` is a process-lifetime override. Without this, `/temp`
+        // silently switches to the config-default agent.
+        if let Some(name) = pantheon_api::config::profile_override() {
+            cmd.arg("--profile").arg(name);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -8213,7 +8224,13 @@ pub fn run_tui_session_with(
         }
         #[cfg(not(unix))]
         {
-            cmd.spawn()?;
+            let status = cmd.spawn()?.wait()?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!(
+                    "temporary relaunch exited with {status}"
+                ))
+                .into());
+            }
             return Ok(());
         }
     }
@@ -13477,11 +13494,18 @@ fn handle_slash_inner(
             return;
         }
         // Swapping the whole session mid-flight would leave tool calls,
-        // approvals and observers pointing at the old ledger. Finish the
-        // current turn first, then replace this process before a new
-        // session is built.
-        if !state.ready {
-            state.add_status("/temp: wait for the running turn to finish".into());
+        // approvals and observers pointing at the old ledger. Finish every
+        // tab, not just the visible one: exec replaces this process, so a
+        // background run's RunLeaseGuard never gets to release its lease or
+        // stop its child processes.
+        if !state.ready
+            || state.tabs.tabs().iter().any(|tab| tab.busy)
+            || state
+                .open_tabs
+                .iter()
+                .any(|id| session.supervisor.has_active_lease(id).unwrap_or(false))
+        {
+            state.add_status("/temp: wait for the running turns to finish".into());
             return;
         }
         state.restart_temporary = true;

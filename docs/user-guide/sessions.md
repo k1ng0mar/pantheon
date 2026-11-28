@@ -1,6 +1,6 @@
 # Sessions
 
-The terminal app is how you talk to Pantheon directly. Everything is written down as it happens, so conversations survive exits, crashes, and switching to your phone.
+The terminal app is how you talk to Pantheon directly. Everything is written down as it happens, so conversations survive exits, crashes, and switching to your phone. Temporary chats are the exception: they live only in the running process.
 
 ## Open a session
 
@@ -18,9 +18,13 @@ That opens the app. It needs a real terminal; without one it tells you to use `p
 - **Rewind** (double-`Esc`, then confirm): undo the last turn in the view. History is never rewritten; the rewind is recorded as its own entry.
 - **Editor** (`Ctrl+E`): a fullscreen editor for writing long messages.
 
-Useful commands: `/models` (browse AI models, Enter switches), `/model [provider]` (show or change the current model), `/reasoning [off|minimal|low|medium|high|xhigh|max]` (how hard the model thinks), `/runs` (browse conversations), `/resume <id>` (open one), `/history`, `/status`, `/name <title>`, `/agent [name]`, `/agents`, `/remember KEY TEXT` (save a memory), `/skills [filter]`, `/settings`, `/gateway`, `/doctor`, `/sessions` (live sessions), `/new`, `/compress`, `/export [markdown|json]`, `/clear`, `/exit`, `/goal [text]` (set a goal for this session), `/tokens [n|off]` (cap spending), `/set [key value]` (change limits on the fly).
+Useful commands: `/models` (browse AI models, Enter switches), `/model [provider]` (show or change the current model), `/reasoning [off|minimal|low|medium|high|xhigh|max]` (how hard the model thinks), `/runs` (browse conversations), `/resume <id>` (open one), `/temp` (switch to an in-memory chat), `/history`, `/status`, `/name <title>`, `/agent [name]`, `/agents`, `/remember KEY TEXT` (save a memory), `/skills [filter]`, `/settings`, `/gateway`, `/doctor`, `/sessions` (live sessions), `/new`, `/compress`, `/export [markdown|json]`, `/clear`, `/exit`, `/goal [text]` (set a goal for this session), `/tokens [n|off]` (cap spending), `/set [key value]` (change limits on the fly).
 
 Open a specific conversation from the shell: `pantheon --resume [id]`.
+
+## Temporary chats
+
+`pantheon --temporary [prompt]` starts a chat whose ledger, search index and memory exist only in that process. `/temp` switches an open session the same way. When the process ends, the conversation is gone: there is no transcript to resume and no summary claiming one was saved. Temporary chats still read your config, skills and provider setup; they just never write a session to disk.
 
 ## Saying yes or no
 
