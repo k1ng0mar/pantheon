@@ -1154,6 +1154,10 @@ pub struct TuiState {
     pub scroll_offset: usize,
     pub ready: bool,
     pub shutting_down: bool,
+    /// true when this session's ledger and memory are process-local.
+    /// The exit summary uses it so temporary chats are never described
+    /// as saved or resumable.
+    pub temporary: bool,
     pub status_line: String,
     pub is_inputting: bool,
     /// set when a run parks on approval: (run_id, scope/call_id). drives the
@@ -1435,6 +1439,7 @@ impl Default for TuiState {
             scroll_offset: 0,
             ready: false,
             shutting_down: false,
+            temporary: false,
             status_line: String::from("ready"),
             is_inputting: false,
             pending_approval: None,
@@ -1721,6 +1726,7 @@ impl TuiState {
             scroll_offset: 0,
             ready: true,
             shutting_down: false,
+            temporary: false,
             status_line: String::from("ready"),
             is_inputting: false,
             pending_approval: None,
@@ -7870,6 +7876,7 @@ pub fn run_tui_session_with(
     data_dir: std::path::PathBuf,
     resume: Option<String>,
     initial_prompt: Option<String>,
+    temporary: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::config;
     use crate::config::build_model_policy;
@@ -7907,9 +7914,16 @@ pub fn run_tui_session_with(
 
     // `[memory]` in config.toml is authoritative: sync it into
     // memory-backend.toml BEFORE the session reads the selection,
-    // or the sync takes effect one session late.
-    config::sync_memory_selection(&data_dir, file_cfg.as_ref());
-    let mut session = match Session::new(data_dir.clone(), policy, model_policy, secrets) {
+    // or the sync takes effect one session late. A temporary session
+    // opens no memory backend, so it must not write this file either.
+    if !temporary {
+        config::sync_memory_selection(&data_dir, file_cfg.as_ref());
+    }
+    let mut session = match if temporary {
+        Session::new_temporary(data_dir.clone(), policy, model_policy, secrets)
+    } else {
+        Session::new(data_dir.clone(), policy, model_policy, secrets)
+    } {
         Ok(s) => s,
         Err(e) => {
             eprintln!("open session: {e}");
@@ -8054,6 +8068,10 @@ pub fn run_tui_session_with(
     let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
 
     let mut state = TuiState::new(pantheon_runtime::new_run_id(), header_model, tokens_max);
+    state.temporary = temporary;
+    if temporary {
+        state.add_status("temporary chat: nothing will be saved".into());
+    }
     state.queue_mode = queue_mode;
 
     // Initialise the permission mode from config, not the Ask default:

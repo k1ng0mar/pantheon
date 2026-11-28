@@ -843,7 +843,7 @@ pub mod entry {
     pub fn run() {
         let data_dir = crate::terminal::data_dir();
         match Entry::resolve_state(config_state(&data_dir), None) {
-            Entry::Session { resume } => launch(data_dir, resume, None),
+            Entry::Session { resume } => launch(data_dir, resume, None, false),
             Entry::Setup { resume } => {
                 // Setup owns the terminal for the whole wizard. It is a TUI
                 // screen sequence, not a prompt loop, so there is no text mode
@@ -854,7 +854,7 @@ pub mod entry {
                 // with no model would look like a broken agent rather than an
                 // unfinished install.
                 if is_configured(&data_dir) {
-                    launch(data_dir, resume, None);
+                    launch(data_dir, resume, None, false);
                 } else {
                     eprintln!("pantheon: setup did not finish, so there is no session to open.");
                     eprintln!("pantheon: run `pantheon setup` when you are ready.");
@@ -897,7 +897,19 @@ pub mod entry {
             eprintln!("pantheon: run `pantheon setup` first.");
             std::process::exit(1);
         }
-        launch(data_dir, resume, prompt);
+        launch(data_dir, resume, prompt, false);
+    }
+
+    /// `pantheon --temporary [prompt]`: same terminal product, but the
+    /// session's ledger and memory live only in this process.
+    pub fn run_temporary(prompt: Option<String>) {
+        let data_dir = crate::terminal::data_dir();
+        if !is_configured(&data_dir) {
+            eprintln!("pantheon: nothing is configured yet, so there is no session to open.");
+            eprintln!("pantheon: run `pantheon setup` first.");
+            std::process::exit(1);
+        }
+        launch(data_dir, None, prompt, true);
     }
 
     /// `pantheon --profile <name>` (also `-p`, `--agent`): open the TUI as the
@@ -982,7 +994,12 @@ pub mod entry {
     /// and then hands the panic to the default hook for the backtrace. An error
     /// return already restores via the session's own cleanup; the hook only fires
     /// on a panic, which would otherwise skip it entirely.
-    fn launch(data_dir: std::path::PathBuf, resume: Option<String>, prompt: Option<String>) -> ! {
+    fn launch(
+        data_dir: std::path::PathBuf,
+        resume: Option<String>,
+        prompt: Option<String>,
+        temporary: bool,
+    ) -> ! {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             eprintln!("pantheon: the terminal interface needs a terminal on stdin and stdout.");
             std::process::exit(1);
@@ -999,7 +1016,7 @@ pub mod entry {
             }
             default_hook(info);
         }));
-        let result = crate::session::run_tui_session_with(data_dir, resume, prompt);
+        let result = crate::session::run_tui_session_with(data_dir, resume, prompt, temporary);
         if let Err(e) = result {
             // The TUI should have restored the screen, but a restore that itself
             // failed is exactly the case where the user needs to be told rather

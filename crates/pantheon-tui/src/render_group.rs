@@ -5153,6 +5153,7 @@ pub mod session_summary {
         pub user_messages: usize,
         pub assistant_messages: usize,
         pub tool_calls: usize,
+        pub temporary: bool,
     }
 
     impl SessionSummary {
@@ -5166,6 +5167,7 @@ pub mod session_summary {
                 user_messages,
                 assistant_messages,
                 tool_calls,
+                temporary: state.temporary,
             }
         }
 
@@ -5219,25 +5221,37 @@ pub mod session_summary {
         pub fn lines(&self, th: &Theme) -> Vec<Line<'static>> {
             let label = |t: &str| Span::styled(format!("{t:<16}"), Style::default().fg(th.dim));
             let value = |t: String| Span::styled(t, Style::default().fg(th.body));
-            vec![
-                Line::from(Span::styled(
-                    "Resume this session with:",
-                    Style::default()
-                        .fg(th.emphasis)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    format!("  pantheon --resume {}", self.session_id),
-                    Style::default().fg(th.code),
-                )),
-                Line::from(Span::styled(
-                    format!("  pantheon -r {} \"your next message\"", self.session_id),
-                    Style::default().fg(th.code),
-                )),
-                Line::from(Span::styled(
-                    "  The conversation transcript will reopen with the session.",
+            let mut out = Vec::new();
+            if self.temporary {
+                out.push(Line::from(Span::styled(
+                    "Temporary chat:",
+                    Style::default().fg(th.emphasis).add_modifier(Modifier::BOLD),
+                )));
+                out.push(Line::from(Span::styled(
+                    "  Nothing was saved and there is no session to resume.",
                     Style::default().fg(th.dim),
-                )),
+                )));
+            } else {
+                out.extend([
+                    Line::from(Span::styled(
+                        "Resume this session with:",
+                        Style::default().fg(th.emphasis).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!("  pantheon --resume {}", self.session_id),
+                        Style::default().fg(th.code),
+                    )),
+                    Line::from(Span::styled(
+                        format!("  pantheon -r {} \"your next message\"", self.session_id),
+                        Style::default().fg(th.code),
+                    )),
+                    Line::from(Span::styled(
+                        "  The conversation transcript will reopen with the session.",
+                        Style::default().fg(th.dim),
+                    )),
+                ]);
+            }
+            out.extend([
                 Line::from(""),
                 Line::from(vec![label("Session:"), value(self.session_id.clone())]),
                 Line::from(vec![
@@ -5250,21 +5264,39 @@ pub mod session_summary {
                 ]),
                 Line::from(vec![label("Messages:"), value(self.messages_value())]),
                 Line::from(""),
-                Line::from(Span::styled(
-                    "Goodbye. Your session is saved.",
-                    Style::default().fg(th.dim),
-                )),
-            ]
+            ]);
+            out.push(Line::from(Span::styled(
+                if self.temporary {
+                    "Goodbye. The temporary chat is gone."
+                } else {
+                    "Goodbye. Your session is saved."
+                },
+                Style::default().fg(th.dim),
+            )));
+            out
         }
 
         /// Plain text for stdout after the TUI shuts down. Same layout, no
         /// ANSI - the terminal is already restored at that point.
         pub fn to_plain_text(&self) -> String {
             let title = self.title.as_deref().unwrap_or("untitled");
+            let (header, goodbye) = if self.temporary {
+                (
+                    "Temporary chat:\n  Nothing was saved and there is no session to resume.\n"
+                        .to_string(),
+                    "Goodbye. The temporary chat is gone.",
+                )
+            } else {
+                (
+                    format!(
+                        "Resume this session with:\n  pantheon --resume {}\n  pantheon -r {} \"your next message\"\n  The conversation transcript will reopen with the session.\n",
+                        self.session_id, self.session_id
+                    ),
+                    "Goodbye. Your session is saved.",
+                )
+            };
             format!(
-                "Resume this session with:\n  pantheon --resume {}\n  pantheon -r {} \"your next message\"\n  The conversation transcript will reopen with the session.\n\n{:<16}{}\n{:<16}{}\n{:<16}{}\n{:<16}{}\n\nGoodbye. Your session is saved.\n",
-                self.session_id,
-                self.session_id,
+                "{header}\n{:<16}{}\n{:<16}{}\n{:<16}{}\n{:<16}{}\n\n{goodbye}\n",
                 "Session:",
                 self.session_id,
                 "Title:",
@@ -5289,6 +5321,7 @@ pub mod session_summary {
                 user_messages: 3,
                 assistant_messages: 2,
                 tool_calls: 158,
+                temporary: false,
             }
         }
 
@@ -5325,6 +5358,16 @@ pub mod session_summary {
                 t.contains("Messages:       163 (3 user, 158 tool calls)"),
                 "got:\n{t}"
             );
+        }
+
+        #[test]
+        fn temporary_summary_does_not_offer_resume_or_claim_saved() {
+            let mut s = summary();
+            s.temporary = true;
+            let t = s.to_plain_text();
+            assert!(!t.contains("pantheon --resume"), "got:\n{t}");
+            assert!(t.contains("temporary chat"), "got:\n{t}");
+            assert!(!t.contains("session is saved"), "got:\n{t}");
         }
 
         #[test]

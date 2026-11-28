@@ -461,7 +461,8 @@ pub(crate) fn usage() -> String {
     s.push_str("USAGE\n");
     s.push_str("  pantheon                      open a session (the terminal interface)\n");
     s.push_str("  pantheon --help | --version\n");
-    s.push_str("  pantheon -r <session-id> [message]  resume and continue a session\n\n");
+    s.push_str("  pantheon -r <session-id> [message]  resume and continue a session\n");
+    s.push_str("  pantheon --temporary [message]      in-memory chat, nothing saved\n\n");
 
     s.push_str("COMMANDS\n");
     for (verb, description) in PUBLIC_COMMANDS {
@@ -512,6 +513,16 @@ fn classify_first_arg(argv: &[String]) -> FirstArg {
         return FirstArg::Known;
     }
     FirstArg::Unknown(first.to_string())
+}
+
+/// `pantheon --temporary [prompt]`: start an in-memory session. The outer
+/// `Option` says whether the flag was present; the inner one is the optional
+/// first prompt, matching `--resume <id> [prompt]`.
+fn temporary_prompt(args: &[String]) -> Option<Option<String>> {
+    if args.get(1).map(String::as_str) != Some("--temporary") {
+        return None;
+    }
+    Some((args.len() > 2).then(|| args[2..].join(" ")))
 }
 
 /// Tiny Levenshtein distance over chars (verbs are ASCII; no new deps).
@@ -1108,6 +1119,12 @@ pub fn run() {
             std::process::exit(1);
         }
         crate::entry::run();
+        return;
+    }
+    // A temporary chat is a whole-process mode: no on-disk ledger, no
+    // memory backend. It must be decided before any session is constructed.
+    if let Some(prompt) = temporary_prompt(&args) {
+        crate::entry::run_temporary(prompt);
         return;
     }
     // `-r` is the short form of `--resume`. Remaining argv words form an
@@ -2158,6 +2175,33 @@ mod run_args_tests {
         std::iter::once("pantheon".to_string())
             .chain(words.iter().map(|w| w.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn temporary_flag_is_recognized_with_optional_prompt() {
+        assert_eq!(
+            temporary_prompt(&argv(&["--temporary"])),
+            Some(None),
+            "flag with no prompt"
+        );
+        assert_eq!(
+            temporary_prompt(&argv(&["--temporary", "hello", "world"])),
+            Some(Some("hello world".to_string())),
+            "remaining words form the first prompt"
+        );
+        assert_eq!(
+            temporary_prompt(&argv(&["--resume", "r"])),
+            None,
+            "unrelated flags must not start a temporary session"
+        );
+    }
+
+    #[test]
+    fn usage_documents_temporary_flag() {
+        assert!(
+            usage().contains("pantheon --temporary"),
+            "help must mention temporary mode"
+        );
     }
 
     #[test]
