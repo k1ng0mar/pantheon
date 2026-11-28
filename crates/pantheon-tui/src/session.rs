@@ -89,6 +89,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/import claude", "take the newest Claude Code session here"),
     ("/sessions", "reopen a parked session (searchable)"),
     ("/new", "start a fresh conversation"),
+    ("/temp", "restart in temporary mode (nothing is saved)"),
     ("/rewind", "roll back the last turn (confirm; ledger kept)"),
     ("/undo", "undo the last response (same as /rewind)"),
     ("/checkpoint [NAME]", "save a named snapshot of the current turn"),
@@ -1154,6 +1155,9 @@ pub struct TuiState {
     pub scroll_offset: usize,
     pub ready: bool,
     pub shutting_down: bool,
+    /// `/temp` asks the TUI to exit cleanly and relaunch itself with
+    /// `--temporary`. Set only on an idle session.
+    pub restart_temporary: bool,
     /// true when this session's ledger and memory are process-local.
     /// The exit summary uses it so temporary chats are never described
     /// as saved or resumable.
@@ -1439,6 +1443,7 @@ impl Default for TuiState {
             scroll_offset: 0,
             ready: false,
             shutting_down: false,
+            restart_temporary: false,
             temporary: false,
             status_line: String::from("ready"),
             is_inputting: false,
@@ -1726,6 +1731,7 @@ impl TuiState {
             scroll_offset: 0,
             ready: true,
             shutting_down: false,
+            restart_temporary: false,
             temporary: false,
             status_line: String::from("ready"),
             is_inputting: false,
@@ -8196,6 +8202,21 @@ pub fn run_tui_session_with(
     // screen; some terminals persist Kitty images otherwise.
     let _ = state.img.clear_painted();
     execute!(stdout, LeaveAlternateScreen, DisableMouseCapture)?;
+    if state.restart_temporary {
+        let exe = std::env::current_exe()?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--temporary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(cmd.exec().into());
+        }
+        #[cfg(not(unix))]
+        {
+            cmd.spawn()?;
+            return Ok(());
+        }
+    }
     if result.is_ok() {
         let summary = match session.supervisor.replay(&state.session_id) {
             Ok(entries) => {
@@ -13450,6 +13471,24 @@ fn handle_slash_inner(
         }
         return;
     }
+    if cmd == "/temp" {
+        if state.temporary {
+            state.add_status("already in a temporary chat".into());
+            return;
+        }
+        // Swapping the whole session mid-flight would leave tool calls,
+        // approvals and observers pointing at the old ledger. Finish the
+        // current turn first, then replace this process before a new
+        // session is built.
+        if !state.ready {
+            state.add_status("/temp: wait for the running turn to finish".into());
+            return;
+        }
+        state.restart_temporary = true;
+        state.shutting_down = true;
+        state.add_status("switching to a temporary chat; nothing will be saved".into());
+        return;
+    }
     if cmd == "/exit" || cmd == "/quit" || cmd.starts_with("/exit ") || cmd.starts_with("/quit ") {
         state.shutting_down = true;
         return;
@@ -17249,7 +17288,15 @@ mod slash_help_tests {
         // Ctrl+Shift+Tab).
         let lines = help_lines();
         let joined = lines.join("\n");
-        for cmd in ["/approve", "/deny", "/oauth", "/plugins", "/quit", "/exit"] {
+        for cmd in [
+            "/approve",
+            "/deny",
+            "/oauth",
+            "/plugins",
+            "/quit",
+            "/exit",
+            "/temp",
+        ] {
             assert!(joined.contains(cmd), "/help omits {cmd}:\n{joined}");
         }
         assert!(joined.contains("Ctrl+Shift+Tab"), "{joined}");
@@ -17324,6 +17371,27 @@ mod slash_dispatch_tests {
     ) -> Vec<String> {
         handle_slash(state, session, cmd, tx);
         cmd_lines(state)
+    }
+
+    #[test]
+    fn temp_command_requests_relaunch_and_shutdown() {
+        let (mut s, sess, tx) = fixture("temp");
+        let lines = run(&mut s, &sess, &tx, "/temp");
+        assert!(s.restart_temporary, "temp did not request a relaunch");
+        assert!(s.shutting_down, "temp did not stop the current TUI");
+        assert!(
+            lines.iter().any(|l| l.contains("temporary")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn temp_command_refuses_while_a_turn_is_running() {
+        let (mut s, sess, tx) = fixture("temp-busy");
+        s.ready = false;
+        let _ = run(&mut s, &sess, &tx, "/temp");
+        assert!(!s.restart_temporary, "temp switched mid-turn");
+        assert!(!s.shutting_down, "temp killed a running turn");
     }
 
     #[test]
