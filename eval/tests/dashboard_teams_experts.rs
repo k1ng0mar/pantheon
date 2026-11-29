@@ -308,7 +308,12 @@ fn teams_use_spawns_swarm_with_response_shape() {
     let b = r.json();
     assert_eq!(b["ok"], true);
     let swarm_id = b["swarm_id"].as_str().unwrap().to_string();
-    assert!(swarm_id.starts_with("sw_"), "{b}");
+    // The current shape is `swarm_<stamp><4>`; records written before the
+    // typed ids keep the `sw_` spelling, and ids are never rewritten.
+    assert!(
+        swarm_id.starts_with("swarm_") || swarm_id.starts_with("sw_"),
+        "{b}"
+    );
     assert_eq!(b["id"], b["swarm_id"]);
     let run_id = b["run_id"].as_str().unwrap();
     assert!(!run_id.is_empty(), "{b}");
