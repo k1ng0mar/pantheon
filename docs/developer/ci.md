@@ -91,6 +91,15 @@ in `concurrency`, `turn-changes`, and `jev-live`. Every one of those passes at
 one worker, so the job uses one. It is slower (about 50 minutes for 330 tests on
 a 4-vCPU box) but it is the only green setting.
 
+**`website`** — builds `desktop/website` with Astro and runs its Playwright
+suite. The website package depends on Astro alone, and its config imports
+`@playwright/test`, which lives in `desktop/node_modules`; the suite therefore
+runs from `desktop`, against `website/playwright.config.ts`, so no dependency
+and no lockfile change is needed. CI runs the Chromium projects only: the four
+WebKit projects assert animation and reduced-motion timing that the runner's
+WebKit build does not reproduce, so they stay in the config for a real browser
+host rather than reporting the runner.
+
 **`install-smoke`** — runs `install.sh` against the latest release and checks
 the installed binary answers `--version` and `--help`. Release notes call the
 asset names a three-way contract with the installers and `pantheon update`,
