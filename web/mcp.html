@@ -186,6 +186,18 @@ GITHUB_TOKEN = &quot;env:GITHUB_TOKEN&quot;
 </code></pre>
 <p class="my-3 leading-relaxed">Servers imported from another agent setup by <code>pantheon migrate apply</code> also work: their declarations live under <code>&lt;data_dir&gt;/mcp/*.json</code> and fill in any names the config section doesn&#x27;t define. The config section always wins on a name clash.</p>
 <p class="my-3 leading-relaxed">A codebase index is not special: it&#x27;s just another <code>[mcp.servers.&lt;name&gt;]</code> entry pointing at whatever MCP server indexes your repo. There is no bespoke codebase-memory integration to configure.</p>
+<h2 id="adding-and-testing-a-server" class="text-xl font-bold tracking-tight mt-10 mb-3">Adding and testing a server</h2>
+<p class="my-3 leading-relaxed">The CLI writes the same table you would type, so there is no second format to learn:</p>
+<pre><code>
+pantheon mcp add github --command npx --arg -y --arg @modelcontextprotocol/server-github \
+  --env GITHUB_TOKEN=env:GITHUB_TOKEN
+pantheon mcp add docs --url https://mcp.example.com/mcp --transport http
+pantheon mcp test github          # connect, list its tools, disconnect
+pantheon mcp remove github        # the table and its recorded approval
+</code></pre>
+<p class="my-3 leading-relaxed"><code>add</code> refuses a server it cannot launch (no command or URL, both at once, an unknown transport, a zero timeout) before it touches <code>config.toml</code>, and it names the next step: <code>approve</code>. Adding enables the server but never approves it - approval is the separate, explicit step below.</p>
+<p class="my-3 leading-relaxed"><code>test</code> is the check <code>add</code> cannot make for you: it connects, asks the server for its tool list, prints it (<code>--json</code> for scripts), and shuts the child down again. A server that fails to answer here will fail to answer for the agent, and it is cheaper to find that out now.</p>
+<p class="my-3 leading-relaxed"><code>remove</code> deletes only a config-defined server. One that came from a migration declaration is refused with the file to edit, because <code>migrate apply</code> would write it back.</p>
 <h2 id="approving-servers" class="text-xl font-bold tracking-tight mt-10 mb-3">Approving servers</h2>
 <p class="my-3 leading-relaxed">Nothing runs until you say so. <code>pantheon mcp approve &lt;name&gt;</code> shows you exactly what would launch (or where it would connect) and asks you to type the server name to confirm:</p>
 <pre><code>

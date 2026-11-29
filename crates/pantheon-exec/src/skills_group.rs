@@ -1841,7 +1841,11 @@ pub mod skills {
         if !canon.starts_with(&canon_root) {
             return Err(serr(
                 "SKILL_UNINSTALL_ESCAPE",
-                format!("{} resolves outside {}", canon.display(), canon_root.display()),
+                format!(
+                    "{} resolves outside {}",
+                    canon.display(),
+                    canon_root.display()
+                ),
             ));
         }
         std::fs::remove_dir_all(&canon)

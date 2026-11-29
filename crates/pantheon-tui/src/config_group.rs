@@ -8965,7 +8965,10 @@ pub mod mcp {
             .unwrap();
             assert_eq!(entry.transport, "stdio");
             assert_eq!(entry.command.as_deref(), Some("npx"));
-            assert_eq!(entry.args, vec!["-y".to_string(), "server-github".to_string()]);
+            assert_eq!(
+                entry.args,
+                vec!["-y".to_string(), "server-github".to_string()]
+            );
             assert_eq!(
                 entry.env.get("GITHUB_TOKEN").map(String::as_str),
                 Some("env:GITHUB_TOKEN")
@@ -8976,7 +8979,8 @@ pub mod mcp {
 
         #[test]
         fn add_defaults_a_url_server_to_http() {
-            let entry = entry_from_args(&args(&["add", "gh", "--url", "https://e.test/mcp"])).unwrap();
+            let entry =
+                entry_from_args(&args(&["add", "gh", "--url", "https://e.test/mcp"])).unwrap();
             assert_eq!(entry.transport, "http");
             assert!(entry.problems("gh").is_empty());
         }
@@ -9003,14 +9007,8 @@ pub mod mcp {
 
         #[test]
         fn add_refuses_an_unknown_flag() {
-            let err = entry_from_args(&args(&[
-                "add",
-                "x",
-                "--command",
-                "x",
-                "--silent",
-            ]))
-            .unwrap_err();
+            let err =
+                entry_from_args(&args(&["add", "x", "--command", "x", "--silent"])).unwrap_err();
             assert!(err.contains("unknown flag"), "unexpected: {err}");
         }
 

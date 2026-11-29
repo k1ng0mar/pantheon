@@ -1739,7 +1739,6 @@ mod npm_package_tests {
     }
 }
 
-
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;

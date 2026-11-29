@@ -208,8 +208,15 @@ pantheon memory backend list|select NAME
 <h2 id="turning-experience-into-skills" class="text-xl font-bold tracking-tight mt-10 mb-3">Turning experience into skills</h2>
 <p class="my-3 leading-relaxed">When Pantheon discovers a procedure that works reliably, it can be saved as a skill: a documented, reusable how-to. Skills explain how to do something; they never grant permission to do it. That decision still belongs to you and your policy.</p>
 <pre><code>
-pantheon skills list|import|doctor
+pantheon skills list
+pantheon skills search &lt;term&gt;      # filter by name, description and path
+pantheon skills info &lt;name&gt;        # scope, origin, path, executables, what holds it back
+pantheon skills import &lt;name&gt;      # or --url / --repo / --clawhub / --hermes
+pantheon skills update [&lt;name&gt;]    # bundled copies to this build; local edits kept
+pantheon skills uninstall &lt;name&gt;   # only a skill this install imported
+pantheon skills doctor            # every discovered skill parsed, every broken one named
 </code></pre>
+<p class="my-3 leading-relaxed"><code>uninstall</code> removes the copy under the data dir. A skill that lives in a Hermes, OpenClaw or Claude folder is that tool&#x27;s file: Pantheon names the path instead of deleting it, and the next discovery pass would put it straight back anyway.</p>
 <h2 id="using-your-own-memory-system" class="text-xl font-bold tracking-tight mt-10 mb-3">Using your own memory system</h2>
 <p class="my-3 leading-relaxed">The native store is the zero-config default; other memories plug in</p>
 <p class="my-3 leading-relaxed">without ceremony:</p>

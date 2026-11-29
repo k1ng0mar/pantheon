@@ -5854,7 +5854,11 @@ pub mod skills {
         #[test]
         fn every_term_must_match() {
             let found = vec![
-                skill("pdf-tools", "Fill PDF forms and tables.", "/d/skills/pdf-tools"),
+                skill(
+                    "pdf-tools",
+                    "Fill PDF forms and tables.",
+                    "/d/skills/pdf-tools",
+                ),
                 skill("gif-search", "Search for gifs.", "/d/skills/gif-search"),
             ];
             assert_eq!(filter_matches(found.clone(), &["pdf".to_string()]).len(), 1);

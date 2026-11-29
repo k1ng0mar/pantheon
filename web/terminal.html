@@ -249,11 +249,22 @@ pantheon memory vault search QUERY | read PATH | list [CATEGORY]
 <p class="my-3 leading-relaxed"><code>recall --ns NAME</code> (or <code>--ns &#x27;*&#x27;</code>) reads another agent&#x27;s memories. <code>sync</code> refuses if there is a conflict.</p>
 <h2 id="extend" class="text-xl font-bold tracking-tight mt-10 mb-3">Extend</h2>
 <pre><code>
-pantheon skills list|import &lt;name&gt;|doctor
-pantheon plugins list|install &lt;name&gt;|enable &lt;name&gt;|disable &lt;name&gt;
+pantheon skills list|search &lt;term&gt;|info &lt;name&gt;|doctor
+pantheon skills import &lt;name&gt;          # from this machine, a URL, a repo, clawhub, hermes
+pantheon skills update [&lt;name&gt;]        # bundled copies to this build; local edits kept
+pantheon skills uninstall &lt;name&gt;       # only a skill this install imported
+pantheon plugins list|search &lt;term&gt;|info &lt;name&gt;
+pantheon plugins install &lt;name&gt;        # catalog plugin, at its pinned sha
+pantheon plugins update &lt;name&gt;|--all   # re-install at the sha the catalog pins today
+pantheon plugins uninstall &lt;name&gt;      # directory + [plugins.&lt;name&gt;] entry
+pantheon plugins approve &lt;name&gt;|revoke &lt;name&gt;|enable|disable &lt;name&gt;
 pantheon extensions                       # what actually loaded
 pantheon hook &lt;name&gt; [--session S] [--platform P]
-pantheon mcp list [--json]                # declared MCP servers (read-only for now)
+pantheon mcp list [--json]                 # declared MCP servers
+pantheon mcp add &lt;name&gt; (--command CMD [--arg A]... | --url URL) [--env K=V]...
+                       [--header NAME=VALUE] [--transport stdio|sse|http]
+                       [--timeout SECS] [--auth oauth]
+pantheon mcp remove &lt;name&gt;|test &lt;name&gt; [--json]
 pantheon migrate &lt;detect|show|plan|apply|validate&gt; &lt;hermes|openclaw|omp|claude&gt; [path]
                [--kind K] [--json] [--yes] [--merge-providers]
 </code></pre>

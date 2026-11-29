@@ -227,12 +227,17 @@ enabled = true
 </ul>
 <h2 id="manage-and-debug" class="text-xl font-bold tracking-tight mt-10 mb-3">Manage and debug</h2>
 <pre><code>
-pantheon plugins list|install &lt;name&gt;|enable|disable|approve &lt;name&gt;
+pantheon plugins list|search &lt;term&gt;|info &lt;name&gt;
+pantheon plugins install &lt;name&gt;        # from the catalog, at its pinned sha
+pantheon plugins update &lt;name&gt;|--all   # re-install at the sha the catalog pins today
+pantheon plugins uninstall &lt;name&gt;      # remove the directory and its [plugins] entry
+pantheon plugins approve &lt;name&gt;|revoke &lt;name&gt;|enable|disable &lt;name&gt;
 pantheon extensions                 # what actually loaded (+ pending approvals)
 pantheon extensions approve &lt;name&gt;  # approve a hook extension
 pantheon hook &lt;name&gt; [--session S]  # run a hook once and see what it adds
 pantheon doctor &lt;plugin_dir&gt;        # preflight check: manifest, hooks, files
 </code></pre>
+<p class="my-3 leading-relaxed">An update lands disabled and drops the old approval, because new bytes are not the bytes you approved: review it, then <code>approve</code> and <code>enable</code>. Uninstalling a bundled plugin is refused - <code>disable</code> it instead, or the next run would seed it again.</p>
 <p class="my-3 leading-relaxed">When something does not work, check in this order: <code>doctor</code> (usually a typo in the manifest), <code>extensions</code> (did it load?), then run the hook by hand (<code>echo &#x27;{&quot;hook&quot;:&quot;pre_llm_call&quot;,...}&#x27; | python3 __init__.py</code>).</p>
 <p class="my-3 leading-relaxed">A note on MCP servers: <code>pantheon mcp</code> is a full surface — <code>list</code>, <code>add</code>, <code>remove</code>, <code>enable</code>, <code>disable</code>, <code>approve</code>, <code>status</code>, <code>health</code>, <code>login</code>/<code>logout</code>/<code>auth</code>, and <code>resources</code>/<code>templates</code>/<code>prompts</code> for inspection. Agents reach declared servers through the capability-gated <code>tools/call</code> path, with per-server approval, health reporting and backoff; see <a href="mcp.html">MCP</a>.</p>
 <h2 id="see-also" class="text-xl font-bold tracking-tight mt-10 mb-3">See also</h2>
