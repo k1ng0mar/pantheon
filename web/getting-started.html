@@ -173,7 +173,7 @@
 
   <main class="doc max-w-3xl mx-auto px-6 pt-24 pb-16">
 <h1 id="getting-started" class="text-3xl font-bold tracking-tight mb-2">Getting started</h1><div class="hairline my-6"></div>
-<p class="my-3 leading-relaxed">Install Pantheon, tell it which AI to use, start talking.</p>
+<p class="my-3 leading-relaxed">Pantheon gives you an AI agent you can shape around your own work. Install it, connect a model, start talking.</p>
 <h2 id="install" class="text-xl font-bold tracking-tight mt-10 mb-3">Install</h2>
 <p class="my-3 leading-relaxed">Linux or macOS:</p>
 <pre><code>
@@ -184,8 +184,17 @@ curl -fsSL https://raw.githubusercontent.com/k1ng0mar/pantheon/master/install.sh
 iwr https://raw.githubusercontent.com/k1ng0mar/pantheon/master/install.ps1 -useb | iex
 </code></pre>
 <p class="my-3 leading-relaxed">That downloads the program and puts it in <code>~/.local/bin</code>. Running it again later never wipes your settings.</p>
-<p class="my-3 leading-relaxed">The installer verifies the published <code>.sha256</code> file. That is an integrity check, not a signature: the checksum comes from the same place as the archive, so it catches a corrupt download, not a malicious one. Release signatures are not provisioned yet, which is why <code>pantheon update</code> currently refuses every release by design - see <a href="https://github.com/k1ng0mar/pantheon/blob/master/docs/release-signing.md">release-signing.md</a>. Until a signing key is pinned in a release you already trust, update by running the install command again or by building from source.</p>
+<p class="my-3 leading-relaxed">The installer verifies the published <code>.sha256</code> file. That is an integrity check, not a signature: the checksum comes from the same place as the archive, so it catches a corrupt download, not a malicious one. Published releases also carry minisign signatures, and <code>pantheon update</code> checks them against the pinned public key before it swaps the binary. Unsigned releases are refused. See <a href="https://github.com/k1ng0mar/pantheon/blob/master/docs/release-signing.md">release-signing.md</a> for the key and the install path if verification fails. Until a release is published, use the install command above or build from source.</p>
 <p class="my-3 leading-relaxed">Want to build it yourself? Clone the repo and run <code>cargo build --release</code>. It needs Rust, nothing else.</p>
+<h2 id="sandboxing-by-platform" class="text-xl font-bold tracking-tight mt-10 mb-3">Sandboxing by platform</h2>
+<p class="my-3 leading-relaxed">The shell and skill tools request an isolation level, and the request fails closed when it cannot be met. What &quot;cannot be met&quot; means depends on the platform, so it is worth knowing before you let an agent run commands:</p>
+<table class="my-6"><thead><tr><th>Platform</th><th><code>High</code> (default)</th><th>What the fallback gives you</th></tr></thead><tbody>
+<tr><td>Linux x86_64 / aarch64</td><td>bubblewrap user namespace, all capabilities dropped, no network unless the call asks, credential files and the data dir masked</td><td><code>PANTHEON_SANDBOX_FALLBACK=allow</code> runs directly on the host: scrubbed environment, rlimits, no filesystem or network isolation</td></tr>
+<tr><td>macOS</td><td>no boundary backend: <code>High</code> fails closed (<code>SANDBOX_UNAVAILABLE</code>)</td><td>the same direct spawn: scrubbed environment, rlimits, no isolates</td></tr>
+<tr><td>Windows</td><td>no boundary backend: <code>High</code> fails closed</td><td>the same direct spawn: scrubbed environment, rlimits, no isolates</td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed"><code>pantheon doctor</code> reports which case you are in (<code>security.exec_sandbox</code>), on Linux including whether the kernel refuses unprivileged user namespaces (Ubuntu&#x27;s AppArmor does by default). On macOS and Windows, the isolation claim in the README does not apply: treat shell access as unsandboxed and keep approvals on.</p>
+<p class="my-3 leading-relaxed">Linux also needs <code>bwrap</code> installed; without it every <code>High</code> call is refused rather than silently downgraded.</p>
 <h2 id="set-up" class="text-xl font-bold tracking-tight mt-10 mb-3">Set up</h2>
 <pre><code>
 pantheon setup
@@ -193,7 +202,7 @@ pantheon setup
 <p class="my-3 leading-relaxed">It asks a few questions: which AI provider, which model, where your API key lives, and how strict you want permissions to be. That creates <code>~/.pantheon/config.toml</code>.</p>
 <p class="my-3 leading-relaxed">If you are scripting the install (CI, a fresh machine), you can answer the questions with flags instead:</p>
 <pre><code>
-pantheon setup --yes --provider openai --model gpt-4o-mini \
+pantheon setup --provider openai --model gpt-4o-mini \
  --api-key-env OPENAI_API_KEY --policy coder
 </code></pre>
 <p class="my-3 leading-relaxed">Your API key itself is never stored in the config file. Only the *name* of the environment variable holding it. Set that variable before you run Pantheon:</p>
@@ -204,7 +213,7 @@ export OPENAI_API_KEY=sk-...
 <pre><code>
 pantheon
 </code></pre>
-<p class="my-3 leading-relaxed">Talk to it. Close it. Come back tomorrow and it remembers. Type <code>/help</code> inside to see what it can do.</p>
+<p class="my-3 leading-relaxed">Talk to it. Close it. Come back tomorrow and it remembers. Type <code>/help</code> inside for the basics, <code>/help all</code> for every command.</p>
 <p class="my-3 leading-relaxed">Want it to do one thing and exit, for scripts or automation?</p>
 <pre><code>
 pantheon run --taskID t1 --say &quot;summarize these logs&quot; --deliver session

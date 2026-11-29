@@ -192,16 +192,29 @@
 <pre><code>
 pantheon                      # open the app (needs a real terminal)
 pantheon --resume [id]        # open the app on a past conversation
+pantheon --temporary [prompt] # in-memory chat; nothing is written to disk
 pantheon --help | --version
 </code></pre>
 <h2 id="talk-to-it" class="text-xl font-bold tracking-tight mt-10 mb-3">Talk to it</h2>
 <pre><code>
-pantheon run --taskID &lt;id&gt; --say &quot;text&quot; [--deliver session|telegram|discord]
-pantheon run [--id ID] [--say TEXT] [--tool NAME] [--fail CODE] [--ext] [--platform P]
+pantheon run --say &quot;text&quot; [--taskID &lt;id&gt;] [--agent PROFILE] [--mode plan|build]
+pantheon run --say &quot;fix the test&quot; --output-format text|json|plain
+pantheon run --say - &lt; prompt.txt --output-format json      # stdin, never argv
+pantheon run --say &quot;add a test&quot; --print &gt; notes.md          # answer only
+pantheon run --taskID &lt;id&gt; --resume                         # continue a run
 pantheon run --taskID &lt;id&gt; --grant &lt;scope&gt; [--no-resume]
 pantheon run --taskID &lt;id&gt; --deny  &lt;scope&gt; [--no-resume]
+pantheon run --taskID &lt;id&gt; --say &quot;text&quot; [--synthetic|--tool NAME|--fail CODE]
 </code></pre>
-<p class="my-3 leading-relaxed">With <code>--deliver</code> (default <code>session</code>): a real reply from the model, printed here or sent to your phone. Without it: no model call, just a recorded note (<code>--say</code> writes a line, <code>--fail CODE</code> ends the run), used for testing and recovery.</p>
+<p class="my-3 leading-relaxed"><code>--say</code> runs a real model turn and prints the answer. <code>session</code> is the default</p>
+<p class="my-3 leading-relaxed">delivery target; <code>--deliver telegram|discord</code> sends it to the gateway outbox</p>
+<p class="my-3 leading-relaxed">instead. Output shapes: <code>text</code> (answer then run id, default), <code>plain</code> (answer</p>
+<p class="my-3 leading-relaxed">only, for pipes), <code>json</code> (<code>run_id</code>, <code>status</code>, <code>answer</code>). Errors go to stderr in</p>
+<p class="my-3 leading-relaxed">every shape; in <code>json</code> they are a structured object with the status <code>failed</code>.</p>
+<p class="my-3 leading-relaxed"><code>--synthetic</code> writes ledger events without calling a model. It is the</p>
+<p class="my-3 leading-relaxed">deterministic path the eval harness and recovery tests use, not a way to get</p>
+<p class="my-3 leading-relaxed">an answer. <code>--tool</code> and <code>--fail</code> select it too, since neither has meaning</p>
+<p class="my-3 leading-relaxed">without a model turn.</p>
 <h2 id="look-at-past-work" class="text-xl font-bold tracking-tight mt-10 mb-3">Look at past work</h2>
 <pre><code>
 pantheon runs                          # every conversation, status and title
@@ -211,8 +224,7 @@ pantheon logs [agent|errors|gateway] [-n N] [-f] [--level LVL] [--since DUR] [--
 </code></pre>
 <h2 id="set-up" class="text-xl font-bold tracking-tight mt-10 mb-3">Set up</h2>
 <pre><code>
-pantheon setup [--yes] [--profile P] [--provider P] [--model M]
-               [--api-key-env ENV] [--key SECRET]
+pantheon setup [--provider P] [--model M] [--api-key-env ENV] [--key SECRET]
                [--policy reader|coder|coder_memory] [--memory BACKEND]
                [--fallback-provider P] [--fallback-model M]
 pantheon update [--check] [--version TAG] [--repo OWNER/REPO]
@@ -221,7 +233,7 @@ pantheon provider &lt;add|list|remove&gt;            # your custom AI endpoints
 pantheon provider models &lt;name&gt;                # fetch that endpoint&#x27;s model list
 pantheon providers                             # everything in the catalog
 pantheon fallback &lt;add|list|remove&gt;            # backup models, in order
-pantheon doctor [&lt;plugin_dir&gt;]                 # health check (changes nothing)
+pantheon doctor [&lt;plugin_dir&gt;] [--workspace &lt;dir&gt;] [--ping|--verbose|--json]
 pantheon repair [--dry-run] [--json]           # fix what can be fixed safely
 pantheon reset [--config|--state|--everything] [--yes]  # typed confirmation unless --yes
 </code></pre>
@@ -252,12 +264,16 @@ pantheon schedule &lt;task&gt; [--every 30m | --cron &quot;*/5 * * * *&quot;] [-
 pantheon schedule list|pause|resume|cancel|run &lt;id&gt;
 pantheon schedule tick [--watch]      # fire due jobs now; --watch keeps looping
 pantheon swarm status [&lt;id&gt;] | list   # query recorded collaborations (read-only)
-pantheon swarm &lt;N&gt; &quot;&lt;task&gt;&quot; [--roles a,b]   # SPAWN a real multi-agent run
+pantheon swarm &lt;N&gt; &quot;&lt;task&gt;&quot; [--roles a,b] [--worktree] [--keep-worktrees]
 pantheon gateway start|restart|stop|status|run [discord|telegram]
 pantheon serve [--port N] [--host H]      # the local web page + API
 pantheon pipeline --spec &quot;task&quot; [RUN_ID]
 pantheon pipeline RUN_ID --approve plan|review | --deny plan|review
 </code></pre>
+<p class="my-3 leading-relaxed"><code>pantheon swarm --worktree</code> creates a private git worktree per agent and binds</p>
+<p class="my-3 leading-relaxed">each turn&#x27;s file tools to that tree, so agents editing the same code cannot</p>
+<p class="my-3 leading-relaxed">overwrite each other. Worktrees are removed after the run; <code>--keep-worktrees</code></p>
+<p class="my-3 leading-relaxed">preserves them for review. Both flags require a git checkout.</p>
 <h2 id="environment-variables" class="text-xl font-bold tracking-tight mt-10 mb-3">Environment variables</h2>
 <table class="my-6"><thead><tr><th>Variable</th><th>What it does</th></tr></thead><tbody>
 <tr><td><code>PANTHEON_DATA_DIR</code></td><td>Data folder (default <code>~/.pantheon</code>)</td></tr>

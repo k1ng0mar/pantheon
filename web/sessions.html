@@ -173,18 +173,20 @@
 
   <main class="doc max-w-3xl mx-auto px-6 pt-24 pb-16">
 <h1 id="sessions" class="text-3xl font-bold tracking-tight mb-2">Sessions</h1><div class="hairline my-6"></div>
-<p class="my-3 leading-relaxed">The terminal app is how you talk to Pantheon directly. Everything is written down as it happens, so conversations survive exits, crashes, and switching to your phone.</p>
+<p class="my-3 leading-relaxed">The terminal app is how you talk to Pantheon directly. Everything is written down as it happens, so conversations survive exits, crashes, and switching to your phone. Temporary chats are the exception: they live only in the running process.</p>
 <h2 id="open-a-session" class="text-xl font-bold tracking-tight mt-10 mb-3">Open a session</h2>
 <pre><code>
 pantheon
 </code></pre>
-<p class="my-3 leading-relaxed">That opens the app. It needs a real terminal; without one it tells you to use <code>pantheon run</code> instead. Your last conversation picks up where you left off. Type <code>/help</code> to see every command.</p>
+<p class="my-3 leading-relaxed">That opens the app. It needs a real terminal; without one it tells you to use <code>pantheon run</code> instead. Your last conversation picks up where you left off. Type <code>/help</code> for the basics, <code>/help all</code> for every command, <code>/help keys</code> for the key table.</p>
 <h2 id="the-interface" class="text-xl font-bold tracking-tight mt-10 mb-3">The interface</h2>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><strong>Status bar</strong>: shows how much of the conversation fits in the model&#x27;s memory, what the last reply cost, and which model is active.</li>
-<li><strong>Tabs</strong> (<code>Ctrl+Tab</code>, <code>Alt+1..9</code>): keep several conversations open. A reply finishing in another tab shows a badge instead of yanking you over.</li>
+<li><strong>Tabs</strong> (<code>Ctrl+Tab</code>, <code>Alt+1..9</code>): keep several conversations open. The bar is remembered across restarts, so closing the terminal does not lose them; a reply finishing in another tab shows a badge instead of yanking you over. <code>Ctrl+T</code> opens a new tab, and <code>/new</code> starts a fresh conversation in the current one.</li>
+<li><strong>Import</strong> (<code>/import</code>): lists the tools that have sessions recorded for this folder (Claude Code, Codex, OpenCode, OpenClaw, Hermes, OMP, Codebuff, Aider). Pick one, then pick a session; Enter imports it and the first reply is a handoff note that says where the work left off. <code>/import &lt;tool&gt;</code> opens that tool&#x27;s list directly; Claude Code&#x27;s format is read exactly, the others best-effort.</li>
 <li><strong>Turn timeline</strong> (<code>Ctrl+O</code>): scroll back through the turns of a long conversation.</li>
 <li><strong>Rewind</strong> (double-<code>Esc</code>, then confirm): undo the last turn in the view. History is never rewritten; the rewind is recorded as its own entry.</li>
+<li><strong>Pasted files</strong> (a drag-and-drop or a copied path): a path that exists becomes a chip above the input, naming the file, its dimensions and its size. Images are uploaded and reach the model as pictures; any other file stays a path the model opens with its file tools. Delete the path to remove the chip. A path is never mistaken for a slash command.</li>
 <li><strong>Editor</strong> (<code>Ctrl+E</code>): a fullscreen editor for writing long messages.</li>
 </ul>
 <p class="my-3 leading-relaxed">Useful commands: <code>/models</code> (browse AI models, Enter switches), <code>/model [provider]</code> (show or change the current model), <code>/reasoning [off|minimal|low|medium|high|xhigh|max]</code> (how hard the model thinks), <code>/runs</code> (browse conversations), <code>/resume &lt;id&gt;</code> (open one), <code>/temp</code> (switch to an in-memory chat), <code>/status</code>, <code>/name &lt;title&gt;</code>, <code>/agent [name]</code>, <code>/agents</code>, <code>/remember KEY TEXT</code> (save a memory), <code>/skills [filter]</code>, <code>/settings</code>, <code>/gateway</code>, <code>/doctor</code>, <code>/sessions</code> (live sessions), <code>/new</code>, <code>/compress</code>, <code>/export [markdown|json]</code>, <code>/clear</code>, <code>/exit</code>, <code>/goal [text]</code> (set a goal for this session), <code>/tokens [n|off]</code> (cap spending), <code>/set [key value]</code> (change limits on the fly).</p>
