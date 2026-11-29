@@ -189,8 +189,10 @@ pub mod bundled {
             Ok(c) => Some(c),
             Err(e) if e.code == "CONFIG_OPEN" => Some(Config::default()),
             Err(e) => {
-                eprintln!("pantheon: bundled plugins disabled: {}", e.cause);
-                eprintln!("pantheon: fix: {}", e.remediation);
+                if pantheon_api::logging::first_report("ext-config") {
+                    eprintln!("pantheon: bundled plugins disabled: {}", e.cause);
+                    eprintln!("pantheon: fix: {}", e.remediation);
+                }
                 None
             }
         }
@@ -1229,7 +1231,12 @@ pub mod manager {
         /// rest keep loading; only this plugin is held out.
         fn quarantine(&mut self, name: &str, reason: &str) {
             let msg = format!("extension '{name}' quarantined: {reason}");
-            eprintln!("WARNING: {msg}");
+            // Once per plugin per process: a session start must not repeat a
+            // quarantine it was already told about. `quarantined` keeps the
+            // state for `pantheon extensions`.
+            if pantheon_api::logging::first_report(&format!("ext-quarantine:{name}")) {
+                eprintln!("WARNING: {msg}");
+            }
             self.quarantined.push(msg);
         }
 
@@ -1365,7 +1372,11 @@ pub mod manager {
                             "extension name conflict: '{name}' at {} is ignored; an extension named '{name}' is already loaded (rename one of them)",
                             p.display()
                         );
-                            eprintln!("{msg}");
+                            if pantheon_api::logging::first_report(&format!(
+                                "ext-conflict:{name}"
+                            )) {
+                                eprintln!("{msg}");
+                            }
                             self.conflicts.push(msg);
                         } else {
                             // Bind the approval scope: every hook fire re-hashes
@@ -1375,13 +1386,13 @@ pub mod manager {
                             pl.scope_dir = Some(ext_dir.to_path_buf());
                             self.plugins.push(pl);
                         }
-                    } else if canonical_bundled {
-                        // Bundled but disabled in config: not pending
-                        // approval, just off. Never silently enabled.
-                        eprintln!(
-                        "extension '{name}' is bundled but disabled; enable it with [plugins.{name}] enabled = true"
-                    );
-                    } else {
+                    } else if !canonical_bundled {
+                        // A bundled plugin that is off is simply off: not
+                        // pending approval, and nothing to say on every
+                        // session start. A third-party plugin that is not
+                        // approved waits in `pending`, which `pantheon
+                        // extensions` lists; loading it is the operator's
+                        // command, not a warning's job.
                         if self.pending.iter().any(|q| q.name == name) {
                             // Same conflict on the pending side: a second dir
                             // with an already-pending name would leave an
@@ -1391,12 +1402,13 @@ pub mod manager {
                             "extension name conflict: '{name}' at {} is ignored; a pending extension named '{name}' already exists (rename one of them)",
                             p.display()
                         );
-                            eprintln!("{msg}");
+                            if pantheon_api::logging::first_report(&format!(
+                                "ext-pending-conflict:{name}"
+                            )) {
+                                eprintln!("{msg}");
+                            }
                             self.conflicts.push(msg);
                         } else {
-                            eprintln!(
-                            "extension '{name}' is not approved and will not load; run `pantheon extensions approve {name}`"
-                        );
                             self.pending.push(PendingPlugin {
                                 name,
                                 version: pl.manifest.version.clone(),
@@ -1410,7 +1422,9 @@ pub mod manager {
                     // report `load_errors` so a broken plugin.yaml does not
                     // masquerade as "no plugins".
                     let msg = format!("skip {}: {e}", p.display());
-                    eprintln!("{msg}");
+                    if pantheon_api::logging::first_report(&format!("ext-load:{}", p.display())) {
+                        eprintln!("{msg}");
+                    }
                     self.load_errors.push(msg);
                 }
             }

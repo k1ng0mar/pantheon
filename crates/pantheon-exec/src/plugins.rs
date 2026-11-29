@@ -45,6 +45,19 @@ macro_rules! warn_plugin {
     }};
 }
 
+/// The same report, once per process per key.
+///
+/// Discovery runs on every session start, tab switch and `plugins list`, so
+/// one unchanged broken directory would otherwise report itself forever. The
+/// key names the problem, so a second, different problem still reports.
+macro_rules! warn_plugin_once {
+    ($key:expr, $($arg:tt)*) => {{
+        if pantheon_api::logging::first_report($key) {
+            warn_plugin!($($arg)*);
+        }
+    }};
+}
+
 fn merr(code: &str, cause: String) -> PantheonError {
     PantheonError::new(
         code,
@@ -255,7 +268,10 @@ pub struct DiscoveredPlugin {
 /// and ignored - discovery must never break.
 pub fn discover_plugins(data_dir: &Path, project_root: &Path) -> Vec<DiscoveredPlugin> {
     if let Err(e) = seed_bundled_plugins(data_dir) {
-        warn_plugin!("bundled plugins: seed failed, continuing with what is on disk: {e}");
+        warn_plugin_once!(
+            "bundled-seed",
+            "bundled plugins: seed failed, continuing with what is on disk: {e}"
+        );
     }
     let mut out = Vec::new();
     let user_plugins = data_dir.join("plugins");
@@ -279,7 +295,8 @@ pub fn discover_plugins(data_dir: &Path, project_root: &Path) -> Vec<DiscoveredP
     let mut deduped: Vec<DiscoveredPlugin> = Vec::with_capacity(out.len());
     for p in out {
         if let Some(first) = deduped.iter().find(|q| q.manifest.name == p.manifest.name) {
-            warn_plugin!(
+            warn_plugin_once!(
+                &format!("collision:{}", p.manifest.name),
                 "plugin name collision: '{}' at {} is ignored; '{}' at {} wins (rename one of them)",
                 p.manifest.name,
                 p.root.display(),
@@ -331,7 +348,11 @@ pub fn load_plugin(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugin>
                 root: path.to_path_buf(),
             }),
             Err(e) => {
-                warn_plugin!("plugin {}: manifest parse error: {e}", path.display());
+                warn_plugin_once!(
+                    &format!("manifest-parse:{}", path.display()),
+                    "plugin {}: manifest parse error: {e}",
+                    path.display()
+                );
                 None
             }
         },
@@ -343,7 +364,11 @@ pub fn load_plugin(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugin>
             load_package_json(path, loc)
         }
         Err(e) => {
-            warn_plugin!("plugin {}: cannot read manifest: {e}", path.display());
+            warn_plugin_once!(
+                &format!("manifest-read:{}", path.display()),
+                "plugin {}: cannot read manifest: {e}",
+                path.display()
+            );
             None
         }
     }
@@ -414,7 +439,8 @@ fn load_package_json(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugi
     if let Ok(serde_json::Value::Object(top)) = serde_json::from_str::<serde_json::Value>(&text) {
         if let Some(serde_json::Value::Object(block)) = top.get("pantheon") {
             if block.contains_key("key") {
-                warn_plugin!(
+                warn_plugin_once!(
+                    &format!("package-key:{}", path.display()),
                     "plugin {}: package.json pantheon block sets a `key`: API keys must never live in plugin manifests, which can be shared; declare the credential in `env_vars` and provide it through the secrets broker instead",
                     path.display()
                 );
@@ -425,7 +451,11 @@ fn load_package_json(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugi
     let pkg: NpmPackage = match serde_json::from_str(&text) {
         Ok(p) => p,
         Err(e) => {
-            warn_plugin!("plugin {}: package.json parse error: {e}", path.display());
+            warn_plugin_once!(
+                &format!("package-json:{}", path.display()),
+                "plugin {}: package.json parse error: {e}",
+                path.display()
+            );
             return None;
         }
     };
@@ -452,7 +482,11 @@ fn load_package_json(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugi
     let runner = match make_runner(path, &runner) {
         Ok(r) => r,
         Err(e) => {
-            warn_plugin!("plugin {}: {e}", path.display());
+            warn_plugin_once!(
+                &format!("package-runner:{}", path.display()),
+                "plugin {}: {e}",
+                path.display()
+            );
             return None;
         }
     };
@@ -1215,8 +1249,9 @@ struct BundledHookManifest {
     version: String,
     #[serde(default)]
     description: String,
-    /// Enabled by default after install (noisegate is the only bundled
-    /// plugin that ships on).
+    /// Enabled by default after install. True only for the shipped-on set
+    /// (`noisegate`, `hookify`, `security-guidance`): each one is fail-open
+    /// and only helps if it runs before the operator thinks about it.
     #[serde(default)]
     enabled: bool,
 }
@@ -1408,19 +1443,12 @@ fn seed_bundled_plugin(
     };
     let target = scope.join(entry.dir_name);
     if target.exists() {
-        // Never overwrite: operator edits or newer installs win. But an
-        // existing dir is NOT trusted as bundled just for being here: if
-        // its contents no longer match the embedded registry, warn loudly
-        // so the operator knows it lost bundled trust (loaders now
-        // require a third-party approval for non-canonical bundled dirs).
-        if !verify_bundled_dir(&target) {
-            warn_plugin!(
-                "bundled plugin '{}' at {} does not match the shipped registry; \
-                 it is no longer trusted as bundled and needs a third-party approval to load",
-                entry.dir_name,
-                target.display()
-            );
-        }
+        // Never overwrite: operator edits or newer installs win. An existing
+        // dir that no longer matches the embedded registry has lost bundled
+        // trust (loaders require a third-party approval for it), and that is
+        // a state `plugins info` reports on demand. It is not a warning:
+        // editing a shipped plugin is an expected operator action, and
+        // printing it on every discovery would nag on every session start.
         return Ok(None);
     }
     // Reject manifest paths that would escape the plugin dir. The

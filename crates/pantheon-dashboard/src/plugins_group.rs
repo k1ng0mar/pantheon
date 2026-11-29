@@ -598,8 +598,9 @@ pub mod plugins {
             std::fs::write(dir.join("config.toml"), toml).unwrap();
         }
 
-        /// Fresh install (no `[plugins]` entries): noisegate ships on, the
-        /// rest ship off - matching the runtime, TUI, and CLI resolution.
+        /// Fresh install (no `[plugins]` entries): the shipped-on set
+        /// (`noisegate`, `hookify`, `security-guidance`) is on and the
+        /// rest are off - matching the runtime, TUI, and CLI resolution.
         #[test]
         fn bundled_enabled_honors_manifest_default_on_fresh_config() {
             let dir = fresh_dir("fresh");

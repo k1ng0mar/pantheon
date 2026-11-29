@@ -46,7 +46,11 @@ Plugins shipped with Pantheon (under `bundled/`) are first-party and don't need 
 
 ## Bundled plugins: one enablement state
 
-Pantheon ships a set of first-party plugins through the embedded registry (cf-ops, noisegate, hookify, doc-pack, and friends - tool and hook kinds). Like bundled MCP servers, they follow one lifecycle: **disabled by default unless the plugin ships on**, toggleable in the config file, the dashboard, and the mobile app, which all share a single enablement state. (The separate vendored-extension catalog that once carried the `time-gap` hook is empty - time-gap went native via `[temporal]`, which is on by default with nothing to enable.)
+Pantheon ships a set of first-party plugins through the embedded registry (cf-ops, noisegate, hookify, doc-pack, and friends - tool and hook kinds). Like bundled MCP servers, they follow one lifecycle: **disabled by default unless the plugin ships on**, toggleable in the config file, the dashboard, and the mobile app, which all share a single enablement state.
+
+Three hook plugins ship on, because each one only helps if it runs before you think about it, and all three are fail-open: `noisegate` (compacts tool output), `hookify` (blocks a dangerous `rm`, warns on a curl-pipe-shell and on writes to sensitive files) and `security-guidance` (prepends a short advisory when a tool call carries a known vulnerability pattern). Each one is a Python process per fire, so `pantheon plugins disable <name>` is one command if you would rather pay neither. Everything else is opt-in: a tool plugin adds tool schemas to every turn, and a workflow plugin claims part of the session, so neither should arrive unasked.
+
+(The separate vendored-extension catalog that once carried the `time-gap` hook is empty - time-gap went native via `[temporal]`, which is on by default with nothing to enable.)
 
 ```toml
 [plugins.<name>]

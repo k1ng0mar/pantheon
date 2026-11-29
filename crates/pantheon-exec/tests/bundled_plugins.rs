@@ -3,9 +3,10 @@
 //!
 //! These cover the plugin contract, not the runtime wiring (the bundle
 //! mechanism is built by a separate workstream):
-//! - every manifest parses against the real schema; all are opt-in
-//!   (`enabled: false`) except `noisegate`, which ships enabled - it is
-//!   the one bundled plugin on by default, per Umar's direct directive
+//! - every manifest parses against the real schema; three ship enabled
+//!   (`noisegate`, `hookify`, `security-guidance`) because each is
+//!   fail-open and useful only before the operator thinks about it, and
+//!   the rest are opt-in (`enabled: false`)
 //! - doc-pack: real document round-trips through the Python libraries
 //!   when installed, and the missing-dependency error path otherwise
 //! - skill-vetter: flags a fixture evil plugin, passes a clean one,
@@ -733,10 +734,12 @@ fn run_python_tests(plugin: &str, script: &str) {
 }
 
 #[test]
-fn security_guidance_hook_manifest_is_opt_in() {
+fn security_guidance_hook_manifest_is_enabled_by_default() {
     let m = parse_hook_manifest("security-guidance");
     assert_eq!(m.name, "security-guidance");
-    assert!(!m.enabled, "bundled plugins ship opt-in");
+    // Advisory only, fail-open, no network and no model calls: the one
+    // bundled plugin whose value is only there if nobody had to turn it on.
+    assert!(m.enabled, "security-guidance ships enabled");
     let hooks = hook_names(&m);
     assert!(hooks.contains(&"pre_tool_call"), "hooks: {hooks:?}");
     assert!(hooks.contains(&"transform_tool_result"), "hooks: {hooks:?}");
@@ -765,10 +768,13 @@ fn security_guidance_python_tests() {
 // ----------------------------------------------------------------- hookify ---
 
 #[test]
-fn hookify_hook_manifest_is_opt_in() {
+fn hookify_hook_manifest_is_enabled_by_default() {
     let m = parse_hook_manifest("hookify");
     assert_eq!(m.name, "hookify");
-    assert!(!m.enabled, "bundled plugins ship opt-in");
+    // Its shipped rules are pure guards (a dangerous rm is blocked, a
+    // curl-pipe-shell and a sensitive-file write warn): they only help if
+    // they are on before the mistake.
+    assert!(m.enabled, "hookify ships enabled");
     let hooks = hook_names(&m);
     assert!(hooks.contains(&"pre_tool_call"), "hooks: {hooks:?}");
     assert!(hooks.contains(&"transform_tool_result"), "hooks: {hooks:?}");
@@ -882,10 +888,11 @@ fn hermes_protocol_errors_are_fixed_shape_offline() {
 
 // --------------------------------------------------------------- noisegate ---
 
-/// noisegate is the ONE bundled plugin that ships enabled, per Umar's
-/// direct directive. Every other bundled plugin is opt-in
-/// (`enabled: false`, asserted per-plugin above); this test pins the
-/// exception so a drive-by "normalize all manifests" edit cannot
+/// noisegate ships enabled: output never gets quieter if the operator has
+/// to find it first. The other shipped-on plugins (`hookify`,
+/// `security-guidance`) are pinned by their own tests; everything else
+/// is opt-in (`enabled: false`, asserted per-plugin above), and this test
+/// pins the exception so a drive-by "normalize all manifests" edit cannot
 /// silently flip it back to opt-in.
 #[test]
 fn noisegate_hook_manifest_is_enabled_by_default() {

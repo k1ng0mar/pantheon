@@ -3193,6 +3193,38 @@ pub mod logging {
         emit(AGENT_LOG, Level::Warning, component, msg.as_ref());
     }
 
+    /// Record a warning once per process for `key`, then stay silent.
+    ///
+    /// Discovery and plugin loading run on every session start, every tab
+    /// switch and every `plugins list`, so the same broken or unexpected
+    /// plugin directory would otherwise write the same warning forever. `key`
+    /// names the problem (a path, a plugin name plus its state), so one
+    /// problem reports once and a different one still reports.
+    pub fn warn_once(component: &str, key: &str, msg: impl AsRef<str>) {
+        if !first_report(key) {
+            return;
+        }
+        warn(component, msg);
+    }
+
+    /// True the first time this process reports `key`, false after that.
+    ///
+    /// The mark is per process, not per call or per session: a plugin
+    /// directory that is unchanged cannot have become healthy between two
+    /// session starts, and reporting it again teaches the operator to ignore
+    /// the line. Callers that print instead of logging (`warn_plugin!` in
+    /// `pantheon-exec`) use this directly.
+    pub fn first_report(key: &str) -> bool {
+        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        match seen.lock() {
+            Ok(mut seen) => seen.insert(key.to_string()),
+            // A poisoned lock is not a reason to swallow a warning.
+            Err(_) => true,
+        }
+    }
+
     pub fn error(component: &str, msg: impl AsRef<str>) {
         let Some(sink) = SINK.get() else { return };
         append(
