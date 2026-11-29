@@ -5407,8 +5407,8 @@ pub mod skills {
     //! `pantheon skills`: the skill lifecycle.
     //!
     //! Read-only:
-    //!   list    - every discovered skill, with scope and origin provenance.
-    //!   search  - the same rows, filtered by name, description and path.
+    //!   list    - every discovered skill, with scope and origin provenance;
+    //!             terms filter it by name, description and path.
     //!   info    - one skill: scope, origin, path, executables, what it needs,
     //!             and whether a toggle or a quarantine is holding it back.
     //!   doctor  - loud preflight: every discovered skill parsed, every broken
@@ -5461,26 +5461,29 @@ pub mod skills {
             .unwrap_or_default()
     }
 
-    /// List every discovered skill. `pantheon skills list [--scope hermes|openclaw|agents|claude|external|all]`
-    /// filters rows by source provenance.
+    /// List every discovered skill. `pantheon skills list [<term>...]
+    /// [--scope hermes|openclaw|agents|claude|external|all]` filters rows by
+    /// name, description, path and source provenance.
     pub fn cmd_skills_list(args: &[String]) {
         let dd = data_dir();
         let scan = scan_skills_ext(&dd, &project_root(), &extra_roots());
         let scope = flag_value(args, "--scope");
+        let terms: Vec<String> = args
+            .iter()
+            .skip(2)
+            .filter(|a| !a.starts_with("--"))
+            .map(|a| a.to_lowercase())
+            .collect();
         let found = filter_by_scope(scan.loaded, |s| s.meta.origin.as_str(), scope.as_deref());
+        let found = filter_matches(found, &terms);
         if found.is_empty() {
-            println!("no skills discovered");
-        } else {
-            println!("{:24} {:12} {:12} DESCRIPTION", "NAME", "SCOPE", "ORIGIN");
-            for s in &found {
-                println!(
-                    "{:24} {:12} {:12} {}",
-                    s.meta.name,
-                    scope_label(&s.path),
-                    s.meta.origin,
-                    s.meta.description
-                );
+            if terms.is_empty() {
+                println!("no skills discovered");
+            } else {
+                println!("no skill matches '{}'", terms.join(" "));
             }
+        } else {
+            print_skill_rows(&found);
         }
         // A skill that never loaded is invisible above. Naming it here is the
         // difference between "my skill is gone" and "here is why".
@@ -5663,40 +5666,6 @@ pub mod skills {
         ) {
             println!("{line}");
         }
-    }
-
-    /// `pantheon skills search <term>... [--scope S]`: the discovery table,
-    /// filtered. Every term must match somewhere, so `search pdf table` finds
-    /// the pdf skill whose description mentions tables, not every skill
-    /// matching either word.
-    pub fn cmd_skills_search(args: &[String]) {
-        let terms: Vec<String> = args
-            .iter()
-            .skip(2)
-            .filter(|a| !a.starts_with("--"))
-            .map(|a| a.to_lowercase())
-            .collect();
-        if terms.is_empty() {
-            eprintln!(
-                "usage: pantheon skills search <term>... [--scope hermes|openclaw|agents|claude|external]"
-            );
-            std::process::exit(2);
-        }
-        let dd = data_dir();
-        let scan = scan_skills_ext(&dd, &project_root(), &extra_roots());
-        let scope = flag_value(args, "--scope");
-        let found = filter_by_scope(scan.loaded, |s| s.meta.origin.as_str(), scope.as_deref());
-        let matches = filter_matches(found, &terms);
-        if matches.is_empty() {
-            println!("no skill matches '{}'", terms.join(" "));
-            return;
-        }
-        print_skill_rows(&matches);
-        println!();
-        println!(
-            "{} found",
-            crate::verb_fmt::count(matches.len(), "skill", "skills")
-        );
     }
 
     /// `pantheon skills info <name>`: everything the runtime knows about one

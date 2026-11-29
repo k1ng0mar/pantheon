@@ -53,8 +53,7 @@ pantheon memory backend list|select NAME
 When Pantheon discovers a procedure that works reliably, it can be saved as a skill: a documented, reusable how-to. Skills explain how to do something; they never grant permission to do it. That decision still belongs to you and your policy.
 
 ```sh
-pantheon skills list
-pantheon skills search <term>      # filter by name, description and path
+pantheon skills list [<term>...]   # terms filter by name, description and path
 pantheon skills info <name>        # scope, origin, path, executables, what holds it back
 pantheon skills import <name>      # or --url / --repo / --clawhub / --hermes
 pantheon skills update [<name>]    # bundled copies to this build; local edits kept

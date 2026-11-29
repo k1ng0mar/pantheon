@@ -93,11 +93,11 @@ pantheon memory vault search QUERY | read PATH | list [CATEGORY]
 ## Extend
 
 ```sh
-pantheon skills list|search <term>|info <name>|doctor
+pantheon skills list [<term>...]|info <name>|doctor
 pantheon skills import <name>          # from this machine, a URL, a repo, clawhub, hermes
 pantheon skills update [<name>]        # bundled copies to this build; local edits kept
 pantheon skills uninstall <name>       # only a skill this install imported
-pantheon plugins list|search <term>|info <name>
+pantheon plugins list [<term>...]|info <name>
 pantheon plugins install <name>        # catalog plugin, at its pinned sha
 pantheon plugins update <name>|--all   # re-install at the sha the catalog pins today
 pantheon plugins uninstall <name>      # directory + [plugins.<name>] entry

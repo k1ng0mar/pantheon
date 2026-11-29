@@ -68,7 +68,7 @@ Both extend what the agent can do, and they are trusted completely differently -
 ## Manage and debug
 
 ```sh
-pantheon plugins list|search <term>|info <name>
+pantheon plugins list [<term>...]|info <name>
 pantheon plugins install <name>        # from the catalog, at its pinned sha
 pantheon plugins update <name>|--all   # re-install at the sha the catalog pins today
 pantheon plugins uninstall <name>      # remove the directory and its [plugins] entry

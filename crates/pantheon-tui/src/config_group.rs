@@ -7917,7 +7917,7 @@ pub mod mcp {
             "status" => status(args),
             "health" => health(args),
             "add" => add(args),
-            "remove" | "rm" => remove(args),
+            "remove" => remove(args),
             "test" => test(args),
             "approve" => approve(args),
             "enable" => set_decl_enabled(args, true),
@@ -8609,7 +8609,7 @@ pub mod mcp {
         while i < args.len() {
             let flag = args[i].as_str();
             match flag {
-                "--command" | "--cmd" => {
+                "--command" => {
                     command = Some(value_at(args, i, flag)?);
                     i += 2;
                 }
@@ -10237,8 +10237,13 @@ pub mod plugins_verb {
         }
     }
 
-    fn cmd_list(data_dir: &Path) {
-        print_list(&collect_rows(data_dir));
+    fn cmd_list(data_dir: &Path, terms: &[String]) {
+        let rows = matching(collect_rows(data_dir), terms);
+        if rows.is_empty() && !terms.is_empty() {
+            println!("no plugin matches '{}'", terms.join(" "));
+            return;
+        }
+        print_list(&rows);
     }
 
     /// Rows whose name, kind or description contains every term (case
@@ -10250,15 +10255,6 @@ pub mod plugins_verb {
                 terms.iter().all(|t| hay.contains(t.as_str()))
             })
             .collect()
-    }
-
-    fn cmd_search(data_dir: &Path, terms: &[String]) {
-        let found = matching(collect_rows(data_dir), terms);
-        if found.is_empty() {
-            println!("no plugin matches '{}'", terms.join(" "));
-            return;
-        }
-        print_list(&found);
     }
 
     /// Where a row's code came from, and whether it is the operator's to
@@ -10517,11 +10513,10 @@ pub mod plugins_verb {
 
     fn plugins_help() {
         eprintln!(
-            "usage: pantheon plugins <list|search|info|install|update|uninstall|approve|revoke|enable|disable> ..."
+            "usage: pantheon plugins <list|info|install|update|uninstall|approve|revoke|enable|disable> ..."
         );
         eprintln!("  (no subcommand)      interactive toggle screen (TTY) or list (piped)");
-        eprintln!("  list                 bundled + third-party plugins, with kind/version/status");
-        eprintln!("  search <term>...     list, filtered by name, kind and description");
+        eprintln!("  list [<term>...]     bundled + third-party plugins, kind/version/status");
         eprintln!("  info <name>          one plugin: source, path, tools, approval");
         eprintln!("  install <name>       install a plugin from the catalog by name");
         eprintln!("  update <name>|--all  re-install a catalog plugin at the catalog's sha");
@@ -10541,7 +10536,15 @@ pub mod plugins_verb {
     pub fn cmd_plugins(args: &[String]) {
         let dd = crate::terminal::data_dir();
         match args.get(2).map(String::as_str) {
-            Some("list") => cmd_list(&dd),
+            Some("list") => {
+                let terms: Vec<String> = args
+                    .iter()
+                    .skip(3)
+                    .filter(|a| !a.starts_with("--"))
+                    .map(|a| a.to_lowercase())
+                    .collect();
+                cmd_list(&dd, &terms);
+            }
             Some(cmd @ ("enable" | "disable")) => {
                 if args.len() < 4 {
                     eprintln!("usage: pantheon plugins {cmd} <name>");
@@ -10578,19 +10581,6 @@ pub mod plugins_verb {
                     std::process::exit(1);
                 }
             }
-            Some("search") => {
-                let terms: Vec<String> = args
-                    .iter()
-                    .skip(3)
-                    .filter(|a| !a.starts_with("--"))
-                    .map(|a| a.to_lowercase())
-                    .collect();
-                if terms.is_empty() {
-                    eprintln!("usage: pantheon plugins search <term>...");
-                    std::process::exit(2);
-                }
-                cmd_search(&dd, &terms);
-            }
             Some("info") => match args.get(3).filter(|a| !a.starts_with("--")) {
                 Some(name) => cmd_info(&dd, name),
                 None => {
@@ -10615,15 +10605,13 @@ pub mod plugins_verb {
                     std::process::exit(2);
                 }
             },
-            Some("uninstall" | "remove" | "rm") => {
-                match args.get(3).filter(|a| !a.starts_with("--")) {
-                    Some(name) => cmd_uninstall(&dd, name),
-                    None => {
-                        eprintln!("usage: pantheon plugins uninstall <name>");
-                        std::process::exit(2);
-                    }
+            Some("uninstall") => match args.get(3).filter(|a| !a.starts_with("--")) {
+                Some(name) => cmd_uninstall(&dd, name),
+                None => {
+                    eprintln!("usage: pantheon plugins uninstall <name>");
+                    std::process::exit(2);
                 }
-            }
+            },
             Some("update") => {
                 let all = args.iter().any(|a| a == "--all");
                 let name = args
@@ -10647,7 +10635,7 @@ pub mod plugins_verb {
                 if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     crate::plugin_toggle::run_toggle_screen(&dd);
                 } else {
-                    cmd_list(&dd);
+                    cmd_list(&dd, &[]);
                 }
             }
         }
@@ -10794,7 +10782,7 @@ pub mod plugins_verb {
         }
 
         #[test]
-        fn search_requires_every_term() {
+        fn list_terms_all_have_to_match() {
             let rows = vec![
                 row("doc-pack", "tool", "Read and write office documents."),
                 row("noisegate", "hook", "Compact noisy tool output."),

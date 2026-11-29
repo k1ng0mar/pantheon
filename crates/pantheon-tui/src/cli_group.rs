@@ -446,8 +446,8 @@ pub mod cli_surface {
     Commands:
       mcp <list|add|remove|test|status|health|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth>
       oauth <login|status|logout> [app]
-      skills <list|search|info|import|update|uninstall|doctor>
-      plugins <list|search|info|install|update|uninstall|approve|revoke|enable|disable>
+      skills <list|info|import|update|uninstall|doctor>
+      plugins <list|info|install|update|uninstall|approve|revoke|enable|disable>
       extensions [approve|revoke|pending|list]
       hook <name> [--session S] [--platform P]
 
