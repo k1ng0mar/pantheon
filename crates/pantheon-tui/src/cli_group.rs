@@ -1893,39 +1893,6 @@ pub mod prompt {
         app.take_value().and_then(|s| s.text().map(String::from))
     }
 
-    /// A masked text input for secrets: the value is real, the display is
-    /// dots. Used when the wizard collects an API key value to save to
-    /// `.env`, so the key is not echoed across the terminal.
-    pub fn pick_secret_text(title: &str, subtitle: &str, placeholder: &str) -> Option<String> {
-        let widget = TextInput::new(title)
-            .hint("enter confirm  esc back".to_string())
-            .placeholder(placeholder.to_string())
-            .secret();
-        let mut app = TuiApp::new();
-        app.push(Screen::text(subtitle, widget));
-        if app.run().is_err() {
-            return None;
-        }
-        app.take_value().and_then(|s| s.text().map(String::from))
-    }
-
-    /// Draw and run a `MultiSelect`. `None` means cancelled (esc); `Some`
-    /// (possibly empty) is the confirmed check set, in list order.
-    pub fn pick_many(
-        title: &str,
-        subtitle: &str,
-        items: Vec<Item>,
-        preselected: &[&str],
-    ) -> Option<Vec<String>> {
-        let widget = MultiSelect::new(title, items, preselected);
-        let mut app = TuiApp::new();
-        app.push(Screen::multi(subtitle, widget));
-        if app.run().is_err() {
-            return None;
-        }
-        app.take_value().and_then(|s| s.many().map(|v| v.to_vec()))
-    }
-
     /// Draw and run a `Confirm`. `None` means the run errored; esc submits
     /// `false`, so cancelling is always the safe answer.
     pub fn pick_confirm(title: &str, question: &str, default_yes: bool) -> Option<bool> {
