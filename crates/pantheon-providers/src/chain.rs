@@ -1134,7 +1134,7 @@ impl<T: ChatTransport> ProviderChain<T> {
                             format!(
                                 "check {entry}: is the endpoint reachable, is the API key set, \
                                  and does that provider serve that model? `pantheon doctor` and \
-                                 `pantheon model --list` check both"
+                                 `pantheon model` check both"
                             )
                         };
                         return Err(PantheonError::new(

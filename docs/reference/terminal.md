@@ -67,7 +67,7 @@ pantheon setup [--provider P] [--model M] [--api-key-env ENV] [--key SECRET]
                [--policy reader|coder|coder_memory] [--memory BACKEND]
                [--fallback-provider P] [--fallback-model M]
 pantheon update [--check] [--version TAG] [--repo OWNER/REPO]
-pantheon model [--list] [--auxiliary KIND]     # pick a provider, keys go to .env
+pantheon model [--auxiliary KIND]     # pick a provider, keys go to .env
 pantheon provider <add|list|remove>            # your custom AI endpoints
 pantheon provider models <name>                # fetch that endpoint's model list
 pantheon providers                             # everything in the catalog

@@ -1872,7 +1872,7 @@ pub mod setup_wizard {
                 // The endpoint, shown for every provider: Enter keeps the
                 // catalog URL, typing replaces it. An edit becomes an
                 // override row shadowing the builtin (visible in
-                // `pantheon model --list`, removable) instead of a silent
+                // `pantheon model`, removable) instead of a silent
                 // fork the user cannot see.
                 let meta = pantheon_providers::catalog::provider(id);
                 let base = meta

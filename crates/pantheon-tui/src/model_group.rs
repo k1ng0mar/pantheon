@@ -22,7 +22,8 @@ pub mod model {
     //! embeddings, search_synthesis, vision, video, scheduled, mcp_synthesis,
     //! extraction, rerank, planner, repair, verify) plus `reflect`,
     //! `consolidation`, and `nightly` (the `[nightly.model]` pin).
-    //! `pantheon model --list` shows the current setup.
+    //! `pantheon model` prints the current setup when it has no terminal to
+    //! open the picker in.
     //!
     //! In the auxiliary flow the provider list is key-aware: providers with
     //! a key already on file (process env or `<data_dir>/.env`) sort first,
@@ -1129,7 +1130,7 @@ pub mod model {
     }
 
     // ---------------------------------------------------------------------------
-    // `pantheon model --list`
+    // the current-setup table (`pantheon model` with no terminal)
     // ---------------------------------------------------------------------------
 
     pub(crate) fn key_status(env: Option<&str>) -> String {
@@ -1845,7 +1846,7 @@ pub mod model {
         let sec = cfg
             .custom_providers
             .get(name)
-            .ok_or_else(|| format!("no custom provider {name:?} (see `pantheon model --list`)"))?;
+            .ok_or_else(|| format!("no custom provider {name:?} (see `pantheon model`)"))?;
         let deps = dependents_of(&cfg, name);
         if !deps.is_empty() {
             return Err(format!(
@@ -1896,7 +1897,6 @@ pub mod model {
             "usage: pantheon model [--auxiliary {}] [options]",
             aux_slot_names().join("|")
         );
-        eprintln!("       pantheon model --list");
         eprintln!("  interactive (default): provider picker (custom add/remove rows) →");
         eprintln!("    url + wire mode → comma-stacked API keys (→ <data_dir>/.env) →");
         eprintln!("    live /models fetch → model pick → auxiliary step at the bottom");
@@ -1965,7 +1965,7 @@ pub mod model {
                 "--api-key-env",
                 "--set",
             ];
-            let bool_flags = ["--list", "--remove", "--delete-key", "--yes"];
+            let bool_flags = ["--remove", "--delete-key", "--yes"];
             let mut j = 0;
             while j < rest.len() {
                 let tok = rest[j].as_str();
@@ -1985,15 +1985,11 @@ pub mod model {
                 j += 1;
             }
         }
-        // dotenv + customs so --list key checks and saves see the full picture.
+        // dotenv + customs so key checks and saves see the full picture.
         let dd = data_dir();
         config::init_env_and_catalog(&dd);
 
         let rest: Vec<String> = args.iter().skip(2).cloned().collect();
-        if has_flag(&rest, "--list") {
-            cmd_list();
-            return;
-        }
         if has_flag(&rest, "--remove") || has_flag(&rest, "--delete-key") {
             eprintln!("endpoint management moved to `pantheon provider` (add|list|remove)");
             std::process::exit(2);
@@ -2105,7 +2101,7 @@ pub mod model {
                 .filter(|k| !k.is_empty());
             if is_custom && known.is_some() {
                 println!(
-                    "note: overriding builtin '{provider}' (visible in `pantheon model --list`)"
+                    "note: overriding builtin '{provider}' (visible in `pantheon model`)"
                 );
             }
             // Endpoint template values: persist `--set` pairs, fail closed on
@@ -2156,10 +2152,12 @@ pub mod model {
             usage();
         }
 
-        // Interactive.
+        // Interactive. With no terminal there is nothing to pick, so print the
+        // same table the picker opens on rather than refusing: the current
+        // setup is the answer either way.
         if !std::io::stdin().is_terminal() {
-            eprintln!("no TTY: pass --provider + --model (see `pantheon model` usage)");
-            std::process::exit(2);
+            cmd_list();
+            return;
         }
         // `--auxiliary` starts directly at that scope; otherwise the default
         // first, then the auxiliary step lives at the bottom.

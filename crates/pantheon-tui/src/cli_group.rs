@@ -424,7 +424,7 @@ pub mod cli_surface {
     pantheon agent <command> [args]
 
     Commands:
-      model [--list] [--auxiliary KIND]  provider picker; keys land in .env
+      model [--auxiliary KIND]          provider picker; keys land in .env
       provider <add|list|remove>         custom-endpoint registry
       provider catalog                   list cataloged providers and models
       fallback <add|list|remove>         ordered provider/model fallback chain
@@ -562,7 +562,6 @@ pub mod cli_surface {
                 command("agent provider add --name local"),
                 argv("pantheon provider add --name local")
             );
-            assert_eq!(command("agent model --list"), argv("pantheon model --list"));
             assert_eq!(
                 command("tools mcp resources"),
                 argv("pantheon mcp resources")
