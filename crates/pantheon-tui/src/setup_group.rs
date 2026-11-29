@@ -513,7 +513,13 @@ pub mod setup {
         cfg.browser = fresh.browser;
         cfg.computer_use = fresh.computer_use;
         cfg.websearch = fresh.websearch;
-        cfg.mcp = fresh.mcp;
+        // `[mcp]` has no wizard screen: an empty answer means "nothing was
+        // collected", never "delete the servers this config declares". A
+        // rerun therefore keeps every declared server, and `pantheon mcp
+        // remove` stays the one way to drop one.
+        if !answers.mcp_servers.is_empty() {
+            cfg.mcp = fresh.mcp;
+        }
         cfg.stt = fresh.stt;
         cfg.tts = fresh.tts;
         cfg.policy = fresh.policy;
@@ -981,7 +987,21 @@ pub mod setup {
             && parsed.flag("provider").is_none()
             && parsed.flag("model").is_none()
         {
-            crate::setup_wizard::run_setup_flow(&crate::terminal::data_dir());
+            let dir = crate::terminal::data_dir();
+            crate::setup_wizard::run_setup_flow(&dir);
+            // The wizard wrote the config; asking for `pantheon` again is a
+            // second command for the same intent. Enter opens the session,
+            // Esc leaves the operator at their shell.
+            if crate::entry::is_configured(&dir)
+                && crate::prompt::pick_confirm(
+                    "Setup",
+                    "Open your session now? Enter opens it, Esc goes back to the shell",
+                    true,
+                )
+                .unwrap_or(false)
+            {
+                crate::entry::launch_after_setup(dir);
+            }
             std::process::exit(0);
         }
         let flag = |name: &str| parsed.flag(name);
@@ -1097,7 +1117,7 @@ pub mod setup_wizard {
 
     use crate::notify::is_executable_file;
     use crate::setup_graph::{sections, Answers, Mode, Section};
-    use crate::widget::Item;
+    use crate::widget::{Chrome, Item};
 
     use crate::config_schema::PolicyPreset;
     use crate::setup::{CustomProviderSpec, SetupAnswers};
@@ -1126,6 +1146,24 @@ pub mod setup_wizard {
         }
     }
 
+    /// `/model`'s fallback when no provider has a key on file: run the
+    /// provider and key screens in place, so the fix happens inside the
+    /// running session instead of sending the operator to another command.
+    ///
+    /// Returns true only when a key was actually saved: an Esc, a keyless
+    /// provider or a skipped paste leaves the caller's message standing.
+    pub fn pick_provider_key(data_dir: &Path) -> bool {
+        let Some((provider, _custom, _note)) = pick_provider() else {
+            return false;
+        };
+        let Some(env) = pick_model_key_env(data_dir, &provider, None) else {
+            return false;
+        };
+        std::env::var(&env)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    }
+
     /// Run the wizard to completion, then write the result.
     ///
     /// Esc on the first screen cancels with nothing committed (the
@@ -1147,6 +1185,10 @@ pub mod setup_wizard {
         let mut mode = Mode::Recommended;
         let mut provider = String::new();
         let mut custom: Option<CustomProviderSpec> = None;
+        // The chosen provider's note (OAuth-only, a missing local runtime).
+        // Shown on the next screen instead of printed: a `println!` between two
+        // screens is wiped by the next draw.
+        let mut provider_note = String::new();
         loop {
             match step {
                 SetupStep::Mode => match pick_mode() {
@@ -1188,10 +1230,11 @@ pub mod setup_wizard {
                     }
                     None => return,
                 },
-                SetupStep::Provider => match pick_provider("Step 2/5") {
-                    Some((p, c)) => {
+                SetupStep::Provider => match pick_provider() {
+                    Some((p, c, note)) => {
                         provider = p;
                         custom = c;
+                        provider_note = note;
                         step = SetupStep::Model;
                     }
                     None => match esc_step(step) {
@@ -1200,17 +1243,13 @@ pub mod setup_wizard {
                     },
                 },
                 SetupStep::Model => {
-                    let api_key_env = pick_model_key_env(
-                        data_dir,
-                        provider.as_str(),
-                        custom.as_ref(),
-                        "Step 3/5",
-                    );
+                    let api_key_env =
+                        pick_model_key_env(data_dir, provider.as_str(), custom.as_ref());
                     match pick_model(
                         provider.as_str(),
                         custom.as_ref(),
                         api_key_env.as_deref(),
-                        "Step 4/5",
+                        &provider_note,
                     ) {
                         Some(model) => {
                             if mode == Mode::Recommended {
@@ -1241,16 +1280,21 @@ pub mod setup_wizard {
     /// model fetch right after can use it. A declined or empty paste leaves
     /// the var unset on purpose; the model screen then names the var so the
     /// fix is obvious. Shared by the catalog and custom-endpoint paths.
-    fn ensure_key_value(data_dir: &Path, name: &str, label: &str, step: &str) {
+    fn ensure_key_value(data_dir: &Path, name: &str, label: &str) {
         let already_set = std::env::var(name)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
         if already_set {
             return;
         }
-        let Some(value) = crate::prompt::pick_secret_text(
-            "API key",
-            &format!("{step} · Paste your {label} key (saved to .env, owner-only; empty to skip)"),
+        let chrome = Chrome::part("Agent")
+            .answer("part", "key")
+            .answer("env", name)
+            .status(format!(
+                "the {label} key goes to .env (owner-only), never to config.toml  ·  empty skips it"
+            ));
+        let Some(value) = crate::prompt::secret_with(
+            chrome,
             "paste the key, or leave empty to set it yourself later",
         ) else {
             return;
@@ -1275,7 +1319,7 @@ pub mod setup_wizard {
     /// Keyless/local answers carry no `key_env` and pass through untouched.
     fn ensure_answer_key(data_dir: &Path, answer: &setup_providers::ProviderAnswer, label: &str) {
         if let Some(env) = answer.key_env.as_deref() {
-            ensure_key_value(data_dir, env, label, label);
+            ensure_key_value(data_dir, env, label);
         }
     }
 
@@ -1306,7 +1350,6 @@ pub mod setup_wizard {
         data_dir: &Path,
         provider: &str,
         custom: Option<&CustomProviderSpec>,
-        step: &str,
     ) -> Option<String> {
         if provider == "local" {
             return None;
@@ -1342,7 +1385,7 @@ pub mod setup_wizard {
                 (name, label)
             }
         };
-        ensure_key_value(data_dir, &name, &label, step);
+        ensure_key_value(data_dir, &name, &label);
         Some(name)
     }
 
@@ -1726,7 +1769,10 @@ pub mod setup_wizard {
             Item::new("Blank Slate", "blank")
                 .desc("create the runtime without configuring an agent"),
         ];
-        crate::prompt::pick_one("Setup", "Choose your setup", items).map(|v| match v.as_str() {
+        let chrome = Chrome::part("Setup").status(
+            "Recommended asks four questions · Full asks everything · Blank creates the runtime only",
+        );
+        crate::prompt::pick_with(chrome, items).map(|v| match v.as_str() {
             "full" => Mode::Full,
             "blank" => Mode::Blank,
             _ => Mode::Recommended,
@@ -1836,125 +1882,142 @@ pub mod setup_wizard {
     /// The first screen is a shortlist with a "Show all providers..." row, so a
     /// first-run user doesn't face 35 rows. `router` is filtered out of the full list
     /// as a dev endpoint.
-    fn pick_provider(step: &str) -> Option<(String, Option<CustomProviderSpec>)> {
-        let subtitle = format!("{step} · Choose a model provider");
-        let mut items: Vec<Item> = provider_shortlist()
-            .iter()
-            .filter_map(|id| pantheon_providers::catalog::provider(id))
-            .map(|m| provider_item(&m))
-            .collect();
-        items.push(
-            Item::new("Show all providers…", "__show_all__").desc("every provider Pantheon knows"),
-        );
-        items.push(
-            Item::new("Custom endpoint", "custom").desc("an OpenAI-shaped endpoint you provide"),
-        );
-        let chosen = crate::prompt::pick_one("Provider", &subtitle, items)?;
-        match chosen.as_str() {
-            "__show_all__" => pick_provider_full(&subtitle),
-            "custom" => pick_custom_provider(),
-            id => {
-                if let Some(note) = provider_note(id) {
-                    println!("{note}");
-                }
-                if id == "local" {
-                    // Local Ollama is a self-hosted runtime, not just an
-                    // endpoint: warn when it is not reachable so the user is not
-                    // surprised by a 401-free 404 on first chat.
-                    let ollama_present = crate::setup_providers::detect_binary("command -v ollama");
-                    if !ollama_present {
-                        println!("pantheon: Ollama was not found on PATH.");
-                        println!(
-                            "  install it first, then `ollama serve` and `ollama pull <model>`"
-                        );
-                    }
-                }
-                // The endpoint, shown for every provider: Enter keeps the
-                // catalog URL, typing replaces it. An edit becomes an
-                // override row shadowing the builtin (visible in
-                // `pantheon model`, removable) instead of a silent
-                // fork the user cannot see.
-                let meta = pantheon_providers::catalog::provider(id);
-                let base = meta
-                    .as_ref()
-                    .map(|m| m.base_url.clone())
-                    .unwrap_or_default();
-                let typed = crate::prompt::pick_text(
-                    "Provider",
-                    &format!("Base URL for {id} (Enter keeps {base})"),
-                    &base,
-                )?;
-                let typed = typed.trim();
-                let url = if typed.is_empty() {
-                    base.clone()
-                } else {
-                    crate::model::normalize_base_url(typed)
-                };
-                if url != base && !base.is_empty() {
-                    println!("  saving as an override of builtin '{id}'");
-                    let mode = meta
-                        .as_ref()
-                        .map(|m| m.api_mode)
-                        .unwrap_or(pantheon_providers::catalog::ApiMode::OpenAi);
-                    let api_mode = match mode {
-                        pantheon_providers::catalog::ApiMode::Anthropic => "anthropic",
-                        _ => "openai",
-                    }
-                    .to_string();
-                    let spec = CustomProviderSpec {
-                        name: id.to_string(),
-                        base_url: url,
-                        api_mode,
-                        key_env: None,
-                    };
-                    pantheon_providers::catalog::register_custom_provider(
-                        pantheon_providers::catalog::ProviderMeta {
-                            id: id.into(),
-                            label: format!("{id} (override)"),
-                            base_url: spec.base_url.clone(),
-                            api_mode: mode,
-                            base_env: String::new(),
-                            key_env: String::new(),
-                            key_header: String::new(),
-                            models: Vec::new(),
-                            prominent: false,
-                            recommended: false,
-                            dev: false,
-                            tag: "override".into(),
-                            auth_command: None,
-                            auth_refresh_ms: None,
-                            reserved: false,
-                            allowed_params: vec![],
-                            oauth_apps: vec![],
-                            sigv4: false,
-                            reasoning_map: Default::default(),
-                        },
-                    );
-                    Some((id.to_string(), Some(spec)))
-                } else {
-                    Some((id.to_string(), None))
+    /// The provider step: a shortlist first, then either that provider's base
+    /// URL field, the full list, or the custom-endpoint form.
+    ///
+    /// Returns the provider id, the custom endpoint spec when one was typed,
+    /// and a note to show on the next screen. Esc on the shortlist leaves the
+    /// step; Esc on the base-URL field or in the full list comes back here, so
+    /// a wrong turn never costs the answer already given.
+    fn pick_provider() -> Option<(String, Option<CustomProviderSpec>, String)> {
+        loop {
+            let mut items: Vec<Item> = provider_shortlist()
+                .iter()
+                .filter_map(|id| pantheon_providers::catalog::provider(id))
+                .map(|m| provider_item(&m))
+                .collect();
+            items.push(
+                Item::new("Show all providers…", "__show_all__")
+                    .desc("every provider Pantheon knows"),
+            );
+            items.push(
+                Item::new("Custom endpoint", "custom").desc("an OpenAI-shaped endpoint you provide"),
+            );
+            let chrome = Chrome::part("Agent")
+                .answer("part", "provider")
+                .status("esc leaves setup · enter on a provider keeps its catalog URL");
+            let chosen = crate::prompt::pick_with(chrome, items)?;
+            if chosen == "__show_all__" {
+                match pick_provider_full() {
+                    Some(pair) => return Some(pair),
+                    None => continue,
                 }
             }
+            if chosen == "custom" {
+                match pick_custom_provider() {
+                    Some(pair) => return Some(pair),
+                    None => continue,
+                }
+            }
+            let id = chosen.as_str();
+            // Notes for the next screen. A `println!` between two screens is
+            // wiped by the next draw, so a note is data here.
+            let mut notes: Vec<String> = Vec::new();
+            if let Some(note) = provider_note(id) {
+                notes.push(note.to_string());
+            }
+            if id == "local" && !crate::setup_providers::detect_binary("command -v ollama") {
+                notes.push(
+                    "Ollama was not found on PATH: install it, run `ollama serve`, then `ollama pull <model>`"
+                        .to_string(),
+                );
+            }
+            // The endpoint, shown for every provider: Enter keeps the catalog
+            // URL, typing replaces it. An edit becomes an override row
+            // shadowing the builtin (visible in `pantheon model`, removable)
+            // instead of a silent fork the user cannot see.
+            let meta = pantheon_providers::catalog::provider(id);
+            let base = meta
+                .as_ref()
+                .map(|m| m.base_url.clone())
+                .unwrap_or_default();
+            let Some(typed) = crate::prompt::text_with(
+                Chrome::part("Agent")
+                    .answer("provider", id)
+                    .status(notes.join("  ·  ")),
+                &format!("Base URL for {id} (Enter keeps {base})"),
+            ) else {
+                continue;
+            };
+            let typed = typed.trim();
+            let url = if typed.is_empty() {
+                base.clone()
+            } else {
+                crate::model::normalize_base_url(typed)
+            };
+            if url != base && !base.is_empty() {
+                let mode = meta
+                    .as_ref()
+                    .map(|m| m.api_mode)
+                    .unwrap_or(pantheon_providers::catalog::ApiMode::OpenAi);
+                let api_mode = match mode {
+                    pantheon_providers::catalog::ApiMode::Anthropic => "anthropic",
+                    _ => "openai",
+                }
+                .to_string();
+                let spec = CustomProviderSpec {
+                    name: id.to_string(),
+                    base_url: url,
+                    api_mode,
+                    key_env: None,
+                };
+                pantheon_providers::catalog::register_custom_provider(
+                    pantheon_providers::catalog::ProviderMeta {
+                        id: id.into(),
+                        label: format!("{id} (override)"),
+                        base_url: spec.base_url.clone(),
+                        api_mode: mode,
+                        base_env: String::new(),
+                        key_env: String::new(),
+                        key_header: String::new(),
+                        models: Vec::new(),
+                        prominent: false,
+                        recommended: false,
+                        dev: false,
+                        tag: "override".into(),
+                        auth_command: None,
+                        auth_refresh_ms: None,
+                        reserved: false,
+                        allowed_params: vec![],
+                        oauth_apps: vec![],
+                        sigv4: false,
+                        reasoning_map: Default::default(),
+                    },
+                );
+                return Some((id.to_string(), Some(spec), notes.join("  ·  ")));
+            }
+            return Some((id.to_string(), None, notes.join("  ·  ")));
         }
     }
 
-    /// The expanded provider list: every selectable provider, same row
-    /// shape as the shortlist, plus Custom.
-    fn pick_provider_full(subtitle: &str) -> Option<(String, Option<CustomProviderSpec>)> {
+    /// The expanded provider list: every selectable provider, same row shape as
+    /// the shortlist, plus Custom. Esc returns to the shortlist.
+    fn pick_provider_full() -> Option<(String, Option<CustomProviderSpec>, String)> {
         let providers = order_model_providers(pantheon_providers::catalog::selectable_providers());
         let mut items: Vec<Item> = providers.iter().map(provider_item).collect();
         items.push(Item::new("Custom", "custom").desc("an OpenAI-shaped endpoint you provide"));
-        let chosen = crate::prompt::pick_one("All providers", subtitle, items)?;
+        let chrome = Chrome::part("Agent")
+            .answer("part", "provider")
+            .status("every provider Pantheon knows  ·  esc goes back to the shortlist");
+        let chosen = crate::prompt::pick_with(chrome, items)?;
         if chosen == "custom" {
             return pick_custom_provider();
         }
         // Nous honesty: the Portal primarily uses OAuth, so a static key may
-        // not be the whole auth story. Printed in both pickers so it appears
-        // wherever Nous can be chosen.
-        if let Some(note) = provider_note(&chosen) {
-            println!("{note}");
-        }
-        Some((chosen, None))
+        // not be the whole auth story. The note is shown on the next screen,
+        // where a `println!` between screens would be wiped.
+        let note = provider_note(&chosen).unwrap_or_default().to_string();
+        Some((chosen, None, note))
     }
 
     /// First free custom id: `custom`, then `custom-2`, .... Picking an unused id keeps
@@ -2006,23 +2069,34 @@ pub mod setup_wizard {
     /// `pantheon provider add` uses, so a custom endpoint set up in the
     /// wizard is a real catalog entry and not a string only this wizard
     /// remembers.
-    fn pick_custom_provider() -> Option<(String, Option<CustomProviderSpec>)> {
-        let raw =
-            crate::prompt::pick_text("Custom endpoint", "Base URL", "https://api.example.com/v1")?;
+    fn pick_custom_provider() -> Option<(String, Option<CustomProviderSpec>, String)> {
+        let raw = crate::prompt::text_with(
+            Chrome::part("Agent")
+                .answer("part", "custom endpoint")
+                .status(
+                    "an OpenAI-shaped endpoint you provide  ·  esc goes back to the provider list",
+                ),
+            "https://api.example.com/v1",
+        )?;
         if raw.trim().is_empty() {
             return None;
         }
         let url = crate::model::normalize_base_url(raw.trim());
         let name = free_custom_name();
-        if name != "custom" {
-            println!("  id 'custom' is taken - using '{name}'");
-        }
+        let id_note = if name == "custom" {
+            String::new()
+        } else {
+            format!("the id 'custom' is taken, so this endpoint is named '{name}'")
+        };
         // Wire format. Auto sniffs the URL just typed; Gemini rides the
         // OpenAI wire through Google's compatibility endpoint, so it needs
         // no special transport.
-        let api_mode = match crate::prompt::pick_one(
-            "Custom endpoint",
-            "Wire format",
+        let chrome = Chrome::part("Agent")
+            .answer("endpoint", url.clone())
+            .answer("id", name.clone())
+            .status(id_note);
+        let api_mode = match crate::prompt::pick_with(
+            chrome,
             vec![
                 Item::new("Auto-detect", "auto")
                     .desc("Anthropic host → /messages, otherwise /chat/completions"),
@@ -2072,7 +2146,7 @@ pub mod setup_wizard {
             },
             key_env,
         };
-        Some((name, Some(spec)))
+        Some((name, Some(spec), String::new()))
     }
 
     /// Curated catalog entries normalized for the live-list merge.
@@ -2109,13 +2183,19 @@ pub mod setup_wizard {
         provider: &str,
         _custom: Option<&CustomProviderSpec>,
         key_env: Option<&str>,
-        step: &str,
+        provider_note: &str,
     ) -> Option<String> {
         let meta = pantheon_providers::catalog::provider(provider);
         let label = meta
             .as_ref()
             .map(|m| m.label.clone())
             .unwrap_or_else(|| provider.to_string());
+        // The screen's header: which provider this model belongs to, and which
+        // env var held the key, so the answer given two screens ago is still
+        // visible here.
+        let chrome = Chrome::part("Agent")
+            .answer("provider", label.clone())
+            .answer("key", key_env.unwrap_or("none"));
         let base_url = meta
             .as_ref()
             .map(|m| m.base_url.clone())
@@ -2191,12 +2271,19 @@ pub mod setup_wizard {
             // No rows at all - neither curated nor fetchable. The generic
             // adapter is the path and the model name is a free-text answer.
             // Inventing a list here would be the fake configuration the spec
-            // forbids.
-            let sub = match &note {
-                Some(n) => format!("{step} · {label} · {n}"),
-                None => format!("{step} · {label} has no listed models. Name the model to use."),
-            };
-            let name = crate::prompt::pick_text("Model", &sub, "")?;
+            // forbids. Why the list is empty is the status line, not the
+            // placeholder: a placeholder is not a place for a sentence.
+            let mut status = format!("{label} has no listed models - name the model to use");
+            for extra in [
+                note.clone().unwrap_or_default(),
+                provider_note.to_string(),
+            ] {
+                if !extra.is_empty() {
+                    status.push_str("  ·  ");
+                    status.push_str(&extra);
+                }
+            }
+            let name = crate::prompt::text_with(chrome.status(status), "model id")?;
             let name = name.trim().to_string();
             if name.is_empty() {
                 return None;
@@ -2204,11 +2291,14 @@ pub mod setup_wizard {
             // Bare model name: setup pairs it with the provider.
             return Some(name);
         }
-        let subtitle = match &note {
-            Some(n) => format!("{step} · {label} · {n}"),
-            None => format!("{step} · {label}"),
-        };
-        let chosen = crate::prompt::pick_one("Model", &subtitle, items)?;
+        let mut status = provider_note.to_string();
+        if let Some(n) = &note {
+            if !status.is_empty() {
+                status.push_str("  ·  ");
+            }
+            status.push_str(n);
+        }
+        let chosen = crate::prompt::pick_with(chrome.status(status), items)?;
         // The picker's value is "provider/model", which is how the row was built
         // so the filter can match either half. `setup` composes the pair
         // itself, so strip the prefix or the config ends up as
@@ -2239,12 +2329,9 @@ pub mod setup_wizard {
             .filter(|g| **g != ToolGroup::Plugins)
             .map(|g| g.key())
             .collect();
-        match crate::prompt::pick_many(
-            "Tools",
-            "Space toggles \u{00b7} enter confirms \u{2014} session search stays on and is not listed",
-            items,
-            &preselected,
-        ) {
+        let chrome = Chrome::part("Tools")
+            .status("space toggles  ·  enter confirms  ·  session search stays on and is not listed");
+        match crate::prompt::pick_many_with(chrome, items, &preselected) {
             Some(checked) => checked.iter().filter_map(|k| ToolGroup::parse(k)).collect(),
             None => ToolGroup::all().to_vec(),
         }

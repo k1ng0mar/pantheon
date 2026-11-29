@@ -9,7 +9,10 @@
 > (context %, per-turn in/out, tok/s, model, turn count, session prefix,
 > cost; unknown renders as - ), reasoning view (◇ Thinking blocks, collapsed
 > summary by default), turn timeline (Ctrl+O or F2, read-only; ↑↓ navigate,
-> Enter jumps to a turn), double-Esc interrupt + double-Esc rewind
+> Enter jumps to a turn), the interrupt arm hint in the strip above the
+> composer (`press esc again to interrupt`, and `interrupting…` in the token
+> line), the framed setup wizard (part in the panel title, answers so far under
+> it, keys at the bottom), double-Esc interrupt + double-Esc rewind
 > (first Esc arms, second confirms; rewind is durable via `TurnRewound` and
 > replay honors it), fullscreen editor (Ctrl+E opens $EDITOR on the input;
 > blocked while an approval is pending), the §06 RUNTIME list, the

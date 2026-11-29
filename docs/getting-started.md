@@ -44,6 +44,10 @@ pantheon setup
 
 It asks a few questions: which AI provider, which model, where your API key lives, and how strict you want permissions to be. That creates `~/.pantheon/config.toml`.
 
+The wizard is a framed screen: the part of setup you are in sits in the panel title, the answers you have already given sit under it, and the keys that work on that screen sit at the bottom. Esc backs out of one field or one screen, and nothing you typed is lost on the way.
+
+Run it again any time. On a configured install the same command is a configuration manager: it shows what is set today, lets you change one part or everything, and writes only the parts you answered — the MCP servers, tool toggles and hand-written sections in your config stay as they are. It never touches your conversations, your memory or your agents. After it saves, Enter opens the session and Esc leaves you at the shell.
+
 If you are scripting the install (CI, a fresh machine), you can answer the questions with flags instead:
 
 ```sh

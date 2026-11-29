@@ -403,6 +403,30 @@ pub enum NoticeKind {
     /// quarantined, a config entry that was ignored. Shown once and
     /// dropped, because it is news, not a state to keep on screen.
     Warning,
+    /// A gesture waiting for its second key: the first Esc of a double-Esc
+    /// interrupt. It expires with the arm window, so it is news too.
+    Armed,
+}
+
+/// A gesture that is armed and waiting for its second key.
+///
+/// `interrupt_armed_at` holds the moment the first Esc landed; this is what
+/// the event loop reads out of it, so the hint on screen and the keys the loop
+/// accepts come from the same fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Armed {
+    /// The first Esc during a turn: a second one inside the window cancels it.
+    Interrupt,
+}
+
+impl Armed {
+    /// The strip's line for this arm: what the second press does, and the
+    /// direct way out while the run is still going.
+    pub fn text(self) -> &'static str {
+        match self {
+            Armed::Interrupt => "press esc again to interrupt  ·  ctrl+c stops now",
+        }
+    }
 }
 
 impl NoticeKind {
@@ -516,6 +540,8 @@ pub struct Facts {
     /// parse, a config entry that was ignored. Not a transcript block, so it
     /// never has to be scrolled past or cleaned up.
     pub warning: Option<String>,
+    /// A gesture whose second key press is still being waited for.
+    pub armed: Option<Armed>,
 }
 
 /// A running lane, from the session's own records.
@@ -849,7 +875,16 @@ fn wanted_from(facts: &Facts) -> Vec<Wanted> {
 /// Notices implied by one frame of facts.
 fn notices_from(facts: &Facts) -> Vec<Notice> {
     let mut out = Vec::new();
-    // A warning leads: the strip draws only the first notice, and this one
+    // An armed gesture leads: it is the only notice with a key press waiting
+    // on it, and it expires on its own.
+    if let Some(armed) = facts.armed {
+        out.push(Notice {
+            kind: NoticeKind::Armed,
+            detail: armed.text().to_string(),
+            ratio: None,
+        });
+    }
+    // A warning next: the strip draws only the first notice, and this one
     // has no other surface (it is deliberately not a transcript block).
     if let Some(warning) = &facts.warning {
         out.push(Notice {

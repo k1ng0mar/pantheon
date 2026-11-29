@@ -12,34 +12,10 @@ pub mod render {
     use ratatui::layout::{Constraint, Layout, Rect};
     use ratatui::style::{Color, Modifier, Style};
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+    use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-    use crate::widget::{Confirm, MultiSelect, Row, Select, TextInput};
+    use crate::widget::{Chrome, Confirm, MultiSelect, Row, Select, TextInput};
 
-    /// How much vertical space a list window gets. Set from the frame height each
-    /// draw, so a short terminal shows fewer rows instead of overflowing.
-    fn window(height: u16) -> usize {
-        // 4 = the box's two borders plus the title and the hint line.
-        (height as usize).saturating_sub(4).max(1)
-    }
-
-    /// Rows that fit, accounting for rows that draw a second `meta` line: a
-    /// two-line row costs double, so a list full of them shows half as many
-    /// before the box overflows. `uses_meta` is read off the list's items
-    /// (homogeneous: a list either carries `meta` on every row or none).
-    fn visible_rows_for(height: u16, uses_meta: bool) -> usize {
-        let base = window(height);
-        if uses_meta {
-            (base / 2).max(1)
-        } else {
-            base
-        }
-    }
-
-    // Borders were dropped: the look is a flat, title-led
-    // surface rather than a boxed widget. The list/date height accounting in
-    // `draw_list` still adds a small margin; `window()` subtracts the title
-    // and hint lines, so the change only removes the chrome.
     fn frame_box(title: &str) -> Block<'static> {
         Block::default().title(format!(" {} ", title)).title_style(
             Style::default()
@@ -48,32 +24,140 @@ pub mod render {
         )
     }
 
-    /// Render one row to one or two lines: the label line, then a dim
-    /// second line when the row carries `meta`. The second line is what
-    /// keeps a long context-plus-price string from clipping against the
-    /// label on a narrow terminal.
-    fn row_lines(r: &Row) -> Vec<Line<'static>> {
-        let mut head = Vec::new();
+    /// The wizard's panel: a bordered frame with the part name in its title.
+    /// Only the setup screens ask for it; every other prompt keeps the flat,
+    /// title-led surface [`frame_box`] draws.
+    fn wizard_box(part: &str) -> Block<'static> {
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Magenta))
+            .title(format!(" {part} "))
+            .title_style(
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )
+    }
+
+    /// The answers row under the wizard's title: `openai · gpt-4o · Ask first`.
+    /// Empty when nothing has been answered yet, so the wizard's first screen
+    /// does not open on a blank labelled line.
+    fn answers_line(c: &Chrome) -> Line<'static> {
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (i, (label, value)) in c.answers.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled("  ·  ", dim));
+            }
+            if !label.is_empty() {
+                spans.push(Span::styled(format!("{label} "), dim));
+            }
+            spans.push(Span::styled(value.clone(), Style::default().fg(Color::Magenta)));
+        }
+        Line::from(spans)
+    }
+
+    /// The dim row above the keys footer: the wizard's own note (a warning, a
+    /// skipped id), and where the window sits in the list
+    /// (`63 rows · showing 12  ↓ more`). Empty when there is neither.
+    fn note_line(note: &str, total: usize, scroll: usize, shown: usize) -> String {
+        let mut out = note.to_string();
+        if total > shown {
+            if !out.is_empty() {
+                out.push_str("  ·  ");
+            }
+            out.push_str(&format!("{total} rows · showing {shown}"));
+            if scroll > 0 {
+                out.push_str("  ↑ more");
+            }
+            if scroll + shown < total {
+                out.push_str("  ↓ more");
+            }
+        }
+        out
+    }
+
+    /// The rows' area inside a flat screen's box.
+    fn flat_body(main: Rect) -> Rect {
+        main.inner(ratatui::layout::Margin::new(1, 1))
+    }
+
+    /// The wizard's panel, drawn, and the rects it leaves: the answers header,
+    /// the body, the note line (zero height when there is nothing to say) and
+    /// the keys footer.
+    fn draw_wizard_frame(
+        f: &mut ratatui::Frame,
+        area: Rect,
+        c: &Chrome,
+    ) -> (Rect, Rect, Rect, Rect) {
+        f.render_widget(Clear, area);
+        let panel = wizard_box(&c.part);
+        let inner = panel.inner(area);
+        f.render_widget(panel, area);
+        let [head, body, status, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(if c.status.is_empty() { 0 } else { 1 }),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        f.render_widget(Paragraph::new(answers_line(c)), head);
+        (head, body, status, foot)
+    }
+
+    /// Where the rows go, before anything is drawn: the wizard's body minus
+    /// its header, note and footer rows, or the flat box's inner area. The
+    /// window size comes from this rect, so a framed screen shows as many rows
+    /// as it really has room for.
+    fn body_rect(area: Rect, chrome: Option<&Chrome>) -> Rect {
+        match chrome {
+            Some(c) => {
+                let panel = wizard_box(&c.part).inner(area);
+                let fixed = 1 + 1 + if c.status.is_empty() { 0 } else { 1 };
+                Rect::new(
+                    panel.x,
+                    panel.y + 1,
+                    panel.width,
+                    panel.height.saturating_sub(fixed),
+                )
+            }
+            None => {
+                let [main, _foot] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+                flat_body(main)
+            }
+        }
+    }
+
+    /// One row on one line: the marker, the label padded to the window's widest
+    /// label, the description, the tag, then the `meta` as a trailing dim
+    /// column, so every description starts on the same column and a row never
+    /// costs two lines.
+    fn row_line(r: &Row, label_width: usize) -> Line<'static> {
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut head: Vec<Span<'static>> = Vec::new();
         if !r.marker.is_empty() {
             head.push(Span::raw(format!("{} ", r.marker)));
         }
-        let bullet = if r.selected { "● " } else { "  " };
-        head.push(Span::raw(bullet.to_string()));
+        head.push(Span::raw(if r.selected {
+            "● ".to_string()
+        } else {
+            "  ".to_string()
+        }));
+        let pad = label_width.saturating_sub(r.label.chars().count());
+        let label_style = if r.selected {
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
         head.push(Span::styled(
-            r.label.clone(),
-            if r.selected {
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            },
+            format!("{}{}", r.label, " ".repeat(pad)),
+            label_style,
         ));
         if !r.desc.is_empty() {
-            head.push(Span::styled(
-                format!("  {}", r.desc),
-                Style::default().fg(Color::DarkGray),
-            ));
+            head.push(Span::styled(format!("  {}", r.desc), dim));
         }
         if !r.tag.is_empty() {
             head.push(Span::styled(
@@ -81,50 +165,55 @@ pub mod render {
                 Style::default().fg(Color::Magenta),
             ));
         }
-        if !r.enabled {
-            // Grey the whole row and say why, rather than letting the user pick
-            // it and hit a silent refusal.
-            head = head
-                .into_iter()
-                .map(|s| Span::styled(s.content, Style::default().fg(Color::DarkGray)))
-                .collect();
-            head.push(Span::styled(
-                "  (unavailable)",
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-        let mut lines = vec![Line::from(head)];
         if !r.meta.is_empty() {
-            // Indented under the bullet so it reads as belonging to the row
-            // above, not a new top-level entry.
-            lines.push(Line::from(Span::styled(
-                format!("    {}", r.meta),
-                Style::default().fg(Color::DarkGray),
-            )));
+            head.push(Span::styled(format!("  {}", r.meta), dim));
         }
-        lines
+        let line = Line::from(head);
+        if r.enabled {
+            return line;
+        }
+        // Grey the whole row and say why, rather than letting the user pick it
+        // and hit a silent refusal.
+        let mut spans: Vec<Span<'static>> = line
+            .spans
+            .into_iter()
+            .map(|s| Span::styled(s.content, dim))
+            .collect();
+        spans.push(Span::styled("  (unavailable)", dim));
+        Line::from(spans)
     }
 
-    /// The shared list frame: a bordered box, the rows, and a hint footer.
+    /// The shared list surface: a title, the rows, a hint footer. With the
+    /// wizard's chrome it is a bordered panel with an answers header and a note
+    /// line; without it, the flat screen the rest of the app uses.
+    #[allow(clippy::too_many_arguments)]
     fn draw_list(
         f: &mut ratatui::Frame,
         area: Rect,
+        chrome: Option<&Chrome>,
         title: &str,
         hint: &str,
         filter: &str,
         empty_reason: &str,
         rows: &[Row],
+        note: &str,
     ) {
-        let [main, foot] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-        f.render_widget(Clear, area);
-        f.render_widget(frame_box(title), main);
-
-        let inner = main.inner(ratatui::layout::Margin::new(1, 1));
+        let (body, status, foot) = match chrome {
+            Some(c) => {
+                let (_, body, status, foot) = draw_wizard_frame(f, area, c);
+                (body, status, foot)
+            }
+            None => {
+                let [main, foot] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+                f.render_widget(Clear, area);
+                f.render_widget(frame_box(title), main);
+                (flat_body(main), Rect::new(0, 0, 0, 0), foot)
+            }
+        };
         if rows.is_empty() {
             // An empty list must say which of the two empty cases it is: nothing
-            // exists, or the filter excluded everything. They need different
-            // reactions from the user.
+            // exists, or the filter excluded everything.
             let why = if filter.is_empty() {
                 empty_reason
             } else {
@@ -132,13 +221,27 @@ pub mod render {
             };
             f.render_widget(
                 Paragraph::new(Span::styled(why, Style::default().fg(Color::DarkGray))),
-                inner,
+                body,
             );
         } else {
-            let lines: Vec<Line> = rows.iter().flat_map(row_lines).collect();
-            f.render_widget(Paragraph::new(lines), inner);
+            let label_width = rows
+                .iter()
+                .map(|r| r.label.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(28);
+            let lines: Vec<Line> = rows.iter().map(|r| row_line(r, label_width)).collect();
+            f.render_widget(Paragraph::new(lines), body);
         }
-
+        if status.height > 0 {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    note.to_string(),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                status,
+            );
+        }
         let filter_note = if filter.is_empty() {
             String::new()
         } else {
@@ -154,46 +257,54 @@ pub mod render {
     }
 
     pub fn draw_select(f: &mut ratatui::Frame, area: Rect, s: &mut Select) {
-        let uses_meta = s.list.items().first().is_some_and(|i| !i.meta.is_empty());
-        s.list
-            .set_visible_rows(visible_rows_for(area.height, uses_meta));
+        let body = body_rect(area, s.chrome.as_ref());
+        s.list.set_visible_rows(body.height.max(1) as usize);
         let rows = crate::widget::select_rows(s);
+        let note = note_line(
+            s.chrome.as_ref().map(|c| c.status.as_str()).unwrap_or(""),
+            s.list.visible_len(),
+            s.list.scroll(),
+            rows.len(),
+        );
         draw_list(
             f,
             area,
+            s.chrome.as_ref(),
             &s.title,
             &s.hint,
             s.list.filter(),
             &s.empty_reason,
             &rows,
+            &note,
         );
     }
 
     pub fn draw_multi(f: &mut ratatui::Frame, area: Rect, m: &mut MultiSelect) {
-        let uses_meta = m.list.items().first().is_some_and(|i| !i.meta.is_empty());
-        m.list
-            .set_visible_rows(visible_rows_for(area.height, uses_meta));
+        let body = body_rect(area, m.chrome.as_ref());
+        m.list.set_visible_rows(body.height.max(1) as usize);
         let rows = crate::widget::multi_rows(m);
+        let note = note_line(
+            m.chrome.as_ref().map(|c| c.status.as_str()).unwrap_or(""),
+            m.list.visible_len(),
+            m.list.scroll(),
+            rows.len(),
+        );
         draw_list(
             f,
             area,
+            m.chrome.as_ref(),
             &m.title,
             &m.hint,
             m.list.filter(),
             &m.empty_reason,
             &rows,
+            &note,
         );
     }
 
     pub fn draw_text(f: &mut ratatui::Frame, area: Rect, t: &mut TextInput) {
-        let [main, foot] =
-            Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).areas(area);
-        f.render_widget(Clear, area);
-        f.render_widget(frame_box(&t.title), main);
-
-        let shown = t.display();
         let mut lines = vec![Line::from(Span::styled(
-            shown,
+            t.display(),
             Style::default().add_modifier(Modifier::BOLD),
         ))];
         if t.is_empty() && !t.placeholder.is_empty() {
@@ -202,40 +313,86 @@ pub mod render {
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        let inner = main.inner(ratatui::layout::Margin::new(1, 1));
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-        f.render_widget(
-            Paragraph::new(Span::styled(
-                t.hint.clone(),
-                Style::default().fg(Color::DarkGray),
-            )),
-            foot,
-        );
+        let hint = t.hint.clone();
+        match t.chrome.as_ref() {
+            Some(c) => {
+                let (_, body, status, foot) = draw_wizard_frame(f, area, c);
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+                if status.height > 0 {
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            c.status.clone(),
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                        status,
+                    );
+                }
+                f.render_widget(
+                    Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                    foot,
+                );
+            }
+            None => {
+                let [main, foot] =
+                    Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).areas(area);
+                f.render_widget(Clear, area);
+                f.render_widget(frame_box(&t.title), main);
+                let inner = flat_body(main);
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+                f.render_widget(
+                    Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                    foot,
+                );
+            }
+        }
     }
 
     pub fn draw_confirm(f: &mut ratatui::Frame, area: Rect, c: &mut Confirm) {
-        let [main, foot] =
-            Layout::vertical([Constraint::Length(6), Constraint::Length(1)]).areas(area);
-        f.render_widget(Clear, area);
-        f.render_widget(frame_box(&c.title), main);
-        let inner = main.inner(ratatui::layout::Margin::new(1, 1));
         let y = if c.default_yes { "yes" } else { "no" };
         let n = if c.default_yes { "no" } else { "yes" };
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    c.question.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                )),
-                Line::from(format!("{y} / {n}")),
-                Line::from(""),
-                // The widget's own hint, not a hardcoded one: it names the
-                // keys `handle_key` actually honors (y/n/enter/esc).
-                Line::from(Span::styled(c.hint(), Style::default().fg(Color::DarkGray))),
-            ]),
-            inner,
-        );
-        f.render_widget(Paragraph::new(Span::raw("")), foot);
+        let lines = vec![
+            Line::from(Span::styled(
+                c.question.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!("{y} / {n}")),
+            Line::from(""),
+            // The widget's own hint, not a hardcoded one: it names the keys
+            // `handle_key` actually honors (y/n/enter/esc).
+            Line::from(Span::styled(
+                c.hint(),
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        let hint = c.hint();
+        match c.chrome.as_ref() {
+            Some(chrome) => {
+                let (_, body, status, foot) = draw_wizard_frame(f, area, chrome);
+                f.render_widget(Paragraph::new(lines), body);
+                if status.height > 0 {
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            chrome.status.clone(),
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                        status,
+                    );
+                }
+                f.render_widget(
+                    Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                    foot,
+                );
+            }
+            None => {
+                let [main, foot] =
+                    Layout::vertical([Constraint::Length(6), Constraint::Length(1)]).areas(area);
+                f.render_widget(Clear, area);
+                f.render_widget(frame_box(&c.title), main);
+                let inner = flat_body(main);
+                f.render_widget(Paragraph::new(lines), inner);
+                f.render_widget(Paragraph::new(Span::raw("")), foot);
+            }
+        }
     }
 }
 
@@ -436,6 +593,43 @@ pub mod widget {
         }
     }
 
+    /// The setup wizard's frame: which part of the flow a screen belongs to,
+    /// the answers collected so far, and the wizard's own note.
+    ///
+    /// Optional on every widget and set only by the wizard, so `pantheon
+    /// model`, `provider add` and the other prompt screens keep the app's flat,
+    /// title-led surface.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct Chrome {
+        /// The part of setup: `Agent · model`, `Tools · web search`.
+        pub part: String,
+        /// The answers so far, as `(label, value)` pairs. Drawn as one row
+        /// under the title, so every screen says what has been chosen.
+        pub answers: Vec<(String, String)>,
+        /// One dim line under the body: a warning, a skipped id, why the list
+        /// is short. Empty for a screen with nothing to add.
+        pub status: String,
+    }
+
+    impl Chrome {
+        pub fn part(p: impl Into<String>) -> Self {
+            Self {
+                part: p.into(),
+                ..Self::default()
+            }
+        }
+
+        pub fn answer(mut self, label: impl Into<String>, value: impl Into<String>) -> Self {
+            self.answers.push((label.into(), value.into()));
+            self
+        }
+
+        pub fn status(mut self, s: impl Into<String>) -> Self {
+            self.status = s.into();
+            self
+        }
+    }
+
     /// The filter-and-cursor state every list widget shares.
     ///
     /// Split out so `Select` and `MultiSelect` cannot drift on filtering, cursor
@@ -624,6 +818,8 @@ pub mod widget {
         /// An empty list that says nothing is indistinguishable from a broken one.
         pub empty_reason: String,
         pub list: ListState,
+        /// The wizard's panel, answers row and note. `None` everywhere else.
+        pub chrome: Option<Chrome>,
     }
 
     impl Select {
@@ -633,6 +829,7 @@ pub mod widget {
                 hint: "up/down navigate · type to filter · enter select · esc back".into(),
                 empty_reason: "(no matches)".into(),
                 list: ListState::new(items),
+                chrome: None,
             }
         }
 
@@ -642,6 +839,11 @@ pub mod widget {
         }
         pub fn empty_reason(mut self, r: impl Into<String>) -> Self {
             self.empty_reason = r.into();
+            self
+        }
+        /// Draw this screen inside the wizard's panel with this header.
+        pub fn chrome(mut self, chrome: Chrome) -> Self {
+            self.chrome = Some(chrome);
             self
         }
 
@@ -699,6 +901,8 @@ pub mod widget {
         pub empty_reason: String,
         pub list: ListState,
         checked: Vec<bool>,
+        /// The wizard's panel, answers row and note. `None` everywhere else.
+        pub chrome: Option<Chrome>,
     }
 
     impl MultiSelect {
@@ -713,6 +917,7 @@ pub mod widget {
                 empty_reason: "(nothing to choose from)".into(),
                 list: ListState::new(items),
                 checked,
+                chrome: None,
             }
         }
 
@@ -722,6 +927,11 @@ pub mod widget {
         }
         pub fn empty_reason(mut self, r: impl Into<String>) -> Self {
             self.empty_reason = r.into();
+            self
+        }
+        /// Draw this screen inside the wizard's panel with this header.
+        pub fn chrome(mut self, chrome: Chrome) -> Self {
+            self.chrome = Some(chrome);
             self
         }
 
@@ -814,6 +1024,8 @@ pub mod widget {
         cursor: usize,
         /// When set, render this character instead of the real value.
         pub mask: Option<char>,
+        /// The wizard's panel, answers row and note. `None` everywhere else.
+        pub chrome: Option<Chrome>,
     }
 
     impl TextInput {
@@ -823,6 +1035,12 @@ pub mod widget {
                 hint: "enter confirm · esc back".into(),
                 ..Default::default()
             }
+        }
+
+        /// Draw this screen inside the wizard's panel with this header.
+        pub fn chrome(mut self, chrome: Chrome) -> Self {
+            self.chrome = Some(chrome);
+            self
         }
 
         pub fn placeholder(mut self, p: impl Into<String>) -> Self {
@@ -978,6 +1196,8 @@ pub mod widget {
         /// The answer a bare Enter takes. Defaulting to the safe answer means a
         /// reflexive Enter cannot install something irreversible.
         pub default_yes: bool,
+        /// The wizard's panel, answers row and note. `None` everywhere else.
+        pub chrome: Option<Chrome>,
     }
 
     impl Confirm {
@@ -986,11 +1206,18 @@ pub mod widget {
                 title: title.into(),
                 question: question.into(),
                 default_yes: false,
+                chrome: None,
             }
         }
 
         pub fn default_yes(mut self, v: bool) -> Self {
             self.default_yes = v;
+            self
+        }
+
+        /// Draw this screen inside the wizard's panel with this header.
+        pub fn chrome(mut self, chrome: Chrome) -> Self {
+            self.chrome = Some(chrome);
             self
         }
 

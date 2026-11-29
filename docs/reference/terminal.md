@@ -79,6 +79,8 @@ pantheon reset [--config|--state|--everything] [--yes]  # typed confirmation unl
 
 `doctor` only diagnoses. `repair` actually fixes things. `reset --state` refuses while a run is in progress.
 
+`pantheon setup` is safe to run again: on a configured install it shows the current settings, changes only the parts you answer, and leaves the rest of `config.toml` alone. It never touches conversations, memory or agent profiles. When it finishes, Enter opens the session and Esc returns to the shell; with `--provider`/`--model` (or no terminal) it prints the result and exits.
+
 ## Memory
 
 ```sh

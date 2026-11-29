@@ -89,7 +89,7 @@ pub mod verb_fmt;
 
 pub use render_group::app::TuiApp;
 pub use render_group::widget::{
-    Confirm, Item, Key, KeyResult, MultiSelect, Select, Selection, TextInput,
+    Chrome, Confirm, Item, Key, KeyResult, MultiSelect, Select, Selection, TextInput,
 };
 
 // argv dispatch + the non-interactive verbs. private on purpose: the binary

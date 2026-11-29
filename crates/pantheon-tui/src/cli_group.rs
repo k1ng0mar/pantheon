@@ -886,6 +886,14 @@ pub mod entry {
         }
     }
 
+    /// Open a session right after `pantheon setup` wrote the config.
+    ///
+    /// Same launch path as a bare `pantheon`, so the two cannot drift: setup
+    /// that ends in a shell prompt is setup that asked for a second command.
+    pub fn launch_after_setup(data_dir: PathBuf) {
+        launch(data_dir, None, None, false);
+    }
+
     /// `pantheon --resume [run_id]`. Same product, same terminal, same rules.
     /// A resumed session may also submit its first message up front, so the
     /// prompt travels with the resume instead of needing a second keystroke.
@@ -1857,7 +1865,7 @@ pub mod prompt {
     //! the failure shows up later as an agent that talks to the wrong provider.
 
     use crate::app::{Screen, TuiApp};
-    use crate::widget::{Confirm, Item, MultiSelect, Select, TextInput};
+    use crate::widget::{Chrome, Confirm, Item, MultiSelect, Select, TextInput};
 
     /// Draw and run a `Select` until the user chooses. `None` means cancelled.
     pub fn pick_one(title: &str, subtitle: &str, items: Vec<Item>) -> Option<String> {
@@ -1928,6 +1936,73 @@ pub mod prompt {
             return None;
         }
         app.take_value().and_then(|s| s.flag())
+    }
+
+    // The setup wizard's screens: the same widgets, drawn inside its panel with
+    // the part name, the answers collected so far and the wizard's own note.
+    // `pantheon model`, `provider add` and the other prompt screens keep the
+    // flat `pick_*` versions above, because they are one question, not a step
+    // in a flow.
+
+    /// The wizard's single-choice screen. `None` means Esc: step back one
+    /// screen.
+    pub fn pick_with(chrome: Chrome, items: Vec<Item>) -> Option<String> {
+        let widget = Select::new(chrome.part.clone(), items)
+            .hint("↑↓ move · type to filter · enter select · esc back")
+            .chrome(chrome);
+        let mut app = TuiApp::new();
+        app.push(Screen::select("setup", widget));
+        if app.run().is_err() {
+            return None;
+        }
+        app.take_value().and_then(|s| s.one().map(String::from))
+    }
+
+    /// The wizard's many-choice screen (tools, integrations).
+    pub fn pick_many_with(
+        chrome: Chrome,
+        items: Vec<Item>,
+        preselected: &[&str],
+    ) -> Option<Vec<String>> {
+        let widget = MultiSelect::new(chrome.part.clone(), items, preselected)
+            .hint("↑↓ move · space toggle · enter confirm · esc back")
+            .chrome(chrome);
+        let mut app = TuiApp::new();
+        app.push(Screen::multi("setup", widget));
+        if app.run().is_err() {
+            return None;
+        }
+        app.take_value().and_then(|s| s.many().map(|v| v.to_vec()))
+    }
+
+    /// One field of the wizard's form: a text answer.
+    pub fn text_with(chrome: Chrome, placeholder: &str) -> Option<String> {
+        let widget = TextInput::new(chrome.part.clone())
+            .hint("enter confirm · esc back one field".to_string())
+            .placeholder(placeholder.to_string())
+            .chrome(chrome);
+        let mut app = TuiApp::new();
+        app.push(Screen::text("setup", widget));
+        if app.run().is_err() {
+            return None;
+        }
+        app.take_value().and_then(|s| s.text().map(String::from))
+    }
+
+    /// One field of the wizard's form that holds a secret: the display is dots,
+    /// the value is real.
+    pub fn secret_with(chrome: Chrome, placeholder: &str) -> Option<String> {
+        let widget = TextInput::new(chrome.part.clone())
+            .hint("enter confirm · esc back one field".to_string())
+            .placeholder(placeholder.to_string())
+            .secret()
+            .chrome(chrome);
+        let mut app = TuiApp::new();
+        app.push(Screen::text("setup", widget));
+        if app.run().is_err() {
+            return None;
+        }
+        app.take_value().and_then(|s| s.text().map(String::from))
     }
 }
 

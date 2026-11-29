@@ -247,6 +247,7 @@ const KEY_HINTS: &[(&str, &str)] = &[
     ("Enter", "send the message"),
     ("/", "command palette (type to filter, Enter runs)"),
     ("Esc", "stop typing; a second Esc interrupts"),
+    ("?", "shortcuts: every key the app binds"),
     ("Ctrl+P", "plan mode: think first, change nothing"),
     (
         "Shift+Tab",
@@ -257,8 +258,11 @@ const KEY_HINTS: &[(&str, &str)] = &[
     ("Ctrl+G", "sidebar: activity / todo view"),
     ("Ctrl+O / F2", "turn timeline: arrows move, Enter jumps"),
     ("Ctrl+E", "fullscreen draft editor (Ctrl+Enter sends)"),
+    ("Ctrl+F", "search the transcript (n/N walk the hits)"),
+    ("Ctrl+T / Ctrl+W", "new tab / close tab (the run parks)"),
     ("Ctrl+Shift+Tab", "previous conversation"),
     ("Esc Esc (idle)", "offer to rewind the last turn"),
+    ("Ctrl+C / Ctrl+D", "quit pantheon (so does q)"),
 ];
 
 /// which list `/help` shows.
@@ -979,10 +983,19 @@ pub fn reasoning_options(provider: &str, model: &str) -> Vec<InlineOption> {
 /// drift into two different lists.
 fn open_model_picker(state: &mut TuiState) {
     let data_dir = crate::terminal::data_dir();
-    let keyed = live::keyed(&data_dir);
+    let mut keyed = live::keyed(&data_dir);
     if keyed.is_empty() {
-        state.add_status("no provider has a key on file; add one with `pantheon model`".into());
-        return;
+        // The fix belongs here, not in another command: the provider and key
+        // screens run in place, and the picker continues once a key landed.
+        if !crate::setup_wizard::pick_provider_key(&data_dir) {
+            state.add_status("no provider has a key on file; nothing changed".into());
+            return;
+        }
+        keyed = live::keyed(&data_dir);
+        if keyed.is_empty() {
+            state.add_status("the key was saved; reopen /model to pick a model".into());
+            return;
+        }
     }
     let rows: Vec<ModelRow> = keyed
         .iter()
@@ -2154,7 +2167,25 @@ impl TuiState {
             context_warn_pct: self.context_warn_pct,
             background_finished: self.attention_note.clone(),
             warning: self.startup_warning.as_ref().map(|(text, _)| text.clone()),
+            armed: self.armed_kind(),
         }
+    }
+
+    /// A gesture waiting for its second key.
+    ///
+    /// The first Esc mid-turn arms `interrupt_armed_at`, and the idle rewind
+    /// arm uses the same field, so the turn state decides which arm this is:
+    /// only a running turn's arm is an interrupt. It ages out with the same
+    /// window `press_esc` checks, so the hint never outlives the gesture.
+    fn armed_kind(&self) -> Option<state::Armed> {
+        let armed = self.interrupt_armed_at?;
+        if self.ready || self.interrupted {
+            return None;
+        }
+        if armed.elapsed() >= Self::ARM_WINDOW {
+            return None;
+        }
+        Some(state::Armed::Interrupt)
     }
 
     /// Where the session is, from the flags the loop maintains.
@@ -7052,7 +7083,7 @@ fn render_shortcuts(f: &mut Frame, area: Rect, state: &TuiState) {
     // the composer; tab switching is Ctrl+Tab / Ctrl+Shift+Tab / Alt+1..9.
     let rows: &[(&str, &str)] = &[
         ("?", "this help"),
-        ("q", "quit pantheon"),
+        ("q / Ctrl+D", "quit pantheon"),
         ("Enter", "send message"),
         ("Esc", "stop typing"),
         ("Esc x2", "interrupt run / offer rewind"),
@@ -7068,7 +7099,8 @@ fn render_shortcuts(f: &mut Frame, area: Rect, state: &TuiState) {
         ("Ctrl+F", "search transcript (n/N walk hits)"),
         ("Ctrl+B", "toggle sidebar"),
         ("Ctrl+G", "sidebar activity / todo view"),
-        ("Tab", "toggle build / plan mode"),
+        ("Ctrl+P", "toggle build / plan mode (Tab also works)"),
+        ("Shift+Tab", "permission mode: ask first, smart, full access"),
         ("Ctrl+T / Ctrl+W", "new tab / close tab (parked)"),
         ("Ctrl+Tab", "next session"),
         ("Ctrl+Shift+Tab", "previous session"),
@@ -7650,6 +7682,11 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
 fn composer_token_line(state: &TuiState, th: &theme::Theme) -> Option<Line<'static>> {
     let live = state.tokens_used + state.turn_estimate;
     let mut parts: Vec<String> = Vec::new();
+    // A confirmed cancel is in flight: the run stops at its next boundary, so
+    // say so here rather than leaving the counter as the only sign of life.
+    if state.interrupted {
+        parts.push("interrupting…".to_string());
+    }
     if live > 0 {
         let toks = if state.turn_estimate > 0 {
             format!("~{} toks", statusbar::fmt_count(live as u64))
