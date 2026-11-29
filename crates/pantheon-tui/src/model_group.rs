@@ -2100,9 +2100,7 @@ pub mod model {
                 .map(|k| k.trim().to_string())
                 .filter(|k| !k.is_empty());
             if is_custom && known.is_some() {
-                println!(
-                    "note: overriding builtin '{provider}' (visible in `pantheon model`)"
-                );
+                println!("note: overriding builtin '{provider}' (visible in `pantheon model`)");
             }
             // Endpoint template values: persist `--set` pairs, fail closed on
             // anything still missing (the template row itself resolves live).
