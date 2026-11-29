@@ -890,7 +890,7 @@ pub mod entry {
     ///
     /// Same launch path as a bare `pantheon`, so the two cannot drift: setup
     /// that ends in a shell prompt is setup that asked for a second command.
-    pub fn launch_after_setup(data_dir: PathBuf) {
+    pub fn launch_after_setup(data_dir: std::path::PathBuf) {
         launch(data_dir, None, None, false);
     }
 
