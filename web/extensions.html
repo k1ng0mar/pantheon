@@ -219,6 +219,14 @@ enabled = true
 <li>For a bundled plugin, the config entry wins over the plugin manifest&#x27;s own <code>enabled</code> flag. For a third-party plugin, the approval store (above) remains the gate - unapproved third-party code never loads no matter what any flag says.</li>
 <li>The agent can propose enabling a bundled plugin (embedded registry or vendored catalog), but never silently: the proposal goes through the normal approval flow (the run parks, the request is audit-logged, and the plugin switches on only if you grant). Only bundled names can be proposed - there is no agent path to install arbitrary plugins.</li>
 </ul>
+<p class="my-3 leading-relaxed">Four bundled skills are worth knowing by name:</p>
+<ul class="list-disc pl-6 my-3 space-y-1">
+<li><code>spec-draft</code> - interview, argue trade-offs, write <code>docs/designs/&lt;name&gt;.md</code>, with no code written in that session.</li>
+<li><code>spec-review</code> - review that document in a fresh context through <code>delegate</code>: comprehension, a hostile critic, then implementation readiness, each writing a report file. If <code>delegate</code> is unavailable it stops, because a review that remembers the conversation is not that review.</li>
+<li><code>harness-setup</code> - a read-only pass over a repository that recommends at most a couple of automations per category, each naming the Pantheon verb that installs it.</li>
+<li><code>laziest-senior-dev</code> - the ladder (does this need to exist, is it already here, standard library, platform, an installed dependency, one line, the minimum), applied after reading the code the change touches, and never at the cost of validation, error handling, secrets, the capability gate or <code>--json</code>.</li>
+</ul>
+<p class="my-3 leading-relaxed">The first two adapt Google&#x27;s Elephant-Goldfish Model, the last adapts Ponytail; the text here is Pantheon&#x27;s own.</p>
 <h2 id="plugins-vs-mcps-the-trust-distinction" class="text-xl font-bold tracking-tight mt-10 mb-3">Plugins vs MCPs: the trust distinction</h2>
 <p class="my-3 leading-relaxed">Both extend what the agent can do, and they are trusted completely differently - the approval UI surfaces this on purpose:</p>
 <ul class="list-disc pl-6 my-3 space-y-1">
