@@ -58,6 +58,15 @@ enabled = true
 - For a bundled plugin, the config entry wins over the plugin manifest's own `enabled` flag. For a third-party plugin, the approval store (above) remains the gate - unapproved third-party code never loads no matter what any flag says.
 - The agent can propose enabling a bundled plugin (embedded registry or vendored catalog), but never silently: the proposal goes through the normal approval flow (the run parks, the request is audit-logged, and the plugin switches on only if you grant). Only bundled names can be proposed - there is no agent path to install arbitrary plugins.
 
+Four bundled skills are worth knowing by name:
+
+- `spec-draft` - interview, argue trade-offs, write `docs/designs/<name>.md`, with no code written in that session.
+- `spec-review` - review that document in a fresh context through `delegate`: comprehension, a hostile critic, then implementation readiness, each writing a report file. If `delegate` is unavailable it stops, because a review that remembers the conversation is not that review.
+- `harness-setup` - a read-only pass over a repository that recommends at most a couple of automations per category, each naming the Pantheon verb that installs it.
+- `laziest-senior-dev` - the ladder (does this need to exist, is it already here, standard library, platform, an installed dependency, one line, the minimum), applied after reading the code the change touches, and never at the cost of validation, error handling, secrets, the capability gate or `--json`.
+
+The first two adapt Google's Elephant-Goldfish Model, the last adapts Ponytail; the text here is Pantheon's own.
+
 ## Plugins vs MCPs: the trust distinction
 
 Both extend what the agent can do, and they are trusted completely differently - the approval UI surfaces this on purpose:

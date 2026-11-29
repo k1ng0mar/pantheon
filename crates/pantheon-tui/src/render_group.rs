@@ -5802,46 +5802,6 @@ pub mod skills {
         println!("{created} installed, {refreshed} updated, {kept} kept");
     }
 
-    #[cfg(test)]
-    mod search_tests {
-        use super::*;
-
-        fn skill(name: &str, description: &str, dir: &str) -> Skill {
-            Skill {
-                meta: pantheon_exec::skills::SkillMeta {
-                    name: name.to_string(),
-                    description: description.to_string(),
-                    origin: "bundled".to_string(),
-                    exec: Vec::new(),
-                    dependencies: Vec::new(),
-                },
-                path: PathBuf::from(dir).join("SKILL.md"),
-                dir: PathBuf::from(dir),
-            }
-        }
-
-        #[test]
-        fn every_term_must_match() {
-            let found = vec![
-                skill(
-                    "pdf-tools",
-                    "Fill PDF forms and tables.",
-                    "/d/skills/pdf-tools",
-                ),
-                skill("gif-search", "Search for gifs.", "/d/skills/gif-search"),
-            ];
-            assert_eq!(filter_matches(found.clone(), &["pdf".to_string()]).len(), 1);
-            assert_eq!(
-                filter_matches(found.clone(), &["pdf".to_string(), "tables".to_string()]).len(),
-                1
-            );
-            assert!(
-                filter_matches(found, &["pdf".to_string(), "gifs".to_string()]).is_empty(),
-                "terms from two different skills must not match either one"
-            );
-        }
-    }
-
     /// Extract a `--flag value` pair from the arg list, returning the value.
     fn flag_value(args: &[String], flag: &str) -> Option<String> {
         args.iter()
@@ -5933,6 +5893,48 @@ pub mod skills {
             .into_iter()
             .filter(|it| origin_of(it) == tag)
             .collect()
+    }
+
+    // Last in the module: a test module anywhere before other items is
+    // `clippy::items_after_test_module`.
+    #[cfg(test)]
+    mod filter_tests {
+        use super::*;
+
+        fn skill(name: &str, description: &str, dir: &str) -> Skill {
+            Skill {
+                meta: pantheon_exec::skills::SkillMeta {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    origin: "bundled".to_string(),
+                    exec: Vec::new(),
+                    dependencies: Vec::new(),
+                },
+                path: PathBuf::from(dir).join("SKILL.md"),
+                dir: PathBuf::from(dir),
+            }
+        }
+
+        #[test]
+        fn every_term_must_match() {
+            let found = vec![
+                skill(
+                    "pdf-tools",
+                    "Fill PDF forms and tables.",
+                    "/d/skills/pdf-tools",
+                ),
+                skill("gif-search", "Search for gifs.", "/d/skills/gif-search"),
+            ];
+            assert_eq!(filter_matches(found.clone(), &["pdf".to_string()]).len(), 1);
+            assert_eq!(
+                filter_matches(found.clone(), &["pdf".to_string(), "tables".to_string()]).len(),
+                1
+            );
+            assert!(
+                filter_matches(found, &["pdf".to_string(), "gifs".to_string()]).is_empty(),
+                "terms from two different skills must not match either one"
+            );
+        }
     }
 }
 

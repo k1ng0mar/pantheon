@@ -894,9 +894,12 @@ pub mod propose {
                         body,
                         provenance_runs: runs,
                         provenance_turns: turns,
-                        // Skills touch tool execution: gate on the skill and
-                        // tool eval targets.
-                        eval_tags: vec!["tools_skills".into(), "exec_skills".into()],
+                        // The draft is a document, so the eval that can judge
+                        // it is the skill's own `evals/evals.json` - a code
+                        // test would pass whatever the document said. The
+                        // skill tag is measured by `SkillEvalRunner`; without
+                        // that scorer, or without evals, the gate rejects.
+                        eval_tags: vec![crate::skill_eval::skill_eval_tag(&name)],
                         status: ProposalStatus::Proposed,
                     });
                 }

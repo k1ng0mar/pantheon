@@ -7610,30 +7610,61 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
 /// while `turn_estimate` is nonzero, settling to the final number
 /// once the provider's `Usage` event lands), then context used /
 /// context limit. With no known limit (`tokens_max == 0`) only the
-/// toks part is shown, never an invented limit. Hidden at 0 tokens,
-/// matching the previous idle behaviour (an idle composer shows no
-/// token line at all).
+/// toks part is shown, never an invented limit. Hidden when nothing
+/// has been measured, matching the previous idle behaviour (an idle
+/// composer shows no token line at all).
+///
+/// The band's extra segments follow the same rule: the session's spend
+/// when a provider priced a call, and the claims in the last
+/// verify-gate card that no tool call backed. Both are facts the
+/// runtime already holds - `/usage` totals the first, the gate finds the
+/// second - and this line is where they are visible while the work is
+/// happening, instead of only in a report afterwards.
 fn composer_token_line(state: &TuiState, th: &theme::Theme) -> Option<Line<'static>> {
     let live = state.tokens_used + state.turn_estimate;
-    if live == 0 {
+    let mut parts: Vec<String> = Vec::new();
+    if live > 0 {
+        let toks = if state.turn_estimate > 0 {
+            format!("~{} toks", statusbar::fmt_count(live as u64))
+        } else {
+            format!("{} toks", statusbar::fmt_count(live as u64))
+        };
+        parts.push(if state.tokens_max > 0 {
+            format!(
+                "{} • {} / {} ctx",
+                toks,
+                statusbar::fmt_count(live as u64),
+                statusbar::fmt_count(state.tokens_max as u64)
+            )
+        } else {
+            toks
+        });
+    }
+    parts.extend(statusbar::band_segments(
+        state.cost_cents,
+        last_unverified(state),
+    ));
+    if parts.is_empty() {
         return None;
     }
-    let toks = if state.turn_estimate > 0 {
-        format!("~{} toks", statusbar::fmt_count(live as u64))
-    } else {
-        format!("{} toks", statusbar::fmt_count(live as u64))
-    };
-    let text = if state.tokens_max > 0 {
-        format!(
-            "{} • {} / {} ctx",
-            toks,
-            statusbar::fmt_count(live as u64),
-            statusbar::fmt_count(state.tokens_max as u64)
-        )
-    } else {
-        toks
-    };
+    let text = parts.join(" • ");
     Some(Line::from(Span::styled(text, Style::default().fg(th.dim))))
+}
+
+/// Findings in the most recent verify-gate card: a done/test/deploy claim
+/// the turn did not back with a tool call. The card stays in the transcript
+/// above the composer, so the band reports the last one until a later card
+/// replaces it - the claim it is about is still on screen.
+fn last_unverified(state: &TuiState) -> usize {
+    state
+        .blocks
+        .iter()
+        .rev()
+        .find_map(|b| match &b.kind {
+            BlockKind::VerifyGate(findings) => Some(findings.len()),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 /// Input block at the foot of the left column, base design: ONE

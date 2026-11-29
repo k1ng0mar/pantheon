@@ -379,7 +379,8 @@ pub mod nightly_cli {
     use pantheon_nightly::{
         decide as nightly_decide, load_escalated, load_pending, run_pass, CompositeReplayRunner,
         Escalation, NightlyDeps, NightlyEvent, NightlyLlm, NightlyState, PassResult, Proposal,
-        RepairTargets, ReplayRunner, ReplayStore, ReplayTask, SubprocessEvalRunner,
+        RepairTargets, ReplayRunner, ReplayStore, ReplayTask, RoutedEvalRunner, SkillEvalRunner,
+        SubprocessEvalRunner,
     };
     use std::path::Path;
     use std::sync::Arc;
@@ -449,7 +450,6 @@ pub mod nightly_cli {
             .map_err(|e| format!("opening memory backend: {e}"))?;
         let mem_policy = Policy::coder_with_memory();
 
-        let eval_runner = SubprocessEvalRunner::new(cfg.eval_timeout, cfg.max_evals);
         // One runner for every replay strategy: tasks with their own exec
         // spec run on the built-in headless runner; the rest use the
         // configured headless-agent command, or fail loudly when none is
@@ -532,6 +532,20 @@ pub mod nightly_cli {
                 Arc::clone(&usage_sink),
             ),
             repair: client_for(&policy, AuxiliaryKind::Repair, api_key, usage_sink),
+        };
+
+        // Eval targets: `skill:<name>` scores a skill's own evals through a
+        // real rollout and the judge slot; every other tag stays a
+        // `pantheon-eval` test. Without a judge the skill half fails closed,
+        // so a missing slot rejects the proposal instead of passing it.
+        let judge_aux = policy.auxiliary(&AuxiliaryKind::Judge);
+        let eval_runner = RoutedEvalRunner {
+            skill: SkillEvalRunner::new(
+                data_dir,
+                &std::env::var("PANTHEON_BIN").unwrap_or_else(|_| "pantheon".to_string()),
+                judge_aux.map(|aux| (&router as &dyn NightlyLlm, aux)),
+            ),
+            other: SubprocessEvalRunner::new(cfg.eval_timeout, cfg.max_evals),
         };
 
         // Repair targets: production adapters over the MCP manager, the

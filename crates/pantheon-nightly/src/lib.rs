@@ -7,6 +7,8 @@
 //! propose-only until a human grants them.
 
 mod heal_group;
+pub mod skill_eval;
+pub use skill_eval::{RoutedEvalRunner, SkillEvalRunner};
 mod ideas_group;
 use heal_group::apply;
 pub use heal_group::apply::{

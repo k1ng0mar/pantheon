@@ -141,7 +141,7 @@ test('goal workflow prevents a competing console while the goal is running', asy
   await startGoal(page);
   await expect(page.getByRole('log')).toContainText('sample goal');
   await page.getByRole('button', { name: 'Task actions', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'Open harness console', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Open console', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('Stop this task before opening its console.');
   expect(await calls(page, 'start_terminal')).toHaveLength(0);
   await expect(banner(page)).toContainText('Working toward goal');
