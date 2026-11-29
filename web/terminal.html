@@ -217,7 +217,8 @@ pantheon run --taskID &lt;id&gt; --say &quot;text&quot; [--synthetic|--tool NAME
 <p class="my-3 leading-relaxed">without a model turn.</p>
 <h2 id="look-at-past-work" class="text-xl font-bold tracking-tight mt-10 mb-3">Look at past work</h2>
 <pre><code>
-pantheon runs                          # every conversation, status and title
+pantheon runs                     # every conversation, status and title
+pantheon runs [--json]            # the same list as JSON on stdout
 pantheon runs &lt;run_id&gt; [--metrics]     # the full record, or a line of counts
 pantheon audit &lt;run_id&gt; [OUT.jsonl]    # machine-readable record for scripts
 pantheon logs [agent|errors|gateway] [-n N] [-f] [--level LVL] [--since DUR] [--grep RE]
