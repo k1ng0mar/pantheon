@@ -1,9 +1,10 @@
 //! Behavioral tests for the home session backend.
 //!
 //! The home session is the permanent, pinned session with the well-known id
-//! `"home"`: auto-created on first access, never deletable, first in every
-//! session list, and the default delivery target for scheduled jobs without
-//! an explicit `--deliver` target (plus `--deliver mobile`).
+//! `"home"`: created by the first delivery (never by a list), never
+//! deletable, first in every session list, and the default delivery target
+//! for scheduled jobs without an explicit `--deliver` target (plus
+//! `--deliver mobile`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -166,11 +167,13 @@ fn home_session_delete_is_rejected() {
 }
 
 #[test]
-fn dashboard_runs_list_auto_creates_pins_and_flags_home() {
+fn dashboard_runs_list_pins_and_flags_home() {
     let (port, token, dir) = boot();
-    // Seed a newer ordinary run before the first list call.
+    // Seed a newer ordinary run, then deliver once: a list creates nothing,
+    // so home exists here because a message was delivered to it.
     let ledger = Ledger::open(&dir.path().join("ledger.db")).unwrap();
     start_run(&ledger, "run-newer");
+    ledger.ensure_home_session().unwrap();
     drop(ledger);
 
     let r = raw_request(port, "GET", "/api/runs", &auth(&token), None);
@@ -191,10 +194,12 @@ fn dashboard_runs_list_auto_creates_pins_and_flags_home() {
 
 #[test]
 fn dashboard_prune_rejects_home_deletion() {
-    let (port, token, _dir) = boot();
-    // Make sure home exists, then try to delete it with confirmation.
-    let r = raw_request(port, "GET", "/api/runs", &auth(&token), None);
-    assert_eq!(r.status, 200);
+    let (port, token, dir) = boot();
+    // Make sure home exists: a delivery writes it, a list does not.
+    Ledger::open(&dir.path().join("ledger.db"))
+        .unwrap()
+        .ensure_home_session()
+        .unwrap();
     let r = raw_request(
         port,
         "DELETE",
