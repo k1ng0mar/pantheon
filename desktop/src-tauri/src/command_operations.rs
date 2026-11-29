@@ -11,7 +11,7 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Cap on rows any panel returns, so a huge ledger cannot flood the webview.

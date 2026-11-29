@@ -1,0 +1,48 @@
+# Formats the Rust tree on a runner and publishes the result as a branch.
+#
+# Whoever maintains this repository may have no Rust toolchain, and the log of
+# `cargo fmt --all --check` is not a patch anyone should apply by hand. This
+# workflow is the toolchain: it formats both workspaces and pushes the result to
+# `ci/fmt`, which is pulled into `master` as a fast-forward. It never writes to
+# `master` itself, and it exits without a commit when the tree is already
+# formatted.
+name: format
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/format.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  fmt:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.99.1
+          components: rustfmt
+      - name: format both workspaces
+        run: |
+          cargo fmt --all
+          cargo fmt --all --manifest-path desktop/src-tauri/Cargo.toml
+      - name: publish when there is anything to publish
+        run: |
+          if git diff --quiet; then
+            echo "already formatted"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B ci/fmt
+          git add -A
+          git commit -m "format the rust tree"
+          # The branch belongs to this workflow alone; the lease still refuses
+          # to overwrite a branch that moved between the checkout and the push.
+          git fetch origin ci/fmt || true
+          git push --force-with-lease origin ci/fmt

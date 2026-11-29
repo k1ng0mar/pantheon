@@ -149,14 +149,16 @@ pub fn parse(id: &str) -> Option<Parsed<'_>> {
         return None;
     }
     // New ids put the stamp and the tail together (14 + 4); legacy ids
-    // separate them with another underscore.
-    let (stamp, tail) = if rest.len() == 18 && rest.is_char_boundary(14) {
+    // separate them with another underscore. The separator decides, because
+    // length cannot: a legacy milliseconds stamp (13 digits) plus `_` plus a
+    // 4-digit tail is also 18 characters, and reading that by length took
+    // `1764312900000_` as the stamp.
+    let (stamp, tail) = if let Some((stamp, tail)) = rest.rsplit_once('_') {
+        (stamp, tail)
+    } else if rest.len() == 18 && rest.is_char_boundary(14) {
         (&rest[..14], &rest[14..])
     } else {
-        match rest.rsplit_once('_') {
-            Some((stamp, tail)) => (stamp, tail),
-            None => (rest, ""),
-        }
+        (rest, "")
     };
     Some(Parsed { kind, stamp, tail })
 }
@@ -256,6 +258,17 @@ mod tests {
         assert_eq!(kind("sw_1764312900000_0042"), Some(IdKind::Swarm));
         assert_eq!(kind("upl_1764312900000_0003"), Some(IdKind::Upload));
         assert_eq!(kind("msg_1764312900000_0009"), Some(IdKind::Message));
+        // Every one of those is 18 characters after the kind, the same length
+        // as a new id: the timestamp still has to read back.
+        for id in [run, "turn_1764312900000_0007", "sw_1764312900000_0042"] {
+            assert_eq!(time_ms(id), Some(1_764_312_900_000), "{id}");
+        }
+        // A legacy id with no tail keeps its whole stamp.
+        assert_eq!(time_ms("run_1764312900000"), Some(1_764_312_900_000));
+        // A new id whose tail happens to be all digits still splits at 14.
+        let numeric_tail = parse("session_202611280951501234").expect("new shape");
+        assert_eq!(numeric_tail.stamp, "20261128095150");
+        assert_eq!(numeric_tail.tail, "1234");
         // The reserved mailbox keeps its name and is not an id.
         assert_eq!(kind("home"), None);
         assert_eq!(short("home"), "home");

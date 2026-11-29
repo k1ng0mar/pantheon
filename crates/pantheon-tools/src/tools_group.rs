@@ -1452,7 +1452,6 @@ pub mod code_mode {
     use pantheon_api::message::ToolSchema;
     use rquickjs::{Context, Function, Runtime};
     use std::cell::RefCell;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     /// the bridge callbacks are `'static` QuickJS functions but only run
