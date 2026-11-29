@@ -68,12 +68,18 @@ Both extend what the agent can do, and they are trusted completely differently -
 ## Manage and debug
 
 ```sh
-pantheon plugins list|install <name>|enable|disable|approve <name>
+pantheon plugins list|search <term>|info <name>
+pantheon plugins install <name>        # from the catalog, at its pinned sha
+pantheon plugins update <name>|--all   # re-install at the sha the catalog pins today
+pantheon plugins uninstall <name>      # remove the directory and its [plugins] entry
+pantheon plugins approve <name>|revoke <name>|enable|disable <name>
 pantheon extensions                 # what actually loaded (+ pending approvals)
 pantheon extensions approve <name>  # approve a hook extension
 pantheon hook <name> [--session S]  # run a hook once and see what it adds
 pantheon doctor <plugin_dir>        # preflight check: manifest, hooks, files
 ```
+
+An update lands disabled and drops the old approval, because new bytes are not the bytes you approved: review it, then `approve` and `enable`. Uninstalling a bundled plugin is refused - `disable` it instead, or the next run would seed it again.
 
 When something does not work, check in this order: `doctor` (usually a typo in the manifest), `extensions` (did it load?), then run the hook by hand (`echo '{"hook":"pre_llm_call",...}' | python3 __init__.py`).
 

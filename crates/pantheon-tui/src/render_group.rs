@@ -5404,21 +5404,29 @@ pub mod session_summary {
 }
 
 pub mod skills {
-    //! `pantheon skills`: Tier 1 skill lifecycle.
+    //! `pantheon skills`: the skill lifecycle.
     //!
-    //! Three verbs:
+    //! Read-only:
     //!   list    - every discovered skill, with scope and origin provenance.
-    //!   import  - copy an external SKILL.md into <data_dir>/skills so it
-    //!             survives across processes (cross-format: Hermes, OpenClaw,
-    //!             `.agents`, `.claude`, native).
+    //!   search  - the same rows, filtered by name, description and path.
+    //!   info    - one skill: scope, origin, path, executables, what it needs,
+    //!             and whether a toggle or a quarantine is holding it back.
     //!   doctor  - loud preflight: every discovered skill parsed, every broken
     //!             one named with its error code.
     //!
-    //! All three are read-only on the source side; `import` is the only op
-    //! that writes, and only into <data_dir>/skills.
+    //! Writing (only into <data_dir>/skills):
+    //!   import    - copy an external skill in (cross-format: Hermes, OpenClaw,
+    //!               `.agents`, `.claude`, native).
+    //!   update    - bring the bundled copies up to this build; a locally edited
+    //!               copy is kept, never overwritten.
+    //!   uninstall - remove a skill this install imported; another tool's copy
+    //!               is refused, not deleted.
 
     use crate::terminal::data_dir;
-    use pantheon_exec::skills::{discover_skills_ext, import_skill, scan_skills_ext, SkillSource};
+    use pantheon_exec::bundled_skills::{seed_bundled_skills, SeedOutcome};
+    use pantheon_exec::skills::{
+        discover_skills_ext, import_skill, scan_skills_ext, Skill, SkillSource,
+    };
     use std::path::{Path, PathBuf};
 
     /// Extra discovery roots beyond the built-in cross-tool scopes.
@@ -5614,6 +5622,250 @@ pub mod skills {
                 eprintln!("skills import: {e}");
                 std::process::exit(1);
             }
+        }
+    }
+
+    /// Rows whose name, description or path contains every term (case
+    /// insensitive). Pure: the match rule is testable without a data dir.
+    pub fn filter_matches(skills: Vec<Skill>, terms: &[String]) -> Vec<Skill> {
+        skills
+            .into_iter()
+            .filter(|s| {
+                let hay = format!(
+                    "{} {} {}",
+                    s.meta.name,
+                    s.meta.description,
+                    s.path.display()
+                )
+                .to_lowercase();
+                terms.iter().all(|t| hay.contains(t.as_str()))
+            })
+            .collect()
+    }
+
+    fn print_skill_rows(skills: &[Skill]) {
+        let rows: Vec<Vec<String>> = skills
+            .iter()
+            .map(|s| {
+                vec![
+                    s.meta.name.clone(),
+                    scope_label(&s.path),
+                    s.meta.origin.clone(),
+                    s.meta.description.clone(),
+                ]
+            })
+            .collect();
+        for line in crate::verb_fmt::table(
+            &["NAME", "SCOPE", "ORIGIN", "DESCRIPTION"],
+            &rows,
+            &[],
+            crate::verb_fmt::width(),
+        ) {
+            println!("{line}");
+        }
+    }
+
+    /// `pantheon skills search <term>... [--scope S]`: the discovery table,
+    /// filtered. Every term must match somewhere, so `search pdf table` finds
+    /// the pdf skill whose description mentions tables, not every skill
+    /// matching either word.
+    pub fn cmd_skills_search(args: &[String]) {
+        let terms: Vec<String> = args
+            .iter()
+            .skip(2)
+            .filter(|a| !a.starts_with("--"))
+            .map(|a| a.to_lowercase())
+            .collect();
+        if terms.is_empty() {
+            eprintln!(
+                "usage: pantheon skills search <term>... [--scope hermes|openclaw|agents|claude|external]"
+            );
+            std::process::exit(2);
+        }
+        let dd = data_dir();
+        let scan = scan_skills_ext(&dd, &project_root(), &extra_roots());
+        let scope = flag_value(args, "--scope");
+        let found = filter_by_scope(scan.loaded, |s| s.meta.origin.as_str(), scope.as_deref());
+        let matches = filter_matches(found, &terms);
+        if matches.is_empty() {
+            println!("no skill matches '{}'", terms.join(" "));
+            return;
+        }
+        print_skill_rows(&matches);
+        println!();
+        println!(
+            "{} found",
+            crate::verb_fmt::count(matches.len(), "skill", "skills")
+        );
+    }
+
+    /// `pantheon skills info <name>`: everything the runtime knows about one
+    /// skill, including whether an operator toggle or a scan verdict is
+    /// holding it back.
+    pub fn cmd_skills_info(args: &[String]) {
+        let Some(name) = args.get(2).filter(|a| !a.starts_with("--")) else {
+            eprintln!("usage: pantheon skills info <name>");
+            std::process::exit(2);
+        };
+        let dd = data_dir();
+        let scan = scan_skills_ext(&dd, &project_root(), &extra_roots());
+        let Some(skill) = scan.loaded.iter().find(|s| s.meta.name == *name) else {
+            eprintln!("skills info: no skill named '{name}' - `pantheon skills list` shows the loaded ones");
+            if let Some(r) = scan
+                .rejected
+                .iter()
+                .find(|r| r.path.to_string_lossy().contains(name.as_str()))
+            {
+                eprintln!("  rejected {}: {}", r.path.display(), r.reason);
+            }
+            std::process::exit(1);
+        };
+        let imported = skill.path.starts_with(dd.join("skills"));
+        let mut pairs: Vec<(&str, String)> = vec![
+            ("name", skill.meta.name.clone()),
+            ("scope", scope_label(&skill.path)),
+            ("origin", skill.meta.origin.clone()),
+            ("description", skill.meta.description.clone()),
+            ("path", skill.path.display().to_string()),
+            (
+                "imported",
+                if imported {
+                    "yes".to_string()
+                } else {
+                    "no - lives in another tool's folder".to_string()
+                },
+            ),
+        ];
+        if !skill.meta.exec.is_empty() {
+            pairs.push((
+                "exec",
+                skill
+                    .meta
+                    .exec
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+        }
+        if !skill.meta.dependencies.is_empty() {
+            pairs.push(("needs", skill.meta.dependencies.join(", ")));
+        }
+        let disabled = pantheon_exec::skills::disabled_skill_names(&dd).contains(&skill.meta.name);
+        pairs.push((
+            "disabled",
+            if disabled {
+                "yes - `pantheon skills` toggles it back on".to_string()
+            } else {
+                "no".to_string()
+            },
+        ));
+        let quarantined = pantheon_exec::skills_scan::is_skill_quarantined(&dd, &skill.meta.name);
+        pairs.push((
+            "quarantined",
+            if quarantined {
+                "yes - a scan verdict is holding it back".to_string()
+            } else {
+                "no".to_string()
+            },
+        ));
+        for line in crate::verb_fmt::fields(&pairs, crate::verb_fmt::width()) {
+            println!("{line}");
+        }
+    }
+
+    /// `pantheon skills uninstall <name>`: remove a skill this install
+    /// imported. Another tool's copy is refused: it would come straight back
+    /// on the next discovery pass, and deleting it is that tool's business.
+    pub fn cmd_skills_uninstall(args: &[String]) {
+        let Some(name) = args.get(2).filter(|a| !a.starts_with("--")) else {
+            eprintln!("usage: pantheon skills uninstall <name>");
+            std::process::exit(2);
+        };
+        let dd = data_dir();
+        match pantheon_exec::skills::uninstall_skill(&dd, name) {
+            Ok(path) => println!("removed {name} from {}", path.display()),
+            Err(e) => {
+                eprintln!("skills uninstall: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// `pantheon skills update [<name>]`: bring the bundled skills on disk to
+    /// this build. A locally edited copy is kept and named, so an edit is never
+    /// mistaken for drift and silently overwritten.
+    pub fn cmd_skills_update(args: &[String]) {
+        let want = args.get(2).filter(|a| !a.starts_with("--")).cloned();
+        let dd = data_dir();
+        let outcomes = seed_bundled_skills(&dd);
+        if let Some(w) = &want {
+            if !outcomes.iter().any(|(n, _)| n == w) {
+                eprintln!(
+                    "skills update: '{w}' is not a bundled skill - run `pantheon skills update` to see the bundled ones"
+                );
+                std::process::exit(2);
+            }
+        }
+        let mut created = 0usize;
+        let mut refreshed = 0usize;
+        let mut kept = 0usize;
+        for (name, outcome) in &outcomes {
+            if want.as_ref().is_some_and(|w| w != name) {
+                continue;
+            }
+            match outcome {
+                SeedOutcome::Created => {
+                    created += 1;
+                    println!("installed {name}");
+                }
+                SeedOutcome::Refreshed => {
+                    refreshed += 1;
+                    println!("updated   {name}");
+                }
+                SeedOutcome::KeptUserCopy => {
+                    kept += 1;
+                    println!("kept      {name} (edited locally)");
+                }
+            }
+        }
+        println!();
+        println!("{created} installed, {refreshed} updated, {kept} kept");
+    }
+
+    #[cfg(test)]
+    mod search_tests {
+        use super::*;
+
+        fn skill(name: &str, description: &str, dir: &str) -> Skill {
+            Skill {
+                meta: pantheon_exec::skills::SkillMeta {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    origin: "bundled".to_string(),
+                    exec: Vec::new(),
+                    dependencies: Vec::new(),
+                },
+                path: PathBuf::from(dir).join("SKILL.md"),
+                dir: PathBuf::from(dir),
+            }
+        }
+
+        #[test]
+        fn every_term_must_match() {
+            let found = vec![
+                skill("pdf-tools", "Fill PDF forms and tables.", "/d/skills/pdf-tools"),
+                skill("gif-search", "Search for gifs.", "/d/skills/gif-search"),
+            ];
+            assert_eq!(filter_matches(found.clone(), &["pdf".to_string()]).len(), 1);
+            assert_eq!(
+                filter_matches(found.clone(), &["pdf".to_string(), "tables".to_string()]).len(),
+                1
+            );
+            assert!(
+                filter_matches(found, &["pdf".to_string(), "gifs".to_string()]).is_empty(),
+                "terms from two different skills must not match either one"
+            );
         }
     }
 

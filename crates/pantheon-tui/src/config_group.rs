@@ -7909,13 +7909,16 @@ pub mod mcp {
         let verb = args.first().map(|s| s.as_str()).unwrap_or("list");
         // Help is not an unknown verb: `mcp --help` exits 0.
         if matches!(verb, "help" | "--help" | "-h") {
-            println!("usage: pantheon mcp <list|status|health|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]");
+            println!("usage: pantheon mcp <list|status|health|add|remove|test|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]");
             return;
         }
         match verb {
             "list" | "" => list(args),
             "status" => status(args),
             "health" => health(args),
+            "add" => add(args),
+            "remove" | "rm" => remove(args),
+            "test" => test(args),
             "approve" => approve(args),
             "enable" => set_decl_enabled(args, true),
             "disable" => set_decl_enabled(args, false),
@@ -7930,7 +7933,7 @@ pub mod mcp {
             other => {
                 eprintln!("mcp: unknown verb '{other}'");
                 eprintln!(
-                    "  usage: pantheon mcp <list|status|health|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]"
+                    "  usage: pantheon mcp <list|status|health|add|remove|test|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]"
                 );
                 std::process::exit(2);
             }
@@ -8582,6 +8585,280 @@ pub mod mcp {
         println!("mcp: {verb}d '{name}'");
     }
 
+    fn value_at(args: &[String], i: usize, flag: &str) -> Result<String, String> {
+        args.get(i + 1)
+            .filter(|v| !v.starts_with("--"))
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    }
+
+    /// Build one `[mcp.servers.<name>]` entry from `pantheon mcp add`
+    /// arguments. Kept apart from the write so the parse rules are testable
+    /// and `problems()` can reject a half-specified server first.
+    fn entry_from_args(args: &[String]) -> Result<config::McpServerEntry, String> {
+        use std::collections::HashMap;
+        let mut command: Option<String> = None;
+        let mut url: Option<String> = None;
+        let mut transport = String::new();
+        let mut cargs: Vec<String> = Vec::new();
+        let mut env: HashMap<String, String> = HashMap::new();
+        let mut headers: HashMap<String, String> = HashMap::new();
+        let mut timeout_secs: Option<u64> = None;
+        let mut auth: Option<String> = None;
+        let mut i = 2;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            match flag {
+                "--command" | "--cmd" => {
+                    command = Some(value_at(args, i, flag)?);
+                    i += 2;
+                }
+                "--url" => {
+                    url = Some(value_at(args, i, flag)?);
+                    i += 2;
+                }
+                "--transport" => {
+                    transport = value_at(args, i, flag)?;
+                    i += 2;
+                }
+                "--arg" => {
+                    cargs.push(value_at(args, i, flag)?);
+                    i += 2;
+                }
+                "--env" => {
+                    let kv = value_at(args, i, flag)?;
+                    let (k, v) = kv
+                        .split_once('=')
+                        .ok_or_else(|| format!("--env wants KEY=VALUE, got '{kv}'"))?;
+                    env.insert(k.to_string(), v.to_string());
+                    i += 2;
+                }
+                "--header" => {
+                    let kv = value_at(args, i, flag)?;
+                    let (k, v) = kv
+                        .split_once('=')
+                        .ok_or_else(|| format!("--header wants NAME=VALUE, got '{kv}'"))?;
+                    headers.insert(k.to_string(), v.to_string());
+                    i += 2;
+                }
+                "--timeout" => {
+                    let v = value_at(args, i, flag)?;
+                    let secs: u64 = v
+                        .parse()
+                        .map_err(|_| format!("--timeout: '{v}' is not a number of seconds"))?;
+                    timeout_secs = Some(secs);
+                    i += 2;
+                }
+                "--auth" => {
+                    auth = Some(value_at(args, i, flag)?);
+                    i += 2;
+                }
+                other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
+                other => return Err(format!("unexpected argument '{other}'")),
+            }
+        }
+        if command.is_none() && url.is_none() {
+            return Err(
+                "needs --command CMD (stdio server) or --url URL (http/sse server)".to_string(),
+            );
+        }
+        if command.is_some() && url.is_some() {
+            return Err("--command and --url describe two different servers; pass one".to_string());
+        }
+        let transport = if transport.is_empty() {
+            if command.is_some() {
+                "stdio".to_string()
+            } else {
+                "http".to_string()
+            }
+        } else {
+            transport
+        };
+        Ok(config::McpServerEntry {
+            transport,
+            command,
+            args: cargs,
+            env,
+            url,
+            enabled: true,
+            timeout_secs,
+            headers,
+            auth,
+            scopes: Vec::new(),
+            client_id: None,
+        })
+    }
+
+    /// `add <name> --command CMD [--arg A]... | --url URL [--transport http|sse]
+    /// [--env KEY=VALUE]... [--header NAME=VALUE]... [--timeout SECS] [--auth oauth]`
+    ///
+    /// Writes the server's table and leaves the rest of config.toml alone.
+    /// `enabled = true` because adding is the enablement act; the approval
+    /// gate is separate and still runs before the server launches.
+    fn add(args: &[String]) {
+        add_at(&data_dir(), args);
+    }
+
+    fn add_at(dd: &Path, args: &[String]) {
+        let name = need_name(args, "add");
+        if !pantheon_exec::skills::valid_slug(&name) {
+            eprintln!("mcp add: '{name}' is not a valid name (letters, digits, - and _ only)");
+            std::process::exit(2);
+        }
+        let entry = match entry_from_args(args) {
+            Ok(e) => e,
+            Err(msg) => {
+                eprintln!("mcp add: {msg}");
+                std::process::exit(2);
+            }
+        };
+        let problems = entry.problems(&name);
+        if !problems.is_empty() {
+            for p in problems {
+                eprintln!("mcp add: {p}");
+            }
+            std::process::exit(2);
+        }
+        let mut cfg = match config::Config::load(dd) {
+            Ok(c) => c,
+            Err(e) if e.code == "CONFIG_OPEN" => config::Config::default(),
+            Err(e) => {
+                eprintln!("mcp add: {e}");
+                std::process::exit(1);
+            }
+        };
+        let section = cfg.mcp.get_or_insert_with(Default::default);
+        if section.servers.contains_key(&name) {
+            eprintln!(
+                "mcp add: '{name}' is already declared - `pantheon mcp remove {name}` first, or edit {}",
+                dd.join("config.toml").display()
+            );
+            std::process::exit(1);
+        }
+        section.servers.insert(name.clone(), entry);
+        if let Err(e) = cfg.save(dd) {
+            eprintln!("mcp add: {e}");
+            std::process::exit(1);
+        }
+        println!(
+            "mcp: added '{name}' to {}",
+            dd.join("config.toml").display()
+        );
+        println!("next: pantheon mcp approve {name}  (nothing launches until you approve it)");
+    }
+
+    /// `remove <name>`: delete a `[mcp.servers.<name>]` table and the
+    /// approval recorded for it. A migrated declaration is not ours to edit.
+    fn remove(args: &[String]) {
+        remove_at(&data_dir(), args);
+    }
+
+    fn remove_at(dd: &Path, args: &[String]) {
+        let name = need_name(args, "remove");
+        let mut cfg = match config::Config::load(dd) {
+            Ok(c) => c,
+            Err(e) if e.code == "CONFIG_OPEN" => {
+                eprintln!(
+                    "mcp remove: no config at {}",
+                    dd.join("config.toml").display()
+                );
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("mcp remove: {e}");
+                std::process::exit(1);
+            }
+        };
+        let removed = cfg
+            .mcp
+            .as_mut()
+            .map(|s| s.servers.remove(&name).is_some())
+            .unwrap_or(false);
+        if !removed {
+            // A declaration belongs to the migration import: `migrate apply`
+            // would write it back, so editing config here would not stick.
+            if read_mcp_declarations(dd)
+                .iter()
+                .any(|d| d.servers.iter().any(|s| s.name == name))
+            {
+                eprintln!(
+                    "mcp remove: '{name}' comes from a declaration under {}; edit that file",
+                    dd.join("mcp").display()
+                );
+            } else {
+                eprintln!("mcp remove: no server named '{name}' in config.toml");
+            }
+            std::process::exit(1);
+        }
+        if let Err(e) = cfg.save(dd) {
+            eprintln!("mcp remove: {e}");
+            std::process::exit(1);
+        }
+        // Consent went with the entry: re-adding a different command line
+        // must not inherit it.
+        let _ = pantheon_api::approval::revoke_approval_for(&dd.join("mcp"), &name);
+        println!("mcp: removed '{name}'");
+    }
+
+    /// `test <name> [--json]`: connect and list the server's tools. This is
+    /// the check `add` cannot make for you - it proves the command line (or
+    /// the URL) actually answers.
+    fn test(args: &[String]) {
+        let name = need_name(args, "test");
+        let dd = data_dir();
+        let m = manager_live(&dd);
+        if m.spec(&name).is_none() {
+            eprintln!("mcp test: no server named '{name}' - `pantheon mcp list`");
+            std::process::exit(1);
+        }
+        match m.list_tools(&name) {
+            Ok(tools) => {
+                if has_json(args) {
+                    let v: Vec<serde_json::Value> = tools
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "server": t.server,
+                                "name": t.name,
+                                "description": t.description,
+                            })
+                        })
+                        .collect();
+                    match serde_json::to_string_pretty(&v) {
+                        Ok(s) => println!("{s}"),
+                        Err(e) => eprintln!("mcp: encode failed: {e}"),
+                    }
+                } else if tools.is_empty() {
+                    println!("'{name}' answered but advertises no tools");
+                } else {
+                    let rows: Vec<Vec<String>> = tools
+                        .iter()
+                        .map(|t| vec![t.name.clone(), t.description.clone()])
+                        .collect();
+                    for line in crate::verb_fmt::table(
+                        &["TOOL", "DESCRIPTION"],
+                        &rows,
+                        &[],
+                        crate::verb_fmt::width(),
+                    ) {
+                        println!("{line}");
+                    }
+                    println!();
+                    println!(
+                        "'{}' answered: {}",
+                        name,
+                        crate::verb_fmt::count(tools.len(), "tool", "tools")
+                    );
+                }
+                m.shutdown();
+            }
+            Err(e) => {
+                eprintln!("mcp test: '{name}' did not answer: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     fn read_live(dd: &Path) -> Option<serde_json::Value> {
         std::fs::read_to_string(dd.join("mcp").join("live.json"))
             .ok()
@@ -8637,6 +8914,115 @@ pub mod mcp {
             ));
         }
         lines
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        /// Scratch data dir for one test; unique per call so tests stay
+        /// parallel-safe.
+        fn scratch(tag: &str) -> PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-mcp-verb-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn args(parts: &[&str]) -> Vec<String> {
+            parts.iter().map(|s| s.to_string()).collect()
+        }
+
+        fn servers(dd: &Path) -> std::collections::HashMap<String, crate::config::McpServerEntry> {
+            crate::config::Config::load(dd)
+                .ok()
+                .and_then(|c| c.mcp)
+                .map(|m| m.servers)
+                .unwrap_or_default()
+        }
+
+        #[test]
+        fn add_builds_a_stdio_server_from_flags() {
+            let entry = entry_from_args(&args(&[
+                "add",
+                "github",
+                "--command",
+                "npx",
+                "--arg",
+                "-y",
+                "--arg",
+                "server-github",
+                "--env",
+                "GITHUB_TOKEN=env:GITHUB_TOKEN",
+            ]))
+            .unwrap();
+            assert_eq!(entry.transport, "stdio");
+            assert_eq!(entry.command.as_deref(), Some("npx"));
+            assert_eq!(entry.args, vec!["-y".to_string(), "server-github".to_string()]);
+            assert_eq!(
+                entry.env.get("GITHUB_TOKEN").map(String::as_str),
+                Some("env:GITHUB_TOKEN")
+            );
+            assert!(entry.enabled, "adding is the enablement act");
+            assert!(entry.problems("github").is_empty());
+        }
+
+        #[test]
+        fn add_defaults_a_url_server_to_http() {
+            let entry = entry_from_args(&args(&["add", "gh", "--url", "https://e.test/mcp"])).unwrap();
+            assert_eq!(entry.transport, "http");
+            assert!(entry.problems("gh").is_empty());
+        }
+
+        #[test]
+        fn add_refuses_a_server_with_no_target() {
+            let err = entry_from_args(&args(&["add", "x"])).unwrap_err();
+            assert!(err.contains("--command"), "unexpected: {err}");
+        }
+
+        #[test]
+        fn add_refuses_a_command_and_a_url_together() {
+            let err = entry_from_args(&args(&[
+                "add",
+                "x",
+                "--command",
+                "x",
+                "--url",
+                "https://e.test/mcp",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("two different servers"), "unexpected: {err}");
+        }
+
+        #[test]
+        fn add_refuses_an_unknown_flag() {
+            let err = entry_from_args(&args(&[
+                "add",
+                "x",
+                "--command",
+                "x",
+                "--silent",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("unknown flag"), "unexpected: {err}");
+        }
+
+        #[test]
+        fn add_and_remove_round_trip_through_config() {
+            let dd = scratch("round-trip");
+            add_at(&dd, &args(&["add", "gh", "--url", "https://e.test/mcp"]));
+            assert!(servers(&dd).contains_key("gh"), "server was not written");
+
+            remove_at(&dd, &args(&["remove", "gh"]));
+            assert!(!servers(&dd).contains_key("gh"), "server survived remove");
+        }
     }
 }
 
@@ -9857,16 +10243,298 @@ pub mod plugins_verb {
         print_list(&collect_rows(data_dir));
     }
 
+    /// Rows whose name, kind or description contains every term (case
+    /// insensitive). Pure, so the match rule is tested without a data dir.
+    fn matching(rows: Vec<PluginRow>, terms: &[String]) -> Vec<PluginRow> {
+        rows.into_iter()
+            .filter(|r| {
+                let hay = format!("{} {} {}", r.name, r.kind, r.description).to_lowercase();
+                terms.iter().all(|t| hay.contains(t.as_str()))
+            })
+            .collect()
+    }
+
+    fn cmd_search(data_dir: &Path, terms: &[String]) {
+        let found = matching(collect_rows(data_dir), terms);
+        if found.is_empty() {
+            println!("no plugin matches '{}'", terms.join(" "));
+            return;
+        }
+        print_list(&found);
+    }
+
+    /// Where a row's code came from, and whether it is the operator's to
+    /// remove: bundled plugins are shipped, catalog ones carry a pinned sha,
+    /// a hand-dropped directory carries neither.
+    fn cmd_info(data_dir: &Path, name: &str) {
+        let rows = collect_rows(data_dir);
+        let Some(row) = rows.iter().find(|r| r.name == name) else {
+            eprintln!("plugins info: no plugin named '{name}' - `pantheon plugins list`");
+            std::process::exit(1);
+        };
+        let project_root = std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+        let discovered = pantheon_exec::plugins::discover_plugins(data_dir, &project_root)
+            .into_iter()
+            .find(|p| p.manifest.name == row.name);
+        let source = match row.toggle {
+            Toggle::BundledRegistry | Toggle::ExtensionsCatalog => {
+                "bundled with Pantheon".to_string()
+            }
+            Toggle::ManifestFlag | Toggle::ApprovalGated => {
+                match discovered.as_ref().and_then(|p| p.manifest.sha.clone()) {
+                    Some(sha) => format!("catalog ({sha})"),
+                    None => "local directory".to_string(),
+                }
+            }
+        };
+        let mut pairs: Vec<(&str, String)> = vec![
+            ("name", row.name.clone()),
+            ("kind", row.kind.to_string()),
+            (
+                "version",
+                if row.version.is_empty() {
+                    "-".to_string()
+                } else {
+                    row.version.clone()
+                },
+            ),
+            (
+                "status",
+                if row.enabled {
+                    "enabled".to_string()
+                } else {
+                    "disabled".to_string()
+                },
+            ),
+            ("source", source),
+            (
+                "description",
+                if row.description.is_empty() {
+                    "-".to_string()
+                } else {
+                    row.description.clone()
+                },
+            ),
+        ];
+        if let Some(p) = &discovered {
+            pairs.push(("path", p.root.display().to_string()));
+            if !p.manifest.maintainer.is_empty() {
+                pairs.push(("maintainer", p.manifest.maintainer.clone()));
+            }
+            if !p.manifest.capabilities.is_empty() {
+                pairs.push((
+                    "tools",
+                    p.manifest
+                        .capabilities
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
+            if !row.bundled {
+                pairs.push((
+                    "approved",
+                    if pantheon_exec::plugin_approval::is_approved(p) {
+                        "yes".to_string()
+                    } else {
+                        format!("no - `pantheon plugins approve {}`", row.name)
+                    },
+                ));
+            }
+        }
+        for line in crate::verb_fmt::fields(&pairs, crate::verb_fmt::width()) {
+            println!("{line}");
+        }
+    }
+
+    /// `approve <name> [--yes]`: the consent step the spawn gate asks for.
+    ///
+    /// This is the verb `PLUGIN_NOT_APPROVED` points at. The warning is
+    /// printed every time; the operator types the name unless a caller that
+    /// already showed it passed `--yes`.
+    fn cmd_approve(data_dir: &Path, name: &str, yes: bool) {
+        let project_root = std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+        let found = pantheon_exec::plugins::discover_plugins(data_dir, &project_root);
+        let plugin = found
+            .iter()
+            .find(|p| p.manifest.name == name)
+            .unwrap_or_else(|| {
+                eprintln!("plugins approve: no plugin named '{name}' - `pantheon plugins list`");
+                std::process::exit(1);
+            });
+        if pantheon_exec::plugin_approval::is_bundled(plugin) {
+            println!("'{name}' ships with Pantheon; it needs no approval");
+            return;
+        }
+        println!("{}", pantheon_exec::plugin_approval::warning_text(name));
+        println!();
+        println!("  path: {}", plugin.root.display());
+        if !plugin.manifest.capabilities.is_empty() {
+            println!(
+                "  tools: {}",
+                plugin
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        println!();
+        if !yes {
+            use std::io::Write as _;
+            print!("Type the plugin name to approve it: ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_err() || line.trim() != name {
+                println!("plugins: approval aborted");
+                std::process::exit(1);
+            }
+        }
+        match pantheon_exec::plugin_approval::record_approval(plugin) {
+            Ok(rec) => {
+                let hash12: String = rec.dir_hash.chars().take(12).collect();
+                println!(
+                    "approved '{name}' (version {}, hash {hash12}...)",
+                    rec.version
+                );
+            }
+            Err(e) => {
+                eprintln!("plugins approve: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// `revoke <name>`: drop a recorded approval. The plugin stays installed
+    /// but will not verify again until it is approved.
+    fn cmd_revoke(data_dir: &Path, name: &str) {
+        let project_root = std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+        let found = pantheon_exec::plugins::discover_plugins(data_dir, &project_root);
+        let Some(plugin) = found.iter().find(|p| p.manifest.name == name) else {
+            eprintln!("plugins revoke: no plugin named '{name}'");
+            std::process::exit(1);
+        };
+        match pantheon_exec::plugin_approval::revoke_approval(plugin) {
+            Ok(true) => println!("revoked the approval for '{name}'"),
+            Ok(false) => println!("no recorded approval for '{name}'"),
+            Err(e) => {
+                eprintln!("plugins revoke: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// `uninstall <name>`: remove a third-party plugin. Bundled plugins are
+    /// switched off instead (the next run would seed them again), and a hook
+    /// plugin belongs to the extensions manager, which owns its directory.
+    fn cmd_uninstall(data_dir: &Path, name: &str) {
+        let rows = collect_rows(data_dir);
+        let Some(row) = rows.iter().find(|r| r.name == name) else {
+            eprintln!("plugins uninstall: no plugin named '{name}'");
+            std::process::exit(1);
+        };
+        match row.toggle {
+            Toggle::BundledRegistry | Toggle::ExtensionsCatalog => {
+                eprintln!(
+                    "plugins uninstall: '{}' ships with Pantheon; `pantheon plugins disable {}` switches it off",
+                    row.name, row.name
+                );
+                std::process::exit(1);
+            }
+            Toggle::ApprovalGated => {
+                eprintln!(
+                    "plugins uninstall: '{}' is a third-party hook plugin; remove its directory from {} and run `pantheon extensions revoke {}`",
+                    row.name,
+                    crate::terminal::ext_dir().display(),
+                    row.name
+                );
+                std::process::exit(1);
+            }
+            Toggle::ManifestFlag => {}
+        }
+        let project_root = std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+        match pantheon_exec::plugins::uninstall_plugin(name, data_dir, &project_root) {
+            Ok(path) => println!("removed {} from {}", name, path.display()),
+            Err(e) => {
+                eprintln!("plugins uninstall: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// `update <name>|--all`: re-install a catalog plugin at the sha the
+    /// catalog pins today. A plugin that did not come from the catalog is not
+    /// touched - its own repository is the source of truth.
+    fn cmd_update(data_dir: &Path, name: Option<&str>, all: bool) {
+        let project_root = std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+        let found = pantheon_exec::plugins::discover_plugins(data_dir, &project_root);
+        let targets: Vec<String> = match name {
+            Some(n) => vec![n.to_string()],
+            None if all => found
+                .iter()
+                .filter(|p| {
+                    p.manifest.sha.is_some() && !pantheon_exec::plugin_approval::is_bundled(p)
+                })
+                .map(|p| p.manifest.name.clone())
+                .collect(),
+            None => {
+                eprintln!("usage: pantheon plugins update <name> | --all");
+                std::process::exit(2);
+            }
+        };
+        if targets.is_empty() {
+            println!("no catalog-installed plugins to update");
+            return;
+        }
+        let mut failed = 0usize;
+        for target in &targets {
+            let installed = found.iter().find(|p| p.manifest.name == *target);
+            if installed.is_none() {
+                eprintln!("plugins update: no plugin named '{target}'");
+                failed += 1;
+                continue;
+            }
+            if installed.is_some_and(|p| p.manifest.sha.is_none()) {
+                eprintln!(
+                    "plugins update: '{target}' did not come from the catalog; update it in its own repository"
+                );
+                failed += 1;
+                continue;
+            }
+            match pantheon_exec::plugins::update_catalog(target, data_dir) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("plugins update: '{target}': {e}");
+                    failed += 1;
+                }
+            }
+        }
+        if failed > 0 {
+            std::process::exit(1);
+        }
+    }
+
     fn plugins_help() {
-        eprintln!("usage: pantheon plugins <list|enable|disable|install> ...");
+        eprintln!(
+            "usage: pantheon plugins <list|search|info|install|update|uninstall|approve|revoke|enable|disable> ..."
+        );
         eprintln!("  (no subcommand)      interactive toggle screen (TTY) or list (piped)");
         eprintln!("  list                 bundled + third-party plugins, with kind/version/status");
+        eprintln!("  search <term>...     list, filtered by name, kind and description");
+        eprintln!("  info <name>          one plugin: source, path, tools, approval");
+        eprintln!("  install <name>       install a plugin from the catalog by name");
+        eprintln!("  update <name>|--all  re-install a catalog plugin at the catalog's sha");
+        eprintln!("  uninstall <name>     remove a third-party plugin and its config entry");
+        eprintln!("  approve <name> [--yes]  approve third-party code to run");
+        eprintln!("  revoke <name>        drop a recorded approval");
         eprintln!("  enable <name>        enable a plugin");
         eprintln!("  disable <name>       disable a plugin");
-        eprintln!("  install <name>       install a plugin from the catalog by name");
         eprintln!();
         eprintln!("bundled plugins toggle through [plugins.<name>] in config.toml;");
-        eprintln!("third-party tool plugins toggle their manifest flag in place;");
+        eprintln!("third-party tool plugins run only after `approve`;");
         eprintln!("third-party hook plugins are approval-gated");
         eprintln!("(`pantheon extensions approve <name>`).");
     }
@@ -9907,13 +10575,64 @@ pub mod plugins_verb {
                 }
                 let name = &args[3];
                 let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                pantheon_exec::plugins::install_catalog(name, &dd, &project_root).unwrap_or_else(
-                    |e| {
-                        eprintln!("plugins install: {e}");
-                        std::process::exit(1);
-                    },
-                );
-                println!("installed {name}");
+                if let Err(e) = pantheon_exec::plugins::install_catalog(name, &dd, &project_root) {
+                    eprintln!("plugins install: {e}");
+                    std::process::exit(1);
+                }
+            }
+            Some("search") => {
+                let terms: Vec<String> = args
+                    .iter()
+                    .skip(3)
+                    .filter(|a| !a.starts_with("--"))
+                    .map(|a| a.to_lowercase())
+                    .collect();
+                if terms.is_empty() {
+                    eprintln!("usage: pantheon plugins search <term>...");
+                    std::process::exit(2);
+                }
+                cmd_search(&dd, &terms);
+            }
+            Some("info") => match args.get(3).filter(|a| !a.starts_with("--")) {
+                Some(name) => cmd_info(&dd, name),
+                None => {
+                    eprintln!("usage: pantheon plugins info <name>");
+                    std::process::exit(2);
+                }
+            },
+            Some("approve") => match args.get(3).filter(|a| !a.starts_with("--")) {
+                Some(name) => {
+                    let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+                    cmd_approve(&dd, name, yes);
+                }
+                None => {
+                    eprintln!("usage: pantheon plugins approve <name> [--yes]");
+                    std::process::exit(2);
+                }
+            },
+            Some("revoke") => match args.get(3).filter(|a| !a.starts_with("--")) {
+                Some(name) => cmd_revoke(&dd, name),
+                None => {
+                    eprintln!("usage: pantheon plugins revoke <name>");
+                    std::process::exit(2);
+                }
+            },
+            Some("uninstall" | "remove" | "rm") => {
+                match args.get(3).filter(|a| !a.starts_with("--")) {
+                    Some(name) => cmd_uninstall(&dd, name),
+                    None => {
+                        eprintln!("usage: pantheon plugins uninstall <name>");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            Some("update") => {
+                let all = args.iter().any(|a| a == "--all");
+                let name = args
+                    .get(3)
+                    .filter(|a| !a.starts_with("--"))
+                    .map(String::as_str);
+                cmd_update(&dd, name, all);
             }
             Some("--help") | Some("-h") => {
                 plugins_help();
@@ -10062,6 +10781,38 @@ pub mod plugins_verb {
             };
             let err = apply_toggle(&dd, &row, true).unwrap_err();
             assert!(err.contains("approval-gated"), "unexpected: {err}");
+        }
+
+        fn row(name: &str, kind: &'static str, description: &str) -> PluginRow {
+            PluginRow {
+                name: name.to_string(),
+                kind,
+                version: "1.0".to_string(),
+                description: description.to_string(),
+                bundled: true,
+                enabled: false,
+                toggle: Toggle::BundledRegistry,
+            }
+        }
+
+        #[test]
+        fn search_requires_every_term() {
+            let rows = vec![
+                row("doc-pack", "tool", "Read and write office documents."),
+                row("noisegate", "hook", "Compact noisy tool output."),
+            ];
+            let found = matching(rows.clone(), &["doc".to_string()]);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].name, "doc-pack");
+            // Kind is searchable too.
+            assert_eq!(matching(rows.clone(), &["tool".to_string()]).len(), 2);
+            // Every term must match: "doc" and "office" are the same row,
+            // "doc" and "compact" are not.
+            assert_eq!(
+                matching(rows.clone(), &["doc".to_string(), "office".to_string()]).len(),
+                1
+            );
+            assert!(matching(rows, &["doc".to_string(), "compact".to_string()]).is_empty());
         }
     }
 }

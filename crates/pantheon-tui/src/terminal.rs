@@ -2216,15 +2216,23 @@ timeout_ms = 5000
         }
         "skills" => {
             if args.len() < 3 {
-                eprintln!("usage: pantheon skills <list|import|doctor> ...");
+                eprintln!(
+                    "usage: pantheon skills <list|search|info|import|update|uninstall|doctor> ..."
+                );
                 std::process::exit(2);
             }
             match args[2].as_str() {
                 "list" => crate::skills::cmd_skills_list(&args),
+                "search" => crate::skills::cmd_skills_search(&args),
+                "info" => crate::skills::cmd_skills_info(&args),
                 "import" => crate::skills::cmd_skills_import(&args[2..]),
+                "update" => crate::skills::cmd_skills_update(&args),
+                "uninstall" | "remove" | "rm" => crate::skills::cmd_skills_uninstall(&args),
                 "doctor" => crate::skills::cmd_skills_doctor(&args),
                 _ => {
-                    eprintln!("usage: pantheon skills <list|import|doctor> ...");
+                    eprintln!(
+                        "usage: pantheon skills <list|search|info|import|update|uninstall|doctor> ..."
+                    );
                     std::process::exit(2);
                 }
             }

@@ -53,8 +53,16 @@ pantheon memory backend list|select NAME
 When Pantheon discovers a procedure that works reliably, it can be saved as a skill: a documented, reusable how-to. Skills explain how to do something; they never grant permission to do it. That decision still belongs to you and your policy.
 
 ```sh
-pantheon skills list|import|doctor
+pantheon skills list
+pantheon skills search <term>      # filter by name, description and path
+pantheon skills info <name>        # scope, origin, path, executables, what holds it back
+pantheon skills import <name>      # or --url / --repo / --clawhub / --hermes
+pantheon skills update [<name>]    # bundled copies to this build; local edits kept
+pantheon skills uninstall <name>   # only a skill this install imported
+pantheon skills doctor            # every discovered skill parsed, every broken one named
 ```
+
+`uninstall` removes the copy under the data dir. A skill that lives in a Hermes, OpenClaw or Claude folder is that tool's file: Pantheon names the path instead of deleting it, and the next discovery pass would put it straight back anyway.
 
 ## Using your own memory system
 

@@ -3872,6 +3872,13 @@ pub mod manager {
             self.with_conn(server, |conn| conn.call_tool(tool, args))
         }
 
+        /// List a server's tools (`tools/list`), connecting lazily like
+        /// `call_tool`. `pantheon mcp test` uses this: a server that answers
+        /// with its tool list is a server that can serve a call.
+        pub fn list_tools(&self, server: &str) -> Result<Vec<McpToolDef>, McpError> {
+            self.with_conn(server, |conn| conn.list_tools())
+        }
+
         /// List a server's static resources (`resources/list`).
         pub fn list_resources(&self, server: &str) -> Result<Vec<McpResource>, McpError> {
             self.with_conn(server, |conn| conn.list_resources())

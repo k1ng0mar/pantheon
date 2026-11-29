@@ -19,6 +19,24 @@ Servers imported from another agent setup by `pantheon migrate apply` also work:
 
 A codebase index is not special: it's just another `[mcp.servers.<name>]` entry pointing at whatever MCP server indexes your repo. There is no bespoke codebase-memory integration to configure.
 
+## Adding and testing a server
+
+The CLI writes the same table you would type, so there is no second format to learn:
+
+```sh
+pantheon mcp add github --command npx --arg -y --arg @modelcontextprotocol/server-github \
+  --env GITHUB_TOKEN=env:GITHUB_TOKEN
+pantheon mcp add docs --url https://mcp.example.com/mcp --transport http
+pantheon mcp test github          # connect, list its tools, disconnect
+pantheon mcp remove github        # the table and its recorded approval
+```
+
+`add` refuses a server it cannot launch (no command or URL, both at once, an unknown transport, a zero timeout) before it touches `config.toml`, and it names the next step: `approve`. Adding enables the server but never approves it - approval is the separate, explicit step below.
+
+`test` is the check `add` cannot make for you: it connects, asks the server for its tool list, prints it (`--json` for scripts), and shuts the child down again. A server that fails to answer here will fail to answer for the agent, and it is cheaper to find that out now.
+
+`remove` deletes only a config-defined server. One that came from a migration declaration is refused with the file to edit, because `migrate apply` would write it back.
+
 ## Approving servers
 
 Nothing runs until you say so. `pantheon mcp approve <name>` shows you exactly what would launch (or where it would connect) and asks you to type the server name to confirm:

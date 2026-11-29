@@ -1815,6 +1815,77 @@ pub mod skills {
         Ok(dest_dir.join("SKILL.md"))
     }
 
+    /// Remove a skill that was imported into `<data_dir>/skills/<name>`.
+    ///
+    /// Only that copy is deleted. A skill discovered in a Hermes, OpenClaw or
+    /// Claude folder belongs to that tool: deleting it would be a write outside
+    /// the data dir, and the next discovery pass would put it straight back.
+    pub fn uninstall_skill(data_dir: &Path, name: &str) -> Result<PathBuf, PantheonError> {
+        if !valid_slug(name) {
+            return Err(bad_name(name, "skill name"));
+        }
+        let root = data_dir.join("skills");
+        let canon_root = root
+            .canonicalize()
+            .map_err(|e| serr("SKILL_UNINSTALL_IO", format!("{}: {e}", root.display())))?;
+        let dir = root.join(name);
+        let canon = dir.canonicalize().map_err(|_| {
+            serr(
+                "SKILL_NOT_INSTALLED",
+                format!(
+                    "no imported skill named '{name}' in {} - a skill in another tool's folder is not Pantheon's to delete",
+                    root.display()
+                ),
+            )
+        })?;
+        if !canon.starts_with(&canon_root) {
+            return Err(serr(
+                "SKILL_UNINSTALL_ESCAPE",
+                format!("{} resolves outside {}", canon.display(), canon_root.display()),
+            ));
+        }
+        std::fs::remove_dir_all(&canon)
+            .map_err(|e| serr("SKILL_UNINSTALL_IO", format!("{}: {e}", canon.display())))?;
+        // A removed skill must not linger in the toggle or quarantine
+        // registries, or `skills list` keeps advertising a name that is gone.
+        set_skill_disabled(data_dir, name, false)?;
+        let _ = crate::skills_group::skills_scan::clear_skill_quarantine(data_dir, name);
+        Ok(canon)
+    }
+
+    #[cfg(test)]
+    mod uninstall_tests {
+        use super::*;
+
+        #[test]
+        fn uninstall_removes_an_imported_skill() {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("skills").join("pdf-tools");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: pdf-tools\ndescription: x\n---\nbody\n",
+            )
+            .unwrap();
+            set_skill_disabled(d.path(), "pdf-tools", true).unwrap();
+
+            let gone = uninstall_skill(d.path(), "pdf-tools").unwrap();
+            assert!(!gone.exists(), "skill dir survived: {}", gone.display());
+            assert!(!dir.exists());
+            assert!(!disabled_skill_names(d.path())
+                .iter()
+                .any(|n| n == "pdf-tools"));
+        }
+
+        #[test]
+        fn uninstall_refuses_a_skill_that_was_never_imported() {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("skills")).unwrap();
+            let err = uninstall_skill(d.path(), "ghost").unwrap_err();
+            assert_eq!(err.code, "SKILL_NOT_INSTALLED");
+        }
+    }
+
     /// Recursively copy `src` into `dest`, skipping hidden dirs (`.git`).
     /// Existing files are overwritten - a re-import refreshes bundled files.
     fn copy_tree(src: &Path, dest: &Path) -> Result<(), PantheonError> {

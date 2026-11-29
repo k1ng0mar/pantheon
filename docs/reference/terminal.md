@@ -93,11 +93,22 @@ pantheon memory vault search QUERY | read PATH | list [CATEGORY]
 ## Extend
 
 ```sh
-pantheon skills list|import <name>|doctor
-pantheon plugins list|install <name>|enable <name>|disable <name>
+pantheon skills list|search <term>|info <name>|doctor
+pantheon skills import <name>          # from this machine, a URL, a repo, clawhub, hermes
+pantheon skills update [<name>]        # bundled copies to this build; local edits kept
+pantheon skills uninstall <name>       # only a skill this install imported
+pantheon plugins list|search <term>|info <name>
+pantheon plugins install <name>        # catalog plugin, at its pinned sha
+pantheon plugins update <name>|--all   # re-install at the sha the catalog pins today
+pantheon plugins uninstall <name>      # directory + [plugins.<name>] entry
+pantheon plugins approve <name>|revoke <name>|enable|disable <name>
 pantheon extensions                       # what actually loaded
 pantheon hook <name> [--session S] [--platform P]
-pantheon mcp list [--json]                # declared MCP servers (read-only for now)
+pantheon mcp list [--json]                 # declared MCP servers
+pantheon mcp add <name> (--command CMD [--arg A]... | --url URL) [--env K=V]...
+                       [--header NAME=VALUE] [--transport stdio|sse|http]
+                       [--timeout SECS] [--auth oauth]
+pantheon mcp remove <name>|test <name> [--json]
 pantheon migrate <detect|show|plan|apply|validate> <hermes|openclaw|omp|claude> [path]
                [--kind K] [--json] [--yes] [--merge-providers]
 ```

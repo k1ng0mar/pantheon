@@ -444,10 +444,10 @@ pub mod cli_surface {
     pantheon tools <command> [args]
 
     Commands:
-      mcp <list|status|health|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth>
+      mcp <list|add|remove|test|status|health|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth>
       oauth <login|status|logout> [app]
-      skills <list|import|doctor>
-      plugins <list|install|enable|disable>
+      skills <list|search|info|import|update|uninstall|doctor>
+      plugins <list|search|info|install|update|uninstall|approve|revoke|enable|disable>
       extensions [approve|revoke|pending|list]
       hook <name> [--session S] [--platform P]
 

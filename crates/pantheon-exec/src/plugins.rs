@@ -821,6 +821,183 @@ pub fn install_catalog(
     data_dir: &Path,
     _project_root: &Path,
 ) -> Result<(), PantheonError> {
+    let entry = pinned_entry(name)?;
+    // The name comes from a remote catalog: slug-validate before it
+    // touches the filesystem, and resolve under the canonical plugins root.
+    let dest = plugin_install_dir(data_dir, &entry.name)?;
+    if dest.exists() {
+        return Err(merr(
+            "PLUGIN_ALREADY_INSTALLED",
+            format!("{} is already installed", entry.name),
+        ));
+    }
+    // Clone into a temp dir first, so a failed checkout doesn't leave a
+    // half-baked plugin dir.
+    let tmp_dest = dest.with_file_name(format!(".{}", entry.name));
+    clone_pinned(&entry, &tmp_dest)?;
+    // Move into final location.
+    std::fs::rename(&tmp_dest, &dest).map_err(|e| merr("PLUGIN_INSTALL_MOVE", format!("{e}")))?;
+    write_catalog_manifest(&entry, &dest)?;
+    println!(
+        "installed {}@{} from {} (disabled: review it, then `pantheon plugins enable {}`)",
+        entry.name, entry.sha, entry.repo, entry.name
+    );
+    Ok(())
+}
+
+/// Update a catalog plugin to the sha the catalog pins today.
+///
+/// Installed code never upgrades silently: the new copy lands disabled and the
+/// old approval is revoked, so the operator reviews and approves the bytes that
+/// will actually run. Returns a human line describing what happened.
+pub fn update_catalog(name: &str, data_dir: &Path) -> Result<String, PantheonError> {
+    let entry = pinned_entry(name)?;
+    let dest = plugin_install_dir(data_dir, &entry.name)?;
+    if !dest.is_dir() {
+        return Err(merr(
+            "PLUGIN_NOT_INSTALLED",
+            format!(
+                "'{}' is not installed in {}",
+                entry.name,
+                data_dir.join("plugins").display()
+            ),
+        ));
+    }
+    if let Some(p) = load_plugin(&dest, PluginLocation::User) {
+        if p.manifest.sha.as_deref() == Some(entry.sha.as_str()) {
+            return Ok(format!("{} is already at {}", entry.name, entry.sha));
+        }
+    }
+    // Stage the new copy beside the installed one: a failed clone or checkout
+    // leaves the working plugin untouched.
+    let staging = dest.with_file_name(format!(".{}.update", entry.name));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| merr("PLUGIN_UPDATE_STAGE", format!("{e}")))?;
+    }
+    clone_pinned(&entry, &staging)?;
+    if let Err(e) = write_catalog_manifest(&entry, &staging) {
+        std::fs::remove_dir_all(&staging).ok();
+        return Err(e);
+    }
+    // Swap: the installed copy goes aside first, and a failed rename puts it
+    // back rather than leaving no plugin at all.
+    let retired = dest.with_file_name(format!(".{}.old", entry.name));
+    if retired.exists() {
+        std::fs::remove_dir_all(&retired).ok();
+    }
+    std::fs::rename(&dest, &retired).map_err(|e| merr("PLUGIN_UPDATE_MOVE", format!("{e}")))?;
+    if let Err(e) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::rename(&retired, &dest);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(merr("PLUGIN_UPDATE_MOVE", format!("{e}")));
+    }
+    std::fs::remove_dir_all(&retired).ok();
+    // New bytes are not the approved bytes: drop the recorded consent so the
+    // next launch asks again.
+    let _ = pantheon_api::approval::revoke_approval_for(&data_dir.join("plugins"), &entry.name);
+    Ok(format!(
+        "updated {} to {} (disabled: review it, then `pantheon plugins enable {}`)",
+        entry.name, entry.sha, entry.name
+    ))
+}
+
+/// Remove an installed third-party plugin: its directory, its `[plugins]`
+/// config entry, and any recorded approval.
+///
+/// Only copies under the data dir or `<project>/.pantheon/plugins` are
+/// removed; a bundled plugin is disabled instead, because the next run would
+/// seed it again and deleting it would look like a fix that does not hold.
+pub fn uninstall_plugin(
+    name: &str,
+    data_dir: &Path,
+    project_root: &Path,
+) -> Result<PathBuf, PantheonError> {
+    if !crate::skills_group::skills::valid_slug(name) {
+        return Err(merr(
+            "PLUGIN_BAD_NAME",
+            format!("plugin name {name:?}: names must match [a-zA-Z0-9_-]{{1,64}}"),
+        ));
+    }
+    // A shipped plugin is switched off, never deleted: the seeder materializes
+    // it again on the next discovery pass.
+    for bundled in [
+        data_dir.join("plugins").join("bundled").join(name),
+        data_dir.join("extensions").join("bundled").join(name),
+    ] {
+        if verify_bundled_dir(&bundled) {
+            return Err(merr(
+                "PLUGIN_BUNDLED",
+                format!(
+                    "'{name}' ships with Pantheon; `pantheon plugins disable {name}` switches it off"
+                ),
+            ));
+        }
+    }
+    let user_root = data_dir.join("plugins");
+    let project_plugins = project_root.join(".pantheon").join("plugins");
+    let (dir, scope) = if user_root.join(name).is_dir() {
+        (user_root.join(name), user_root)
+    } else if project_plugins.join(name).is_dir() {
+        (project_plugins.join(name), project_plugins)
+    } else {
+        return Err(merr(
+            "PLUGIN_NOT_INSTALLED",
+            format!(
+                "no plugin named '{name}' in {} or {}",
+                user_root.display(),
+                project_plugins.display()
+            ),
+        ));
+    };
+    std::fs::remove_dir_all(&dir)
+        .map_err(|e| merr("PLUGIN_UNINSTALL_IO", format!("{}: {e}", dir.display())))?;
+    // The config entry and the approval describe code that is gone; leaving
+    // either behind makes `plugins list` and the approval store disagree with
+    // the disk.
+    forget_plugin_entry(data_dir, name)?;
+    let _ = pantheon_api::approval::revoke_approval_for(&scope, name);
+    Ok(dir)
+}
+
+/// Remove `[plugins.<name>]` from config.toml. A missing entry or a missing
+/// file is not an error: uninstall must finish.
+pub fn forget_plugin_entry(data_dir: &Path, name: &str) -> Result<(), PantheonError> {
+    if !crate::skills_group::skills::valid_slug(name) {
+        return Err(merr(
+            "PLUGIN_BAD_NAME",
+            format!("plugin name {name:?} is not a valid slug"),
+        ));
+    }
+    let path = data_dir.join("config.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let mut doc: toml::Value = toml::from_str(&text).map_err(|e| {
+        merr(
+            "PLUGIN_CONFIG_PARSE",
+            format!("parse {}: {e}", path.display()),
+        )
+    })?;
+    let removed = doc
+        .as_table_mut()
+        .and_then(|t| t.get_mut("plugins"))
+        .and_then(|p| p.as_table_mut())
+        .map(|p| p.remove(name).is_some())
+        .unwrap_or(false);
+    if !removed {
+        return Ok(());
+    }
+    let out = toml::to_string_pretty(&doc)
+        .map_err(|e| merr("PLUGIN_CONFIG_WRITE", format!("serialize: {e}")))?;
+    write_config_atomic(&path, &out)
+}
+
+/// Look up a catalog entry and refuse anything the installer must not act on:
+/// a removed entry, an entry the catalog no longer has, a sha that is not a
+/// full commit id (a value like `--upload-pack=...` would be read as a git
+/// option), or a repo that is not an https URL (audit SEC-13).
+fn pinned_entry(name: &str) -> Result<CatalogEntry, PantheonError> {
     let catalog = fetch_catalog()?;
     if catalog.removed.iter().any(|r| r.name == name) {
         return Err(merr(
@@ -832,11 +1009,8 @@ pub fn install_catalog(
         .entries
         .iter()
         .find(|e| e.name == name)
-        .ok_or_else(|| merr("PLUGIN_NOT_FOUND", format!("'{name}' not in catalog")))?;
-    // Everything below comes from a remote catalog and reaches git argv:
-    // the SHA must be a full commit hash (a value like `--upload-pack=...`
-    // would be read as an option), and the repo must be an https URL
-    // (audit SEC-13).
+        .ok_or_else(|| merr("PLUGIN_NOT_FOUND", format!("'{name}' not in catalog")))?
+        .clone();
     if !is_full_commit_sha(&entry.sha) {
         return Err(merr(
             "PLUGIN_BAD_SHA",
@@ -849,25 +1023,20 @@ pub fn install_catalog(
             format!("catalog repo for '{}' must be an https:// URL", entry.name),
         ));
     }
-    // The name comes from a remote catalog: slug-validate before it
-    // touches the filesystem, and resolve under the canonical plugins root.
-    let dest = plugin_install_dir(data_dir, &entry.name)?;
-    if dest.exists() {
-        return Err(merr(
-            "PLUGIN_ALREADY_INSTALLED",
-            format!("{} is already installed", entry.name),
-        ));
-    }
-    std::fs::create_dir_all(&dest).map_err(|e| merr("PLUGIN_INSTALL_DIR", format!("{e}")))?;
-    // Clone the repo (depth 1 for speed), then check out the pinned SHA.
-    // We can't use `git clone --branch <sha>` because a SHA is not a branch
-    // name; must clone first, then checkout.
+    Ok(entry)
+}
+
+/// Clone `entry.repo` into `dest` and check out the pinned commit. Clone
+/// first, then fetch that one sha: `git clone --branch <sha>` cannot name a
+/// commit. A failure removes `dest`, so a half-cloned tree never survives.
+fn clone_pinned(entry: &CatalogEntry, dest: &Path) -> Result<(), PantheonError> {
+    std::fs::create_dir_all(dest).map_err(|e| merr("PLUGIN_INSTALL_DIR", format!("{e}")))?;
+    let cleanup = |cause: PantheonError| {
+        std::fs::remove_dir_all(dest).ok();
+        cause
+    };
     let repo = entry.repo.trim_end_matches(".git");
     let repo = repo.trim_end_matches('/');
-    // Clone into a temp dir first, so a failed checkout doesn't leave a
-    // half-baked plugin dir.
-    let tmp_dest = dest.with_file_name(format!(".{}", entry.name));
-    std::fs::create_dir_all(&tmp_dest).map_err(|e| merr("PLUGIN_INSTALL_DIR", format!("{e}")))?;
     let clone_result = std::process::Command::new("git")
         .args([
             "-c",
@@ -880,44 +1049,53 @@ pub fn install_catalog(
         .arg("1")
         .arg("--")
         .arg(repo)
-        .arg(&tmp_dest)
+        .arg(dest)
         .output()
-        .map_err(|e| merr("PLUGIN_CLONE_FAILED", format!("git clone: {e}")))?;
+        .map_err(|e| cleanup(merr("PLUGIN_CLONE_FAILED", format!("git clone: {e}"))))?;
     if !clone_result.status.success() {
         let stderr = String::from_utf8_lossy(&clone_result.stderr).to_string();
-        std::fs::remove_dir_all(&tmp_dest).ok();
-        return Err(merr("PLUGIN_CLONE_FAILED", format!("git clone: {stderr}")));
+        return Err(cleanup(merr(
+            "PLUGIN_CLONE_FAILED",
+            format!("git clone: {stderr}"),
+        )));
     }
-    // Fetch the specific commit (shallow fetch of just that sha).
     let fetch = std::process::Command::new("git")
         .arg("fetch")
         .arg("origin")
         .arg("--")
         .arg(&entry.sha)
-        .current_dir(&tmp_dest)
+        .current_dir(dest)
         .output()
-        .map_err(|e| merr("PLUGIN_FETCH_SHA", format!("git fetch: {e}")))?;
+        .map_err(|e| cleanup(merr("PLUGIN_FETCH_SHA", format!("git fetch: {e}"))))?;
     if !fetch.status.success() {
         let stderr = String::from_utf8_lossy(&fetch.stderr).to_string();
-        std::fs::remove_dir_all(&tmp_dest).ok();
-        return Err(merr("PLUGIN_FETCH_SHA", format!("git fetch sha: {stderr}")));
+        return Err(cleanup(merr(
+            "PLUGIN_FETCH_SHA",
+            format!("git fetch sha: {stderr}"),
+        )));
     }
     let checkout = std::process::Command::new("git")
         .arg("checkout")
         .arg("--detach")
         .arg(&entry.sha)
-        .current_dir(&tmp_dest)
+        .current_dir(dest)
         .output()
-        .map_err(|e| merr("PLUGIN_CHECKOUT", format!("git checkout: {e}")))?;
+        .map_err(|e| cleanup(merr("PLUGIN_CHECKOUT", format!("git checkout: {e}"))))?;
     if !checkout.status.success() {
         let stderr = String::from_utf8_lossy(&checkout.stderr).to_string();
-        std::fs::remove_dir_all(&tmp_dest).ok();
-        return Err(merr("PLUGIN_CHECKOUT", format!("git checkout: {stderr}")));
+        return Err(cleanup(merr(
+            "PLUGIN_CHECKOUT",
+            format!("git checkout: {stderr}"),
+        )));
     }
-    // Move into final location.
-    std::fs::rename(&tmp_dest, &dest).map_err(|e| merr("PLUGIN_INSTALL_MOVE", format!("{e}")))?;
-    // Write manifest from catalog entry (overwrites any repo manifest
-    // so the pinned capabilities are authoritative).
+    Ok(())
+}
+
+/// Write the manifest the catalog entry pins, overwriting whatever manifest
+/// the repo shipped, so the pinned capabilities and sha stay authoritative.
+/// It lands disabled: the code just came from a third-party catalog and waits
+/// for the operator's review and approval (audit SEC-13).
+fn write_catalog_manifest(entry: &CatalogEntry, dest: &Path) -> Result<(), PantheonError> {
     let manifest = PluginManifest {
         name: entry.name.clone(),
         description: entry.description.clone(),
@@ -936,9 +1114,6 @@ pub fn install_catalog(
             .collect(),
         env_vars: vec![],
         runner: "run.sh".into(),
-        // Installed, not enabled: the code just came from a third-party
-        // catalog, so it waits for the operator's approve/enable step
-        // like any other plugin (audit SEC-13).
         enabled: false,
         sandbox: PluginSandbox::default(),
         provider: None,
@@ -946,12 +1121,29 @@ pub fn install_catalog(
     let yaml = serde_yaml::to_string(&manifest)
         .map_err(|e| merr("PLUGIN_MANIFEST_WRITE", format!("{e}")))?;
     std::fs::write(dest.join("manifest.yaml"), yaml)
-        .map_err(|e| merr("PLUGIN_MANIFEST_WRITE", format!("{e}")))?;
-    println!(
-        "installed {}@{} from {} (disabled: review it, then `pantheon plugins enable {}`)",
-        entry.name, entry.sha, entry.repo, entry.name
-    );
-    Ok(())
+        .map_err(|e| merr("PLUGIN_MANIFEST_WRITE", format!("{e}")))
+}
+
+/// Write config.toml atomically: temp file in the same directory, then
+/// rename, so a crash never leaves half a config.
+fn write_config_atomic(path: &Path, text: &str) -> Result<(), PantheonError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            merr(
+                "PLUGIN_CONFIG_WRITE",
+                format!("create {}: {e}", parent.display()),
+            )
+        })?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            merr(
+                "PLUGIN_CONFIG_WRITE",
+                format!("write {}: {e}", path.display()),
+            )
+        })
 }
 
 /// A full 40-hex-digit git commit id (lowercase or uppercase).
@@ -1473,25 +1665,7 @@ fn write_plugin_enabled(
     }
     let text = toml::to_string_pretty(&doc)
         .map_err(|e| merr("PLUGIN_CONFIG_WRITE", format!("serialize: {e}")))?;
-    // Atomic: write tmp then rename, so a crash never leaves half a config.
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            merr(
-                "PLUGIN_CONFIG_WRITE",
-                format!("create {}: {e}", parent.display()),
-            )
-        })?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)
-        .and_then(|_| std::fs::rename(&tmp, &path))
-        .map_err(|e| {
-            merr(
-                "PLUGIN_CONFIG_WRITE",
-                format!("write {}: {e}", path.display()),
-            )
-        })?;
-    Ok(())
+    write_config_atomic(&path, &text)
 }
 
 // Bundled-plugin unit tests live in a sibling file to keep this module
@@ -1562,5 +1736,77 @@ mod npm_package_tests {
         )
         .unwrap();
         assert!(load_plugin(dir.path(), PluginLocation::User).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    /// A data dir with an empty `plugins/` already in place.
+    fn scratch(tag: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let dd = d.path().join(tag);
+        std::fs::create_dir_all(dd.join("plugins")).unwrap();
+        (d, dd)
+    }
+
+    #[test]
+    fn uninstall_removes_a_third_party_plugin_and_its_config_entry() {
+        let (d, dd) = scratch("uninstall");
+        let dir = dd.join("plugins").join("acme-tool");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.yaml"),
+            "name: acme-tool\nversion: \"1.0\"\ndescription: x\nenabled: true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dd.join("config.toml"),
+            "[model]\nprovider = \"p\"\nmodel = \"m\"\n\n[plugins.acme-tool]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let gone = uninstall_plugin("acme-tool", &dd, d.path()).unwrap();
+        assert!(!gone.exists(), "plugin dir survived: {}", gone.display());
+        assert!(!dir.exists());
+        let cfg = std::fs::read_to_string(dd.join("config.toml")).unwrap();
+        assert!(!cfg.contains("acme-tool"), "config kept the entry: {cfg}");
+        assert!(
+            cfg.contains("provider = \"p\""),
+            "config lost the model section: {cfg}"
+        );
+    }
+
+    #[test]
+    fn uninstall_refuses_a_bundled_plugin() {
+        let (d, dd) = scratch("bundled");
+        seed_bundled_plugins(&dd).unwrap();
+        let err = uninstall_plugin("cf-ops", &dd, d.path()).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_BUNDLED");
+    }
+
+    #[test]
+    fn uninstall_refuses_a_name_that_is_not_installed() {
+        let (d, dd) = scratch("absent");
+        let err = uninstall_plugin("ghost", &dd, d.path()).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_NOT_INSTALLED");
+    }
+
+    #[test]
+    fn uninstall_refuses_a_name_that_is_not_a_slug() {
+        let (d, dd) = scratch("escape");
+        let err = uninstall_plugin("../etc", &dd, d.path()).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_BAD_NAME");
+    }
+
+    #[test]
+    fn forgetting_an_absent_entry_leaves_the_config_alone() {
+        let (_d, dd) = scratch("forget");
+        std::fs::write(dd.join("config.toml"), "[model]\nprovider = \"p\"\n").unwrap();
+        forget_plugin_entry(&dd, "never-installed").unwrap();
+        let cfg = std::fs::read_to_string(dd.join("config.toml")).unwrap();
+        assert_eq!(cfg, "[model]\nprovider = \"p\"\n");
     }
 }
