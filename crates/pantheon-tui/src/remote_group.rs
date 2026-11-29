@@ -1865,7 +1865,7 @@ pub mod swarm_view {
         if dels.is_empty() {
             return "no subagents - this run is working solo".to_string();
         }
-        let short = pantheon_api::ids::short(run_id.as_str());
+        let short = pantheon_api::ids::short(run_id);
         let mut lines = vec![format!(
             "swarm {short} (running) - {} delegation{}",
             dels.len(),
