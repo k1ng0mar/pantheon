@@ -1284,8 +1284,9 @@ pub mod setup_wizard {
             Item::new("Reconfigure everything", "all")
                 .desc("walk every screen again; only what you answer is written"),
         ];
-        let chrome = chrome
-            .status("safe to rerun: nothing changes unless you pick it, and your data is never touched");
+        let chrome = chrome.status(
+            "safe to rerun: nothing changes unless you pick it, and your data is never touched",
+        );
         crate::prompt::pick_with(chrome, items).map(|v| match v.as_str() {
             "model" => Entry::Model,
             "all" => Entry::Everything,
@@ -1328,7 +1329,10 @@ pub mod setup_wizard {
             provider: provider.to_string(),
             model: model.to_string(),
             api_key_env: key_env,
-            fallbacks: old.as_ref().map(|m| m.fallbacks.clone()).unwrap_or_default(),
+            fallbacks: old
+                .as_ref()
+                .map(|m| m.fallbacks.clone())
+                .unwrap_or_default(),
             reasoning: old.as_ref().and_then(|m| m.reasoning.clone()),
             reasoning_budget: old.as_ref().and_then(|m| m.reasoning_budget),
             depth_directives: old.as_ref().and_then(|m| m.depth_directives),
