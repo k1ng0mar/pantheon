@@ -5453,7 +5453,7 @@ fn import_sources_panel(session: &Arc<Session>) -> PanelState {
         .unwrap_or_default();
     let cwd = session.workspace_root();
     let sources = import::available_sources(&home, &cwd);
-    let rows = sources
+    let rows: Vec<PanelRow> = sources
         .iter()
         .map(|(source, count)| PanelRow {
             label: format!(
@@ -5493,14 +5493,14 @@ fn import_sessions_panel(source: import::SourceKind, session: &Arc<Session>) -> 
         .unwrap_or_default();
     let cwd = session.workspace_root();
     let sessions = import::find_for_source(source, &home, &cwd, import::LIST_LIMIT);
-    let rows = sessions
+    let rows: Vec<PanelRow> = sessions
         .iter()
         .enumerate()
         .map(|(i, s)| PanelRow {
             label: format!(
                 "{}  {}",
                 import::stamp(s.modified_ms),
-                s.id.chars().take(8).collect::<String>()
+                pantheon_api::ids::short(&s.id)
             ),
             detail: s.cwd.clone(),
             note: String::new(),

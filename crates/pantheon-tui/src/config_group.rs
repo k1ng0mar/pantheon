@@ -4800,7 +4800,9 @@ pub mod richtext {
             ((r >> 5) as usize) << 5 | ((g >> 5) as usize) << 2 | ((b >> 6) as usize)
         };
         let mut used = [false; 256];
-        for px in rgb.as_chunks::<3>().0 {
+        // `chunks_exact`, not `as_chunks`: the latter is still unstable, and a
+        // trailing pixel that is not a full RGB triple has no palette entry.
+        for px in rgb.chunks_exact(3) {
             used[quant(px[0], px[1], px[2])] = true;
         }
         let mut out: Vec<u8> = Vec::new();

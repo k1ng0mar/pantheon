@@ -60,7 +60,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &TuiState) {
                     LineGauge::default()
                         .ratio(ratio.clamp(0.0, 1.0))
                         .label(label)
-                        .gauge_style(style),
+                        .filled_style(style),
                     rect,
                 );
             }
