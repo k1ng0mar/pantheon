@@ -249,13 +249,13 @@ mod tests {
 
     #[test]
     fn headers_and_values_are_both_width_inputs() {
-        let long_header = vec!["Very long provider name column".to_string()];
+        let long_header = ["Very long provider name column"];
         let rows = vec![vec!["p".to_string()]];
         let out = table(&long_header, &rows, &[], 20);
         assert!(out.iter().all(|l| display_width(l) <= 20), "{out:?}");
         assert!(out[0].contains('…'), "the header must be clipped: {out:?}");
 
-        let short_header = vec!["P".to_string()];
+        let short_header = ["P"];
         let long_value = vec![vec!["x".repeat(200)]];
         let out = table(&short_header, &long_value, &[], 40);
         assert!(out.iter().all(|l| display_width(l) <= 40), "{out:?}");
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_narrow_terminal_gets_one_field_per_line() {
-        let headers = vec!["Name", "Key", "Models"];
+        let headers = ["Name", "Key", "Models"];
         let rows = vec![vec!["Anthropic".into(), "set".into(), "4".into()]];
         let out = table(&headers, &rows, &[2], 24);
         assert!(out.iter().all(|l| display_width(l) <= 24), "{out:?}");
@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn every_rendered_line_fits_the_target_width() {
-        let headers = vec!["Id", "Title", "日本語", "Status"];
+        let headers = ["Id", "Title", "日本語", "Status"];
         let mut rows = Vec::new();
         for i in 0..40 {
             rows.push(vec![
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn rows_with_more_cells_than_headers_are_trimmed_not_broken() {
-        let headers = vec!["A", "B"];
+        let headers = ["A", "B"];
         let rows = vec![vec!["1".into(), "2".into(), "3".into(), "4".into()]];
         let out = table(&headers, &rows, &[], 40);
         assert!(out.iter().all(|l| !l.contains('4')), "{out:?}");

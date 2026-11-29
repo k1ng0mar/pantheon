@@ -494,8 +494,12 @@ impl PaletteState {
             return offered;
         }
         let mut buckets: [Vec<(String, String)>; 4] = Default::default();
-        for entry @ (name, desc) in offered {
-            let full = squash(&name);
+        // Borrow the row while its bucket is decided, then move it in: the
+        // tuple owns its strings, so destructuring it first would leave
+        // `entry` partially moved.
+        for entry in offered {
+            let (name, desc) = (&entry.0, &entry.1);
+            let full = squash(name);
             let head = squash(name.split_whitespace().next().unwrap_or(name.as_str()));
             let bucket = if head.starts_with(&q) {
                 Some(0)
@@ -503,7 +507,7 @@ impl PaletteState {
                 Some(1)
             } else if full.contains(&q) {
                 Some(2)
-            } else if squash(&desc).contains(&q) {
+            } else if squash(desc).contains(&q) {
                 Some(3)
             } else {
                 None
@@ -6047,7 +6051,7 @@ fn render_left(state: &mut TuiState, f: &mut Frame, area: Rect) {
     // Files named in the draft take one row of chips above the box, so a
     // pasted path is visible before it is sent.
     state.refresh_composer_files();
-    let chips = usize::from(!state.composer_files.is_empty());
+    let chips: u16 = if state.composer_files.is_empty() { 0 } else { 1 };
     // A form fill takes one extra row above the composer for its prompt
     // (`form [n/total] ... pick 1-N ... [default]`).
     let input_h = (if state.form_fill.is_some() { 6 } else { 5 }) + chips;
