@@ -872,6 +872,8 @@ pub mod propose {
                 Signal::RepeatedSequence { tools, hits } => {
                     let (runs, turns) = provenance_of(hits);
                     let name = slug(&format!("auto-{}", tools.join("-")));
+                    // Built before `name` moves into the proposal kind.
+                    let eval_tag = crate::skill_eval::skill_eval_tag(&name);
                     let title = format!("skill: {} ({}×)", tools.join(" → "), hits.len());
                     let mut body = format!(
                         "# {}\n\nLearned from {} successful runs. Use this sequence when the task matches the pattern below.\n\n## Steps\n",
@@ -899,7 +901,7 @@ pub mod propose {
                         // test would pass whatever the document said. The
                         // skill tag is measured by `SkillEvalRunner`; without
                         // that scorer, or without evals, the gate rejects.
-                        eval_tags: vec![crate::skill_eval::skill_eval_tag(&name)],
+                        eval_tags: vec![eval_tag],
                         status: ProposalStatus::Proposed,
                     });
                 }
