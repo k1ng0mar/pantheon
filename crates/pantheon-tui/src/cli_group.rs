@@ -3492,7 +3492,7 @@ pub mod acp {
     }
 
     /// Ceiling for one ACP image block, matching the dashboard's upload cap.
-    const MAX_PROMPT_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+    pub(crate) const MAX_PROMPT_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
     /// ACP carries pixels inline, but the runtime reads attachments from
     /// `<data_dir>/uploads` and refuses any path outside it. So each image
@@ -3558,7 +3558,7 @@ pub mod acp {
 
     /// Extension for the stored attachment name. Cosmetic only: the mime is
     /// what the runtime sniffs and what the vision pass trusts.
-    fn image_extension(mime: &str) -> &'static str {
+    pub(crate) fn image_extension(mime: &str) -> &'static str {
         match mime {
             "image/jpeg" | "image/jpg" => ".jpg",
             "image/webp" => ".webp",
@@ -3567,7 +3567,7 @@ pub mod acp {
         }
     }
 
-    fn human_size(bytes: usize) -> String {
+    pub(crate) fn human_size(bytes: usize) -> String {
         if bytes >= 1024 * 1024 {
             format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
         } else {
@@ -3591,8 +3591,9 @@ pub mod acp {
 
     /// Write one upload: `<id>_<name>` plus the `<id>.json` sidecar that
     /// `resolve_in` reads. Returns the id and the absolute path to name in the
-    /// attachments block.
-    fn store_upload(
+    /// attachments block. Shared with the composer, so a pasted file and an ACP
+    /// image block produce exactly the same records.
+    pub(crate) fn store_upload(
         dir: &Path,
         name: &str,
         mime: &str,

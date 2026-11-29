@@ -213,6 +213,23 @@ The interaction surface is one model, not per-feature handlers.
   discovery `/skills` always used; Enter fills `/<name> ` into the composer.
   The `/` palette offers every installed skill as `/<name>` next to the
   built-in commands, read once when the palette opens.
+- A slash command's first token is a name, so `is_slash_command` refuses a path
+  separator and a token that exists on disk: `/tmp/1ED92789-….jpg` is a
+  message, not a command. Both dispatch sites ask it (`submit_text` and
+  `PaletteState::enter_choice`), and the palette hands path-shaped filter text
+  back to the composer (`PaletteState::escape_for`) instead of filtering on it,
+  because a terminal that delivers a paste as keystrokes types the path through
+  the palette. Esc hands the typed text back too, so a wrong guess loses
+  nothing, and a name that matches nothing still runs as a command so typos
+  survive.
+- Pasted paths are files in `session/files.rs`: `scan` turns the draft's tokens
+  into `ComposerFile`s (cached by the draft text, because measuring an image
+  reads the file), `chip_line` draws one width-clipped row above the box, and
+  `stage` writes each image as the same `upl_` upload the dashboard and the ACP
+  bridge write, so the runtime's `attachment_images` hands it to the vision
+  pass as a picture. Any other file stays the literal path the model opens with
+  its file tools. The draft owns the attachment: deleting the path removes the
+  chip.
 - One vocabulary: permission modes render as "Ask first / Smart / Full
   access" from `pantheon_api::ui_copy`, and plan mode is `Ctrl+P` (Tab stays
   as an alias). Failures go through `TuiState::add_error`, which writes a

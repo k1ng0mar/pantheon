@@ -8,7 +8,7 @@ Five workflows live in `.github/workflows/`:
 | `release.yml` | `v*`, `desktop-v*` tag push, manual desktop build | `route`, `cli-build`, `cli-publish`, `desktop-build`, `desktop-sbom`, `desktop-publish`, `desktop-npm` |
 | `pages.yml` | docs changes | documentation site |
 | `weekly.yml` | weekly cron | fmt, clippy, test, audit |
-| `format.yml` | push to that file, manual dispatch | `fmt`: formats both workspaces, publishes `ci/fmt` |
+| `format.yml` | every push to `master`, manual dispatch | `fmt`: formats both workspaces, publishes `ci/fmt` |
 
 ## The jobs
 

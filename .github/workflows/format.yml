@@ -10,9 +10,12 @@ name: format
 
 on:
   workflow_dispatch:
+  # Runs on every push to `master`, not just on changes to this file: the point
+  # is to publish `ci/fmt` after work that could not be formatted locally. The
+  # step below exits without a commit when the tree is already clean, so the
+  # publish that follows a pulled `ci/fmt` does not loop.
   push:
     branches: [master]
-    paths: ['.github/workflows/format.yml']
 
 permissions:
   contents: write

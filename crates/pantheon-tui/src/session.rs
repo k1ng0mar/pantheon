@@ -73,6 +73,7 @@ mod editor;
 pub mod git;
 pub mod statusbar;
 pub mod theme;
+pub mod files;
 pub mod import;
 pub mod live;
 pub mod recurrence;
@@ -456,7 +457,8 @@ impl PaletteState {
     /// the highlighted row: typing `/model` and pressing Enter must run
     /// `/model`, not the `/models` that happens to sort first. Otherwise the
     /// selection wins; with no match at all the typed text runs as a slash
-    /// command so arguments (`/goal fix the tests`) still reach a handler.
+    /// command so arguments (`/goal fix the tests`) still reach a handler, and
+    /// a typed path runs nothing at all: it is a message, not a command.
     pub fn enter_choice(
         input: &str,
         matches: &[(String, String)],
@@ -484,7 +486,10 @@ impl PaletteState {
                     .unwrap_or(name.as_str())
                     .to_string()
             })
-            .or_else(|| (!typed.trim_start_matches('/').is_empty()).then_some(typed))
+            // A typed name that matches nothing still runs, so a typo reaches
+            // the unknown-command path. A typed path never does: `/tmp/x.jpg`
+            // is a message, not a command whose name happens to miss.
+            .or_else(|| is_slash_command(&typed).then_some(typed))
     }
 
     pub fn move_sel(&mut self, n: isize) {
@@ -496,6 +501,51 @@ impl PaletteState {
         let sel = self.sel as isize + n;
         self.sel = sel.clamp(0, len as isize - 1) as usize;
     }
+
+    /// The text the palette must hand back to the composer when its filter
+    /// stops being able to name a command. `None` while it still can.
+    pub fn escape_for(input: &str) -> Option<String> {
+        filter_is_path(input).then(|| format!("/{input}"))
+    }
+}
+
+/// Whether the palette's filter has become a path rather than a command name.
+///
+/// A separator settles it. So does a name that exists on disk: no command is
+/// a file, and `/tmp` or `/Users` typed alone is a path the user is about to
+/// finish, not a typo of a command.
+fn filter_is_path(input: &str) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    if input.contains('/') || input.contains('\\') {
+        return true;
+    }
+    std::path::Path::new(&format!("/{input}")).exists() || std::path::Path::new(input).exists()
+}
+
+/// Whether `text` is a slash command rather than a message that begins with a
+/// path.
+///
+/// A command's first token is a name: no path separator, no file on disk. That
+/// is what tells `/tmp/1ED92789-….jpg` (a dragged or pasted absolute path) from
+/// `/import`, `/model gpt` or `/<skill>`. Everything that dispatches commands
+/// asks this first, so a path can never reach a handler.
+pub fn is_slash_command(text: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix('/') else {
+        return false;
+    };
+    let token = rest.split_whitespace().next().unwrap_or("");
+    if token.is_empty() || token == "." || token == ".." {
+        return false;
+    }
+    if !token
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-'))
+    {
+        return false;
+    }
+    !std::path::Path::new(&format!("/{token}")).exists()
 }
 
 /// Installed skills as palette rows: `/<name>` and a one-line description,
@@ -1660,6 +1710,13 @@ pub struct TuiState {
     pub mention: Option<crate::mentions::MentionPicker>,
     /// `/` palette: same keyboard ownership as the mention picker
     pub palette: Option<PaletteState>,
+    /// Files named in the draft: a pasted path becomes a chip above the box
+    /// and, when it is an image, an upload on send. Rescanned only when the
+    /// draft changes, because measuring an image reads the file.
+    pub composer_files: Vec<files::ComposerFile>,
+    /// The draft `composer_files` was read from, so the rescan happens once
+    /// per change instead of once per frame.
+    pub composer_files_key: String,
     /// `/model ` Tab completion popup
     pub arg_complete: Option<ArgComplete>,
     /// Inline selector for `/reasoning`, `/model`, and `/theme`. Keeps the
@@ -1877,6 +1934,8 @@ impl Default for TuiState {
             input: String::new(),
             input_cursor: 0,
             composer_goal_col: None,
+            composer_files: Vec::new(),
+            composer_files_key: String::new(),
             input_history: Vec::new(),
             input_history_idx: None,
             input_history_draft: String::new(),
@@ -2397,6 +2456,8 @@ impl TuiState {
             input: String::new(),
             input_cursor: 0,
             composer_goal_col: None,
+            composer_files: Vec::new(),
+            composer_files_key: String::new(),
             input_history: Vec::new(),
             input_history_idx: None,
             input_history_draft: String::new(),
@@ -4433,6 +4494,18 @@ impl TuiState {
         self.composer_insert_str(&c.to_string());
     }
 
+    /// Recompute the files named in the draft when the draft changed since the
+    /// last frame, so a pasted path shows its chip at once and costs nothing
+    /// per frame. Measuring an image reads the file, which is why this is
+    /// cached by the draft text rather than recomputed while drawing.
+    pub fn refresh_composer_files(&mut self) {
+        if self.composer_files_key == self.input {
+            return;
+        }
+        self.composer_files = files::scan(&self.input);
+        self.composer_files_key = self.input.clone();
+    }
+
     /// Insert text at the cursor (typing and bracketed paste share it,
     /// so a pasted multi-line block lands at the cursor, not the end).
     pub fn composer_insert_str(&mut self, text: &str) {
@@ -5908,9 +5981,13 @@ fn render_body(state: &mut TuiState, f: &mut Frame, area: Rect) {
 /// directly above the composer, so the question is impossible to miss without
 /// adding chrome.
 fn render_left(state: &mut TuiState, f: &mut Frame, area: Rect) {
+    // Files named in the draft take one row of chips above the box, so a
+    // pasted path is visible before it is sent.
+    state.refresh_composer_files();
+    let chips = usize::from(!state.composer_files.is_empty());
     // A form fill takes one extra row above the composer for its prompt
     // (`form [n/total] ... pick 1-N ... [default]`).
-    let input_h = if state.form_fill.is_some() { 6 } else { 5 };
+    let input_h = (if state.form_fill.is_some() { 6 } else { 5 }) + chips;
     // The activity strip reserves exactly the rows `state_view` draws, directly
     // above the composer: an approval, a question or a running step is always
     // in view, and generated text can never push it away.
@@ -7477,6 +7554,18 @@ fn composer_token_line(state: &TuiState, th: &theme::Theme) -> Option<Line<'stat
 /// Input block at the foot of the left column, base design: ONE
 /// unified bordered box, exactly 4 rows (top border, prompt row,
 /// provider row, bottom border), plus the token line directly below
+/// One row of chips above the box for the files named in the draft.
+///
+/// Read-only: the draft owns the attachment, so deleting the path removes the
+/// chip. The row is clipped by display width, so a long name or a CJK file name
+/// cannot break the frame.
+fn composer_chip_line(state: &TuiState, th: &theme::Theme, width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        files::chip_line(&state.composer_files, width),
+        Style::default().fg(th.dim),
+    ))
+}
+
 /// the box when tokens are nonzero. The provider line lives INSIDE
 /// the box, below the input. There is no separate footer row beneath it. The prompt row reuses `bordered_row`'s language from the
 /// splash `render_composer_box`, not a second border implementation;
@@ -7515,8 +7604,19 @@ fn render_input_block(f: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         0
     };
-    let box_y = area.y + form_row;
-    let box_h = area.height - form_row;
+    // Chips for the files named in the draft, one row directly above the box.
+    // Drawn only when the area can spare the row: a cramped terminal keeps
+    // the box and drops the chips, exactly as it drops the form row.
+    let mut chip_row: u16 = 0;
+    if !state.composer_files.is_empty() && area.height > form_row + 4 {
+        f.render_widget(
+            Paragraph::new(composer_chip_line(state, th, w)),
+            Rect::new(area.x, area.y + form_row, area.width, 1),
+        );
+        chip_row = 1;
+    }
+    let box_y = area.y + form_row + chip_row;
+    let box_h = area.height - form_row - chip_row;
     if box_h < 4 || w < 8 {
         f.render_widget(
             Paragraph::new(Line::from(prompt)),
@@ -11356,16 +11456,22 @@ fn submit_text(
         return;
     }
 
-    if msg.starts_with('/') {
+    if is_slash_command(&msg) {
         handle_slash(state, session, &msg, tx);
         return;
     }
 
+    // Pasted files first: an image becomes an upload the runtime hands to the
+    // vision pass, and any other file stays the literal path the model opens
+    // with its file tools.
+    let uploads = session.supervisor.data_dir().join("uploads");
+    let staged = files::stage(&msg, &files::scan(&msg), &uploads);
     // `@file` mentions: attach file contents for the model, and annotate
     // the transcript copy with sizes/skip reasons. Resolution failures are
     // per-file and never block the turn.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (display, model) = crate::mentions::resolve_mentions(&msg, &cwd);
+    let (display, model) = crate::mentions::resolve_mentions(&staged.display, &cwd);
+    let model = format!("{model}{}", staged.attachments);
     state.add_user_message(display);
 
     // Mid-turn behaviour is a policy, not a default: `steer` folds the text
@@ -11374,7 +11480,7 @@ fn submit_text(
     if !state.ready {
         match state.queue_mode {
             pantheon_api::config::QueueMode::Steer => {
-                session.steer(&msg);
+                session.steer(&model);
                 state.add_status("steered into the running turn".into());
                 return;
             }
@@ -12743,7 +12849,16 @@ fn tui_loop(
                     let mut insert_cmd: Option<String> = None;
                     if let Some(p) = state.palette.as_mut() {
                         match key.code {
-                            KeyCode::Esc => state.palette = None,
+                            // Esc keeps what was typed: the palette never
+                            // owned the composer's text, so handing the filter
+                            // back loses nothing instead of dropping it.
+                            KeyCode::Esc => {
+                                let typed = p.input.clone();
+                                state.palette = None;
+                                if !typed.is_empty() {
+                                    state.composer_insert_str(&format!("/{typed}"));
+                                }
+                            }
                             KeyCode::Enter => {
                                 run_cmd = PaletteState::enter_choice(
                                     &p.input,
@@ -12782,6 +12897,24 @@ fn tui_loop(
                             }
                             _ => {}
                         }
+                    }
+                    // A path can never name a command, so a filter that has
+                    // become one is handed back to the composer instead of
+                    // being filtered on: `/tmp/1ED….jpg` typed by hand, or
+                    // pasted as keystrokes by a terminal without bracketed
+                    // paste, stays a path.
+                    let filter = state
+                        .palette
+                        .as_ref()
+                        .map(|p| p.input.clone())
+                        .unwrap_or_default();
+                    if let Some(text) = PaletteState::escape_for(&filter) {
+                        state.palette = None;
+                        state.composer_insert_str(&text);
+                        state.is_inputting = true;
+                        state.tick();
+                        terminal.draw(|f| render(state, f))?;
+                        continue;
                     }
                     if let Some(cmd) = insert_cmd {
                         state.set_composer_text(cmd);
@@ -19253,6 +19386,61 @@ mod palette_tests {
         let other = palette("zzz").filtered();
         assert_eq!(
             super::PaletteState::enter_choice("zzz", &other, 0).as_deref(),
+            Some("/zzz")
+        );
+    }
+
+    #[test]
+    fn a_path_is_never_a_slash_command() {
+        for path in [
+            "/tmp/1ED92789-7256-42DF-9EB3-F7381F042341.jpg",
+            "/Users/me/Desktop/shot.png",
+            "/tmp/shot.png what is this",
+        ] {
+            assert!(!super::is_slash_command(path), "{path}");
+        }
+        for cmd in [
+            "/model",
+            "/model gpt",
+            "/import claude",
+            "/skill:name",
+            "/plugin import x",
+        ] {
+            assert!(super::is_slash_command(cmd), "{cmd}");
+        }
+        // A typo is still command-shaped, so it reaches the unknown-command
+        // path instead of silently becoming a message.
+        assert!(super::is_slash_command("/modle"));
+        assert!(!super::is_slash_command("hello /model"));
+        assert!(!super::is_slash_command("/"));
+    }
+
+    #[test]
+    fn the_palette_hands_paths_back_to_the_composer() {
+        assert_eq!(
+            super::PaletteState::escape_for("tmp/1ED.jpg").as_deref(),
+            Some("/tmp/1ED.jpg")
+        );
+        // A filter that can still name a command stays in the palette.
+        assert_eq!(super::PaletteState::escape_for("modle"), None);
+        assert_eq!(super::PaletteState::escape_for(""), None);
+        // `/tmp` is as long as a command name and exists on disk: a path.
+        if std::path::Path::new("/tmp").exists() {
+            assert_eq!(
+                super::PaletteState::escape_for("tmp").as_deref(),
+                Some("/tmp")
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_never_runs_as_a_command_from_the_palette() {
+        assert_eq!(
+            super::PaletteState::enter_choice("tmp/1ED.jpg", &[], 0),
+            None
+        );
+        assert_eq!(
+            super::PaletteState::enter_choice("zzz", &[], 0).as_deref(),
             Some("/zzz")
         );
     }
