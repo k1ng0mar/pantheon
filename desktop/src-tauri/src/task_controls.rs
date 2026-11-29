@@ -90,8 +90,7 @@ pub(super) async fn task_goal(
     }
     if let GoalRequest::Set { objective, .. } = &request {
         // Setting a goal also asks the model to start on it. The objective is
-        // stored above, so the run carries it as `goal_objective` and the
-        // provider registers it with Pantheon before the turn.
+        // stored on the task and sent as the first prompt of the new turn.
         let text = objective.clone();
         launch_operation(app, state, session_id, Some(text), None, None).await?;
     }

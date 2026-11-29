@@ -275,10 +275,9 @@ jobs:
       # published one, so a consumer had no dependency inventory for the
       # binary the installer actually fetches (audit F8). Same pinned syft and
       # checksum as the desktop lane below; the SBOM files land in `dist/` and are
-      # attached by the glob below. Non-blocking: a tool-download failure must
-      # not hold a signed release hostage, and the step says so in the log.
+      # attached by the glob below. The syft download is checksum-pinned and
+      # SBOM generation is required: the release notes promise one per asset.
       - name: generate SBOMs for the release assets
-        continue-on-error: true
         env:
           SYFT_VERSION: '1.55.0'
           SYFT_SHA256: bb65249542db5fedeeb4d3f9b018b75e7264dbfbbb10486f044581a92f90490d

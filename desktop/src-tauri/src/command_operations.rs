@@ -1,16 +1,17 @@
 //! Pantheon-native command panels.
 //!
-//! Every panel is answered from a local, authoritative source: `pantheon stats`
-//! for token and spend history, `pantheon plugins list` for the plugin
-//! registry, and the data dir's `config.toml` for lifecycle hooks. Every panel
-//! is answered from Pantheon itself; there is no other control channel.
+//! Panels pull their data directly from Pantheon:
+//! `pantheon stats` for token and spend history,
+//! `pantheon plugins list` for plugins, and `config.toml`
+//! for lifecycle hooks. No separate control channel.
 //!
-//! The native caller owns authorization: these helpers receive a workspace and
-//! never accept a path, a command or an import body from the webview.
+//! Authorization stays with the native caller. These helpers
+//! only take a workspace; the webview can't pass paths,
+//! commands, or import data.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// Cap on rows any panel returns, so a huge ledger cannot flood the webview.
@@ -208,65 +209,17 @@ async fn hooks(cwd: &Path) -> Result<Value, String> {
     }))
 }
 
-/// The data dir's config file (`pantheon config path`), so a relocated data dir
-/// is respected instead of guessing `~/.pantheon`.
-fn config_path(cwd: &Path) -> Result<PathBuf, String> {
-    let raw = run(cwd, &["config", "path"])?;
-    raw.lines()
-        .map(str::trim)
-        .rev()
-        .find(|line| !line.is_empty() && !line.to_lowercase().contains("bundled plugin"))
-        .map(PathBuf::from)
-        .ok_or_else(|| "Pantheon did not report a config path.".to_string())
-}
-
 /// `YYYY-MM-DD` for today, in UTC (the ledger records UTC days).
 fn civil_today() -> String {
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 86_400)
-        .unwrap_or(0);
-    civil_from_days(days as i64)
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
 fn civil_days_before(today: &str, days: i64) -> String {
-    let (y, m, d) = parse_civil(today);
-    civil_from_days(days_from_civil(y, m, d) - days)
-}
-
-fn parse_civil(value: &str) -> (i64, u32, u32) {
-    let mut parts = value.split('-').filter_map(|p| p.parse::<i64>().ok());
-    (
-        parts.next().unwrap_or(1970),
-        parts.next().unwrap_or(1) as u32,
-        parts.next().unwrap_or(1) as u32,
-    )
-}
-
-/// Howard Hinnant's civil-date algorithms: one small dependency-free calendar
-/// conversion, used only to label a one-year stats window.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = ((m as i64) + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}")
+    let parsed = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d")
+        .unwrap_or_else(|_| chrono::Utc::now().date_naive());
+    (parsed - chrono::Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -277,20 +230,15 @@ mod tests {
     fn the_one_year_window_is_365_days_wide() {
         let today = civil_today();
         let from = civil_days_before(&today, 364);
+        let today = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap();
+        let from = chrono::NaiveDate::parse_from_str(&from, "%Y-%m-%d").unwrap();
+        assert_eq!((today - from).num_days(), 364);
         assert_eq!(
-            days_from_civil(
-                parse_civil(&today).0,
-                parse_civil(&today).1,
-                parse_civil(&today).2
-            ) - days_from_civil(
-                parse_civil(&from).0,
-                parse_civil(&from).1,
-                parse_civil(&from).2
-            ),
-            364
+            chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+                .unwrap()
+                .to_string(),
+            "1970-01-01"
         );
-        assert_eq!(civil_from_days(0), "1970-01-01");
-        assert_eq!(civil_from_days(19_000), "2022-01-08");
     }
 
     #[test]

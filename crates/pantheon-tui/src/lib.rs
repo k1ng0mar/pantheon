@@ -85,6 +85,7 @@ pub use setup_group::setup_graph;
 use setup_group::setup_wizard;
 pub mod auth;
 pub mod session;
+pub mod verb_fmt;
 
 pub use render_group::app::TuiApp;
 pub use render_group::widget::{

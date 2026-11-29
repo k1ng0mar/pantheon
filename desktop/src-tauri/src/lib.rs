@@ -1444,16 +1444,6 @@ struct RunAdmission<'a> {
     cloud_attach: bool,
 }
 
-/// The objective the model should keep in front of it, or `None` when the
-/// task has no active goal. Sent to Pantheon once per run, before the turn.
-fn goal_objective_for(store: &Store, session_id: &str) -> Result<Option<String>> {
-    let task = store.session(session_id)?;
-    Ok(task
-        .goal_state
-        .filter(|goal| goal.status == "active")
-        .map(|goal| goal.objective))
-}
-
 struct PreparedRun {
     config: RunConfig,
     restore_stage: Option<String>,
@@ -1591,7 +1581,6 @@ fn prepare_task_run_in_project(
         instructions: String::new(),
         images,
         skill,
-        goal_objective: goal_objective_for(&store, &session_id)?,
     };
     architect::mark_started(&store, &session_id, admission.team.as_ref())?;
     let agent = RunningAgent::new(tx, stopped.clone());
@@ -1652,7 +1641,6 @@ fn prepare_cloud_attach(
         instructions: String::new(),
         images: Vec::new(),
         skill: None,
-        goal_objective: goal_objective_for(store, &session_id)?,
     };
     let agent = RunningAgent::new(tx, stopped);
     let prepared = PreparedRun {

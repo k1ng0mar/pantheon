@@ -1,11 +1,14 @@
-//! `/import`: pick up a Claude Code session in this folder.
+//! `/import`: pick up a session another harness wrote in this folder.
 //!
 //! Claude Code writes one JSONL file per session under
-//! `~/.claude/projects/<encoded-cwd>/`. This module finds those files, turns
-//! them into a bounded, redacted transcript extract, and wraps it in a handoff
-//! message the agent can act on. The extract is data handed to the turn, never
-//! instructions: the summary prompt says so, and every event is clipped and
-//! redacted before it leaves the machine.
+//! `~/.claude/projects/<encoded-cwd>/`; that layout is read exactly. The other
+//! harnesses (Codex, OpenCode, OpenClaw, Hermes, OMP, Codebuff, Aider) keep
+//! their sessions in a data root of their own, which is scanned under a fixed
+//! budget and read best-effort. Either way the result is a bounded, redacted
+//! transcript extract wrapped in a handoff message the agent can act on. The
+//! extract is data handed to the turn, never instructions: the summary prompt
+//! says so, and every event is clipped and redacted before it leaves the
+//! machine.
 //!
 //! Nothing here calls a model. The handoff message asks the first reply for a
 //! seven-section note and a two-line pickup proposal, which keeps the whole
@@ -310,13 +313,25 @@ fn events_from_line(line: &str) -> Vec<Event> {
 /// parse a session file: redacted, clipped, bounded. Always returns `Parsed`;
 /// `message_count == 0` is the honest "unreadable" signal callers check.
 pub fn parse_session(session: SessionRef) -> Parsed {
+    parse_with(session, false)
+}
+
+/// parse a session from another harness: the same bounded extract, with a
+/// best-effort record reader for shapes Claude Code's parser does not match.
+/// Never worse than an unreadable session: `message_count == 0` still means
+/// "this file gave us nothing".
+pub fn parse_any(session: SessionRef) -> Parsed {
+    parse_with(session, true)
+}
+
+fn parse_with(session: SessionRef, generic: bool) -> Parsed {
     let mut events: Vec<Event> = Vec::new();
     let mut message_count = 0usize;
     let mut first_user: Option<String> = None;
 
     // Head first: the opening request survives even when the tail is huge.
     for line in read_head(&session.path, HEAD_BYTES).lines() {
-        for e in events_from_line(line) {
+        for e in events_in(line, generic) {
             if first_user.is_none() && e.kind == EventKind::User {
                 first_user = Some(e.text.clone());
                 break;
@@ -325,7 +340,7 @@ pub fn parse_session(session: SessionRef) -> Parsed {
     }
 
     for line in String::from_utf8_lossy(&read_tail(&session.path, MAX_READ_BYTES)).lines() {
-        for e in events_from_line(line) {
+        for e in events_in(line, generic) {
             if matches!(e.kind, EventKind::User | EventKind::Assistant) {
                 message_count += 1;
             }
@@ -587,16 +602,6 @@ pub fn build_extract(p: &Parsed) -> String {
     format!("{header}{marker}{tail}")
 }
 
-/// used only when a summary is impossible. Never fabricate one: print the
-/// extract's shape plainly instead.
-pub fn fallback_handoff(p: &Parsed) -> String {
-    let mut text = String::from(
-        "(No summary was generated, so this is a plain extract of the session.)\n\n",
-    );
-    text.push_str(&build_extract(p));
-    text
-}
-
 /// what the model receives. The extract is explicitly data, and the reply
 /// contract is the same seven-section handoff the user already relies on.
 pub fn handoff_message(p: &Parsed, stamp: &str) -> String {
@@ -842,5 +847,367 @@ url postgres://user:hunter2pass@db:5432/x\n";
         let line = display_line(&p, "2026-11-27 13:10");
         assert!(line.chars().count() < 200);
         assert!(line.contains("812 messages"));
+    }
+}
+
+// --- other harnesses -------------------------------------------------------
+//
+// Claude Code's layout is exact (`~/.claude/projects/<encoded>/<id>.jsonl`).
+// The others are read best-effort: a bounded walk of the tool's own data
+// root, then the same redacted, clipped extract. A file that yields no prose
+// reports `message_count == 0` instead of pretending to be a transcript.
+
+/// Extra files a source scan will look at, and how deep it will go. Bounded
+/// so a picker can never turn into an unbounded filesystem walk.
+const MAX_SCAN_FILES: usize = 400;
+const MAX_SCAN_DEPTH: usize = 4;
+/// Ignore tiny files and anything larger than the tail window already reads.
+const MIN_SESSION_BYTES: u64 = 32;
+const MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many sessions a picker lists, and how many `/import N` accepts. One
+/// constant, so the count on a harness row, the rows behind it, and the
+/// numbered form's bound cannot disagree.
+pub const LIST_LIMIT: usize = 10;
+
+/// A harness whose session files can be read from this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceKind {
+    Claude,
+    Codex,
+    OpenCode,
+    OpenClaw,
+    Hermes,
+    Omp,
+    Codebuff,
+    Aider,
+}
+
+impl SourceKind {
+    /// Every source, in the order the picker lists them.
+    pub const ALL: [SourceKind; 8] = [
+        SourceKind::Claude,
+        SourceKind::Codex,
+        SourceKind::OpenCode,
+        SourceKind::OpenClaw,
+        SourceKind::Hermes,
+        SourceKind::Omp,
+        SourceKind::Codebuff,
+        SourceKind::Aider,
+    ];
+
+    /// The word typed after `/import` and carried in panel actions.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::OpenClaw => "openclaw",
+            Self::Hermes => "hermes",
+            Self::Omp => "omp",
+            Self::Codebuff => "codebuff",
+            Self::Aider => "aider",
+        }
+    }
+
+    /// Human label for the picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::OpenClaw => "OpenClaw",
+            Self::Hermes => "Hermes",
+            Self::Omp => "OMP",
+            Self::Codebuff => "Codebuff",
+            Self::Aider => "Aider",
+        }
+    }
+
+    /// Parse the argument of `/import`, including the spellings people type.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" | "claudecode" => Some(Self::Claude),
+            "codex" | "openai-codex" => Some(Self::Codex),
+            "opencode" | "open-code" => Some(Self::OpenCode),
+            "openclaw" | "open-claw" | "claw" => Some(Self::OpenClaw),
+            "hermes" => Some(Self::Hermes),
+            "omp" | "oh-my-pi" | "pi" => Some(Self::Omp),
+            "codebuff" | "code-buff" => Some(Self::Codebuff),
+            "aider" => Some(Self::Aider),
+            _ => None,
+        }
+    }
+
+    /// True when this source's on-disk format is known exactly. Everything
+    /// else is read best-effort, and the picker says so on the row.
+    pub fn exact(self) -> bool {
+        self == Self::Claude
+    }
+
+    /// The data root this source keeps its sessions under, when the tool has
+    /// one. Aider is file-based and handled separately.
+    fn root(self, home: &Path, cwd: &Path) -> Option<PathBuf> {
+        let home_dir = |name: &str| Some(home.join(name));
+        match self {
+            Self::Claude => home_dir(".claude/projects"),
+            Self::Codex => home_dir(".codex/sessions"),
+            Self::OpenCode => home_dir(".local/share/opencode"),
+            Self::OpenClaw => home_dir(".openclaw"),
+            Self::Hermes => home_dir(".hermes"),
+            Self::Omp => home_dir(".omp"),
+            Self::Codebuff => home_dir(".codebuff"),
+            Self::Aider => Some(cwd.to_path_buf()),
+        }
+    }
+}
+
+/// Every source that has at least one readable session here, with its count.
+/// The cap is the same one the picker's next stage lists, so the number on a
+/// row is the number of rows behind it. Ordered as [`SourceKind::ALL`].
+pub fn available_sources(home: &Path, cwd: &Path) -> Vec<(SourceKind, usize)> {
+    let mut out = Vec::new();
+    for source in SourceKind::ALL {
+        let found = find_for_source(source, home, cwd, LIST_LIMIT);
+        if !found.is_empty() {
+            out.push((source, found.len()));
+        }
+    }
+    out
+}
+
+/// Sessions for one source, newest first. Claude Code uses its exact layout;
+/// the rest use the bounded scan.
+pub fn find_for_source(
+    source: SourceKind,
+    home: &Path,
+    cwd: &Path,
+    limit: usize,
+) -> Vec<SessionRef> {
+    if source == SourceKind::Claude {
+        let folders = accepted_folders(cwd);
+        return find_sessions(home, &folders, limit);
+    }
+    let Some(root) = source.root(home, cwd) else {
+        return Vec::new();
+    };
+    let mut files: Vec<SessionRef> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_SCAN_DEPTH || visited >= MAX_SCAN_FILES {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= MAX_SCAN_FILES {
+                break;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push((path, depth + 1));
+                continue;
+            }
+            visited += 1;
+            if !is_session_file(&path) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file()
+                || meta.len() < MIN_SESSION_BYTES
+                || meta.len() > MAX_SESSION_BYTES
+            {
+                continue;
+            }
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .to_string();
+            let folder = path
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .to_string();
+            files.push(SessionRef {
+                path,
+                id,
+                cwd: folder,
+                modified_ms,
+            });
+        }
+    }
+    files.sort_by_key(|s| std::cmp::Reverse(s.modified_ms));
+    files.dedup_by(|a, b| a.path == b.path);
+    files.truncate(limit);
+    files
+}
+
+/// Files a source scan may read: transcript-ish extensions only, never the
+/// tool's own config or credential files.
+fn is_session_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ["config", "auth", "credential", "secret", "settings", "token"]
+        .iter()
+        .any(|bad| name.contains(bad))
+    {
+        return false;
+    }
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("jsonl" | "json" | "md")
+    ) || name == ".aider.chat.history.md"
+}
+
+/// Handoff message for any source: Claude keeps its exact wording, the rest
+/// name the harness they came from.
+pub fn handoff_message_for(source: SourceKind, p: &Parsed, stamp: &str) -> String {
+    let base = handoff_message(p, stamp);
+    if source.exact() {
+        base
+    } else {
+        base.replacen("Claude Code", source.label(), 4)
+    }
+}
+
+/// Transcript line for any source.
+pub fn display_line_for(source: SourceKind, p: &Parsed, stamp: &str) -> String {
+    let base = display_line(p, stamp);
+    if source.exact() {
+        base
+    } else {
+        base.replacen("Claude Code", source.label(), 1)
+    }
+}
+
+/// Claude's reader first; when a record is not Claude-shaped, the common
+/// `{role, content}` / `{message: {role, content}}` forms are tried so a
+/// Codex, OpenCode or Codebuff transcript still yields prose. Anything else
+/// is skipped: showing nothing is better than showing noise.
+fn events_in(line: &str, generic: bool) -> Vec<Event> {
+    let claude = events_from_line(line);
+    if !claude.is_empty() || !generic {
+        return claude;
+    }
+    generic_events(line)
+}
+
+fn generic_events(line: &str) -> Vec<Event> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    let role = v
+        .get("role")
+        .and_then(|r| r.as_str())
+        .or_else(|| {
+            v.get("message")
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+        })
+        .or_else(|| {
+            v.get("payload")
+                .and_then(|p| p.get("role"))
+                .and_then(|r| r.as_str())
+        })
+        .unwrap_or("");
+    let kind = match role.to_ascii_lowercase().as_str() {
+        "user" | "human" => EventKind::User,
+        "assistant" | "model" | "ai" => EventKind::Assistant,
+        _ => return Vec::new(),
+    };
+    let text = v
+        .get("content")
+        .or_else(|| v.get("text"))
+        .or_else(|| v.get("message").and_then(|m| m.get("content")))
+        .or_else(|| v.get("payload").and_then(|p| p.get("content")))
+        .map(content_text)
+        .unwrap_or_default();
+    if text.trim().is_empty() || is_noise(&text) {
+        return Vec::new();
+    }
+    vec![Event { kind, text }]
+}
+
+fn content_text(v: &serde_json::Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn source_names_round_trip_and_aliases_work() {
+        for source in SourceKind::ALL {
+            assert_eq!(SourceKind::parse(source.name()), Some(source));
+        }
+        assert_eq!(SourceKind::parse("claude-code"), Some(SourceKind::Claude));
+        assert_eq!(SourceKind::parse("oh-my-pi"), Some(SourceKind::Omp));
+        assert_eq!(SourceKind::parse("nonsense"), None);
+        assert!(SourceKind::Claude.exact());
+        assert!(!SourceKind::Codebuff.exact());
+    }
+
+    #[test]
+    fn a_generic_record_yields_prose_and_junk_yields_nothing() {
+        let line = r#"{"role":"assistant","content":[{"type":"text","text":"done"}]}"#;
+        let events = events_in(line, true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Assistant);
+        assert_eq!(events[0].text, "done");
+        // Claude's reader only, without the fallback: this shape is invisible.
+        assert!(events_in(line, false).is_empty());
+        assert!(events_in("not json", true).is_empty());
+        assert!(events_in(r#"{"role":"system","content":"x"}"#, true).is_empty());
+    }
+
+    #[test]
+    fn scan_filters_config_and_credential_files() {
+        assert!(is_session_file(Path::new("/tmp/a/session.jsonl")));
+        assert!(is_session_file(Path::new("/tmp/a/history.md")));
+        assert!(!is_session_file(Path::new("/tmp/a/config.json")));
+        assert!(!is_session_file(Path::new("/tmp/a/auth.json")));
+        assert!(!is_session_file(Path::new("/tmp/a/credentials.json")));
+        assert!(!is_session_file(Path::new("/tmp/a/binary.bin")));
+    }
+
+    #[test]
+    fn typing_every_harness_is_offered_by_completion() {
+        let verbs = super::super::VERB_COMMANDS
+            .iter()
+            .find(|(c, _)| *c == "/import")
+            .map(|(_, verbs)| *verbs)
+            .expect("/import offers its harnesses on Tab");
+        for source in SourceKind::ALL {
+            assert!(
+                verbs.contains(&source.name()),
+                "{} is in the picker but not completable",
+                source.name()
+            );
+        }
     }
 }

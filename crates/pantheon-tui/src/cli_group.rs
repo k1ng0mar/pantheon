@@ -1460,15 +1460,14 @@ pub mod commands {
         registry().contains_key(name)
     }
 
-    /// Every command the dispatch chain in `handle_slash_inner` serves,
-    /// grouped - except the one it serves but keeps off the advertised
-    /// surface: /name (silent alias of /title).
+    /// Every advertised command the dispatch chain serves, grouped.
     ///
-    /// Also absent on purpose: /cost (the header carries tokens and
-    /// elapsed), /memory (removed: /remember covers it), /debug,
-    /// /provenance and /events (removed: runs/audit/logs cover them).
-    /// /<skill> is not a built-in: it is the dynamic skill invocation, and
-    /// the dispatch chain handles it after every entry here.
+    /// Removed spellings (`/history`, `/quit`, `/collab`, `/agents create`,
+    /// and the standalone persona files) stay runnable as silent aliases in
+    /// `session.rs`; they are deliberately absent here so they are not
+    /// suggested as built-ins. `/name` is a silent alias of `/title`.
+    /// `/plugin` installs; `/plugins` lists, and is not an alias.
+    /// /<skill> is dynamic and is not a built-in.
     pub fn registry() -> BTreeMap<&'static str, CommandMeta> {
         let mut m = BTreeMap::new();
         for c in [
@@ -1489,7 +1488,7 @@ pub mod commands {
             },
             CommandMeta {
                 name: "import",
-                desc: "continue a Claude Code session from this folder",
+                desc: "continue a session from another harness (claude, codex, ...)",
                 category: "session",
             },
             CommandMeta {
@@ -1579,32 +1578,12 @@ pub mod commands {
             },
             CommandMeta {
                 name: "agent",
-                desc: "current agent profile, or switch (/agent new <name> to create)",
+                desc: "show or switch agent profiles",
                 category: "agent",
             },
             CommandMeta {
                 name: "agents",
-                desc: "declared agent profiles (/agents create <name> to add one)",
-                category: "agent",
-            },
-            CommandMeta {
-                name: "soul",
-                desc: "print the active profile's SOUL.md (/soul set <text> writes it)",
-                category: "agent",
-            },
-            CommandMeta {
-                name: "userfile",
-                desc: "print the active profile's USER.md (/userfile set <text> writes it)",
-                category: "agent",
-            },
-            CommandMeta {
-                name: "agentsfile",
-                desc: "print the active profile's AGENTS.md (/agentsfile set <text> writes it)",
-                category: "agent",
-            },
-            CommandMeta {
-                name: "collab",
-                desc: "deprecated - multi-profile tasks moved to /swarm",
+                desc: "show agent profiles",
                 category: "agent",
             },
             CommandMeta {
@@ -1613,14 +1592,13 @@ pub mod commands {
                 category: "agent",
             },
             CommandMeta {
-                name: "plugins",
-                desc:
-                    "import a plugin by URL or clawhub slug; /plugins search <q> browses the registry",
+                name: "plugin",
+                desc: "install a plugin by URL or clawhub slug",
                 category: "agent",
             },
             CommandMeta {
-                name: "plugin",
-                desc: "alias of /plugins",
+                name: "plugins",
+                desc: "show installed plugins",
                 category: "agent",
             },
             CommandMeta {
@@ -1637,11 +1615,6 @@ pub mod commands {
                 name: "inbox",
                 desc: "messages sent to this agent",
                 category: "agent",
-            },
-            CommandMeta {
-                name: "history",
-                desc: "searchable run history",
-                category: "session",
             },
             CommandMeta {
                 name: "title",
@@ -1821,11 +1794,6 @@ pub mod commands {
             CommandMeta {
                 name: "vim",
                 desc: "modal vim editing for the composer (v1: Normal/Insert only)",
-                category: "system",
-            },
-            CommandMeta {
-                name: "quit",
-                desc: "leave pantheon",
                 category: "system",
             },
             CommandMeta {

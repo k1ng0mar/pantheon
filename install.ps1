@@ -8,7 +8,8 @@ param(
     [string]$Repo = "k1ng0mar/pantheon",
     [string]$InstallDir = "$HOME/.local/bin",
     [string]$DataDir = "$HOME/.pantheon",
-    [int]$ProbeTimeoutSecs = 10
+    [int]$ProbeTimeoutSecs = 10,
+    [switch]$AllowUnverified
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,7 +36,7 @@ Write-Host "OS: windows"
 Write-Host "Architecture: $archId"
 Write-Host "Install method: GitHub release"
 Write-Host "Requested version: $Version"
-Write-Host "Install directory: $DataDir"
+Write-Host "Install directory: $InstallDir"
 Write-Host "Binary: $InstallDir/pantheon.exe"
 
 Step "1/4" "Checking environment"
@@ -73,14 +74,46 @@ try {
 }
 
 Run "Verifying release"
+$assetPath = Join-Path $tmp $asset
+$verified = $false
 try {
     Invoke-WebRequest "$url.sha256" -OutFile (Join-Path $tmp "$asset.sha256") -UseBasicParsing
     $expected = ((Get-Content (Join-Path $tmp "$asset.sha256") -Raw) -split '\s+')[0]
-    $actual = (Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash.ToLower()
-    if ($actual -ne $expected.ToLower()) { Fail "checksum mismatch for $asset (download may be corrupt)" }
-    Ok "Checksum verified"
+    $actual = (Get-FileHash $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected.ToLowerInvariant()) { throw "checksum mismatch for $asset" }
+    $verified = $true
+    Ok "Checksum verified (integrity only; the checksum comes from the same origin)"
 } catch {
-    Warn "no checksum published for $asset; skipping verification"
+    if ($AllowUnverified) {
+        Warn "could not verify checksum: $($_.Exception.Message); continuing with PANTHEON_ALLOW_UNVERIFIED equivalent"
+    } else {
+        Fail "could not verify checksum: $($_.Exception.Message) (pass -AllowUnverified to override)"
+    }
+}
+
+# The checksum proves integrity, not authorship. Authenticate when a key is pinned.
+$publicKey = $env:PANTHEON_MINISIGN_PUBKEY
+if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
+    if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
+        Fail "PANTHEON_MINISIGN_PUBKEY is set but minisign is not installed"
+    }
+    $keyLine = $publicKey -split "`n" | Where-Object { $_ -match '^RW' } | Select-Object -First 1
+    if (-not $keyLine) { Fail "PANTHEON_MINISIGN_PUBKEY holds no 'RW...' key line" }
+    $pubFile = Join-Path $tmp "minisign.pub"
+    "untrusted comment: pantheon release key`n$($keyLine.Trim())`n" | Out-File -FilePath $pubFile -Encoding ascii
+    try {
+        Invoke-WebRequest "$url.minisig" -OutFile (Join-Path $tmp "$asset.minisig") -UseBasicParsing
+    } catch {
+        if ($AllowUnverified) { Warn "no .minisig published for $asset; continuing unauthenticated" }
+        else { Fail "no signature published for $asset (pass -AllowUnverified to override)" }
+    }
+    if (Test-Path (Join-Path $tmp "$asset.minisig")) {
+        & minisign -V -p $pubFile -m $assetPath | Out-Null
+        if ($LASTEXITCODE -ne 0) { Fail "signature verification FAILED for $asset" }
+        Ok "Signature verified against the pinned key"
+    }
+} elseif (-not $AllowUnverified -and -not $verified) {
+    Fail "no authenticated release verification was possible"
 }
 
 Run "Installing binary"

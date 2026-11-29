@@ -317,12 +317,7 @@ pub mod swarm {
                 spec.n
             ));
         }
-        let swarm_id = format!(
-            "swarm-{}",
-            pantheon_runtime::new_run_id()
-                .strip_prefix("run_")
-                .unwrap_or("unknown")
-        );
+        let swarm_id = pantheon_api::ids::new(pantheon_api::ids::IdKind::Swarm);
         let created_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -392,7 +387,7 @@ pub mod swarm {
         let cwd = std::env::current_dir().map_err(|e| format!("read cwd: {e}"))?;
         let manager = pantheon_exec::worktree::WorktreeManager::new(&cwd, data_dir)
             .map_err(|e| e.to_string())?;
-        let swarm_tag = format!("swarm-{}", &pantheon_runtime::new_run_id()[..12]);
+        let swarm_tag = pantheon_api::ids::new(pantheon_api::ids::IdKind::Swarm);
         let mut paths: Vec<std::path::PathBuf> = Vec::with_capacity(spec.n);
         for (i, role) in spec.roles.iter().enumerate() {
             let name = sanitize_worktree_name(&format!("{}-{}-{}", swarm_tag, role, i + 1));
@@ -1440,7 +1435,7 @@ pub mod swarm_remote {
     }
 
     // ---------------------------------------------------------------------------
-    // /soul, /userfile, /agentsfile - persona files of the active profile
+    // /agent soul|user|agents - persona files of the active profile
     // ---------------------------------------------------------------------------
 
     /// Persona-file slot: the API discriminator plus the config field and
@@ -1870,7 +1865,7 @@ pub mod swarm_view {
         if dels.is_empty() {
             return "no subagents - this run is working solo".to_string();
         }
-        let short = run_id.chars().take(8).collect::<String>();
+        let short = pantheon_api::ids::short(run_id.as_str());
         let mut lines = vec![format!(
             "swarm {short} (running) - {} delegation{}",
             dels.len(),
@@ -2448,10 +2443,10 @@ pub mod plugin_remote {
     }
 
     // ---------------------------------------------------------------------------
-    // /plugins import
+    // /plugin import
     // ---------------------------------------------------------------------------
 
-    const IMPORT_USAGE: &str = "usage: /plugins import <url|clawhub:slug> [--ref <ref>]";
+    const IMPORT_USAGE: &str = "usage: /plugin import <url|clawhub:slug> [--ref <ref>]";
 
     /// Parsed `/plugins import` invocation.
     #[derive(Debug, PartialEq)]
@@ -2628,11 +2623,11 @@ pub mod plugin_remote {
         let args = match parse_import(rest) {
             Ok(a) => a,
             Err(e) => {
-                state.add_status(format!("/plugins import: {e}"));
+                state.add_status(format!("/plugin import: {e}"));
                 return;
             }
         };
-        let base = match base_or_note(state, "/plugins import") {
+        let base = match base_or_note(state, "/plugin import") {
             Some(b) => b,
             None => return,
         };
@@ -2647,7 +2642,7 @@ pub mod plugin_remote {
                     state.add_status(line);
                 }
             }
-            Err(e) => render_err(state, "/plugins import", e),
+            Err(e) => render_err(state, "/plugin import", e),
         }
     }
 
@@ -2690,7 +2685,7 @@ pub mod plugin_remote {
             };
             lines.push(format!("{}. {slug} - {name} v{version}: {desc}", i + 1));
         }
-        lines.push("install one with: /plugins import clawhub:<slug>".to_string());
+        lines.push("install one with: /plugin import clawhub:<slug>".to_string());
         lines
     }
 
@@ -2723,7 +2718,7 @@ pub mod plugin_remote {
         }
     }
 
-    /// `/plugins import <url|clawhub:slug> [--ref <ref>]` and
+    /// `/plugin import <url|clawhub:slug> [--ref <ref>]` and
     /// `/plugins search <query>`. Anything else prints usage. Quarantine
     /// notes: the local `pantheon plugins list` shows approval state from
     /// the on-disk manifests, which carry no scan verdict; the dashboard
@@ -2749,7 +2744,7 @@ pub mod plugin_remote {
             }
         }
         state.add_status(
-            "usage: /plugins import <url|clawhub:slug> [--ref <ref>] | /plugins search <query>"
+            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] | /plugins search <query>"
                 .to_string(),
         );
     }

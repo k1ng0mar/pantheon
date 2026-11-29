@@ -382,11 +382,11 @@ GITHUB_TOKEN = "env:GITHUB_TOKEN"
 [mcp.servers.codebase-memory]            # a codebase index is just a server, not special-cased
 transport = "stdio"
 command = "codebase-mcp"
-args = ["--repo", "/home/umar/src/pantheon"]
+args = ["--repo", "/home/user/src/pantheon"]
 timeout_secs = 30                        # per-request timeout; default 30
 
 [mcp.servers.codebase-memory.env]
-INDEX_DIR = "/home/umar/.cache/codebase-index"
+INDEX_DIR = "/home/user/.cache/codebase-index"
 
 # Reverse-engineer binaries with REA (https://github.com/morluto/rea).
 # Requires Node.js 22+; no Ghidra/Hopper/IDA needed for built-in analysis.

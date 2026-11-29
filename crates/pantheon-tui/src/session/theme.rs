@@ -65,12 +65,16 @@ impl Theme {
             success: Color::Rgb(74, 222, 128),
             warning: Color::Rgb(251, 191, 36),
             failure: Color::Rgb(248, 113, 113),
-            dim: Color::Rgb(107, 114, 128),
+            dim: Color::Rgb(139, 147, 161),
             // brand purple #7223FF for the active tab accent. inactive tabs
             // stay dim; nothing else changes for this
-            tab_active: Color::Rgb(114, 35, 255),
+            tab_active: Color::White,
             tab_idle: Color::Rgb(107, 114, 128),
-            tab_active_bg: Color::Rgb(0, 0, 0),
+            // The active tab reads by surface and weight, not hue: a brand
+            // purple label on near-black was the only selection signal and it
+            // looked like a hyperlink. This is a raised neutral, distinct
+            // from bg and from panel.
+            tab_active_bg: Color::Rgb(30, 30, 30),
             heading: Color::White,
             code: Color::Rgb(237, 237, 237),
             emphasis: Color::Rgb(240, 163, 94),
@@ -92,12 +96,12 @@ impl Theme {
             success: Color::LightGreen,
             warning: Color::LightYellow,
             failure: Color::LightRed,
-            dim: Color::Gray,
+            dim: Color::Rgb(139, 147, 161),
             // same brand accent as the pantheon theme; light keeps its own
             // blue (its palette is blue-based)
-            tab_active: Color::Rgb(114, 35, 255),
+            tab_active: Color::White,
             tab_idle: Color::DarkGray,
-            tab_active_bg: Color::Rgb(30, 30, 40),
+            tab_active_bg: Color::Rgb(35, 35, 41),
             heading: Color::Rgb(167, 139, 250),
             code: Color::Rgb(126, 231, 135),
             emphasis: Color::Rgb(240, 163, 94),
@@ -130,8 +134,36 @@ impl Theme {
         }
     }
 
+    /// monochrome palette for `NO_COLOR`: semantic roles remain distinct by
+    /// weight/style at the renderer, but no ANSI colour is emitted.
+    pub fn no_color() -> Self {
+        Self {
+            name: "no-color",
+            primary: Color::Reset,
+            success: Color::Reset,
+            warning: Color::Reset,
+            failure: Color::Reset,
+            dim: Color::DarkGray,
+            tab_active: Color::Reset,
+            tab_idle: Color::DarkGray,
+            tab_active_bg: Color::Reset,
+            heading: Color::Reset,
+            code: Color::Reset,
+            emphasis: Color::Reset,
+            body: Color::Reset,
+            input_accent: Color::Reset,
+            bg: Color::Reset,
+            panel: Color::Reset,
+        }
+    }
+
     /// look up a built-in by name (case-insensitive); `None` = unknown
     pub fn from_name(name: &str) -> Option<Self> {
+        // NO_COLOR is a user-agent preference, not a theme choice: honour it
+        // for every named theme and for the default without persisting it.
+        if std::env::var_os("NO_COLOR").is_some() {
+            return Some(Self::no_color());
+        }
         match name.trim().to_lowercase().as_str() {
             "pantheon" => Some(Self::pantheon()),
             "dark" => Some(Self::dark()),
@@ -172,4 +204,74 @@ pub fn save_theme(
     tui.theme = Some(name.to_string());
     cfg.tui = Some(tui);
     cfg.save(data_dir)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG relative luminance of an sRGB colour. Only the roles that sit on
+    /// `bg` are tested; a `Reset` role inherits the terminal and cannot be
+    /// measured here.
+    fn luminance(c: Color) -> Option<f64> {
+        let Color::Rgb(r, g, b) = c else {
+            return None;
+        };
+        let channel = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.039_28 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Some(0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b))
+    }
+
+    fn contrast(fg: Color, bg: Color) -> Option<f64> {
+        let (a, b) = (luminance(fg)?, luminance(bg)?);
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        Some((hi + 0.05) / (lo + 0.05))
+    }
+
+    #[test]
+    fn the_active_tab_is_white_on_a_raised_surface() {
+        for theme in [Theme::pantheon(), Theme::dark()] {
+            assert_eq!(
+                theme.tab_active,
+                Color::White,
+                "{}: the active tab is a label, not a link",
+                theme.name
+            );
+            assert_ne!(
+                theme.tab_active_bg, theme.bg,
+                "{}: the active tab needs a surface, not just a colour",
+                theme.name
+            );
+            assert_ne!(
+                theme.tab_active_bg, theme.panel,
+                "{}: the tab wash must differ from the sidebar wash",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn body_and_dim_stay_readable_on_the_background() {
+        for theme in [Theme::pantheon(), Theme::dark()] {
+            let body = contrast(theme.body, theme.bg).expect("rgb body");
+            let dim = contrast(theme.dim, theme.bg).expect("rgb dim");
+            assert!(
+                body >= 4.5,
+                "{}: body contrast {body:.2} below AA",
+                theme.name
+            );
+            assert!(
+                dim >= 3.0,
+                "{}: dim contrast {dim:.2} below 3:1 for secondary text",
+                theme.name
+            );
+        }
+    }
 }

@@ -33,6 +33,9 @@ jobs:
       - name: build site
         run: python3 web/build.py
 
+      - name: generated pages must be committed
+        run: git diff --exit-code -- web/
+
       - name: disable jekyll
         run: touch web/.nojekyll
 

@@ -3289,6 +3289,10 @@ renderers.experts = async function () {
     });
   }
   initTheme();
+  const shortcut = $("#search-shortcut");
+  if (shortcut) {
+    shortcut.textContent = /Mac|iPhone|iPad|iPod/i.test(navigator.platform) ? "⌘K" : "Ctrl+K";
+  }
   if (!TOKEN) {
     $("#gate").hidden = false;
     $("#gate-form").addEventListener("submit", async (e) => {

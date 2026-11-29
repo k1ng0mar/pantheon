@@ -3,10 +3,11 @@ import { resolve } from 'node:path';
 import { root, version, releaseTag, json, cargoLockVersion } from './common.mjs';
 
 const next = version(process.argv[2]);
-for (const path of ['package.json', 'package-lock.json', 'src-tauri/tauri.conf.json']) {
+for (const path of ['package.json', 'package-lock.json', 'src-tauri/tauri.conf.json', 'mobile/package.json', 'mobile/app.json', 'mobile/package-lock.json']) {
   const absolute = resolve(root, path);
   const value = await json(absolute);
-  value.version = next;
+  if (path.endsWith('app.json')) value.expo.version = next;
+  else value.version = next;
   if (value.packages?.['']) value.packages[''].version = next;
   await writeFile(absolute, `${JSON.stringify(value, null, 2)}\n`);
 }

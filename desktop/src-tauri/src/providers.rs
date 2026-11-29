@@ -124,10 +124,6 @@ pub struct RunConfig {
     pub instructions: String,
     /// Exact skill reference resolved from the provider's native command catalog.
     pub skill: Option<(String, PathBuf)>,
-    /// The goal the model should keep pursuing, sent to Pantheon as
-    /// `_pantheon/goal` before the turn. Pantheon carries a goal in the
-    /// session's system prompt, so it survives the turn that set it.
-    pub goal_objective: Option<String>,
     /// Validated per-task settings applied before any new turn.
     /// Only native-validated, managed screenshot paths; never arbitrary web content.
     pub images: Vec<PathBuf>,
@@ -1610,7 +1606,6 @@ mod tests {
             instructions: String::new(),
             skill: None,
             images: Vec::new(),
-            goal_objective: None,
         }
     }
 
@@ -1832,7 +1827,6 @@ mod tests {
                 instructions: String::new(),
                 skill: None,
                 images: Vec::new(),
-                goal_objective: None,
             };
             let mut task = tokio::spawn(run(cfg, sink, receiver));
             let outcome = match tokio::time::timeout(Duration::from_secs(90), &mut task).await {

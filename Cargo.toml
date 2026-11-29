@@ -58,6 +58,7 @@ exclude = ["desktop"]
 
 [workspace.package]
 version = "1.2.0"
+rust-version = "1.99.1"
 edition = "2021"
 license = "MIT"
 authors = ["Pantheon"]

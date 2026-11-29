@@ -733,7 +733,7 @@ impl<'a> Renderer<'a> {
 /// otherwise (0 for control chars). Exact Unicode width would need
 /// the unicode-width crate; prose wrapping only needs to be close,
 /// and no text is ever dropped by an off-by-one here.
-fn char_width(c: char) -> usize {
+pub(crate) fn char_width(c: char) -> usize {
     if c.is_control() {
         0
     } else {

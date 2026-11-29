@@ -162,6 +162,63 @@ Removed from the surface: `/memory` (`/remember` covers it), `/policy`,
 
 ## Interaction layer
 
+### Activities
+
+The interaction surface is one model, not per-feature handlers.
+
+- `session/state.rs` holds three separate things: the session phase (one
+  value), the execution phase (one value), and a stack of `Interaction`s with
+  a priority and a lifecycle. They are separate because several are true at
+  once: a subagent executes while the foreground turn waits for approval.
+- `TuiState::sync_activity` turns the facts the event loop already keeps
+  (parked approvals, the open question, the running tool call, subagents,
+  `/btw` tasks, queued messages, context use) into one frame of facts and
+  reconciles the centre against it once per frame. Sync is idempotent, so a
+  redraw, a resize or a tab switch can add, update or withdraw a prompt but
+  never duplicate one, and a resumed session rebuilds the pending set from the
+  ledger instead of a second copy that could drift.
+- `session/state_view.rs` draws the strip above the composer from that model.
+  Gutter colour carries the priority; every activity is one headline, at most
+  two detail rows, and one hint row built from `Interaction::hints()`, so the
+  prompt on screen and the keys the loop accepts come from one place.
+- `render_left` reserves exactly the rows the strip draws, which is the
+  priority rule made physical: generated text cannot scroll an approval or a
+  question out of view, and a second activity does not move the composer.
+- `t` on an approval opens the trust pick (`this session` | `always`). Always
+  writes the same `policy.toml` `/permissions` saves, through the same save
+  function, so the two cannot disagree.
+- Help is tiered: bare `/help` is ten commands plus the key table, `/help
+  all` is the grouped full list, `/help keys` is the keys alone. The groups
+  come from `command_group`, the same table the palette header reads, so a
+  new command lands in one place instead of a longer flat list.
+- `/new` starts the conversation in the current tab (the old run parks and
+  stays reopenable); `Ctrl+T` adds a tab. The open-tab set is persisted in
+  `tabs.json` by `refresh_tabs` and restored by `seed_open_tabs`, filtered to
+  runs the ledger still has, so the bar survives a restart.
+- `/import` is a two-stage Panel (`PanelKind::Import`): bare `/import` lists
+  the harnesses `session/import` finds sessions for, `/import <harness>` (or a
+  pick from that list) lists that harness's sessions, and Esc walks back one
+  level. A picked row goes through `do_import_from`, the same path `/import N`
+  takes, so the panel and the typed form cannot diverge.
+- `/model` is the only model command: it lists the providers that can be
+  authenticated (key in the process environment or `<data_dir>/.env`, so a key
+  added with `pantheon model` shows up on the next command with no restart),
+  and Enter on one lists that provider's own `/models` answer. Model ids are
+  never read from the curated catalog. `/model <id>` and `/model <provider>
+  <id>` switch directly; `/models` survives as a silent alias of the picker.
+- Slash command results render as a small report instead of a wall of lines:
+  a `label: value` column, bold section headers, dim child rows, one `✗` for a
+  failure, and prose clipped to the width (`render_command_result`).
+- `/skills` and `/skills lint` are Panels (`PanelKind::Skills`) over the same
+  discovery `/skills` always used; Enter fills `/<name> ` into the composer.
+  The `/` palette offers every installed skill as `/<name>` next to the
+  built-in commands, read once when the palette opens.
+- One vocabulary: permission modes render as "Ask first / Smart / Full
+  access" from `pantheon_api::ui_copy`, and plan mode is `Ctrl+P` (Tab stays
+  as an alias). Failures go through `TuiState::add_error`, which writes a
+  `×` status block the transcript renders in the failure colour;
+  `status_line` is the form-fill prompt only, and nothing else writes it.
+
 - Slash commands: first-class palette with fuzzy search, autocomplete on args
   (`/model cla` → model list). `/models` = full browser, `/model` = quick switcher.
 - Session tabs: a bar across the top, `[ 1 title ● │ 2 other ]`.
@@ -204,7 +261,7 @@ Removed from the surface: `/memory` (`/remember` covers it), `/policy`,
 - Modes: normal/plan/auto/safe/readonly in header; SAFE MODE suppresses
   auto-approve paths.
 - Capability adaptation: detect width/unicode/truecolor; ASCII fallback mode;
-  reduced-animation mode.
+  reduced-animation mode; `NO_COLOR` selects the monochrome palette.
 
 ## Weird cases (explicit designs required)
 

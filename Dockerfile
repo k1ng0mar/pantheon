@@ -12,7 +12,7 @@
 # empty every time and loses all of that.
 
 # ---- build -------------------------------------------------------------------
-FROM rust:1-bookworm AS build
+FROM rust:1.99.1-bookworm AS build
 
 # rquickjs (Code Mode) shells out to clang for its bindgen step; the rest is
 # plain C. No OpenSSL: the HTTP client is rustls, which keeps the runtime stage
@@ -43,7 +43,7 @@ RUN apt-get update \
     # bubblewrap is the sandbox the shell tool runs commands under; without it
     # every shell call is refused (fail-closed) unless the operator opts into
     # the unsandboxed fallback.
-    && apt-get install -y --no-install-recommends ca-certificates curl tini bubblewrap \
+    && apt-get install -y --no-install-recommends ca-certificates curl tini bubblewrap git nodejs python3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin pantheon \
     && mkdir -p /data \

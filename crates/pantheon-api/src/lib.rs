@@ -33,4 +33,6 @@ pub use types_group::todo;
 pub mod config;
 pub mod data_dir;
 pub mod desktop_tool_contract;
+pub mod ids;
 pub mod ui;
+pub mod ui_copy;

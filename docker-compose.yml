@@ -26,6 +26,14 @@ services:
     stop_grace_period: 20s
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/pantheon
+    pids_limit: 512
+    mem_limit: 2g
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18789/agui/health"]
       interval: 30s

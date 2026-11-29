@@ -6,8 +6,9 @@ signature checked offline against a public key pinned in
 The same-origin `.sha256` file is a corruption check only: it proves
 the bytes match the publisher's checksum file, and that file comes
 from the same origin as the binary, so it can never prove who
-published the binary. No archive installs without a valid signature
-from the pinned key, and there is no bypass flag.
+published the binary. `pantheon update` refuses an archive without a
+valid signature from the pinned key; it has no bypass flag. The
+installers have their own, explicit opt-outs described below.
 
 ## Current status: provisioned
 
@@ -68,6 +69,10 @@ refuses an unsigned asset unless `PANTHEON_ALLOW_UNVERIFIED=1` is set, so the
 opt-out is visible in the command that used it. Without a key the installer
 says exactly what it proved (integrity only) rather than implying
 authentication.
+
+On Windows, `install.ps1` verifies the published SHA-256 by default and fails
+closed. Pass `-AllowUnverified` to skip checksum verification, or set
+`PANTHEON_MINISIGN_PUBKEY` to authenticate the archive with minisign.
 
 ## Supply-chain inventory
 

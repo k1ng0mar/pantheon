@@ -63,7 +63,7 @@ export OPENAI_API_KEY=sk-...
 pantheon
 ```
 
-Talk to it. Close it. Come back tomorrow and it remembers. Type `/help` inside to see what it can do.
+Talk to it. Close it. Come back tomorrow and it remembers. Type `/help` inside for the basics, `/help all` for every command.
 
 Want it to do one thing and exit, for scripts or automation?
 

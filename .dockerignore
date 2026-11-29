@@ -3,6 +3,11 @@ target/
 .git/
 .github/
 releases/
+desktop/
+docs/
+web/
+install.sh
+install.ps1
 brag-output/
 desktop/work/
 web/node_modules/

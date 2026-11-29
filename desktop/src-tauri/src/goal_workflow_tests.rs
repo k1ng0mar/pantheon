@@ -63,21 +63,6 @@ fn goal_snapshots_are_validated_and_only_pantheon_tasks_hold_them() {
     assert!(store.record_goal("missing", None).is_err());
 }
 #[test]
-fn an_active_goal_rides_the_next_turn_and_a_paused_one_does_not() {
-    let (store, task) = fixture();
-    assert_eq!(crate::goal_objective_for(&store, &task.id).unwrap(), None);
-    store.record_goal(&task.id, Some(&goal("active"))).unwrap();
-    assert_eq!(
-        crate::goal_objective_for(&store, &task.id)
-            .unwrap()
-            .as_deref(),
-        Some("Finish the task")
-    );
-    store.record_goal(&task.id, Some(&goal("paused"))).unwrap();
-    assert_eq!(crate::goal_objective_for(&store, &task.id).unwrap(), None);
-}
-
-#[test]
 fn clearing_a_goal_leaves_the_task_with_none() {
     let (store, task) = fixture();
     store.record_goal(&task.id, Some(&goal("paused"))).unwrap();

@@ -1277,16 +1277,10 @@ pub mod swarm_exec {
     use std::sync::{Arc, Mutex};
 
     /// Unix milliseconds for manifest ordering.
-    /// Globally unique swarm id. A process-local counter reset on every restart
-    /// would reuse `sw_1` and overwrite the previous run's manifest, so derive
-    /// it from the same time + pid + sequence scheme as run ids.
+    /// Globally unique swarm id from the shared typed generator, so a restart
+    /// cannot reuse a name and overwrite the previous run's manifest.
     fn new_swarm_id() -> String {
-        format!(
-            "sw_{}",
-            crate::new_run_id()
-                .strip_prefix("run_")
-                .unwrap_or("unknown")
-        )
+        pantheon_api::ids::new(pantheon_api::ids::IdKind::Swarm)
     }
 
     /// Structured swarm error. `http_status` lets the HTTP layer map it

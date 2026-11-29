@@ -4,7 +4,7 @@ Four workflows live in `.github/workflows/`:
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
-| `ci.yml` | push to `main`/`master`, every PR | `check`, `audit`, `sandbox-root`, `build`, `cross-platform`, `cross-platform-expiry`, `eval`, `desktop`, `desktop-rust`, `desktop-ui`, `install-smoke` |
+| `ci.yml` | push to `main`/`master`, every PR | `check`, `audit`, `sandbox-root`, `build`, `cross-platform`, `cross-platform-expiry`, `eval`, `desktop`, `desktop-rust`, `desktop-ui`, `website`, `mobile`, `relay`, `install-smoke` |
 | `release.yml` | `v*`, `desktop-v*` tag push, manual desktop build | `route`, `cli-build`, `cli-publish`, `desktop-build`, `desktop-sbom`, `desktop-publish`, `desktop-npm` |
 | `pages.yml` | docs changes | documentation site |
 | `weekly.yml` | weekly cron | fmt, clippy, test, audit |
@@ -13,9 +13,9 @@ Four workflows live in `.github/workflows/`:
 
 **`check`** — `cargo fmt --all --check`, then `cargo clippy --workspace
 --all-targets --all-features` under `RUSTFLAGS=-D warnings`, then
-`cargo test --workspace`. Runs on the pinned toolchain from
-`rust-toolchain.toml`; there is no toolchain input in the action, so local
-and CI fmt/clippy resolution cannot drift.
+`cargo test --workspace --locked`. The pinned toolchain is declared in
+`rust-toolchain.toml`; the workflows also pass the same explicit version to
+`dtolnay/rust-toolchain` so a toolchain change is one reviewable edit.
 
 **`build`** — release build plus a smoke run of the artifact
 (`pantheon --version`, `pantheon --help`). A green test suite must not be
@@ -112,9 +112,11 @@ repair, and neither is raising the per-test timeout to hide a hang.
 ## Not covered yet
 
 - **No coverage gate.** `cargo llvm-cov` appears nowhere in CI.
-- **No dependency-audit gate on PRs.** `cargo deny check` appears nowhere;
-  dependabot only opens version bumps. `weekly.yml` runs `cargo audit`, but
-  only against the pinned toolchain and only on a schedule.
+- **No `cargo deny` gate.** `cargo deny check` appears nowhere; dependabot
+  only opens version bumps. `ci.yml` does run `cargo audit` against the root
+  and desktop lockfiles on every PR, so vulnerabilities are gated; licenses
+  and source policy are not. `weekly.yml` runs `cargo audit` on the same
+  schedule.
 - **`install.ps1` is never executed.** `install-smoke` covers `install.sh`
   against the latest release; the PowerShell installer has no equivalent.
   `eval/tests/release_asset_contract.rs` pins the asset-naming agreement

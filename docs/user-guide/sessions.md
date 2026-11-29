@@ -8,17 +8,18 @@ The terminal app is how you talk to Pantheon directly. Everything is written dow
 pantheon
 ```
 
-That opens the app. It needs a real terminal; without one it tells you to use `pantheon run` instead. Your last conversation picks up where you left off. Type `/help` to see every command.
+That opens the app. It needs a real terminal; without one it tells you to use `pantheon run` instead. Your last conversation picks up where you left off. Type `/help` for the basics, `/help all` for every command, `/help keys` for the key table.
 
 ## The interface
 
 - **Status bar**: shows how much of the conversation fits in the model's memory, what the last reply cost, and which model is active.
-- **Tabs** (`Ctrl+Tab`, `Alt+1..9`): keep several conversations open. A reply finishing in another tab shows a badge instead of yanking you over.
+- **Tabs** (`Ctrl+Tab`, `Alt+1..9`): keep several conversations open. The bar is remembered across restarts, so closing the terminal does not lose them; a reply finishing in another tab shows a badge instead of yanking you over. `Ctrl+T` opens a new tab, and `/new` starts a fresh conversation in the current one.
+- **Import** (`/import`): lists the tools that have sessions recorded for this folder (Claude Code, Codex, OpenCode, OpenClaw, Hermes, OMP, Codebuff, Aider). Pick one, then pick a session; Enter imports it and the first reply is a handoff note that says where the work left off. `/import <tool>` opens that tool's list directly; Claude Code's format is read exactly, the others best-effort.
 - **Turn timeline** (`Ctrl+O`): scroll back through the turns of a long conversation.
 - **Rewind** (double-`Esc`, then confirm): undo the last turn in the view. History is never rewritten; the rewind is recorded as its own entry.
 - **Editor** (`Ctrl+E`): a fullscreen editor for writing long messages.
 
-Useful commands: `/models` (browse AI models, Enter switches), `/model [provider]` (show or change the current model), `/reasoning [off|minimal|low|medium|high|xhigh|max]` (how hard the model thinks), `/runs` (browse conversations), `/resume <id>` (open one), `/temp` (switch to an in-memory chat), `/history`, `/status`, `/name <title>`, `/agent [name]`, `/agents`, `/remember KEY TEXT` (save a memory), `/skills [filter]`, `/settings`, `/gateway`, `/doctor`, `/sessions` (live sessions), `/new`, `/compress`, `/export [markdown|json]`, `/clear`, `/exit`, `/goal [text]` (set a goal for this session), `/tokens [n|off]` (cap spending), `/set [key value]` (change limits on the fly).
+Useful commands: `/models` (browse AI models, Enter switches), `/model [provider]` (show or change the current model), `/reasoning [off|minimal|low|medium|high|xhigh|max]` (how hard the model thinks), `/runs` (browse conversations), `/resume <id>` (open one), `/temp` (switch to an in-memory chat), `/status`, `/name <title>`, `/agent [name]`, `/agents`, `/remember KEY TEXT` (save a memory), `/skills [filter]`, `/settings`, `/gateway`, `/doctor`, `/sessions` (live sessions), `/new`, `/compress`, `/export [markdown|json]`, `/clear`, `/exit`, `/goal [text]` (set a goal for this session), `/tokens [n|off]` (cap spending), `/set [key value]` (change limits on the fly).
 
 Open a specific conversation from the shell: `pantheon --resume [id]`.
 

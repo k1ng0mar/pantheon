@@ -1806,20 +1806,6 @@ globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
         )
     }
 
-    /// help the model discover the bridge without leaking implementation
-    /// internals into the tool schema.
-    pub fn bridge_summary() -> &'static str {
-        "tools.call(name, args), tools.names(), console.log(...)"
-    }
-
-    // bridge summary is used by tests and might get a future system-prompt
-    // hint; keep it out of the hot path.
-    #[allow(dead_code)]
-    fn _assert_send_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Arc<()>>();
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;

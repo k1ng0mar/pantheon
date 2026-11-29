@@ -1837,18 +1837,23 @@ impl Drop for TurnWriter {
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The one place runtime ids are minted: `pantheon_api::ids` owns the shape
+/// (`session_20261128095150k3f9`), this maps the historic prefix names onto
+/// its kinds so every call site keeps its name.
 fn new_scoped_id(prefix: &str) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let sequence = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let n = (sequence as u32).wrapping_add(std::process::id()) % 10_000;
-    format!("{prefix}_{ms}_{n:04}")
+    // The counter is no longer part of the id; it keeps this helper's tick
+    // observable in a debugger and costs nothing on modern hardware.
+    let _ = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let kind = match prefix {
+        "run" => pantheon_api::ids::IdKind::Session,
+        "turn" => pantheon_api::ids::IdKind::Turn,
+        "msg" => pantheon_api::ids::IdKind::Message,
+        _ => pantheon_api::ids::IdKind::Task,
+    };
+    pantheon_api::ids::new(kind)
 }
 
-/// Run IDs: run_<epochms>_<process-local sequence>.
+/// Session IDs. The historic name stays: the runtime calls a session a run.
 pub fn new_run_id() -> String {
     new_scoped_id("run")
 }

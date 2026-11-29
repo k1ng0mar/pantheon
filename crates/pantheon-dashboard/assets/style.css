@@ -1,16 +1,15 @@
 @import url("tokens.css");
 
-/* Pantheon dashboard - clean product UI.
-   Design tokens from tokens.css (Pantheon design system).
-   Light and dark themes via [data-theme] on <html> (dark default). */
 
-/* Token binding.
-   tokens.css is the Pantheon design system package and the single
-   source of truth. These aliases retire the dashboard's older
-   variable names so every rule below consumes the system without a
-   rename sweep. Both themes resolve automatically: each alias reads
-   the system token, which itself follows [data-theme]. Remove an
-   alias only when its last use is gone. */
+/* Pantheon dashboard styles.
+   Uses the shared design tokens from tokens.css.
+   Supports light and dark themes. */
+
+/* Map the old dashboard variables to the new tokens.
+   Keeps the existing styles working without having to rename
+   everything. Both themes are handled by the tokens, so no
+   extra theme overrides needed here. */
+
 :root, [data-theme="dark"], [data-theme="light"] {
   --bg: var(--ground);
   --bg-soft: var(--surface-2);
@@ -205,10 +204,9 @@ a:hover { text-decoration: underline; }
   align-items: center;
   gap: 8px;
   flex: 1;
-  /* A flex item's automatic minimum is its content's min-content
-     width; the input's intrinsic size pins that well above what a
-     phone has room for, pushing the icon cluster off-screen.
-     min-width: 0 lets the row shrink. */
+
+  /* Stop the input from pushing everything off-screen on mobile. */
+
   min-width: 0;
   max-width: 520px;
   margin: 0 auto;
@@ -226,9 +224,10 @@ a:hover { text-decoration: underline; }
 .topsearch-icon { flex: none; }
 .topsearch-input {
   flex: 1;
-  /* Inputs carry an intrinsic width (the default size attribute);
-     without min-width:0 the flex chain cannot shrink and the whole
-     topbar overflows on narrow screens. */
+
+  /* Inputs have a default width that can mess with flex sizing.
+     Let them shrink so the topbar doesn't overflow on mobile. */
+
   min-width: 0;
   border: 0;
   background: none;
@@ -1092,3 +1091,30 @@ code.inline {
 .ui-diff-del { background: rgba(248, 81, 73, 0.15); }
 .ui-approval { border: 1px solid var(--warn-border, #d4a017); border-radius: 8px; padding: 10px; background: var(--warn-soft, rgba(212, 160, 23, 0.08)); }
 .ui-unknown { font-style: italic; }
+
+
+/* ---------- responsive layout ---------- */
+/* The dashboard is also a PWA, so the fixed desktop shell must collapse. */
+@media (max-width: 900px) {
+  .app { flex-direction: column; }
+  .sidebar {
+    width: 100%;
+    flex: 0 0 auto;
+    height: auto;
+    position: static;
+  }
+  .nav { flex-direction: row; flex-wrap: wrap; overflow: visible; }
+  .content { width: 100%; min-width: 0; }
+  .topbar { flex-wrap: wrap; }
+  .topsearch { flex: 1 1 100%; }
+}
+
+@media (max-width: 520px) {
+  body { font-size: 13px; }
+  .gate { padding: 12px; }
+  .gate-card { width: 100%; max-width: 380px; padding: 24px; }
+  #gate-form { flex-direction: column; }
+  .main { padding: 0 12px; }
+  .user-chip { display: none; }
+  .topbar-right { flex-wrap: wrap; }
+}

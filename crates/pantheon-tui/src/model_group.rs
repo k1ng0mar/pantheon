@@ -149,31 +149,51 @@ pub mod model {
 
             execute!(stdout, cursor::MoveTo(0, 0)).ok();
             let _ = crossterm::terminal::Clear(crossterm::terminal::ClearType::All);
+            // One line of chrome, then a table. The old header repeated the
+            // title, the filter and the keys on three rows and then printed
+            // each provider as a paragraph, which is what made this look
+            // like a wall of text.
+            let term_w = crossterm::terminal::size()
+                .map(|(w, _)| w as usize)
+                .unwrap_or(100)
+                .max(40);
             println!("{title}\r");
-            println!("  filter: {filter}\r");
-            println!("  ↑↓ navigate · type to filter · Enter select · Esc cancel\r");
+            let keys = "↑↓ navigate · type to filter · Enter select · Esc cancel";
+            if filter.is_empty() {
+                println!("  {keys}\r");
+            } else {
+                println!("  filter: {filter}   {keys}\r");
+            }
+            let label_w = items
+                .iter()
+                .map(|it| it.label.chars().count())
+                .max()
+                .unwrap_or(0)
+                .clamp(12, 34);
+            let desc_w = term_w.saturating_sub(label_w + 8);
             if hits.is_empty() {
                 println!("  (no matches)\r");
             }
             for (row, &idx) in hits.iter().skip(start).take(visible_rows).enumerate() {
                 let marker = if start + row == selected { ">" } else { " " };
                 let it = &items[idx];
-                if start + row == selected {
-                    // label/desc can come from plugin manifests: strip
-                    // control bytes so the SGR highlight below is the only
-                    // escape in this line and a stray CSI cannot cancel it
-                    // or move the cursor.
-                    println!(
-                        "  {marker} \x1b[1m{}\x1b[0m  {}\r",
-                        crate::sanitize::strip_control(&it.label),
-                        crate::sanitize::strip_control(&it.desc)
-                    );
+                let label = crate::sanitize::strip_control(&it.label);
+                let label: String = label.chars().take(label_w).collect();
+                let desc = crate::sanitize::strip_control(&it.desc);
+                let desc: String = if desc.chars().count() > desc_w {
+                    let mut d: String = desc.chars().take(desc_w.saturating_sub(1)).collect();
+                    d.push('…');
+                    d
                 } else {
-                    println!(
-                        "  {marker} {}  {}\r",
-                        crate::sanitize::strip_control(&it.label),
-                        crate::sanitize::strip_control(&it.desc)
-                    );
+                    desc
+                };
+                if start + row == selected {
+                    // label/desc can come from plugin manifests: control
+                    // bytes are stripped so the bold SGR below is the only
+                    // escape in this line.
+                    println!("  {marker} \x1b[1m{label:<label_w$}\x1b[0m  {desc}\r");
+                } else {
+                    println!("  {marker} {label:<label_w$}  {desc}\r");
                 }
             }
             println!(
@@ -509,8 +529,9 @@ pub mod model {
 
     /// Read the stored key itself (env first, then `.env`); `None` when the
     /// var is unset or blank. Values are never written to config - only the
-    /// var name is saved as `api_key_env`.
-    fn read_stored_key(data_dir: &std::path::Path, env: &str) -> Option<String> {
+    /// var name is saved as `api_key_env`. Shared with the TUI's live model
+    /// listing, which needs the value to call the provider.
+    pub(crate) fn read_stored_key(data_dir: &std::path::Path, env: &str) -> Option<String> {
         std::env::var(env)
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -544,6 +565,22 @@ pub mod model {
                 rest.push(row);
             }
         }
+        // Alphabetical inside each group, so a custom endpoint (Kiro,
+        // LLM-Router, a local router) sits among the providers it competes
+        // with instead of being tacked on at the bottom of the list. The key
+        // on file still sorts first: it is the strongest signal.
+        with_key.sort_by(|a, b| {
+            a.meta
+                .label
+                .to_lowercase()
+                .cmp(&b.meta.label.to_lowercase())
+        });
+        rest.sort_by(|a, b| {
+            a.meta
+                .label
+                .to_lowercase()
+                .cmp(&b.meta.label.to_lowercase())
+        });
         with_key.extend(rest);
         with_key
     }
@@ -1171,14 +1208,18 @@ pub mod model {
 
     fn cmd_list() {
         let cfg = Config::load(&data_dir()).unwrap_or_default();
+        // One column per fact, the same layout for the default and every
+        // auxiliary slot: `name  provider/model  [key]`, so the list reads
+        // as a table instead of two different sentences.
         match &cfg.model {
             Some(m) => println!(
-                "default:   {} / {}  [{}]",
+                "{:<16} {} / {}  [{}]",
+                "default",
                 m.provider,
                 m.model,
                 key_status(m.api_key_env.as_deref())
             ),
-            None => println!("default:   (unset - run `pantheon model`)"),
+            None => println!("{:<16} (unset - run `pantheon model`)", "default"),
         }
         let aux = |name: &str, sec: Option<(String, String, Option<String>)>| match sec {
             Some((p, m, k)) => println!("{name:<16} {p} / {m}  [{}]", key_status(k.as_deref())),
@@ -1401,8 +1442,12 @@ pub mod model {
                 .iter()
                 .map(|row| {
                     let p = &row.meta;
+                    // The row is one line: name, id, and what picking it
+                    // costs you. The endpoint URL and the catalog blurb used
+                    // to ride here as a paragraph; they belong to
+                    // `pantheon provider list`, not to a picker.
                     let n = if p.models.is_empty() {
-                        "any model id".into()
+                        "live list".to_string()
                     } else {
                         format!("{} models", p.models.len())
                     };
@@ -1418,7 +1463,7 @@ pub mod model {
                     };
                     PickItem {
                         label: format!("{} ({})", p.label, p.id),
-                        desc: format!("{} · {} · {} · {status}", p.base_url, p.tag, n),
+                        desc: format!("{status} · {n}"),
                     }
                 })
                 .collect();
@@ -2275,6 +2320,27 @@ pub mod model_browser {
         pub action: ModelAction,
     }
 
+    /// One left-aligned fixed-width cell, clipped with an ellipsis.
+    fn pad_cell(text: &str, width: usize) -> String {
+        let text = crate::sanitize::strip_control(text);
+        let mut out: String = text.chars().take(width).collect();
+        if text.chars().count() > width && width > 1 {
+            out = out.chars().take(width - 1).collect();
+            out.push('…');
+        }
+        let pad = width.saturating_sub(out.chars().count());
+        out.push_str(&" ".repeat(pad));
+        out
+    }
+
+    /// One right-aligned fixed-width cell (numbers never need an ellipsis).
+    fn pad_right(text: &str, width: usize) -> String {
+        let text = crate::sanitize::strip_control(text);
+        let text: String = text.chars().take(width).collect();
+        let pad = width.saturating_sub(text.chars().count());
+        format!("{}{text}", " ".repeat(pad))
+    }
+
     /// `manual_idx` marks the "Add custom model" row, if present: Enter on
     /// it commits immediately without the details card, since there is no
     /// metadata to show.
@@ -2377,22 +2443,53 @@ pub mod model_browser {
 
             execute!(stdout, cursor::MoveTo(0, 0)).ok();
             let _ = crossterm::terminal::Clear(crossterm::terminal::ClearType::All);
+            // Columns are chosen from the width instead of assumed, and every
+            // line ends in a real carriage return: the old header and rows
+            // ended in a literal backslash-r and used fixed widths, which
+            // wrapped mid-word ("Out" / "put\\r") on a phone terminal.
+            let term_w = crossterm::terminal::size()
+                .map(|(w, _)| w as usize)
+                .unwrap_or(100)
+                .max(40);
+            let ctx_w = 8usize;
+            let price_w = 9usize;
+            let show_prices = term_w >= 58;
+            let name_w = term_w
+                .saturating_sub(4 + 1 + ctx_w + if show_prices { 2 * (price_w + 1) } else { 0 })
+                .clamp(16, 40);
             println!("{title}\r");
-
-            print!("  ");
+            let mut tab_line = String::from("  ");
             for (i, t) in tabs.iter().enumerate() {
                 if i == tab {
-                    print!("\x1b[1;35m[{t}]\x1b[0m  ");
+                    tab_line.push_str(&format!("\x1b[1;35m[{t}]\x1b[0m "));
                 } else {
-                    print!("[{t}]  ");
+                    tab_line.push_str(&format!("[{t}] "));
                 }
             }
-            println!("filter: {filter}\r");
+            println!("{tab_line}\r");
+            if !filter.is_empty() {
+                println!("  filter: {filter}\r");
+            }
 
             if !detail {
-                println!("  Name                                 Context     Input      Output\\r");
+                let header = if show_prices {
+                    format!(
+                        "  {} {} {} {}",
+                        pad_cell("Name", name_w),
+                        pad_right("Context", ctx_w),
+                        pad_right("In", price_w),
+                        pad_right("Out", price_w)
+                    )
+                } else {
+                    format!(
+                        "  {} {}",
+                        pad_cell("Name", name_w),
+                        pad_right("Context", ctx_w)
+                    )
+                };
+                println!("{header}\r");
                 if hits.is_empty() {
-                    println!("  (no matches)\\r");
+                    println!("  (no matches)\r");
                 }
                 for (row_idx, &idx) in hits.iter().enumerate().take(14) {
                     let r = &rows[idx];
@@ -2409,26 +2506,30 @@ pub mod model_browser {
                         .output_per_mtok_usd
                         .map(|v| format!("${v:.2}"))
                         .unwrap_or_else(|| "-".into());
-                    let label = crate::sanitize::strip_control(&r.id);
-                    let max = 36usize;
-                    let label = if label.len() > max {
-                        format!("{}...", &label[..max.saturating_sub(3)])
+                    let name = pad_cell(&r.id, name_w);
+                    let tail = if show_prices {
+                        format!(
+                            " {} {} {}",
+                            pad_right(&ctx, ctx_w),
+                            pad_right(&inp, price_w),
+                            pad_right(&out, price_w)
+                        )
                     } else {
-                        format!("{label:<max$}")
+                        format!(" {}", pad_right(&ctx, ctx_w))
                     };
                     if row_idx == selected {
-                        println!(
-                            "  {marker} \x1b[1;35m{label}\x1b[0m {ctx:>9}  {inp:>9}  {out:>9}\r"
-                        );
+                        println!("  {marker} \x1b[1;35m{name}\x1b[0m{tail}\r");
                     } else {
-                        println!("  {marker} {label} {ctx:>9}  {inp:>9}  {out:>9}\r");
+                        println!("  {marker} {name}{tail}\r");
                     }
                 }
-                println!(
-                    "\r  {} match{} · Enter details · Tab/1-5 filter · type search · Esc cancel\r",
+                let footer = format!(
+                    "{} match{} · Enter details · Tab filter · type search · Esc cancel",
                     hits.len(),
                     if hits.len() == 1 { "" } else { "es" }
                 );
+                let footer: String = footer.chars().take(term_w.saturating_sub(3)).collect();
+                println!("\r  {footer}\r");
             } else if !hits.is_empty() {
                 let r = &rows[hits[selected]];
                 println!();
