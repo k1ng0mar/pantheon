@@ -44,6 +44,7 @@ use std::path::PathBuf;
 ///   The transcript stays visible behind it.
 /// - `Panel`: a structured full-screen view with per-row actions
 ///   (`/plugins`, `/tools`, `/permissions`, `/sessions`, `/model`, `/import`).
+///
 /// `Direct` is the default; the lists below are the only opt-ins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandInteraction {
@@ -15046,8 +15047,8 @@ fn do_send(state: &mut TuiState, arg: &str) {
 /// already understands. Kept out of `COMMANDS` so it never appears in help,
 /// the palette, or Tab completion.
 fn normalize_command_alias(cmd: &str) -> Option<String> {
-    if cmd.starts_with("/plugin ") {
-        let rest = cmd["/plugin ".len()..].trim_start();
+    if let Some(rest) = cmd.strip_prefix("/plugin ") {
+        let rest = rest.trim_start();
         // Import/search keep their old spellings; any other argument is the
         // install shorthand (`/plugin clawhub:foo` or `/plugin <github-url>`).
         let normalized = if rest == "import"
@@ -15126,8 +15127,12 @@ fn handle_slash_inner(
         }
         return;
     }
-    if cmd == "/agent new" || cmd.starts_with("/agent new ") {
-        crate::swarm_remote::do_agent_new(state, cmd["/agent new".len()..].trim());
+    if let Some(rest) = cmd.strip_prefix("/agent new ") {
+        crate::swarm_remote::do_agent_new(state, rest.trim());
+        return;
+    }
+    if cmd == "/agent new" {
+        crate::swarm_remote::do_agent_new(state, "");
         return;
     }
     if let Some(name) = cmd.strip_prefix("/agent ") {
@@ -15135,8 +15140,12 @@ fn handle_slash_inner(
         switch_agent(state, session, name);
         return;
     }
-    if cmd == "/agents create" || cmd.starts_with("/agents create ") {
-        crate::swarm_remote::do_agent_new(state, cmd["/agents create".len()..].trim());
+    if let Some(rest) = cmd.strip_prefix("/agents create ") {
+        crate::swarm_remote::do_agent_new(state, rest.trim());
+        return;
+    }
+    if cmd == "/agents create" {
+        crate::swarm_remote::do_agent_new(state, "");
         return;
     }
     if cmd == "/agents" {
