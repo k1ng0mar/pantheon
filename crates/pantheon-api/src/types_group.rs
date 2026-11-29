@@ -3225,6 +3225,49 @@ pub mod logging {
         }
     }
 
+    /// Most notices one process queues. Three lines is already more than a
+    /// person reads in a toast; the log keeps every one.
+    const NOTICE_LIMIT: usize = 3;
+
+    /// The queue the surface that owns the screen drains.
+    static NOTICES: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
+        std::sync::OnceLock::new();
+
+    /// A warning the terminal has to show, but the transcript must not keep.
+    ///
+    /// A plugin directory that does not parse, two extensions claiming one
+    /// name, a config entry that was ignored: each is one line with one fix,
+    /// and each used to be an `eprintln!` that a full-screen terminal paints
+    /// over before anyone reads it. This queues the line for the surface that
+    /// owns the screen ([`take_notices`]) and logs it, so the record outlives
+    /// the toast. Bounded: a data directory full of broken plugins cannot
+    /// flood the screen.
+    pub fn notice(component: &str, msg: impl AsRef<str>) {
+        let msg = msg.as_ref();
+        warn(component, msg);
+        let queue = NOTICES.get_or_init(|| {
+            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(NOTICE_LIMIT))
+        });
+        if let Ok(mut queue) = queue.lock() {
+            if queue.len() < NOTICE_LIMIT {
+                queue.push_back(msg.to_string());
+            }
+        }
+    }
+
+    /// Take every queued notice. Only the surface that shows them calls
+    /// this, so a notice nobody takes is never shown anywhere.
+    pub fn take_notices() -> Vec<String> {
+        let Some(queue) = NOTICES.get() else {
+            return Vec::new();
+        };
+        match queue.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            // A poisoned lock is not a reason to show a stale line.
+            Err(_) => Vec::new(),
+        }
+    }
+
     pub fn error(component: &str, msg: impl AsRef<str>) {
         let Some(sink) = SINK.get() else { return };
         append(

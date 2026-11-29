@@ -399,6 +399,10 @@ pub enum NoticeKind {
     ContextWarning,
     /// A background turn finished while another tab was in front.
     BackgroundFinished,
+    /// A warning from the process itself: an extension that was
+    /// quarantined, a config entry that was ignored. Shown once and
+    /// dropped, because it is news, not a state to keep on screen.
+    Warning,
 }
 
 impl NoticeKind {
@@ -508,6 +512,10 @@ pub struct Facts {
     pub context_warn_pct: f64,
     /// A background turn that finished out of view.
     pub background_finished: Option<String>,
+    /// A warning to show once and forget: a plugin directory that does not
+    /// parse, a config entry that was ignored. Not a transcript block, so it
+    /// never has to be scrolled past or cleaned up.
+    pub warning: Option<String>,
 }
 
 /// A running lane, from the session's own records.
@@ -841,6 +849,15 @@ fn wanted_from(facts: &Facts) -> Vec<Wanted> {
 /// Notices implied by one frame of facts.
 fn notices_from(facts: &Facts) -> Vec<Notice> {
     let mut out = Vec::new();
+    // A warning leads: the strip draws only the first notice, and this one
+    // has no other surface (it is deliberately not a transcript block).
+    if let Some(warning) = &facts.warning {
+        out.push(Notice {
+            kind: NoticeKind::Warning,
+            detail: warning.clone(),
+            ratio: None,
+        });
+    }
     if let Some(note) = &facts.background_finished {
         out.push(Notice {
             kind: NoticeKind::BackgroundFinished,

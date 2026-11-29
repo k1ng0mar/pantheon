@@ -1818,6 +1818,12 @@ pub struct TuiState {
     pub attention: bool,
     /// badge text, e.g. "turn 3 finished"
     pub attention_note: Option<String>,
+    /// Startup warnings from `pantheon_api::logging::notice`, as one line
+    /// and the moment it arrived: a plugin directory that does not parse, a
+    /// config entry that was ignored. Drawn by the activity strip and
+    /// dropped when it expires, because a warning is news rather than a
+    /// state, and the transcript is not a bulletin board.
+    pub startup_warning: Option<(String, Instant)>,
     /// turn-timeline rail: `Some(nav)` while Ctrl+O/F2 is open
     pub timeline: Option<timeline::TimelineNav>,
     /// transcript search panel: `Some(panel)` while Ctrl+F is open. Typing
@@ -1959,6 +1965,10 @@ pub struct TuiState {
 /// status` is a subprocess and must never run per frame.
 const GIT_REFRESH: Duration = Duration::from_secs(5);
 
+/// how long a startup warning stays on screen. Long enough to read one
+/// line, short enough that it is gone before the first answer lands.
+const STARTUP_WARNING_TTL: Duration = Duration::from_secs(12);
+
 /// cap on submitted-message history for Up/Down recall
 const INPUT_HISTORY_CAP: usize = 200;
 
@@ -2034,6 +2044,7 @@ impl Default for TuiState {
             goal: None,
             attention: false,
             attention_note: None,
+            startup_warning: None,
             timeline: None,
             search: None,
             last_search: None,
@@ -2142,6 +2153,7 @@ impl TuiState {
             context_pct,
             context_warn_pct: self.context_warn_pct,
             background_finished: self.attention_note.clone(),
+            warning: self.startup_warning.as_ref().map(|(text, _)| text.clone()),
         }
     }
 
@@ -2563,6 +2575,7 @@ impl TuiState {
             goal: None,
             attention: false,
             attention_note: None,
+            startup_warning: None,
             timeline: None,
             search: None,
             last_search: None,
@@ -4728,6 +4741,20 @@ impl TuiState {
     pub fn tick(&mut self) {
         self.elapsed = self.start_time.elapsed();
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        // Startup warnings: drained here instead of printed, so nothing
+        // writes to a terminal the TUI owns, and shown for a few seconds.
+        let expired = self
+            .startup_warning
+            .as_ref()
+            .map(|(_, since)| since.elapsed() >= STARTUP_WARNING_TTL)
+            .unwrap_or(false);
+        if expired {
+            self.startup_warning = None;
+        }
+        let warnings = pantheon_api::logging::take_notices();
+        if !warnings.is_empty() {
+            self.startup_warning = Some((warnings.join(" · "), Instant::now()));
+        }
         // Coarse git refresh: `git status` never runs per frame.
         if self.git_checked_at.elapsed() >= GIT_REFRESH {
             self.refresh_git();

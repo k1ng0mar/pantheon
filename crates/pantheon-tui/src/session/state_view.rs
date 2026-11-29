@@ -372,6 +372,24 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_warning_is_one_row_and_can_go_away() {
+        let mut state = state();
+        state.startup_warning = Some((
+            "extension 'x' quarantined: bad manifest".to_string(),
+            std::time::Instant::now(),
+        ));
+        state.sync_activity();
+        let drawn = text(&state);
+        assert!(drawn.contains("extension 'x' quarantined"), "{drawn}");
+        assert_eq!(height(&state), 1, "a warning is a line, not a card");
+        // Expired or replaced: the strip keeps no stale line, and the
+        // transcript never had one.
+        state.startup_warning = None;
+        state.sync_activity();
+        assert!(text(&state).is_empty(), "the toast leaves nothing behind");
+    }
+
+    #[test]
     fn a_settled_approval_is_acknowledged_then_cleared() {
         let mut state = state();
         state.pending_approval = Some(("s1".to_string(), "c1:shell:{}".to_string()));

@@ -190,8 +190,13 @@ pub mod bundled {
             Err(e) if e.code == "CONFIG_OPEN" => Some(Config::default()),
             Err(e) => {
                 if pantheon_api::logging::first_report("ext-config") {
-                    eprintln!("pantheon: bundled plugins disabled: {}", e.cause);
-                    eprintln!("pantheon: fix: {}", e.remediation);
+                    pantheon_api::logging::notice(
+                        "extensions",
+                        format!(
+                            "bundled plugins disabled: {} - fix: {}",
+                            e.cause, e.remediation
+                        ),
+                    );
                 }
                 None
             }
@@ -1235,7 +1240,7 @@ pub mod manager {
             // quarantine it was already told about. `quarantined` keeps the
             // state for `pantheon extensions`.
             if pantheon_api::logging::first_report(&format!("ext-quarantine:{name}")) {
-                eprintln!("WARNING: {msg}");
+                pantheon_api::logging::notice("extensions", &msg);
             }
             self.quarantined.push(msg);
         }
@@ -1374,7 +1379,7 @@ pub mod manager {
                         );
                             if pantheon_api::logging::first_report(&format!("ext-conflict:{name}"))
                             {
-                                eprintln!("{msg}");
+                                pantheon_api::logging::notice("extensions", &msg);
                             }
                             self.conflicts.push(msg);
                         } else {
@@ -1404,7 +1409,7 @@ pub mod manager {
                             if pantheon_api::logging::first_report(&format!(
                                 "ext-pending-conflict:{name}"
                             )) {
-                                eprintln!("{msg}");
+                                pantheon_api::logging::notice("extensions", &msg);
                             }
                             self.conflicts.push(msg);
                         } else {
@@ -1422,7 +1427,7 @@ pub mod manager {
                     // masquerade as "no plugins".
                     let msg = format!("skip {}: {e}", p.display());
                     if pantheon_api::logging::first_report(&format!("ext-load:{}", p.display())) {
-                        eprintln!("{msg}");
+                        pantheon_api::logging::notice("extensions", &msg);
                     }
                     self.load_errors.push(msg);
                 }
