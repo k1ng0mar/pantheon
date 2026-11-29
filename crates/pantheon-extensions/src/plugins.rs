@@ -1372,9 +1372,8 @@ pub mod manager {
                             "extension name conflict: '{name}' at {} is ignored; an extension named '{name}' is already loaded (rename one of them)",
                             p.display()
                         );
-                            if pantheon_api::logging::first_report(&format!(
-                                "ext-conflict:{name}"
-                            )) {
+                            if pantheon_api::logging::first_report(&format!("ext-conflict:{name}"))
+                            {
                                 eprintln!("{msg}");
                             }
                             self.conflicts.push(msg);
