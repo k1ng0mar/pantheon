@@ -5729,6 +5729,8 @@ fn render_inline_select(f: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
     let width = area.width.min(62);
+    // u16 throughout: the popup is a `Rect`, and `visible` is a count.
+    let visible = visible as u16;
     let height = (visible + 2).min(area.height.saturating_sub(2).max(3));
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
@@ -5741,7 +5743,7 @@ fn render_inline_select(f: &mut Frame, area: Rect, state: &TuiState) {
     let lines: Vec<Line> = select
         .options
         .iter()
-        .take(height.saturating_sub(2))
+        .take(usize::from(height.saturating_sub(2)))
         .enumerate()
         .map(|(i, option)| {
             let marker = if i == select.sel { "›" } else { " " };
@@ -6051,7 +6053,11 @@ fn render_left(state: &mut TuiState, f: &mut Frame, area: Rect) {
     // Files named in the draft take one row of chips above the box, so a
     // pasted path is visible before it is sent.
     state.refresh_composer_files();
-    let chips: u16 = if state.composer_files.is_empty() { 0 } else { 1 };
+    let chips: u16 = if state.composer_files.is_empty() {
+        0
+    } else {
+        1
+    };
     // A form fill takes one extra row above the composer for its prompt
     // (`form [n/total] ... pick 1-N ... [default]`).
     let input_h = (if state.form_fill.is_some() { 6 } else { 5 }) + chips;
