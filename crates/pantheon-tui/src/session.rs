@@ -19139,34 +19139,6 @@ mod inline_select_tests {
     }
 
     #[test]
-    fn inline_selectors_keep_the_current_choice_first_when_unknown() {
-        let state = TuiState::new("test".into(), "test/model".into(), 0);
-        assert!(!theme_options(&state).is_empty());
-        assert!(theme_options(&state)
-            .iter()
-            .any(|o| o.value == state.theme.name));
-    }
-}
-
-#[cfg(test)]
-mod inline_select_tests {
-    use super::*;
-
-    #[test]
-    fn reasoning_options_come_from_the_active_model() {
-        // Catalogued model without reasoning: no universal level list.
-        let off_only = reasoning_options("openai", "gpt-4o-mini");
-        assert_eq!(off_only.len(), 1);
-        assert_eq!(off_only[0].value, "off");
-
-        // Provider with a reasoning_map advertises exactly those levels.
-        let mapped = reasoning_options("deepseek", "deepseek-flash");
-        assert!(mapped.iter().any(|o| o.value == "off"));
-        assert!(mapped.iter().any(|o| o.value == "low"));
-        assert!(mapped.iter().any(|o| o.hint.contains("sent as")));
-    }
-
-    #[test]
     fn inline_selectors_preselect_the_current_choice() {
         let state = TuiState::new("test".into(), "test/model".into(), 0);
         assert!(theme_options(&state)
