@@ -1901,7 +1901,8 @@ pub mod setup_wizard {
                     .desc("every provider Pantheon knows"),
             );
             items.push(
-                Item::new("Custom endpoint", "custom").desc("an OpenAI-shaped endpoint you provide"),
+                Item::new("Custom endpoint", "custom")
+                    .desc("an OpenAI-shaped endpoint you provide"),
             );
             let chrome = Chrome::part("Agent")
                 .answer("part", "provider")
@@ -2274,10 +2275,7 @@ pub mod setup_wizard {
             // forbids. Why the list is empty is the status line, not the
             // placeholder: a placeholder is not a place for a sentence.
             let mut status = format!("{label} has no listed models - name the model to use");
-            for extra in [
-                note.clone().unwrap_or_default(),
-                provider_note.to_string(),
-            ] {
+            for extra in [note.clone().unwrap_or_default(), provider_note.to_string()] {
                 if !extra.is_empty() {
                     status.push_str("  ·  ");
                     status.push_str(&extra);
@@ -2329,8 +2327,9 @@ pub mod setup_wizard {
             .filter(|g| **g != ToolGroup::Plugins)
             .map(|g| g.key())
             .collect();
-        let chrome = Chrome::part("Tools")
-            .status("space toggles  ·  enter confirms  ·  session search stays on and is not listed");
+        let chrome = Chrome::part("Tools").status(
+            "space toggles  ·  enter confirms  ·  session search stays on and is not listed",
+        );
         match crate::prompt::pick_many_with(chrome, items, &preselected) {
             Some(checked) => checked.iter().filter_map(|k| ToolGroup::parse(k)).collect(),
             None => ToolGroup::all().to_vec(),

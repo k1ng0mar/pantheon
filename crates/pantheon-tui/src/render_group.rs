@@ -52,7 +52,10 @@ pub mod render {
             if !label.is_empty() {
                 spans.push(Span::styled(format!("{label} "), dim));
             }
-            spans.push(Span::styled(value.clone(), Style::default().fg(Color::Magenta)));
+            spans.push(Span::styled(
+                value.clone(),
+                Style::default().fg(Color::Magenta),
+            ));
         }
         Line::from(spans)
     }
@@ -359,10 +362,7 @@ pub mod render {
             Line::from(""),
             // The widget's own hint, not a hardcoded one: it names the keys
             // `handle_key` actually honors (y/n/enter/esc).
-            Line::from(Span::styled(
-                c.hint(),
-                Style::default().fg(Color::DarkGray),
-            )),
+            Line::from(Span::styled(c.hint(), Style::default().fg(Color::DarkGray))),
         ];
         let hint = c.hint();
         match c.chrome.as_ref() {

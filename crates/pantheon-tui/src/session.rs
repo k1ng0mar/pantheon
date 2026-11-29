@@ -7100,7 +7100,10 @@ fn render_shortcuts(f: &mut Frame, area: Rect, state: &TuiState) {
         ("Ctrl+B", "toggle sidebar"),
         ("Ctrl+G", "sidebar activity / todo view"),
         ("Ctrl+P", "toggle build / plan mode (Tab also works)"),
-        ("Shift+Tab", "permission mode: ask first, smart, full access"),
+        (
+            "Shift+Tab",
+            "permission mode: ask first, smart, full access",
+        ),
         ("Ctrl+T / Ctrl+W", "new tab / close tab (parked)"),
         ("Ctrl+Tab", "next session"),
         ("Ctrl+Shift+Tab", "previous session"),

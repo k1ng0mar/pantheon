@@ -239,6 +239,7 @@ pantheon repair [--dry-run] [--json]           # fix what can be fixed safely
 pantheon reset [--config|--state|--everything] [--yes]  # typed confirmation unless --yes
 </code></pre>
 <p class="my-3 leading-relaxed"><code>doctor</code> only diagnoses. <code>repair</code> actually fixes things. <code>reset --state</code> refuses while a run is in progress.</p>
+<p class="my-3 leading-relaxed"><code>pantheon setup</code> is safe to run again: on a configured install it shows the current settings, changes only the parts you answer, and leaves the rest of <code>config.toml</code> alone. It never touches conversations, memory or agent profiles. When it finishes, Enter opens the session and Esc returns to the shell; with <code>--provider</code>/<code>--model</code> (or no terminal) it prints the result and exits.</p>
 <h2 id="memory" class="text-xl font-bold tracking-tight mt-10 mb-3">Memory</h2>
 <pre><code>
 pantheon memory import [FILE] | export [FILE] | sync [FILE]   # default MEMORY.md
