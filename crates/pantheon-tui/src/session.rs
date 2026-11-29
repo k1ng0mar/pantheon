@@ -521,7 +521,7 @@ impl PaletteState {
 
     /// What Enter runs in the palette. An exact typed command name wins over
     /// the highlighted row: typing `/model` and pressing Enter must run
-    /// `/model`, not the `/models` that happens to sort first. Otherwise the
+    /// `/model`, not another row that happens to sort first. Otherwise the
     /// selection wins; with no match at all the typed text runs as a slash
     /// command so arguments (`/goal fix the tests`) still reach a handler, and
     /// a typed path runs nothing at all: it is a message, not a command.
@@ -1505,7 +1505,7 @@ pub fn swarm_complete(blocks: &mut [TranscriptBlock], call_id: Option<&str>, age
     }
 }
 
-/// /models row: provider/model pair + catalog context window (`None` = ?,
+/// Model row: provider/model pair + catalog context window (`None` = ?,
 /// unknown). empty `model_id` means a provider with no curated models;
 /// Enter on it explains how to switch with an explicit id.
 #[derive(Debug, Clone)]
@@ -1516,7 +1516,7 @@ pub struct ModelRow {
     pub ctx: Option<u32>,
 }
 
-/// /models provider picker row: label, id to drill into its models, and
+/// Provider picker row: label, id to drill into its models, and
 /// curated model count (0 = nothing in the catalog yet).
 #[derive(Debug, Clone)]
 pub struct ProviderRow {
@@ -1735,13 +1735,13 @@ pub struct TuiState {
     /// inline rename: Some((run_id, buffer)) while ctrl+r edits a title.
     /// Enter commits, Esc cancels.
     pub history_rename: Option<(String, String)>,
-    /// /models overlay: Some(rows) while open
+    /// model overlay: Some(rows) while open
     pub models: Option<Vec<ModelRow>>,
     /// live filter typed into the models overlay
     pub models_input: String,
     /// selected index into the filtered models list
     pub models_sel: usize,
-    /// provider picker: Some(rows) while the /models provider list is open.
+    /// provider picker: Some(rows) while the /model provider list is open.
     /// picking one drills into `models` scoped to it; Esc in models returns
     /// here, Esc here closes both.
     pub providers: Option<Vec<ProviderRow>>,
@@ -6357,7 +6357,7 @@ fn render_reflect_card(f: &mut Frame, area: Rect, state: &TuiState) {
     f.render_widget(card, area);
 }
 
-/// Provider picker: the first level of `/models`. Search header,
+/// Provider picker: the first level of `/model`. Search header,
 /// alphabetical provider rows, full-bleed selection wash in the theme's
 /// tab highlight color. Enter drills into the provider's models.
 fn render_providers(f: &mut Frame, area: Rect, state: &TuiState) {
@@ -6426,11 +6426,11 @@ fn render_providers(f: &mut Frame, area: Rect, state: &TuiState) {
     f.render_widget(card, area);
 }
 
-/// Searchable model browser overlay: /models. Type-to-filter across
+/// Searchable model browser overlay: /model. Type-to-filter across
 /// provider and model names, Up/Down to move, Enter to switch the live
 /// session's default model, Esc to close. Same overlay contract as
 /// /sessions, rendered as a centered list.
-/// Model list: the second level of `/models`, scoped to the provider
+/// Model list: the second level of `/model`, scoped to the provider
 /// picked in the provider list. Layout follows the reference: Search
 /// header, one row per model with the current model marked `●`, the ctx
 /// limit right-aligned as the badge column, a full-bleed selection wash
@@ -6546,7 +6546,7 @@ fn render_models(f: &mut Frame, area: Rect, state: &TuiState) {
 /// `/permissions`: tabbed capability-rule editor. The Rules tab is the
 /// working surface; the Presets tab switches the baseline the rules layer
 /// on. Everything is keyboard-driven and the whole panel is one
-/// double-bordered card, matching `/models`.
+/// double-bordered card, matching `/model`.
 fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
     let th = &state.theme;
     let w = area.width.clamp(52, 96).min(area.width);
@@ -13970,7 +13970,7 @@ fn collaboration_store() -> Result<pantheon_storage::CollaborationStore, String>
 }
 
 /// Distinct providers from model rows, alphabetical by label, with
-/// model counts. Drives the `/models` provider picker, whose rows come from
+/// model counts. Drives the `/model` provider picker, whose rows come from
 /// the keyed-provider list rather than a catalog.
 fn provider_rows(rows: &[ModelRow]) -> Vec<ProviderRow> {
     let mut seen = std::collections::HashSet::new();
