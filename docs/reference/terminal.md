@@ -79,7 +79,7 @@ pantheon reset [--config|--state|--everything] [--yes]  # typed confirmation unl
 
 `doctor` only diagnoses. `repair` actually fixes things. `reset --state` refuses while a run is in progress.
 
-`pantheon setup` is safe to run again: on a configured install it shows the current settings, changes only the parts you answer, and leaves the rest of `config.toml` alone. It never touches conversations, memory or agent profiles. When it finishes, Enter opens the session and Esc returns to the shell; with `--provider`/`--model` (or no terminal) it prints the result and exits.
+`pantheon setup` is safe to run again: on a configured install it opens on the current settings, offers keep-everything / change-the-model / reconfigure-everything, starts each screen on the answer that is already set, and shows what it is about to change before it writes. A section is only written when its screen ran, so `[mcp]`, `[tools]` and anything you added by hand stay as they are. It never touches conversations, memory or agent profiles. The live model list is fetched on a screen of its own, and Esc there uses the curated catalog instead. When it finishes, Enter opens the session and Esc returns to the shell; with `--provider`/`--model` (or no terminal) it prints the result and exits.
 
 ## Memory
 

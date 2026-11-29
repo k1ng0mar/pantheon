@@ -1971,6 +1971,40 @@ pub mod prompt {
         }
         app.take_value().and_then(|s| s.text().map(String::from))
     }
+
+    /// The wizard's waiting screen: the panel with its note, drawn until `rx`
+    /// answers or the user presses Esc.
+    ///
+    /// The one step that is not a question is a network fetch, and a fetch with
+    /// no screen looks like a hung terminal. `None` is Esc (or a broken
+    /// terminal), which the caller treats as "use the fallback".
+    pub fn wait_with<T: Send + 'static>(
+        chrome: Chrome,
+        rx: std::sync::mpsc::Receiver<T>,
+    ) -> Option<T> {
+        use crate::app::{next_key, TerminalSession};
+        use crate::widget::Key;
+        let mut term = TerminalSession::enter().ok()?;
+        loop {
+            if term
+                .terminal()
+                .draw(|f| crate::render::draw_wait(f, f.area(), &chrome))
+                .is_err()
+            {
+                return None;
+            }
+            match rx.try_recv() {
+                Ok(value) => return Some(value),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            match next_key(std::time::Duration::from_millis(50)) {
+                Ok(Some(Key::Esc)) => return None,
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 pub mod mentions {

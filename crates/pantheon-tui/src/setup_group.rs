@@ -464,6 +464,9 @@ pub mod setup {
                 std::process::exit(1);
             }
         };
+        // Snapshot for the review screen: what the file holds now, so the
+        // review lists real changes rather than restating the answers.
+        let before = cfg.clone();
         {
             let mut preserved: Vec<&str> = Vec::new();
             let mut keep = |name: &'static str, set: bool| {
@@ -546,6 +549,59 @@ pub mod setup {
                     models,
                 },
             );
+        }
+
+        // Review before writing: the sections this run actually changes, on one
+        // screen, with the write as the answer. Nothing is written before it,
+        // and a run that changes nothing writes nothing.
+        let mut changed: Vec<&str> = Vec::new();
+        if before.model != cfg.model {
+            changed.push("model");
+        }
+        if before.tools != cfg.tools {
+            changed.push("tools");
+        }
+        if before.websearch != cfg.websearch {
+            changed.push("web search");
+        }
+        if before.browser != cfg.browser {
+            changed.push("browser");
+        }
+        if before.stt != cfg.stt || before.tts != cfg.tts {
+            changed.push("voice");
+        }
+        if before.memory != cfg.memory {
+            changed.push("memory");
+        }
+        if before.computer_use != cfg.computer_use {
+            changed.push("computer use");
+        }
+        if before.policy != cfg.policy {
+            changed.push("permissions");
+        }
+        if before.mcp != cfg.mcp {
+            changed.push("mcp");
+        }
+        if before.skill_deps != cfg.skill_deps {
+            changed.push("skill deps");
+        }
+        if changed.is_empty() {
+            return cfg;
+        }
+        let summary = changed.join(", ");
+        if std::io::stdin().is_terminal() {
+            let apply = crate::prompt::pick_confirm(
+                "Review",
+                &format!("Write these changes: {summary}?"),
+                true,
+            )
+            .unwrap_or(false);
+            if !apply {
+                // Declined: the file stays exactly as it was.
+                return before;
+            }
+        } else {
+            println!("pantheon: changes: {summary}");
         }
 
         match cfg.save(data_dir) {
@@ -1164,6 +1220,146 @@ pub mod setup_wizard {
             .unwrap_or(false)
     }
 
+    /// What an existing install's setup run should do. The first entry changes
+    /// nothing, because a command that is safe to rerun must be safe when
+    /// nothing needs changing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Entry {
+        /// Change nothing.
+        Keep,
+        /// Provider, key and model only.
+        Model,
+        /// Walk every screen again.
+        Everything,
+    }
+
+    /// The current settings, as the answers row of the first screen. `None`
+    /// when there is nothing to review: no config, no model, or a file that
+    /// does not parse (the entry point reports that one instead).
+    fn current_summary(data_dir: &Path) -> Option<Vec<(String, String)>> {
+        let cfg = Config::load(data_dir).ok()?;
+        let model = cfg.model.as_ref()?;
+        if model.model.trim().is_empty() {
+            return None;
+        }
+        let key = model
+            .api_key_env
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "none".to_string());
+        let mcp = cfg.mcp.as_ref().map(|m| m.servers.len()).unwrap_or(0);
+        let off = cfg
+            .tools
+            .as_ref()
+            .map(|t| {
+                ToolGroup::all()
+                    .iter()
+                    .filter(|g| !t.is_enabled(**g))
+                    .count()
+            })
+            .unwrap_or(0);
+        Some(vec![
+            ("provider".to_string(), model.provider.clone()),
+            ("model".to_string(), model.model.clone()),
+            ("key".to_string(), key),
+            ("tools off".to_string(), off.to_string()),
+            ("mcp".to_string(), mcp.to_string()),
+            (
+                "permissions".to_string(),
+                format!("{:?}", cfg.policy.unwrap_or(PolicyPreset::Coder)).to_lowercase(),
+            ),
+        ])
+    }
+
+    /// The first screen on a configured install: the current settings in the
+    /// header, then three choices. Esc keeps everything.
+    fn pick_entry(summary: &[(String, String)]) -> Option<Entry> {
+        let mut chrome = Chrome::part("Setup");
+        for (label, value) in summary {
+            chrome = chrome.answer(label.clone(), value.clone());
+        }
+        let items = vec![
+            Item::new("Keep everything", "keep").desc("change nothing; Enter opens the session"),
+            Item::new("Change the model", "model").desc("provider, key and model only"),
+            Item::new("Reconfigure everything", "all")
+                .desc("walk every screen again; only what you answer is written"),
+        ];
+        let chrome = chrome
+            .status("safe to rerun: nothing changes unless you pick it, and your data is never touched");
+        crate::prompt::pick_with(chrome, items).map(|v| match v.as_str() {
+            "model" => Entry::Model,
+            "all" => Entry::Everything,
+            _ => Entry::Keep,
+        })
+    }
+
+    /// "Change the model": the provider, key and model screens, then a write
+    /// that touches `[model]` (and a typed custom endpoint) and nothing else.
+    fn run_model_only(data_dir: &Path) {
+        let Some((provider, custom, note)) = pick_provider() else {
+            return;
+        };
+        let Some(key_env) = pick_model_key_env(data_dir, &provider, custom.as_ref()) else {
+            return;
+        };
+        let Some(model) = pick_model(&provider, custom.as_ref(), key_env.as_deref(), &note) else {
+            return;
+        };
+        write_model(data_dir, &provider, &model, key_env, custom);
+    }
+
+    /// Write only `[model]` (plus a typed custom endpoint row). Everything the
+    /// section already carried - the fallback chain, the reasoning effort, the
+    /// depth directive, the timeout - is kept: this path asked for a provider
+    /// and a model, not for those to be reset.
+    fn write_model(
+        data_dir: &Path,
+        provider: &str,
+        model: &str,
+        key_env: Option<String>,
+        custom: Option<CustomProviderSpec>,
+    ) {
+        let mut cfg = match Config::load(data_dir) {
+            Ok(c) => c,
+            Err(_) => Config::default(),
+        };
+        let old = cfg.model.clone();
+        cfg.model = Some(ModelSection {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            api_key_env: key_env,
+            fallbacks: old.as_ref().map(|m| m.fallbacks.clone()).unwrap_or_default(),
+            reasoning: old.as_ref().and_then(|m| m.reasoning.clone()),
+            reasoning_budget: old.as_ref().and_then(|m| m.reasoning_budget),
+            depth_directives: old.as_ref().and_then(|m| m.depth_directives),
+            timeout_ms: old.as_ref().and_then(|m| m.timeout_ms),
+        });
+        if let Some(spec) = &custom {
+            let models = cfg
+                .custom_providers
+                .get(&spec.name)
+                .map(|s| s.models.clone())
+                .unwrap_or_default();
+            cfg.custom_providers.insert(
+                spec.name.clone(),
+                crate::config::CustomProviderSection {
+                    label: None,
+                    base_url: spec.base_url.clone(),
+                    api_mode: spec.api_mode.clone(),
+                    key_env: spec.key_env.clone(),
+                    models,
+                },
+            );
+        }
+        match cfg.save(data_dir) {
+            Ok(()) => {
+                println!("pantheon: wrote {}", data_dir.join("config.toml").display());
+                println!("pantheon: model is {provider}/{model}");
+            }
+            Err(e) => eprintln!("pantheon: could not write the config: {e}"),
+        }
+    }
+
     /// Run the wizard to completion, then write the result.
     ///
     /// Esc on the first screen cancels with nothing committed (the
@@ -1172,6 +1368,20 @@ pub mod setup_wizard {
     /// run. A cancelled run writes no config; only key values already
     /// pasted to `.env` persist, as before.
     pub fn run_setup_flow(data_dir: &Path) {
+        // An existing install gets its settings first: the wizard is also the
+        // configuration manager, and a rerun that changed something nobody
+        // asked about would make the whole command unsafe to run.
+        if let Some(summary) = current_summary(data_dir) {
+            match pick_entry(&summary) {
+                Some(Entry::Model) => {
+                    run_model_only(data_dir);
+                    return;
+                }
+                Some(Entry::Everything) => {}
+                // Keep, or Esc at the menu: nothing is written.
+                _ => return,
+            }
+        }
         // --- Mode → provider → key → model, with back navigation --------
         // Asked first, because mode decides every other screen. Blank
         // Slate skips the whole agent section, so it short-circuits
@@ -1548,7 +1758,7 @@ pub mod setup_wizard {
         // permissions screen. Session search is default-on and hidden from the
         // options.
         let tools = if wants(Section::Tools) {
-            pick_tools()
+            pick_tools(data_dir)
         } else {
             ToolGroup::all().to_vec()
         };
@@ -2215,44 +2425,61 @@ pub mod setup_wizard {
         // means the key is wrong or missing, and the note says so.
         let key = resolve_key(key_env);
         let key_name = key_env.unwrap_or("the API key");
-        let (live, note): (Vec<crate::model_catalog::LiveModel>, Option<String>) = {
-            let keyed = if key.is_empty() {
-                Err(crate::model_catalog::FetchError::Auth)
-            } else {
-                crate::model_catalog::fetch_live_models_keyed(&base_url, &key, api_mode)
-            };
-            match keyed {
-                Ok(l) => (l, None),
-                Err(crate::model_catalog::FetchError::Auth) => {
-                    if !key.is_empty() {
-                        // A key was sent and the endpoint refused it. Saying
-                        // "rejected" is the honest signal; "not set" would
-                        // send the user to export a key they already have.
-                        (
-                            Vec::new(),
-                            Some(format!(
-                                "the {label} key was rejected (401); check {key_name} is correct"
-                            )),
-                        )
-                    } else {
-                        // No key at all: try keyless, then name the unset var
-                        // so the fix is obvious.
-                        match crate::model_catalog::fetch_live_models(&base_url) {
-                            Ok(l) => (l, None),
-                            Err(_) => (
-                                Vec::new(),
-                                Some(format!(
-                                    "{key_name} is not set; export it or paste it during setup to load the full list"
-                                )),
-                            ),
-                        }
-                    }
-                }
-                Err(e) => (
+        // The fetch runs on its own thread while a screen waits for it: this is
+        // the one step that is not a question, and a fetch with no screen looks
+        // like a hung terminal for as long as the HTTP timeout. Esc drops to the
+        // curated list instead of waiting it out.
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let base = base_url.clone();
+            let key = key.clone();
+            std::thread::spawn(move || {
+                let result = if key.is_empty() {
+                    Err(crate::model_catalog::FetchError::Auth)
+                } else {
+                    crate::model_catalog::fetch_live_models_keyed(&base, &key, api_mode)
+                };
+                let _ = tx.send(result);
+            });
+        }
+        let wait = Chrome::part("Agent")
+            .answer("provider", label.clone())
+            .status(format!("fetching models from {label}…"));
+        let fetched = crate::prompt::wait_with(wait, rx);
+        let (live, note): (Vec<crate::model_catalog::LiveModel>, Option<String>) = match fetched {
+            None => (
+                Vec::new(),
+                Some("using the curated list; the live fetch was cancelled".to_string()),
+            ),
+            Some(Err(crate::model_catalog::FetchError::Auth)) if !key.is_empty() => {
+                // A key was sent and the endpoint refused it. Saying
+                // "rejected" is the honest signal; "not set" would send the
+                // user to export a key they already have.
+                (
                     Vec::new(),
-                    Some(format!("live list unavailable ({})", e.kind())),
-                ),
+                    Some(format!(
+                        "the {label} key was rejected (401); check {key_name} is correct"
+                    )),
+                )
             }
+            Some(Err(crate::model_catalog::FetchError::Auth)) => {
+                // No key at all: try keyless, then name the unset var so the
+                // fix is obvious.
+                match crate::model_catalog::fetch_live_models(&base_url) {
+                    Ok(l) => (l, None),
+                    Err(_) => (
+                        Vec::new(),
+                        Some(format!(
+                            "{key_name} is not set; export it or paste it during setup to load the full list"
+                        )),
+                    ),
+                }
+            }
+            Some(Err(e)) => (
+                Vec::new(),
+                Some(format!("live list unavailable ({})", e.kind())),
+            ),
+            Some(Ok(list)) => (list, None),
         };
 
         let rows = crate::model_catalog::merge_model_rows(&curated, &live);
@@ -2311,22 +2538,18 @@ pub mod setup_wizard {
     /// groups. Everything is pre-selected (absent = enabled); session
     /// search stays on and is not listed. Esc keeps every tool on; a
     /// confirmed empty selection turns them all off.
-    fn pick_tools() -> Vec<ToolGroup> {
+    fn pick_tools(data_dir: &Path) -> Vec<ToolGroup> {
         let items: Vec<Item> = ToolGroup::all()
             .iter()
             .map(|g| Item::new(g.label(), g.key()).desc(tool_group_desc(*g)))
             .collect();
-        // Everything except Extensions is preselected: the runtime gates each
-        // one - Computer Use included - behind the ToolGroup toggle, the CUA
-        // driver binary, the MCP server approval, and per-call human
-        // approval under the default policy. Extensions (MCP/plugin servers)
-        // start off so a first run does not force an MCP-setup screen into
-        // the core config flow; opting in enables it on demand.
-        let preselected: Vec<&str> = ToolGroup::all()
-            .iter()
-            .filter(|g| **g != ToolGroup::Plugins)
-            .map(|g| g.key())
-            .collect();
+        // Seeded from `[tools]`: a group the operator turned off stays off, so
+        // the checklist is a view of the config rather than a reset of it. With
+        // no `[tools]` section the first run keeps the wizard's own default -
+        // everything on but Extensions (MCP/plugin servers), which would force
+        // an MCP screen into a first run.
+        let preselected: Vec<ToolGroup> = enabled_tools(data_dir);
+        let preselected: Vec<&str> = preselected.iter().map(|g| g.key()).collect();
         let chrome = Chrome::part("Tools").status(
             "space toggles  ·  enter confirms  ·  session search stays on and is not listed",
         );
@@ -2334,6 +2557,20 @@ pub mod setup_wizard {
             Some(checked) => checked.iter().filter_map(|k| ToolGroup::parse(k)).collect(),
             None => ToolGroup::all().to_vec(),
         }
+    }
+
+    /// The groups this config has on, for the Tools screen's preselection.
+    fn enabled_tools(data_dir: &Path) -> Vec<ToolGroup> {
+        let cfg = Config::load(data_dir).ok();
+        let section = cfg.as_ref().and_then(|c| c.tools.as_ref());
+        ToolGroup::all()
+            .iter()
+            .cloned()
+            .filter(|g| match section {
+                Some(t) => t.is_enabled(*g),
+                None => *g != ToolGroup::Plugins,
+            })
+            .collect()
     }
 
     /// One-line blurb per tool group. Groups with a provider screen say

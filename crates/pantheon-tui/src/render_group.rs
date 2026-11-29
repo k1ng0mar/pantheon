@@ -394,6 +394,26 @@ pub mod render {
             }
         }
     }
+
+    /// A screen that waits rather than asks: the wizard's panel with its
+    /// answers row and one note, for the single step that is a network fetch.
+    /// Esc is the way out, so the note says so.
+    pub fn draw_wait(f: &mut ratatui::Frame, area: Rect, c: &Chrome) {
+        let (_, body, _status, foot) = draw_wizard_frame(f, area, c);
+        let lines = vec![
+            Line::from(Span::styled(
+                c.status.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "press esc to use the curated list",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+        f.render_widget(Paragraph::new(Span::raw("")), foot);
+    }
 }
 
 pub mod widget {
