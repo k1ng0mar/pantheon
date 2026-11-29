@@ -4793,6 +4793,9 @@ pub mod richtext {
 
     /// Encode raw RGB as Sixel. Palette is uniform 3-3-2 (256 entries max, only
     /// the used ones are defined); each band is 6 pixel rows tall.
+    // `as_chunks`, which this lint suggests, is still unstable on the pinned
+    // toolchain, so `chunks_exact` is the stable spelling of the same walk.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     pub fn encode_sixel(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
         let w = w as usize;
         let h = h as usize;

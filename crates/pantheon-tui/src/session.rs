@@ -7171,6 +7171,18 @@ fn composer_line_spans(
     spans
 }
 
+/// One row of chips above the box for the files named in the draft.
+///
+/// Read-only: the draft owns the attachment, so deleting the path removes the
+/// chip. The row is clipped by display width, so a long name or a CJK file name
+/// cannot break the frame.
+fn composer_chip_line(state: &TuiState, th: &theme::Theme, width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        files::chip_line(&state.composer_files, width),
+        Style::default().fg(th.dim),
+    ))
+}
+
 /// Composer: a rounded box with a dim border and a blue
 /// left accent, a prompt row, and the provider row inside the box
 /// (`Provider: … · <mode>`, `? Commands` right). Exactly 4 rows tall;
@@ -7628,18 +7640,6 @@ fn composer_token_line(state: &TuiState, th: &theme::Theme) -> Option<Line<'stat
 /// Input block at the foot of the left column, base design: ONE
 /// unified bordered box, exactly 4 rows (top border, prompt row,
 /// provider row, bottom border), plus the token line directly below
-/// One row of chips above the box for the files named in the draft.
-///
-/// Read-only: the draft owns the attachment, so deleting the path removes the
-/// chip. The row is clipped by display width, so a long name or a CJK file name
-/// cannot break the frame.
-fn composer_chip_line(state: &TuiState, th: &theme::Theme, width: usize) -> Line<'static> {
-    Line::from(Span::styled(
-        files::chip_line(&state.composer_files, width),
-        Style::default().fg(th.dim),
-    ))
-}
-
 /// the box when tokens are nonzero. The provider line lives INSIDE
 /// the box, below the input. There is no separate footer row beneath it. The prompt row reuses `bordered_row`'s language from the
 /// splash `render_composer_box`, not a second border implementation;

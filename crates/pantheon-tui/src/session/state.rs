@@ -942,7 +942,10 @@ mod tests {
         assert_eq!(center.pending_count(), 0);
         let settled = center.settled_recent().expect("outcome lingers");
         assert_eq!(settled.outcome, Some(Outcome::Cancelled));
-        assert_eq!(center.focused(), None, "settled prompts take no keys");
+        assert!(
+            center.focused().is_none(),
+            "settled prompts take no keys"
+        );
     }
 
     #[test]
