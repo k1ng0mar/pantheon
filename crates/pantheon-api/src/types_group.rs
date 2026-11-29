@@ -3248,11 +3248,13 @@ pub mod logging {
         let queue = NOTICES.get_or_init(|| {
             std::sync::Mutex::new(std::collections::VecDeque::with_capacity(NOTICE_LIMIT))
         });
-        if let Ok(mut queue) = queue.lock() {
-            if queue.len() < NOTICE_LIMIT {
-                queue.push_back(msg.to_string());
-            }
+        let Ok(mut queue) = queue.lock() else {
+            return;
+        };
+        if queue.len() >= NOTICE_LIMIT {
+            return;
         }
+        queue.push_back(msg.to_string());
     }
 
     /// Take every queued notice. Only the surface that shows them calls
