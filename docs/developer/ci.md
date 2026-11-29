@@ -8,7 +8,7 @@ Five workflows live in `.github/workflows/`:
 | `release.yml` | `v*`, `desktop-v*` tag push, manual desktop build | `route`, `cli-build`, `cli-publish`, `desktop-build`, `desktop-sbom`, `desktop-publish`, `desktop-npm` |
 | `pages.yml` | docs changes | documentation site |
 | `weekly.yml` | weekly cron | fmt, clippy, test, audit |
-| `format.yml` | every push to `master`, manual dispatch | `fmt`: formats both workspaces, publishes `ci/fmt` |
+| `format.yml` | every push to `master`, manual dispatch | `fmt`: formats both workspaces and the docs pages, publishes `ci/fmt` |
 
 ## The jobs
 
@@ -19,18 +19,20 @@ Five workflows live in `.github/workflows/`:
 `dtolnay/rust-toolchain` so a toolchain change is one reviewable edit.
 
 **`format.yml`** — the formatter for contributors without a local Rust
-toolchain. It runs `cargo fmt --all` over the workspace and
+toolchain or shell. It runs `cargo fmt --all` over the workspace,
 `cargo fmt --all --manifest-path desktop/src-tauri/Cargo.toml` over the desktop
-crate, and publishes the result as the `ci/fmt` branch, force-with-lease, and
-never to `master`. When the tree is already formatted it exits without a commit.
-Pull `ci/fmt` into `master` as a fast-forward:
+crate, and `python3 web/build.py` over the site, then publishes the result as
+the `ci/fmt` branch, force-with-lease, and never to `master`. When nothing
+changed it exits without a commit. Pull `ci/fmt` into `master` as a
+fast-forward:
 
 ```sh
 git fetch origin ci/fmt && git merge --ff-only origin/ci/fmt
 ```
 
-It is not a replacement for `check`: the check job is what keeps the tree
-formatted, and this job is how a tree that drifted gets back.
+It is not a replacement for `check` or for the `deploy` job's committed-pages
+check: those are what keep the tree honest, and this job is how a tree that
+drifted gets back.
 
 **`build`** — release build plus a smoke run of the artifact
 (`pantheon --version`, `pantheon --help`). A green test suite must not be

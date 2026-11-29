@@ -1,18 +1,17 @@
-# Formats the Rust tree on a runner and publishes the result as a branch.
-#
-# Whoever maintains this repository may have no Rust toolchain, and the log of
-# `cargo fmt --all --check` is not a patch anyone should apply by hand. This
-# workflow is the toolchain: it formats both workspaces and pushes the result to
-# `ci/fmt`, which is pulled into `master` as a fast-forward. It never writes to
-# `master` itself, and it exits without a commit when the tree is already
-# formatted.
+# Regenerates what this repository checks but cannot fix locally: the Rust tree
+# `cargo fmt --check` reads, and the `web/*.html` pages `python3 web/build.py`
+# writes. The maintainer may have neither a Rust toolchain nor a shell, and a
+# log of diffs is not a patch anyone should apply by hand. This workflow is the
+# toolchain: it regenerates both and pushes the result to `ci/fmt`, which is
+# pulled into `master` as a fast-forward. It never writes to `master` itself,
+# and it exits without a commit when nothing changed.
 name: format
 
 on:
   workflow_dispatch:
   # Runs on every push to `master`, not just on changes to this file: the point
-  # is to publish `ci/fmt` after work that could not be formatted locally. The
-  # step below exits without a commit when the tree is already clean, so the
+  # is to publish `ci/fmt` after work that could not be regenerated locally.
+  # The last step exits without a commit when the tree already matches, so the
   # publish that follows a pulled `ci/fmt` does not loop.
   push:
     branches: [master]
@@ -34,17 +33,19 @@ jobs:
         run: |
           cargo fmt --all
           cargo fmt --all --manifest-path desktop/src-tauri/Cargo.toml
+      - name: regenerate the docs pages
+        run: python3 web/build.py
       - name: publish when there is anything to publish
         run: |
           if git diff --quiet; then
-            echo "already formatted"
+            echo "already regenerated"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B ci/fmt
           git add -A
-          git commit -m "format the rust tree"
+          git commit -m "format the rust tree and regenerate the docs pages"
           # The branch belongs to this workflow alone; the lease still refuses
           # to overwrite a branch that moved between the checkout and the push.
           git fetch origin ci/fmt || true
