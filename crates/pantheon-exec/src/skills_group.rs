@@ -817,8 +817,7 @@ pub mod skills {
         match ideal {
             None => out.push(AnatomyIssue {
                 section: "Ideal State",
-                problem: "missing: add `## Ideal State` with at least two testable outcomes"
-                    .into(),
+                problem: "missing: add `## Ideal State` with at least two testable outcomes".into(),
             }),
             Some(n) if n < 2 => out.push(AnatomyIssue {
                 section: "Ideal State",

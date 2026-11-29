@@ -145,8 +145,14 @@ mod tests {
             |_| Ok("ok".into()),
         );
         apply(&mut reg, Profile::Safe);
-        assert!(reg.get("skill_exec").is_none(), "dynamic capability dropped");
-        assert!(reg.get("schedule").is_some(), "allowlisted dynamic tool kept");
+        assert!(
+            reg.get("skill_exec").is_none(),
+            "dynamic capability dropped"
+        );
+        assert!(
+            reg.get("schedule").is_some(),
+            "allowlisted dynamic tool kept"
+        );
     }
 
     #[test]

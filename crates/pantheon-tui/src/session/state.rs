@@ -371,19 +371,15 @@ impl Interaction {
                 Hint::new("enter", "apply"),
                 Hint::new("esc", "cancel"),
             ],
-            InteractionKind::Input => vec![
-                Hint::new("enter", "send"),
-                Hint::new("esc", "cancel"),
-            ],
+            InteractionKind::Input => vec![Hint::new("enter", "send"), Hint::new("esc", "cancel")],
             InteractionKind::PlanReview => vec![
                 Hint::new("a", "approve the plan"),
                 Hint::new("d", "ask for changes"),
                 Hint::new("esc", "later"),
             ],
-            InteractionKind::Authentication => vec![
-                Hint::new("enter", "sign in"),
-                Hint::new("esc", "later"),
-            ],
+            InteractionKind::Authentication => {
+                vec![Hint::new("enter", "sign in"), Hint::new("esc", "later")]
+            }
             InteractionKind::DiffReview => vec![
                 Hint::new("a", "accept"),
                 Hint::new("d", "reject"),
@@ -725,9 +721,9 @@ impl ActivityCenter {
             if !hit.pending() {
                 continue;
             }
-            let still_wanted = wanted.iter().any(|w| {
-                w.kind == hit.kind && w.lane == hit.lane && w.subject == hit.subject
-            });
+            let still_wanted = wanted
+                .iter()
+                .any(|w| w.kind == hit.kind && w.lane == hit.lane && w.subject == hit.subject);
             if !still_wanted {
                 hit.status = InteractionStatus::Settled;
                 hit.outcome = Some(Outcome::Cancelled);
@@ -1007,11 +1003,21 @@ mod tests {
         center.sync(&approval_facts(), &[]);
         assert!(center.blocking().is_some(), "an approval parks the turn");
         let settled = center
-            .settle(InteractionKind::Approval, "tool:shell", Outcome::Granted, 1_500)
+            .settle(
+                InteractionKind::Approval,
+                "tool:shell",
+                Outcome::Granted,
+                1_500,
+            )
             .expect("settles");
         assert_eq!(settled.outcome, Some(Outcome::Granted));
         assert!(center
-            .settle(InteractionKind::Approval, "tool:shell", Outcome::Denied, 1_600)
+            .settle(
+                InteractionKind::Approval,
+                "tool:shell",
+                Outcome::Denied,
+                1_600
+            )
             .is_none());
         assert!(center.blocking().is_none());
     }
@@ -1027,10 +1033,7 @@ mod tests {
         };
         center.sync(&facts, &[]);
         let prompts = center.pending();
-        let trust = prompts
-            .iter()
-            .find(|i| i.is_trust())
-            .expect("trust prompt");
+        let trust = prompts.iter().find(|i| i.is_trust()).expect("trust prompt");
         assert_eq!(trust.trust_tool(), Some("shell"));
         assert_eq!(trust.options, vec!["session", "always"]);
         let keys: Vec<&str> = trust.hints().iter().map(|h| h.key).collect();

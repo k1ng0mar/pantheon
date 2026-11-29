@@ -202,7 +202,14 @@ fn classify(low: &str, ev: &Evidence) -> Option<String> {
     // Deploy claims: a claim of "live"/"deployed"/"shipped" needs the command.
     if has_any(
         low,
-        &["deployed", "shipped", "released", "published", "live at", "is live"],
+        &[
+            "deployed",
+            "shipped",
+            "released",
+            "published",
+            "live at",
+            "is live",
+        ],
     ) && !ev.any_command_contains(&["deploy", "publish", "release", "push", "gh "])
     {
         return Some("no deploy or publish command ran in this turn".into());
@@ -303,7 +310,10 @@ mod tests {
     fn build_and_deploy_claims_need_their_own_probe() {
         let f = check(&turn("The build is green.", vec![("shell", "cargo test")]));
         assert_eq!(f[0].reason, "no build or compile command ran in this turn");
-        let f = check(&turn("Deployed to production.", vec![("shell", "cargo build")]));
+        let f = check(&turn(
+            "Deployed to production.",
+            vec![("shell", "cargo build")],
+        ));
         assert_eq!(f[0].reason, "no deploy or publish command ran in this turn");
     }
 
@@ -317,7 +327,10 @@ mod tests {
         // edited with nothing run: flagged
         let f = check(&turn("Fixed the parser.", vec![("edit_file", "src/p.rs")]));
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0].reason, "files changed but no command ran to check them");
+        assert_eq!(
+            f[0].reason,
+            "files changed but no command ran to check them"
+        );
     }
 
     #[test]

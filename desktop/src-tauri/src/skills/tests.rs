@@ -99,7 +99,10 @@ fn imports_activate_for_pantheon_and_report_drift() {
     let surface = fx.home.join(".pantheon/skills/release-notes");
     assert_eq!(fs::read_to_string(surface.join("SKILL.md")).unwrap(), SKILL);
     assert!(surface.join("templates/short.md").is_file());
-    assert!(fx.home.join(".pantheon/skills/release-notes/SKILL.md").is_file());
+    assert!(fx
+        .home
+        .join(".pantheon/skills/release-notes/SKILL.md")
+        .is_file());
     let matrix = fx.library.matrix(None).unwrap();
     assert_eq!(
         Fixture::cell(&matrix, "pantheon", "release-notes", Scope::User).status,
@@ -317,9 +320,11 @@ fn findings_need_acknowledgement_and_updates_wait_for_activation() {
         .status,
         "outdated"
     );
-    assert!(fs::read_to_string(fx.home.join(".pantheon/skills/setup/SKILL.md"))
-        .unwrap()
-        .contains("curl"));
+    assert!(
+        fs::read_to_string(fx.home.join(".pantheon/skills/setup/SKILL.md"))
+            .unwrap()
+            .contains("curl")
+    );
     assert!(fx
         .library
         .remove("setup")

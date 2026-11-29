@@ -1611,10 +1611,7 @@ pub mod runs {
                             md.push_str(&format!("## Reasoning\n\n{}\n\n", redact(&t)));
                         }
                         TranscriptItem::AgentNote { sender, text } => {
-                            md.push_str(&format!(
-                                "## Agent: {sender}\n\n{}\n\n",
-                                redact(&text)
-                            ));
+                            md.push_str(&format!("## Agent: {sender}\n\n{}\n\n", redact(&text)));
                         }
                         TranscriptItem::Ui {
                             ui_id, document, ..

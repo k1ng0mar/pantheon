@@ -253,9 +253,7 @@ fn validated(
     }
     if let Some(existing) = existing {
         if existing.provider != input.provider {
-            return Err(
-                "A connection's agent cannot change. Add a new connection instead.".into(),
-            );
+            return Err("A connection's agent cannot change. Add a new connection instead.".into());
         }
     }
     let name = input.name.trim().to_owned();
@@ -706,9 +704,10 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        assert!(other
-            .env
-            .contains(&("PANTHEON_DATA_DIR".into(), "/Users/me/.pantheon-work".into())));
+        assert!(other.env.contains(&(
+            "PANTHEON_DATA_DIR".into(),
+            "/Users/me/.pantheon-work".into()
+        )));
     }
 
     #[test]

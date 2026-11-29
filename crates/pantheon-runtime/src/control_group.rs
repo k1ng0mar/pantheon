@@ -425,10 +425,7 @@ pub mod agui {
             if !valid_task_id(task) {
                 return Err(RpcError::invalid_params("bad task_id"));
             }
-            let mime = pa
-                .mime
-                .as_deref()
-                .unwrap_or("application/octet-stream");
+            let mime = pa.mime.as_deref().unwrap_or("application/octet-stream");
             let bytes = if let Some(text) = pa.text.as_deref() {
                 text.as_bytes().to_vec()
             } else if let Some(array) = pa.bytes.as_deref() {
@@ -1067,7 +1064,8 @@ pub mod agui_serve {
                 // memory matters more than a perfect eviction policy here.
                 map.retain(|_, e| e.at.elapsed() <= TTL);
                 if map.len() >= MAX_ENTRIES {
-                    if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone())
+                    if let Some(oldest) =
+                        map.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone())
                     {
                         map.remove(&oldest);
                     }
@@ -1128,14 +1126,20 @@ pub mod agui_serve {
 
     #[cfg(test)]
     mod idempotency_tests {
-        use super::idempotency::{lookup, store, Lookup, TTL};
         use super::fingerprint_of;
+        use super::idempotency::{lookup, store, Lookup, TTL};
 
         #[test]
         fn fingerprint_ignores_the_jsonrpc_id_but_not_the_params() {
-            let a = fingerprint_of(r#"{"jsonrpc":"2.0","id":1,"method":"agui.send","params":{"text":"hi"}}"#);
-            let b = fingerprint_of(r#"{"jsonrpc":"2.0","id":9,"method":"agui.send","params":{"text":"hi"}}"#);
-            let c = fingerprint_of(r#"{"jsonrpc":"2.0","id":9,"method":"agui.send","params":{"text":"bye"}}"#);
+            let a = fingerprint_of(
+                r#"{"jsonrpc":"2.0","id":1,"method":"agui.send","params":{"text":"hi"}}"#,
+            );
+            let b = fingerprint_of(
+                r#"{"jsonrpc":"2.0","id":9,"method":"agui.send","params":{"text":"hi"}}"#,
+            );
+            let c = fingerprint_of(
+                r#"{"jsonrpc":"2.0","id":9,"method":"agui.send","params":{"text":"bye"}}"#,
+            );
             assert_eq!(a, b, "a retry renumbers the id and must still match");
             assert_ne!(a, c, "different params are a different request");
         }

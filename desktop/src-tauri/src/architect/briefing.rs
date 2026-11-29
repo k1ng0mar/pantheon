@@ -61,10 +61,7 @@ mod tests {
         let rules = fingerprint("rules");
         assert!(needs_full(None, rules, true));
         let first = next(None, rules, 0, true);
-        assert!(
-            needs_full(Some(&first), rules, false),
-            "a new conversation"
-        );
+        assert!(needs_full(Some(&first), rules, false), "a new conversation");
         assert!(
             needs_full(Some(&first), fingerprint("changed"), true),
             "changed rules"

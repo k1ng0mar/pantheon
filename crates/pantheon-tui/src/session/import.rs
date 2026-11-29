@@ -250,7 +250,10 @@ fn events_from_line(line: &str) -> Vec<Event> {
                     } else if ty == "tool_result"
                         && b.get("is_error").and_then(|e| e.as_bool()) == Some(true)
                     {
-                        let t = block_text(b.get("content").unwrap_or(&serde_json::Value::Null), &["text"]);
+                        let t = block_text(
+                            b.get("content").unwrap_or(&serde_json::Value::Null),
+                            &["text"],
+                        );
                         if !t.trim().is_empty() {
                             out.push(Event {
                                 kind: EventKind::Error,
@@ -645,17 +648,18 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-import-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-import-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
     }
 
     fn write_session(home: &Path, cwd: &str, id: &str, lines: &[&str]) -> PathBuf {
-        let dir = home.join(".claude").join("projects").join(claude_dir_name(cwd));
+        let dir = home
+            .join(".claude")
+            .join("projects")
+            .join(claude_dir_name(cwd));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{id}.jsonl"));
         std::fs::write(&path, lines.join("\n")).unwrap();
@@ -686,11 +690,7 @@ mod tests {
         // make the "new" file strictly newer
         let newer = home.join(".claude/projects/-work-alpha/new.jsonl");
         std::thread::sleep(std::time::Duration::from_millis(10));
-        std::fs::write(
-            &newer,
-            [user("second"), assistant_text("done")].join("\n"),
-        )
-        .unwrap();
+        std::fs::write(&newer, [user("second"), assistant_text("done")].join("\n")).unwrap();
 
         let folders = accepted_folders(&cwd);
         let found = find_sessions(&home, &folders, 10);
@@ -703,7 +703,8 @@ mod tests {
     fn parse_skips_sidechains_and_meta_and_keeps_both_roles() {
         let home = scratch("parse");
         let side = serde_json::json!({"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent chatter"}]}}).to_string();
-        let meta = serde_json::json!({"type":"user","isMeta":true,"message":{"content":"meta"}}).to_string();
+        let meta = serde_json::json!({"type":"user","isMeta":true,"message":{"content":"meta"}})
+            .to_string();
         let path = write_session(
             &home,
             "/work/x",
@@ -724,8 +725,10 @@ mod tests {
         });
         assert_eq!(p.message_count, 2, "sidechain/meta excluded");
         assert_eq!(p.first_user_message, "fix the parser");
-        assert!(p.events.iter().any(|e| e.kind == EventKind::Edit
-            && e.text == "src/parser.rs"));
+        assert!(p
+            .events
+            .iter()
+            .any(|e| e.kind == EventKind::Edit && e.text == "src/parser.rs"));
         assert!(!p.events.iter().any(|e| e.text.contains("subagent chatter")));
     }
 
@@ -792,7 +795,10 @@ url postgres://user:hunter2pass@db:5432/x\n";
             first_user_message: "opening request".into(),
         };
         let extract = build_extract(&p);
-        assert!(extract.chars().count() <= INPUT_CAP_CHARS, "extract is bounded");
+        assert!(
+            extract.chars().count() <= INPUT_CAP_CHARS,
+            "extract is bounded"
+        );
         assert!(extract.contains("opening request"), "header survives");
         assert!(extract.contains("line 3999"), "newest events survive");
         assert!(extract.contains("[earlier part of the session omitted]"));
@@ -1017,10 +1023,7 @@ pub fn find_for_source(
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if !meta.is_file()
-                || meta.len() < MIN_SESSION_BYTES
-                || meta.len() > MAX_SESSION_BYTES
-            {
+            if !meta.is_file() || meta.len() < MIN_SESSION_BYTES || meta.len() > MAX_SESSION_BYTES {
                 continue;
             }
             let modified_ms = meta
@@ -1061,9 +1064,16 @@ fn is_session_file(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ["config", "auth", "credential", "secret", "settings", "token"]
-        .iter()
-        .any(|bad| name.contains(bad))
+    if [
+        "config",
+        "auth",
+        "credential",
+        "secret",
+        "settings",
+        "token",
+    ]
+    .iter()
+    .any(|bad| name.contains(bad))
     {
         return false;
     }

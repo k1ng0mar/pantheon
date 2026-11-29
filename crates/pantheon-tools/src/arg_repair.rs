@@ -90,7 +90,10 @@ fn repair_text(text: &str, note: &mut RepairNote) -> Option<Value> {
     }
 
     // Python literals outside strings.
-    let py = replace_outside_strings(&t, &[("True", "true"), ("False", "false"), ("None", "null")]);
+    let py = replace_outside_strings(
+        &t,
+        &[("True", "true"), ("False", "false"), ("None", "null")],
+    );
     if py != t {
         note.repairs.push("python literals");
         t = py;

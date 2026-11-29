@@ -112,17 +112,9 @@ impl ToolRegistry {
     /// Drop every tool whose capability the predicate rejects. Used by the
     /// surface profile: a `safe` session never sees a mutating tool at all,
     /// which is stronger than gating each call.
-    pub fn retain(
-        &mut self,
-        keep: impl Fn(&str, &Capability, bool) -> bool,
-    ) {
-        self.tools.retain(|name, tool| {
-            keep(
-                name,
-                &tool.capability,
-                tool.extra_capabilities.is_some(),
-            )
-        });
+    pub fn retain(&mut self, keep: impl Fn(&str, &Capability, bool) -> bool) {
+        self.tools
+            .retain(|name, tool| keep(name, &tool.capability, tool.extra_capabilities.is_some()));
         self.loaded.retain(|name| self.tools.contains_key(name));
     }
 

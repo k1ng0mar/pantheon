@@ -14,10 +14,10 @@
 //! Jobs are ordinary scheduler rows, so `/schedule`, the dashboard and the
 //! ticker see them with no extra plumbing.
 
-use crate::tools::{ToolRegistry, tool_err};
+use crate::tools::{tool_err, ToolRegistry};
 use pantheon_api::capability::Capability;
 use pantheon_api::error::Layer;
-use pantheon_scheduler::{Job, ScheduleKind, load_jobs, normalize_cron_expr, save_jobs};
+use pantheon_scheduler::{load_jobs, normalize_cron_expr, save_jobs, Job, ScheduleKind};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -37,14 +37,12 @@ fn perr(code: &str, cause: String) -> pantheon_api::error::PantheonError {
 fn capabilities(args: &str) -> Vec<Capability> {
     let action = serde_json::from_str::<Value>(args)
         .ok()
-        .and_then(|v| {
-            v.get("action")
-                .and_then(|a| a.as_str())
-                .map(str::to_string)
-        })
+        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string))
         .unwrap_or_default();
     match action.as_str() {
-        "create" | "remove" | "pause" | "resume" => vec![Capability::Other("schedule.write".into())],
+        "create" | "remove" | "pause" | "resume" => {
+            vec![Capability::Other("schedule.write".into())]
+        }
         _ => Vec::new(),
     }
 }
@@ -80,7 +78,10 @@ pub fn register(reg: &mut ToolRegistry, data_dir: PathBuf) {
     );
 }
 
-fn run(args: &str, data_dir: &std::path::Path) -> Result<String, pantheon_api::error::PantheonError> {
+fn run(
+    args: &str,
+    data_dir: &std::path::Path,
+) -> Result<String, pantheon_api::error::PantheonError> {
     let v: Value = serde_json::from_str(args).map_err(|e| perr("SCHEDULE_ARGS", e.to_string()))?;
     let action = v
         .get("action")
@@ -189,7 +190,10 @@ fn job_kind(v: &Value) -> Result<ScheduleKind, pantheon_api::error::PantheonErro
     }
     if let Some(at) = v.get("at_ms").and_then(Value::as_i64) {
         if at <= 0 {
-            return Err(perr("SCHEDULE_ONESHOT", "at_ms must be a positive epoch".into()));
+            return Err(perr(
+                "SCHEDULE_ONESHOT",
+                "at_ms must be a positive epoch".into(),
+            ));
         }
         return Ok(ScheduleKind::OneShot { at_ms: at });
     }
@@ -210,7 +214,13 @@ fn describe_kind(kind: &ScheduleKind) -> String {
 fn default_id(task: &str) -> String {
     let slug: String = task
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let slug = slug.trim_matches('-');
     let short: String = slug.chars().take(32).collect();
@@ -287,9 +297,17 @@ mod tests {
         assert_eq!(err.code, "SCHEDULE_CRON");
         let err = run(r#"{"action":"remove","id":"nope"}"#, d.path()).unwrap_err();
         assert_eq!(err.code, "SCHEDULE_NO_JOB");
-        let err = run(r#"{"action":"create","id":"a","cron":"@daily","task":"x"}"#, d.path()).unwrap();
+        let err = run(
+            r#"{"action":"create","id":"a","cron":"@daily","task":"x"}"#,
+            d.path(),
+        )
+        .unwrap();
         assert!(err.contains("a"));
-        let err = run(r#"{"action":"create","id":"a","cron":"@daily","task":"y"}"#, d.path()).unwrap_err();
+        let err = run(
+            r#"{"action":"create","id":"a","cron":"@daily","task":"y"}"#,
+            d.path(),
+        )
+        .unwrap_err();
         assert_eq!(err.code, "SCHEDULE_DUPLICATE");
     }
 

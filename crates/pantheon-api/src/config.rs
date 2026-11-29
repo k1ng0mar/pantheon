@@ -4575,10 +4575,7 @@ mod fix_pass4_leaf1_tests {
             )]),
             tui: Some(TuiSection::default()),
             custom_providers: HashMap::from([("x".to_string(), CustomProviderSection::default())]),
-            image_providers: HashMap::from([(
-                "x".to_string(),
-                ImageProviderSection::default(),
-            )]),
+            image_providers: HashMap::from([("x".to_string(), ImageProviderSection::default())]),
             agents: HashMap::from([("x".to_string(), AgentIdentity::default())]),
         };
         let value = toml::Value::try_from(&full).expect("Config serializes");

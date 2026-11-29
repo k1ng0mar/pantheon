@@ -657,13 +657,11 @@ pub fn worktree_branch_name(branch: &str) -> Result<String, String> {
         );
     }
     // Keep explicitly named historical branches intact when creating worktrees.
-    Ok(
-        if branch.starts_with("pantheon/") {
-            branch.to_string()
-        } else {
-            format!("pantheon/{branch}")
-        },
-    )
+    Ok(if branch.starts_with("pantheon/") {
+        branch.to_string()
+    } else {
+        format!("pantheon/{branch}")
+    })
 }
 
 fn ref_exists(root: &Path, reference: &str) -> Result<bool, String> {
@@ -2270,7 +2268,12 @@ mod tests {
             assert_eq!(unchanged.model, "sonnet");
             assert_eq!(unchanged.project_id, source.project_id);
             let changed = store
-                .configure(&task.id, "pantheon", "pantheon-code", Some(&source.project_id))
+                .configure(
+                    &task.id,
+                    "pantheon",
+                    "pantheon-code",
+                    Some(&source.project_id),
+                )
                 .unwrap();
             assert_eq!(changed.provider, "pantheon");
             assert_eq!(changed.worktree_path, task.worktree_path);

@@ -252,7 +252,8 @@ mod tests {
     ];
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pantheon-composer-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-composer-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
@@ -272,7 +273,12 @@ mod tests {
         assert_eq!((file.width, file.height), (Some(1), Some(1)));
         assert_eq!(file.bytes, TINY_PNG.len() as u64);
         // Quoted and deduplicated, the way a drag-and-drop arrives.
-        let twice = format!("'{}' and {} and {} and /nope/missing.png", shot.display(), shot.display(), shot.display());
+        let twice = format!(
+            "'{}' and {} and {} and /nope/missing.png",
+            shot.display(),
+            shot.display(),
+            shot.display()
+        );
         assert_eq!(scan(&twice).len(), 1, "deduplicated");
         // A directory is not a file, and `@path` belongs to the mention picker.
         let nothing = format!("{} @{}", dir.display(), shot.display());
@@ -288,18 +294,13 @@ mod tests {
         let uploads = dir.join("uploads");
         let text = format!("look at {}", shot.display());
         let staged = stage(&text, &scan(&text), &uploads);
-        assert!(
-            staged.display.contains("[image 1×1,"),
-            "{}",
-            staged.display
-        );
+        assert!(staged.display.contains("[image 1×1,"), "{}", staged.display);
         assert!(
             staged.attachments.starts_with("\n\n[attachments]\n"),
             "{:?}",
             staged.attachments
         );
-        let found =
-            pantheon_api::message::attachment_images(&staged.attachments, &uploads);
+        let found = pantheon_api::message::attachment_images(&staged.attachments, &uploads);
         assert_eq!(found.len(), 1, "runtime parser found {found:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

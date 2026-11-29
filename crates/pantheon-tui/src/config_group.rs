@@ -611,11 +611,7 @@ pub mod config {
                 label: label
                     .map(|l| l.trim().to_string())
                     .filter(|l| !l.is_empty())
-                    .or_else(|| {
-                        cfg.custom_providers
-                            .get(name)
-                            .and_then(|s| s.label.clone())
-                    }),
+                    .or_else(|| cfg.custom_providers.get(name).and_then(|s| s.label.clone())),
                 base_url: base_url.to_string(),
                 api_mode: match api_mode {
                     Mode::OpenAi => "openai".into(),
@@ -1299,8 +1295,8 @@ pub mod config {
                 ..Default::default()
             };
             register_custom_providers(&cfg);
-            let meta = pantheon_providers::catalog::provider("label-test-router")
-                .expect("registered");
+            let meta =
+                pantheon_providers::catalog::provider("label-test-router").expect("registered");
             assert_eq!(meta.label, "LLM Router");
             assert_eq!(meta.base_url, "http://127.0.0.1:18015/v1");
         }

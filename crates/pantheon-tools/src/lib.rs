@@ -10,8 +10,8 @@
 //! tools go *through* `pantheon-exec` (process/fs engines) and exec knows
 //! nothing about the registry - that's what keeps `capability → tools → exec` acyclic.
 
-pub mod profiles;
 pub mod image_tool;
+pub mod profiles;
 pub mod schedule_tool;
 pub mod tools;
 pub mod tools_group;

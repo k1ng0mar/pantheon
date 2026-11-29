@@ -908,10 +908,7 @@ pub mod ledger {
         /// Book one image generation. Best-effort by contract: the picture was
         /// already produced (and billed), so a bookkeeping failure must not
         /// turn a successful generation into an error for the user.
-        pub fn record_image_generation(
-            &self,
-            g: &ImageGeneration,
-        ) -> Result<(), PantheonError> {
+        pub fn record_image_generation(&self, g: &ImageGeneration) -> Result<(), PantheonError> {
             let conn = self
                 .conn
                 .lock()
@@ -937,7 +934,10 @@ pub mod ledger {
         }
 
         /// Every generation recorded for a run, oldest first.
-        pub fn image_generations(&self, run_id: &str) -> Result<Vec<ImageGeneration>, PantheonError> {
+        pub fn image_generations(
+            &self,
+            run_id: &str,
+        ) -> Result<Vec<ImageGeneration>, PantheonError> {
             let conn = self
                 .conn
                 .lock()
@@ -4687,7 +4687,7 @@ pub mod leases {
 
 #[cfg(test)]
 mod writer_tests {
-    use super::ledger::{Ledger, run_id_of};
+    use super::ledger::{run_id_of, Ledger};
     use pantheon_api::events::Event;
 
     fn started(run: &str) -> Event {

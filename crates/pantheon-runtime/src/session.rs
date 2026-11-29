@@ -403,30 +403,32 @@ impl<'a> ModelEventSink for LedgerModelSink<'a> {
                 if let Some((provider, model, chain_index, started)) =
                     self.attempt.borrow_mut().take()
                 {
-                    self.sup.record_model_attempt(pantheon_storage::ModelAttempt {
-                        run_id: self.run_id.to_string(),
-                        chain_index,
-                        provider,
-                        model,
-                        ok: false,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        code: Some(code.clone()),
-                    });
+                    self.sup
+                        .record_model_attempt(pantheon_storage::ModelAttempt {
+                            run_id: self.run_id.to_string(),
+                            chain_index,
+                            provider,
+                            model,
+                            ok: false,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            code: Some(code.clone()),
+                        });
                 }
             }
             ModelEvent::Completed { .. } => {
                 if let Some((provider, model, chain_index, started)) =
                     self.attempt.borrow_mut().take()
                 {
-                    self.sup.record_model_attempt(pantheon_storage::ModelAttempt {
-                        run_id: self.run_id.to_string(),
-                        chain_index,
-                        provider,
-                        model,
-                        ok: true,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        code: None,
-                    });
+                    self.sup
+                        .record_model_attempt(pantheon_storage::ModelAttempt {
+                            run_id: self.run_id.to_string(),
+                            chain_index,
+                            provider,
+                            model,
+                            ok: true,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            code: None,
+                        });
                 }
             }
             _ => {}
@@ -1221,10 +1223,7 @@ fn build_delegate_session(
     child_session.system_prompt = assemble_child_system_prompt(&child_agent);
     // The parent's active goal travels with the delegation so the child
     // can pursue it through the normal goal-append path.
-    if let Some(goal) = ctx
-        .parent_goal
-        .filter(|g| !g.objective.trim().is_empty())
-    {
+    if let Some(goal) = ctx.parent_goal.filter(|g| !g.objective.trim().is_empty()) {
         if let Ok(mut slot) = child_session.goal.lock() {
             *slot = Some(goal);
         }
@@ -3499,7 +3498,12 @@ impl Session {
     /// config key (tests, CI, one-off runs). Absent/0 = off.
     fn env_depth_directives() -> bool {
         std::env::var("PANTHEON_DEPTH_DIRECTIVES")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -3521,11 +3525,7 @@ impl Session {
 
     /// Add a criterion to the active goal. Returns its 1-based position for
     /// the operator's reply; `Err` when no goal is active.
-    pub fn add_goal_criterion(
-        &self,
-        claim: &str,
-        probe: &str,
-    ) -> Result<usize, PantheonError> {
+    pub fn add_goal_criterion(&self, claim: &str, probe: &str) -> Result<usize, PantheonError> {
         let mut g = self.goal.lock().map_err(|_| {
             PantheonError::new(
                 "SESSION_GOAL_LOCK",
@@ -3631,10 +3631,7 @@ impl Session {
                 "GOAL_BAD_INDEX",
                 Layer::Runtime,
                 false,
-                format!(
-                    "no criterion {index} (1..={})",
-                    goal.criteria.len()
-                ),
+                format!("no criterion {index} (1..={})", goal.criteria.len()),
                 "run /goal criteria to see the list",
                 "",
             ));
@@ -4108,7 +4105,8 @@ impl Session {
             return String::new();
         };
         if !matches!(
-            self.policy_snapshot_caps().check(&pantheon_api::capability::Capability::MemoryRead),
+            self.policy_snapshot_caps()
+                .check(&pantheon_api::capability::Capability::MemoryRead),
             pantheon_api::capability::Decision::Allow
         ) {
             return String::new();
@@ -4424,7 +4422,9 @@ impl Session {
             // Only dump every name when the search found nothing (a name typo
             // needs the list) or a requested name was unknown. Otherwise the
             // full list is prompt noise.
-            if out["matched"].is_null() && !unknown.is_empty() || (loaded.is_empty() && unknown.is_empty()) {
+            if out["matched"].is_null() && !unknown.is_empty()
+                || (loaded.is_empty() && unknown.is_empty())
+            {
                 out["available"] = serde_json::json!(registry.names());
             }
             return Ok(out.to_string());
@@ -5033,7 +5033,8 @@ Extracted:
         for cap in caps {
             let token = cap.token();
             if SESSION_GRANTABLE_CAPS.contains(&token.as_str())
-                && self.policy_snapshot_caps().check(cap) == pantheon_api::capability::Decision::Approval
+                && self.policy_snapshot_caps().check(cap)
+                    == pantheon_api::capability::Decision::Approval
             {
                 grants.insert(token);
             }
@@ -5850,7 +5851,8 @@ Extracted:
             let delegation_on = self.tools_on(pantheon_api::config::ToolGroup::Delegation);
             if delegation_on
                 && matches!(
-                    self.policy_snapshot_caps().check(&pantheon_api::capability::Capability::AgentSpawn),
+                    self.policy_snapshot_caps()
+                        .check(&pantheon_api::capability::Capability::AgentSpawn),
                     pantheon_api::capability::Decision::Allow
                 )
             {
@@ -5877,7 +5879,8 @@ Extracted:
             // toggle, because messaging is a collaboration affordance.
             if delegation_on
                 && matches!(
-                    self.policy_snapshot_caps().check(&pantheon_api::capability::Capability::AgentMessage),
+                    self.policy_snapshot_caps()
+                        .check(&pantheon_api::capability::Capability::AgentMessage),
                     pantheon_api::capability::Decision::Allow
                 )
             {
@@ -6174,7 +6177,8 @@ Extracted:
             if let Some(mem) = self.memory.as_deref() {
                 let policy_snapshot = self.policy_snapshot_caps();
                 if matches!(
-                    self.policy_snapshot_caps().check(&pantheon_api::capability::Capability::MemoryRead),
+                    self.policy_snapshot_caps()
+                        .check(&pantheon_api::capability::Capability::MemoryRead),
                     pantheon_api::capability::Decision::Allow
                 ) {
                     let layers = [LayerKind::Project, LayerKind::Agent, LayerKind::Global];
@@ -6387,7 +6391,8 @@ Extracted:
         if let Some(spawner) = &spawner {
             if self.tools_on(pantheon_api::config::ToolGroup::Delegation)
                 && matches!(
-                    self.policy_snapshot_caps().check(&pantheon_api::capability::Capability::AgentSpawn),
+                    self.policy_snapshot_caps()
+                        .check(&pantheon_api::capability::Capability::AgentSpawn),
                     pantheon_api::capability::Decision::Allow
                 )
             {
@@ -6411,7 +6416,9 @@ Extracted:
                 .ok()
                 .and_then(|c| c.tools.and_then(|t| t.profile))
                 .and_then(|p| pantheon_tools::profiles::Profile::parse(&p));
-            from_env.or(from_cfg).unwrap_or(pantheon_tools::profiles::Profile::Full)
+            from_env
+                .or(from_cfg)
+                .unwrap_or(pantheon_tools::profiles::Profile::Full)
         };
         pantheon_tools::profiles::apply(&mut reg, profile);
         // Auto tool loading: start each turn with the core set plus
@@ -6499,12 +6506,8 @@ Extracted:
             if turn_reasoning.rank() > turn_policy.reasoning.rank() {
                 turn_policy.reasoning = turn_reasoning;
             }
-            let mut chain = ProviderChain::new(
-                turn_policy,
-                transport,
-                reg.loaded_schemas(),
-                api_key,
-            );
+            let mut chain =
+                ProviderChain::new(turn_policy, transport, reg.loaded_schemas(), api_key);
             chain = chain.with_key_rotation(pantheon_providers::chain::KeyRotation::parse(
                 &std::env::var("PANTHEON_AUTH_ROTATION").unwrap_or_default(),
             ));
@@ -8583,7 +8586,8 @@ impl Session {
                     let detail = if code == "TOOL_UNKNOWN" {
                         format!("tool '{tool}' is not in the registry")
                     } else if reg.required_capabilities(tool, &args).iter().any(|c| {
-                        self.policy_snapshot_caps().check(c) == pantheon_api::capability::Decision::Approval
+                        self.policy_snapshot_caps().check(c)
+                            == pantheon_api::capability::Decision::Approval
                     }) {
                         format!(
                             "tool '{tool}' needs operator approval, which UI actions cannot request; \
@@ -10802,13 +10806,12 @@ mod delegate_tool_tests {
     fn a_second_executor_cannot_claim_a_run_in_flight() {
         let (session, dir) = test_session();
         let run = "run-writer-claim";
-        session
-            .supervisor
-            .claim_writer(run)
-            .expect("first claim");
+        session.supervisor.claim_writer(run).expect("first claim");
         assert!(session.supervisor.writer_token(run).is_some());
         let other = crate::Supervisor::open(dir.path().to_path_buf()).expect("second supervisor");
-        let err = other.claim_writer(run).expect_err("second executor refused");
+        let err = other
+            .claim_writer(run)
+            .expect_err("second executor refused");
         assert_eq!(err.code, "LEDGER_WRITER_BUSY", "{}", err.cause);
         assert!(err.cause.contains("pid"), "{}", err.cause);
         // releasing lets the next executor take over
@@ -10824,9 +10827,18 @@ mod delegate_tool_tests {
     fn a_fenced_append_fails_once_the_claim_is_gone() {
         let (session, dir) = test_session();
         let run = "run-fenced";
-        session.supervisor.emit(pantheon_api::events::Event::RunStarted { run_id: run.into() }).unwrap();
+        session
+            .supervisor
+            .emit(pantheon_api::events::Event::RunStarted { run_id: run.into() })
+            .unwrap();
         let claim = session.supervisor.claim_writer(run).unwrap();
-        session.supervisor.emit(pantheon_api::events::Event::RunProgress { run_id: run.into(), detail: "mid-turn".into() }).unwrap();
+        session
+            .supervisor
+            .emit(pantheon_api::events::Event::RunProgress {
+                run_id: run.into(),
+                detail: "mid-turn".into(),
+            })
+            .unwrap();
         // another supervisor steals the claim only when it is dead/stale, so
         // simulate the loss by releasing and re-claiming under a new token
         session.supervisor.release_writer(run);
@@ -10836,7 +10848,10 @@ mod delegate_tool_tests {
             .supervisor
             .ledger()
             .append_fenced(
-                &pantheon_api::events::Event::RunProgress { run_id: run.into(), detail: "stale".into() },
+                &pantheon_api::events::Event::RunProgress {
+                    run_id: run.into(),
+                    detail: "stale".into(),
+                },
                 &claim.token,
             )
             .unwrap_err();
@@ -13360,7 +13375,10 @@ mod goal_criteria_tests {
         s.mark_goal_criterion(1, "cargo test: 376 passed").unwrap();
         let g = s.goal().unwrap();
         assert!(g.criteria[0].met());
-        assert_eq!(g.criteria[0].evidence.as_deref(), Some("cargo test: 376 passed"));
+        assert_eq!(
+            g.criteria[0].evidence.as_deref(),
+            Some("cargo test: 376 passed")
+        );
         assert_eq!(g.met_count(), 1);
 
         s.unmark_goal_criterion(1).unwrap();
@@ -13368,7 +13386,11 @@ mod goal_criteria_tests {
 
         s.clear_goal_criteria();
         assert!(s.goal().unwrap().criteria.is_empty());
-        assert_eq!(s.goal_text().as_deref(), Some("ship it"), "objective survives");
+        assert_eq!(
+            s.goal_text().as_deref(),
+            Some("ship it"),
+            "objective survives"
+        );
     }
 
     #[test]
@@ -13379,7 +13401,10 @@ mod goal_criteria_tests {
         s.set_goal(Some("new".into()));
         let g = s.goal().unwrap();
         assert_eq!(g.objective, "new");
-        assert!(g.criteria.is_empty(), "a stale criterion is worse than none");
+        assert!(
+            g.criteria.is_empty(),
+            "a stale criterion is worse than none"
+        );
     }
 
     #[test]
@@ -13391,7 +13416,10 @@ mod goal_criteria_tests {
         assert!(s.mark_goal_criterion(0, "e").is_err(), "0 is not 1-based");
         assert!(s.mark_goal_criterion(2, "e").is_err(), "past the end");
         assert!(s.unmark_goal_criterion(9).is_err());
-        assert!(!s.goal().unwrap().criteria[0].met(), "failed edits change nothing");
+        assert!(
+            !s.goal().unwrap().criteria[0].met(),
+            "failed edits change nothing"
+        );
     }
 
     #[test]
@@ -13440,9 +13468,15 @@ mod depth_directive_tests {
         assert!(!s.depth_directives(), "must not be on without an opt-in");
         s.set_depth_directives(true);
         s.set_reasoning(ReasoningLevel::Medium).unwrap();
-        assert_eq!(s.reasoning_for_turn("think hard about this"), ReasoningLevel::High);
+        assert_eq!(
+            s.reasoning_for_turn("think hard about this"),
+            ReasoningLevel::High
+        );
         assert_eq!(s.reasoning_for_turn("ultrathink"), ReasoningLevel::Max);
-        assert_eq!(s.reasoning_for_turn("fix the failing test"), ReasoningLevel::Medium);
+        assert_eq!(
+            s.reasoning_for_turn("fix the failing test"),
+            ReasoningLevel::Medium
+        );
         assert_eq!(
             s.reasoning(),
             ReasoningLevel::Medium,
@@ -13505,7 +13539,10 @@ mod temporary_session_tests {
             SecretsBroker::from_system_env(),
         )
         .expect("temporary session");
-        assert!(session.memory.is_none(), "temp mode attached a memory backend");
+        assert!(
+            session.memory.is_none(),
+            "temp mode attached a memory backend"
+        );
     }
 
     #[test]

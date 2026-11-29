@@ -1429,7 +1429,10 @@ pub mod capability {
             // The agent may inspect scheduled jobs; creating or removing one
             // is a standing commitment and parks for a human.
             let p = Policy::coder();
-            assert_eq!(p.check(&Capability::Other("schedule".into())), Decision::Allow);
+            assert_eq!(
+                p.check(&Capability::Other("schedule".into())),
+                Decision::Allow
+            );
             assert_eq!(
                 p.check(&Capability::Other("schedule.write".into())),
                 Decision::Approval

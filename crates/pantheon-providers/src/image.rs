@@ -215,7 +215,10 @@ fn endpoint(cfg: &Config, provider: &str) -> Option<(String, Option<String>)> {
     let id = catalog::canonical_provider_id(provider);
     if let Some(c) = cfg.custom_providers.get(&id) {
         if !c.base_url.trim().is_empty() {
-            return Some((c.base_url.trim_end_matches('/').to_string(), c.key_env.clone()));
+            return Some((
+                c.base_url.trim_end_matches('/').to_string(),
+                c.key_env.clone(),
+            ));
         }
     }
     let built_in = catalog::provider(&id)?;
@@ -298,7 +301,12 @@ pub fn parse_response(v: &serde_json::Value) -> Result<ParsedImage, PantheonErro
         .get("data")
         .and_then(|d| d.as_array())
         .and_then(|a| a.first())
-        .ok_or_else(|| ierr("IMAGE_NO_DATA", format!("provider returned no data array: {v}")))?;
+        .ok_or_else(|| {
+            ierr(
+                "IMAGE_NO_DATA",
+                format!("provider returned no data array: {v}"),
+            )
+        })?;
     let revised = first
         .get("revised_prompt")
         .and_then(|p| p.as_str())
@@ -517,9 +525,9 @@ pub fn resolve_spec(cfg: &Config, req: &ImageRequest) -> Result<ImageSpec, Panth
     let backend = match explicit_backend.and_then(Backend::parse) {
         Some(b) => b,
         None => {
-            if let Some(name) = explicit_backend.filter(|n| {
-                !n.is_empty() && !n.eq_ignore_ascii_case("auto")
-            }) {
+            if let Some(name) =
+                explicit_backend.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"))
+            {
                 return Err(ierr(
                     "IMAGE_BAD_BACKEND",
                     format!(
@@ -582,7 +590,10 @@ pub fn resolve_spec(cfg: &Config, req: &ImageRequest) -> Result<ImageSpec, Panth
         backend,
         base,
         model,
-        key_env: section.key_env.clone().or_else(|| chat_endpoint.map(|(_, k)| k).unwrap_or(None)),
+        key_env: section
+            .key_env
+            .clone()
+            .or_else(|| chat_endpoint.map(|(_, k)| k).unwrap_or(None)),
         key_header: None,
         steps: section.steps,
         timeout_secs: section
@@ -923,7 +934,10 @@ fn finish(
     let mut out = Vec::with_capacity(images.len());
     for (bytes, claimed) in images {
         if bytes.is_empty() {
-            return Err(ierr("IMAGE_EMPTY", "the backend returned an empty image".into()));
+            return Err(ierr(
+                "IMAGE_EMPTY",
+                "the backend returned an empty image".into(),
+            ));
         }
         if bytes.len() > MAX_IMAGE_BYTES {
             return Err(ierr(
@@ -1032,8 +1046,13 @@ pub fn generate_image(cfg: &Config, req: &ImageRequest) -> Result<ImageOutput, P
             // An explicit seed makes the render reproducible; otherwise a fresh
             // one, reported back so the caller can ask for the same thing again.
             let seed = req.seed.unwrap_or_else(random_seed);
-            let mut url =
-                fill_template(&spec.base, &req.prompt, req.size.as_deref(), seed, spec.steps);
+            let mut url = fill_template(
+                &spec.base,
+                &req.prompt,
+                req.size.as_deref(),
+                seed,
+                spec.steps,
+            );
             if editing {
                 // An inline data URI would be a multi-megabyte query string and
                 // most template services fetch the URL themselves, so only a
@@ -1122,7 +1141,11 @@ pub fn generate_image(cfg: &Config, req: &ImageRequest) -> Result<ImageOutput, P
                     ))
                 })?;
                 (
-                    format!("{}/{}", spec.base.trim_end_matches('/'), endpoint.trim_matches('/')),
+                    format!(
+                        "{}/{}",
+                        spec.base.trim_end_matches('/'),
+                        endpoint.trim_matches('/')
+                    ),
                     fal_edit_body(req, &sources).to_string(),
                 )
             } else {
@@ -1146,7 +1169,14 @@ pub fn generate_image(cfg: &Config, req: &ImageRequest) -> Result<ImageOutput, P
                 };
                 images.push((bytes, Some(claimed)));
             }
-            let mut out = finish(images, model, spec.provider, spec.backend, None, spec.price_per_image)?;
+            let mut out = finish(
+                images,
+                model,
+                spec.provider,
+                spec.backend,
+                None,
+                spec.price_per_image,
+            )?;
             out.edited = editing;
             out.seed = req.seed;
             Ok(out)
@@ -1205,7 +1235,14 @@ pub fn generate_image(cfg: &Config, req: &ImageRequest) -> Result<ImageOutput, P
                 images.push((bytes, Some(claimed)));
             }
             let _ = &section;
-            let mut out = finish(images, model, spec.provider, spec.backend, revised, spec.price_per_image)?;
+            let mut out = finish(
+                images,
+                model,
+                spec.provider,
+                spec.backend,
+                revised,
+                spec.price_per_image,
+            )?;
             out.edited = editing;
             out.seed = req.seed;
             Ok(out)
@@ -1267,7 +1304,10 @@ pub fn upscale_image(cfg: &Config, req: &UpscaleRequest) -> Result<ImageOutput, 
                 let bytes = std::fs::read(path).map_err(|e| {
                     ierr(
                         "IMAGE_BAD_SOURCE",
-                        format!("{}: {e} (an SD server needs a local file or data URI)", req.source),
+                        format!(
+                            "{}: {e} (an SD server needs a local file or data URI)",
+                            req.source
+                        ),
                     )
                 })?;
                 pantheon_api::message::b64encode(&bytes)
@@ -1279,7 +1319,10 @@ pub fn upscale_image(cfg: &Config, req: &UpscaleRequest) -> Result<ImageOutput, 
             "upscaler_1": "R-ESRGAN 4x+",
         })
         .to_string();
-        let url = format!("{}/sdapi/v1/extra-single-image", spec.base.trim_end_matches('/'));
+        let url = format!(
+            "{}/sdapi/v1/extra-single-image",
+            spec.base.trim_end_matches('/')
+        );
         let json = http_call(
             "POST",
             &url,
@@ -1289,12 +1332,18 @@ pub fn upscale_image(cfg: &Config, req: &UpscaleRequest) -> Result<ImageOutput, 
         )?;
         let v: serde_json::Value = serde_json::from_slice(&json)
             .map_err(|e| ierr("IMAGE_BAD_JSON", format!("{url}: {e}")))?;
-        let b64 = v
-            .get("image")
-            .and_then(|i| i.as_str())
-            .ok_or_else(|| ierr("IMAGE_NO_DATA", format!("no image in the upscale answer: {v}")))?;
-        let bytes = b64decode(b64)
-            .ok_or_else(|| ierr("IMAGE_BAD_BASE64", "unreadable base64 from the SD server".into()))?;
+        let b64 = v.get("image").and_then(|i| i.as_str()).ok_or_else(|| {
+            ierr(
+                "IMAGE_NO_DATA",
+                format!("no image in the upscale answer: {v}"),
+            )
+        })?;
+        let bytes = b64decode(b64).ok_or_else(|| {
+            ierr(
+                "IMAGE_BAD_BASE64",
+                "unreadable base64 from the SD server".into(),
+            )
+        })?;
         return finish(
             vec![(bytes, Some("image/png".to_string()))],
             "sd-upscale".to_string(),
@@ -1336,7 +1385,12 @@ pub fn upscale_image(cfg: &Config, req: &UpscaleRequest) -> Result<ImageOutput, 
         "image_url": req.source,
         "upscale_factor": scale,
     });
-    if let Some(p) = req.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    if let Some(p) = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
         body["prompt"] = serde_json::Value::String(p.to_string());
     }
     let url = format!(
@@ -1351,9 +1405,15 @@ pub fn upscale_image(cfg: &Config, req: &UpscaleRequest) -> Result<ImageOutput, 
     if let Some(k) = key {
         headers.push(("authorization".to_string(), format!("Key {k}")));
     }
-    let json = http_call("POST", &url, &headers, Some(body.to_string().as_str()), timeout)?;
-    let v: serde_json::Value = serde_json::from_slice(&json)
-        .map_err(|e| ierr("IMAGE_BAD_JSON", format!("{url}: {e}")))?;
+    let json = http_call(
+        "POST",
+        &url,
+        &headers,
+        Some(body.to_string().as_str()),
+        timeout,
+    )?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&json).map_err(|e| ierr("IMAGE_BAD_JSON", format!("{url}: {e}")))?;
     let mut images = Vec::new();
     for (bytes, claimed, remote) in parse_fal_all(&v)? {
         let bytes = match remote {
@@ -1362,7 +1422,14 @@ pub fn upscale_image(cfg: &Config, req: &UpscaleRequest) -> Result<ImageOutput, 
         };
         images.push((bytes, Some(claimed)));
     }
-    finish(images, endpoint, spec.provider, spec.backend, None, spec.price_per_image)
+    finish(
+        images,
+        endpoint,
+        spec.provider,
+        spec.backend,
+        None,
+        spec.price_per_image,
+    )
 }
 
 /// A seed when the caller gave none. Small, local, and good enough for "another
@@ -1377,7 +1444,12 @@ fn random_seed() -> u64 {
 /// Auth header for a service: the row's header when it names one, otherwise
 /// Bearer via the shared helper.
 fn key_pair(spec: &ImageSpec, key: &str) -> (String, String) {
-    match spec.key_header.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+    match spec
+        .key_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
         Some(header) => {
             let name = header.to_string();
             let value = if name.eq_ignore_ascii_case("authorization") {
@@ -1445,10 +1517,12 @@ pub fn parse_fal(
 pub fn parse_response_all(
     v: &serde_json::Value,
 ) -> Result<(Vec<ParsedImage>, Option<String>), PantheonError> {
-    let arr = v
-        .get("data")
-        .and_then(|d| d.as_array())
-        .ok_or_else(|| ierr("IMAGE_NO_DATA", format!("provider returned no data array: {v}")))?;
+    let arr = v.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
+        ierr(
+            "IMAGE_NO_DATA",
+            format!("provider returned no data array: {v}"),
+        )
+    })?;
     if arr.is_empty() {
         return Err(ierr("IMAGE_NO_DATA", "the data array was empty".into()));
     }
@@ -1520,7 +1594,13 @@ pub fn parse_a1111_all(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, PantheonEr
 /// `None` when the value is not one of them (advisory: an unknown spelling
 /// must not fail a generation that would otherwise work).
 pub fn output_format(req: &ImageRequest) -> Option<&'static str> {
-    match req.output_format.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+    match req
+        .output_format
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("png") => Some("png"),
         Some("jpeg") | Some("jpg") => Some("jpeg"),
         Some("webp") => Some("webp"),
@@ -1600,7 +1680,12 @@ pub fn a1111_img2img_request(
     if let Some(seed) = req.seed {
         body["seed"] = serde_json::Value::from(seed);
     }
-    if let Some(model) = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(model) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         body["override_settings"] = serde_json::json!({"sd_model_checkpoint": model});
     }
     (
@@ -1618,7 +1703,12 @@ pub fn parse_chat_image(v: &serde_json::Value) -> Result<ParsedImage, PantheonEr
         .and_then(|c| c.as_array())
         .and_then(|a| a.first())
         .and_then(|c| c.get("message"))
-        .ok_or_else(|| ierr("IMAGE_NO_DATA", format!("no choices[0].message in the answer: {v}")))?;
+        .ok_or_else(|| {
+            ierr(
+                "IMAGE_NO_DATA",
+                format!("no choices[0].message in the answer: {v}"),
+            )
+        })?;
     if let Some(images) = message.get("images").and_then(|i| i.as_array()) {
         for img in images {
             let url = img
@@ -1628,12 +1718,15 @@ pub fn parse_chat_image(v: &serde_json::Value) -> Result<ParsedImage, PantheonEr
                 .and_then(|u| u.as_str());
             if let Some(url) = url {
                 if let Some(rest) = url.strip_prefix("data:") {
-                    let (meta, payload) = rest.split_once(',').ok_or_else(|| {
-                        ierr("IMAGE_BAD_DATA_URI", "malformed data URI".into())
-                    })?;
+                    let (meta, payload) = rest
+                        .split_once(',')
+                        .ok_or_else(|| ierr("IMAGE_BAD_DATA_URI", "malformed data URI".into()))?;
                     let mime = meta.split(';').next().unwrap_or("").to_string();
                     let bytes = b64decode(payload).ok_or_else(|| {
-                        ierr("IMAGE_BAD_BASE64", "unreadable base64 in the data URI".into())
+                        ierr(
+                            "IMAGE_BAD_BASE64",
+                            "unreadable base64 in the data URI".into(),
+                        )
                     })?;
                     return Ok((bytes, mime, None, None));
                 }
@@ -1694,7 +1787,12 @@ pub fn a1111_request(base: &str, req: &ImageRequest, steps: Option<u32>) -> (Str
     if let Some(seed) = req.seed {
         body["seed"] = serde_json::Value::from(seed);
     }
-    if let Some(model) = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(model) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         // In A1111 an "image model" is a checkpoint override.
         body["override_settings"] = serde_json::json!({"sd_model_checkpoint": model});
     }
@@ -1712,8 +1810,12 @@ pub fn parse_a1111(v: &serde_json::Value) -> Result<Vec<u8>, PantheonError> {
         .and_then(|a| a.first())
         .and_then(|s| s.as_str())
         .ok_or_else(|| ierr("IMAGE_NO_DATA", format!("no images[0] in the answer: {v}")))?;
-    b64decode(first)
-        .ok_or_else(|| ierr("IMAGE_BAD_BASE64", "unreadable base64 from the SD server".into()))
+    b64decode(first).ok_or_else(|| {
+        ierr(
+            "IMAGE_BAD_BASE64",
+            "unreadable base64 from the SD server".into(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1874,7 +1976,11 @@ mod tests {
         assert_eq!(e.code, "IMAGE_NO_ENDPOINT");
 
         let mut c = cfg();
-        c.custom_providers.get_mut("llm-router").unwrap().models.clear();
+        c.custom_providers
+            .get_mut("llm-router")
+            .unwrap()
+            .models
+            .clear();
         let e = generate_image(
             &c,
             &ImageRequest {
@@ -1894,7 +2000,10 @@ mod tests {
 
     #[test]
     fn size_accepts_a_semantic_aspect_or_pixels_and_translates_per_backend() {
-        assert_eq!(size_hint(Some("landscape")), SizeHint::Semantic("landscape"));
+        assert_eq!(
+            size_hint(Some("landscape")),
+            SizeHint::Semantic("landscape")
+        );
         assert_eq!(size_hint(Some("16:9")), SizeHint::Semantic("landscape"));
         assert_eq!(size_hint(Some("Portrait")), SizeHint::Semantic("portrait"));
         assert_eq!(size_hint(Some("1:1")), SizeHint::Semantic("square"));
@@ -1907,7 +2016,10 @@ mod tests {
         assert_eq!(openai_size(Some("square")).as_deref(), Some("1024x1024"));
         assert_eq!(openai_size(Some("landscape")).as_deref(), Some("1536x1024"));
         assert_eq!(openai_size(Some("640x480")).as_deref(), Some("640x480"));
-        assert_eq!(fal_image_size(Some("square")), Some(serde_json::json!("square_hd")));
+        assert_eq!(
+            fal_image_size(Some("square")),
+            Some(serde_json::json!("square_hd"))
+        );
         assert_eq!(
             fal_image_size(Some("800x600")),
             Some(serde_json::json!({"width": 800, "height": 600}))
@@ -1954,9 +2066,14 @@ mod tests {
     #[test]
     fn the_wire_decides_how_many_reference_images_a_row_takes() {
         // No declaration: chat_image takes a few, a1111 one, fal only with a route.
-        let chat = resolve_spec(&editable_cfg("chat_image", None, None), &ImageRequest::text("x")).unwrap();
+        let chat = resolve_spec(
+            &editable_cfg("chat_image", None, None),
+            &ImageRequest::text("x"),
+        )
+        .unwrap();
         assert_eq!(chat.max_reference_images, 4);
-        let sd = resolve_spec(&editable_cfg("a1111", None, None), &ImageRequest::text("x")).unwrap();
+        let sd =
+            resolve_spec(&editable_cfg("a1111", None, None), &ImageRequest::text("x")).unwrap();
         assert_eq!(sd.max_reference_images, 1);
         let fal_plain =
             resolve_spec(&editable_cfg("fal", None, None), &ImageRequest::text("x")).unwrap();
@@ -1967,7 +2084,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fal_edit.max_reference_images, 1);
-        assert_eq!(fal_edit.edit_endpoint.as_deref(), Some("fal-ai/flux-2-pro/edit"));
+        assert_eq!(
+            fal_edit.edit_endpoint.as_deref(),
+            Some("fal-ai/flux-2-pro/edit")
+        );
     }
 
     #[test]
@@ -2074,7 +2194,10 @@ mod tests {
 
         // A batch fails as a whole when any frame is unusable.
         let bad = serde_json::json!({"data": [{"b64_json": "!!!!"}]});
-        assert_eq!(parse_response_all(&bad).unwrap_err().code, "IMAGE_BAD_BASE64");
+        assert_eq!(
+            parse_response_all(&bad).unwrap_err().code,
+            "IMAGE_BAD_BASE64"
+        );
     }
 
     #[test]
@@ -2086,7 +2209,11 @@ mod tests {
         assert_eq!(output_format(&with("PNG")), Some("png"));
         assert_eq!(output_format(&with("jpg")), Some("jpeg"));
         assert_eq!(output_format(&with("webp")), Some("webp"));
-        assert_eq!(output_format(&with("tiff")), None, "unknown container is ignored");
+        assert_eq!(
+            output_format(&with("tiff")),
+            None,
+            "unknown container is ignored"
+        );
         assert_eq!(output_format(&ImageRequest::text("x")), None);
 
         let v = request_body("gpt-image-1", &with("jpg"));
@@ -2161,7 +2288,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.code, "IMAGE_NO_UPSCALE");
-        assert!(e.remediation.contains("upscale_endpoint"), "{}", e.remediation);
+        assert!(
+            e.remediation.contains("upscale_endpoint"),
+            "{}",
+            e.remediation
+        );
     }
 
     #[test]
@@ -2198,9 +2329,21 @@ mod tests {
         let fallback = fill_template("https://x/{prompt}?w={width}", "p", Some("huge"), 1, None);
         assert!(fallback.ends_with("w=0"), "{fallback}");
         // A semantic aspect fills pixels, not zeros: portrait must not render square.
-        let portrait = fill_template("https://x/{prompt}?w={width}&h={height}", "p", Some("portrait"), 1, None);
+        let portrait = fill_template(
+            "https://x/{prompt}?w={width}&h={height}",
+            "p",
+            Some("portrait"),
+            1,
+            None,
+        );
         assert!(portrait.ends_with("w=832&h=1216"), "{portrait}");
-        let aspect = fill_template("https://x/{prompt}?a={aspect}", "p", Some("landscape"), 1, None);
+        let aspect = fill_template(
+            "https://x/{prompt}?a={aspect}",
+            "p",
+            Some("landscape"),
+            1,
+            None,
+        );
         assert!(aspect.ends_with("a=landscape"), "{aspect}");
     }
 
@@ -2352,7 +2495,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spec.provider, "llm-router");
-        assert_eq!(spec.backend, Backend::OpenAiImages, "openai-wire chat provider");
+        assert_eq!(
+            spec.backend,
+            Backend::OpenAiImages,
+            "openai-wire chat provider"
+        );
         assert_eq!(spec.base, "http://127.0.0.1:8015/v1");
         // A provider that exists nowhere is an error, not a silent fallback.
         let e = resolve_spec(
@@ -2376,20 +2523,19 @@ mod tests {
     fn a_catalog_row_with_a_bad_backend_or_no_url_is_refused_by_name() {
         let mut c = cfg();
         with_pollinations_row(&mut c);
-        c.image_providers
-            .get_mut("pollinations")
-            .unwrap()
-            .backend = "dalle".into();
-        let e = resolve_spec(&c, &ImageRequest::text("x"))
-            .unwrap_err();
+        c.image_providers.get_mut("pollinations").unwrap().backend = "dalle".into();
+        let e = resolve_spec(&c, &ImageRequest::text("x")).unwrap_err();
         assert_eq!(e.code, "IMAGE_BAD_BACKEND");
-        assert!(e.cause.contains("image_providers.pollinations"), "{}", e.cause);
+        assert!(
+            e.cause.contains("image_providers.pollinations"),
+            "{}",
+            e.cause
+        );
 
         let mut c = cfg();
         with_pollinations_row(&mut c);
         c.image_providers.get_mut("pollinations").unwrap().base_url = String::new();
-        let e = resolve_spec(&c, &ImageRequest::text("x"))
-            .unwrap_err();
+        let e = resolve_spec(&c, &ImageRequest::text("x")).unwrap_err();
         assert_eq!(e.code, "IMAGE_NO_ENDPOINT");
     }
 
@@ -2414,7 +2560,8 @@ mod tests {
         assert_eq!(mime, "image/png");
         assert_eq!(remote.as_deref(), Some("https://fal.test/a.png"));
         let png = [0x89u8, b'P', b'N', b'G'];
-        let v = serde_json::json!({"images":[{"b64_json": pantheon_api::message::b64encode(&png)}]});
+        let v =
+            serde_json::json!({"images":[{"b64_json": pantheon_api::message::b64encode(&png)}]});
         let (bytes, _mime, remote) = parse_fal(&v).unwrap();
         assert_eq!(bytes, png);
         assert!(remote.is_none());
@@ -2475,7 +2622,10 @@ mod tests {
     #[test]
     fn a_declared_image_model_is_picked_automatically() {
         let c = cfg();
-        assert_eq!(model_for(&c, "llm-router", None).as_deref(), Some("router-image"));
+        assert_eq!(
+            model_for(&c, "llm-router", None).as_deref(),
+            Some("router-image")
+        );
         assert_eq!(model_for(&c, "llm-router", Some("x")).as_deref(), Some("x"));
     }
 }

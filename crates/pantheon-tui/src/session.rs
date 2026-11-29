@@ -26,10 +26,10 @@ use ratatui::{
     DefaultTerminal, Frame,
 };
 
+use pantheon_api::capability::{Capability, Decision, Policy};
 use pantheon_api::events::Event as RuntimeErrorEvent;
 use pantheon_api::mode::AgentMode;
 use pantheon_api::permission_mode::PermissionMode;
-use pantheon_api::capability::{Capability, Decision, Policy};
 use pantheon_providers::error_kind::{
     classify_provider_error, display_message, retry_after_secs_from_cause, ProviderErrorKind,
 };
@@ -66,18 +66,18 @@ fn command_interaction(name: &str) -> CommandInteraction {
 /// feature modules. Declared here, not lib.rs, so a sibling worker editing
 /// lib.rs doesn't conflict with this branch.
 pub mod activity;
-pub mod state;
-pub mod state_view;
 pub mod bg;
 mod editor;
-pub mod git;
-pub mod statusbar;
-pub mod theme;
 pub mod files;
+pub mod git;
 pub mod import;
 pub mod live;
 pub mod recurrence;
 pub mod search;
+pub mod state;
+pub mod state_view;
+pub mod statusbar;
+pub mod theme;
 mod timeline;
 pub mod verify_gate;
 pub mod vim;
@@ -92,15 +92,27 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show this list"),
     ("/model", "Pick a provider, then one of its models"),
     ("/reasoning [LVL]", "Set how much the model thinks"),
-    ("/reasoning budget <tokens|off>", "Set an exact thinking budget"),
-    ("/reasoning directives on|off", "Let phrases in a prompt change how hard it thinks"),
+    (
+        "/reasoning budget <tokens|off>",
+        "Set an exact thinking budget",
+    ),
+    (
+        "/reasoning directives on|off",
+        "Let phrases in a prompt change how hard it thinks",
+    ),
     ("/remember KEY TEXT", "Save a fact for later"),
     ("/goal [TEXT]", "Show or set the session goal"),
     ("/goal clear", "Clear the session goal"),
     ("/goal iterations N", "Set how many attempts the goal gets"),
     ("/goal criteria", "List the goal's success criteria"),
-    ("/goal criteria add C | P", "Add a criterion and how to check it"),
-    ("/goal criteria met N EVIDENCE", "Mark a criterion met with evidence"),
+    (
+        "/goal criteria add C | P",
+        "Add a criterion and how to check it",
+    ),
+    (
+        "/goal criteria met N EVIDENCE",
+        "Mark a criterion met with evidence",
+    ),
     ("/goal criteria reopen N", "Reopen a criterion"),
     ("/goal criteria clear", "Clear every criterion"),
     ("/recurrences", "Show problems that keep coming back"),
@@ -109,15 +121,24 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/set [KEY VAL]", "Show or set turn limits"),
     ("/learn LESSON", "Save guidance for future sessions"),
     ("/skills [FILTER]", "Show installed skills"),
-    ("/skills lint", "Find skills without a clear goal or anti-goal"),
+    (
+        "/skills lint",
+        "Find skills without a clear goal or anti-goal",
+    ),
     ("/<skill> [input]", "Run an installed skill by name"),
     ("/tools [reload]", "Reload the tool list"),
     ("/settings", "Show or change settings"),
     ("/gateway", "Show connected chats and queued messages"),
-    ("/send <target> <message>", "Send a message to a connected chat"),
+    (
+        "/send <target> <message>",
+        "Send a message to a connected chat",
+    ),
     ("/doctor", "Check this installation"),
     ("/import", "Pick a harness, then a session to continue from"),
-    ("/import <harness>", "Pick one of that harness's sessions here"),
+    (
+        "/import <harness>",
+        "Pick one of that harness's sessions here",
+    ),
     ("/sessions", "Browse and reopen conversations"),
     ("/new", "Start a new conversation"),
     ("/temp", "Restart without saving this conversation"),
@@ -133,17 +154,38 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/team [<id> [<task>]]", "Show teams or start one on a task"),
     ("/plugins", "Show installed plugins"),
     ("/plugins search <query>", "Find plugins in the registry"),
-    ("/plugin import URL|slug", "Install a plugin from a URL or clawhub slug"),
-    ("/btw PROMPT", "run a task in the background (result lands here)"),
+    (
+        "/plugin import URL|slug",
+        "Install a plugin from a URL or clawhub slug",
+    ),
+    (
+        "/btw PROMPT",
+        "run a task in the background (result lands here)",
+    ),
     ("/bg [ID]", "list background tasks, or show one's output"),
     ("/fork [TURN]", "Branch this conversation into a new run"),
     ("/theme [name]", "Change the color theme"),
-    ("/queue [steer|followup|collect|interrupt]", "Choose what a mid-turn message does"),
+    (
+        "/queue [steer|followup|collect|interrupt]",
+        "Choose what a mid-turn message does",
+    ),
     ("/vim [on|off|status]", "Turn vim-style editing on or off"),
-    ("/nightly [on|off|status]", "Run maintenance now or change the schedule"),
-    ("/reflect [on|off|status]", "Run a reflection pass now or change the schedule"),
-    ("/consolidate [status|--dry-run]", "Review what memory would change"),
-    ("/design [bind NAME|verify|list]", "Show, bind, or check a design system"),
+    (
+        "/nightly [on|off|status]",
+        "Run maintenance now or change the schedule",
+    ),
+    (
+        "/reflect [on|off|status]",
+        "Run a reflection pass now or change the schedule",
+    ),
+    (
+        "/consolidate [status|--dry-run]",
+        "Review what memory would change",
+    ),
+    (
+        "/design [bind NAME|verify|list]",
+        "Show, bind, or check a design system",
+    ),
     ("/todos", "Show this session's to-dos"),
     ("/compress", "Shorten this conversation now"),
     ("/export [md|json]", "Save this conversation to a file"),
@@ -152,15 +194,30 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/runs [N]", "Show recent runs"),
     ("/resume [ID]", "Reopen a run by id"),
     ("/title [TITLE]", "Show or change this conversation's title"),
-    ("/project [new|set|clear|list|move]", "Manage project folders"),
-    ("/worktree [move NAME|list|path NAME]", "Manage git worktrees"),
+    (
+        "/project [new|set|clear|list|move]",
+        "Manage project folders",
+    ),
+    (
+        "/worktree [move NAME|list|path NAME]",
+        "Manage git worktrees",
+    ),
     ("/status [run_id]", "Show this run's status"),
     ("/stats", "Show today's usage"),
     ("/agent [name]", "Show the current agent or switch to one"),
     ("/agent new <name>", "Create an agent profile"),
-    ("/agent soul [TEXT]", "Show or change the agent's soul notes"),
-    ("/agent user [TEXT]", "Show or change the agent's user notes"),
-    ("/agent agents [TEXT]", "Show or change the agent's instructions"),
+    (
+        "/agent soul [TEXT]",
+        "Show or change the agent's soul notes",
+    ),
+    (
+        "/agent user [TEXT]",
+        "Show or change the agent's user notes",
+    ),
+    (
+        "/agent agents [TEXT]",
+        "Show or change the agent's instructions",
+    ),
     ("/agents", "Show agent profiles"),
     ("/tasks <agent>", "Show an agent's open tasks"),
     ("/inbox", "Show messages sent to this agent"),
@@ -171,11 +228,17 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/schedule", "Show scheduled jobs"),
     ("/mcp [reload]", "Show MCP servers or reload them"),
     ("/migrate", "Import settings from another tool"),
-    ("/oauth [status|logout|login]", "Connect or disconnect an app"),
+    (
+        "/oauth [status|logout|login]",
+        "Connect or disconnect an app",
+    ),
     ("/env", "Show secret names and status"),
     ("/voice", "Show speech backends"),
     ("/clear", "Clear the visible transcript"),
-    ("/reset", "Clear the transcript, stop the turn, and drop the queue"),
+    (
+        "/reset",
+        "Clear the transcript, stop the turn, and drop the queue",
+    ),
     ("/exit", "Leave Pantheon"),
 ];
 
@@ -185,7 +248,10 @@ const KEY_HINTS: &[(&str, &str)] = &[
     ("/", "command palette (type to filter, Enter runs)"),
     ("Esc", "stop typing; a second Esc interrupts"),
     ("Ctrl+P", "plan mode: think first, change nothing"),
-    ("Shift+Tab", "permission mode: ask first, smart, full access"),
+    (
+        "Shift+Tab",
+        "permission mode: ask first, smart, full access",
+    ),
     ("PgUp/PgDn", "scroll the transcript"),
     ("Ctrl+B", "toggle sidebar"),
     ("Ctrl+G", "sidebar: activity / todo view"),
@@ -258,13 +324,9 @@ fn command_group(name: &str) -> &'static str {
         | "/export" | "/yank" | "/queue" | "/steer" | "/vim" | "/undo" | "/rewind"
         | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project" | "/worktree"
         | "/status" | "/stats" => "Conversation",
-        "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => {
-            "Model and reasoning"
-        }
+        "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
         "/permissions" | "/approvals" | "/approve" | "/deny" | "/env" | "/oauth" | "/mcp"
-        | "/agent" | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => {
-            "Access and safety"
-        }
+        | "/agent" | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
         "/skills" | "/plugins" | "/plugin" | "/tools" | "/design" | "/voice" | "/gateway"
         | "/send" | "/schedule" | "/<skill>" => "Extensions",
         "/doctor" | "/settings" | "/learn" | "/remember" | "/recurrences" | "/nightly"
@@ -459,11 +521,7 @@ impl PaletteState {
     /// selection wins; with no match at all the typed text runs as a slash
     /// command so arguments (`/goal fix the tests`) still reach a handler, and
     /// a typed path runs nothing at all: it is a message, not a command.
-    pub fn enter_choice(
-        input: &str,
-        matches: &[(String, String)],
-        sel: usize,
-    ) -> Option<String> {
+    pub fn enter_choice(input: &str, matches: &[(String, String)], sel: usize) -> Option<String> {
         let typed = format!("/{}", input.trim());
         if let Some((name, _)) = matches.iter().find(|(name, _)| {
             name.split_whitespace()
@@ -748,14 +806,7 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
     (
         "/import",
         &[
-            "claude",
-            "codex",
-            "opencode",
-            "openclaw",
-            "hermes",
-            "omp",
-            "codebuff",
-            "aider",
+            "claude", "codex", "opencode", "openclaw", "hermes", "omp", "codebuff", "aider",
         ],
     ),
     ("/plugins", &["search", "import"]),
@@ -791,7 +842,9 @@ pub fn arg_completion_query(text: &str) -> Option<(&'static str, Option<String>,
             return Some((cmd, None, String::new()));
         }
         return Some(match rest.split_once(char::is_whitespace) {
-            Some((p, m)) if !p.trim().is_empty() => (cmd, Some(p.trim().to_string()), m.trim().to_string()),
+            Some((p, m)) if !p.trim().is_empty() => {
+                (cmd, Some(p.trim().to_string()), m.trim().to_string())
+            }
             _ => (cmd, None, rest.trim().to_string()),
         });
     }
@@ -875,23 +928,16 @@ pub fn reasoning_options(provider: &str, model: &str) -> Vec<InlineOption> {
             })
             .collect(),
         None => match api_mode {
-            Some(pantheon_providers::catalog::ApiMode::OpenAi) => {
-                ["low", "medium", "high"]
+            Some(pantheon_providers::catalog::ApiMode::OpenAi) => ["low", "medium", "high"]
+                .into_iter()
+                .map(|level| (level, String::new()))
+                .collect(),
+            Some(pantheon_providers::catalog::ApiMode::Anthropic) => {
+                ["minimal", "low", "medium", "high", "xhigh", "max"]
                     .into_iter()
                     .map(|level| (level, String::new()))
                     .collect()
             }
-            Some(pantheon_providers::catalog::ApiMode::Anthropic) => [
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-            ]
-            .into_iter()
-            .map(|level| (level, String::new()))
-            .collect(),
             _ => ["low", "medium", "high", "max"]
                 .into_iter()
                 .map(|level| (level, String::new()))
@@ -967,14 +1013,11 @@ fn theme_options(state: &TuiState) -> Vec<InlineOption> {
 pub fn skill_completion_candidates() -> Vec<String> {
     let dd = crate::terminal::data_dir();
     let roots = crate::skills::extra_roots();
-    let mut names: Vec<String> = pantheon_exec::skills::discover_skills_ext(
-        &dd,
-        &crate::skills::project_root(),
-        &roots,
-    )
-    .into_iter()
-    .map(|s| s.meta.name)
-    .collect();
+    let mut names: Vec<String> =
+        pantheon_exec::skills::discover_skills_ext(&dd, &crate::skills::project_root(), &roots)
+            .into_iter()
+            .map(|s| s.meta.name)
+            .collect();
     names.sort();
     names.dedup();
     names
@@ -983,10 +1026,7 @@ pub fn skill_completion_candidates() -> Vec<String> {
 /// Candidates for one completion context that do not need live session
 /// state. `/agent` and `/resume` are resolved in `tui_loop`, where the
 /// session and its ledger are at hand.
-pub fn arg_completion_candidates(
-    command: &str,
-    provider: Option<&str>,
-) -> Vec<String> {
+pub fn arg_completion_candidates(command: &str, provider: Option<&str>) -> Vec<String> {
     if let Some((_, verbs)) = VERB_COMMANDS.iter().find(|(c, _)| *c == command) {
         return verbs.iter().map(|v| v.to_string()).collect();
     }
@@ -1131,7 +1171,7 @@ impl PermissionsPanel {
             .filter(|c| {
                 f.is_empty()
                     || c.token().to_lowercase().contains(&f)
-                        || c.label().to_lowercase().contains(&f)
+                    || c.label().to_lowercase().contains(&f)
             })
             .map(|cap| {
                 let decision = working.decision_for(&cap);
@@ -2075,19 +2115,21 @@ impl TuiState {
                 .pending_approval
                 .as_ref()
                 .map(|(_, scope)| approval_facts(scope)),
-            ui_approval: self
-                .pending_ui_approval
-                .as_ref()
-                .map(|(_, ui_id, _)| state::ApprovalFacts {
+            ui_approval: self.pending_ui_approval.as_ref().map(|(_, ui_id, _)| {
+                state::ApprovalFacts {
                     tool: ui_id.clone(),
                     sentence: "the agent asked you to approve a UI action".to_string(),
                     target: String::new(),
-                }),
-            clarify: self.pending_clarify.as_ref().map(|req| state::ClarifyFacts {
-                subject: req.call_id.clone(),
-                question: req.question.clone(),
-                options: req.options.clone(),
+                }
             }),
+            clarify: self
+                .pending_clarify
+                .as_ref()
+                .map(|req| state::ClarifyFacts {
+                    subject: req.call_id.clone(),
+                    question: req.question.clone(),
+                    options: req.options.clone(),
+                }),
             confirm: self
                 .pending_confirm
                 .map(|action| confirm_label(action).to_string()),
@@ -2157,12 +2199,18 @@ impl TuiState {
 
     /// The tool call that started and has no result yet.
     fn running_tool(&self) -> Option<(String, String)> {
-        self.blocks.iter().rev().find_map(|block| match &block.kind {
-            BlockKind::ToolCall {
-                name, args, ok: None, ..
-            } => Some((name.clone(), args.clone())),
-            _ => None,
-        })
+        self.blocks
+            .iter()
+            .rev()
+            .find_map(|block| match &block.kind {
+                BlockKind::ToolCall {
+                    name,
+                    args,
+                    ok: None,
+                    ..
+                } => Some((name.clone(), args.clone())),
+                _ => None,
+            })
     }
 
     /// Every lane running beside the foreground turn: delegated agents and
@@ -2243,10 +2291,9 @@ fn apply_tool_trust(
     let _ = session.set_policy_decision(capability.clone(), Decision::Allow);
     state.trust_choice = None;
     match scope {
-        state::TrustScope::Session => state.add_status(format!(
-            "trusted {} for this session",
-            capability.token()
-        )),
+        state::TrustScope::Session => {
+            state.add_status(format!("trusted {} for this session", capability.token()))
+        }
         state::TrustScope::Always => {
             save_policy_file(state, session);
             state.add_status(format!(
@@ -4307,7 +4354,10 @@ impl TuiState {
     /// open the transcript search panel. A previous query comes back with
     /// it, so Ctrl+F after a jump is a refinement, not a restart.
     pub fn open_search(&mut self) {
-        let mut panel = self.last_search.clone().unwrap_or_else(search::SearchState::open);
+        let mut panel = self
+            .last_search
+            .clone()
+            .unwrap_or_else(search::SearchState::open);
         panel.set_query(&self.blocks, &panel.query.clone());
         self.search = Some(panel);
     }
@@ -4876,7 +4926,13 @@ fn seed_open_tabs(state: &mut TuiState, session: &Arc<Session>) {
                 if state.open_tabs.len() >= 12 || state.open_tabs.contains(&id) {
                     continue;
                 }
-                if session.supervisor.ledger_title(&id).ok().flatten().is_some() {
+                if session
+                    .supervisor
+                    .ledger_title(&id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
                     state.open_tabs.push(id);
                 }
             }
@@ -4932,7 +4988,9 @@ fn hydrate_decisions(state: &mut TuiState, session: &Arc<Session>, run_id: &str)
 fn new_conversation_in_place(state: &mut TuiState, session: &Arc<Session>, status: &str) {
     let old = state.session_id.clone();
     if !state.input.is_empty() {
-        state.drafts.insert(old.clone(), std::mem::take(&mut state.input));
+        state
+            .drafts
+            .insert(old.clone(), std::mem::take(&mut state.input));
     }
     let fresh = pantheon_runtime::new_run_id();
     // Same tab slot, new run id: the bar keeps its length and order, so
@@ -5512,7 +5570,10 @@ fn skills_panel(filter: &str) -> PanelState {
     }
     let status = if rows.is_empty() {
         if lint {
-            format!("all {} skill(s) carry intent anatomy · Esc closes", skills.len())
+            format!(
+                "all {} skill(s) carry intent anatomy · Esc closes",
+                skills.len()
+            )
         } else if skills.is_empty() {
             "no skills installed · Esc closes".to_string()
         } else {
@@ -5617,7 +5678,8 @@ fn apply_panel_action(state: &mut TuiState, row: &PanelRow) {
                 .into_iter()
                 .find(|r| r.name == row.label);
             match found {
-                Some(plugin) => match crate::plugins_verb::apply_toggle(&data_dir, &plugin, enable) {
+                Some(plugin) => match crate::plugins_verb::apply_toggle(&data_dir, &plugin, enable)
+                {
                     Ok(note) => {
                         state.add_status(note.clone());
                         state.panel = Some(plugin_panel());
@@ -5751,7 +5813,8 @@ fn render_arg_complete(f: &mut Frame, area: Rect, state: &TuiState) {
         return;
     };
     let th = &state.theme;
-    let (cmd, _, prefix) = arg_completion_query(&state.input).unwrap_or((mc.command, None, String::new()));
+    let (cmd, _, prefix) =
+        arg_completion_query(&state.input).unwrap_or((mc.command, None, String::new()));
     let hits = mc.filtered(&prefix);
     let rows = hits.len().min(8);
     let more = hits.len().saturating_sub(rows);
@@ -6608,7 +6671,9 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
                 };
                 let marker = if is_current { "\u{25cf}" } else { " " };
                 let marker_style = if is_current {
-                    Style::default().fg(th.emphasis).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(th.emphasis)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     base
                 };
@@ -6762,9 +6827,7 @@ fn render_search(f: &mut Frame, area: Rect, state: &TuiState) {
             } else {
                 format!("{}_", panel.query)
             },
-            Style::default()
-                .fg(th.body)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(th.body).add_modifier(Modifier::BOLD),
         ),
     ]));
     let count = match (panel.query.trim().is_empty(), panel.hits.len()) {
@@ -6776,16 +6839,19 @@ fn render_search(f: &mut Frame, area: Rect, state: &TuiState) {
     lines.push(Line::from(""));
 
     if panel.hits.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  ",
-            Style::default().fg(th.dim),
-        )));
+        lines.push(Line::from(Span::styled("  ", Style::default().fg(th.dim))));
     } else {
         let inner = card_area.width.saturating_sub(6) as usize;
         // Window follows the selection so walking past the last visible row
         // keeps the selected hit on screen.
         let start = timeline::window_start(panel.sel, panel.hits.len(), rows as usize);
-        for (i, hit) in panel.hits.iter().enumerate().skip(start).take(rows as usize) {
+        for (i, hit) in panel
+            .hits
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(rows as usize)
+        {
             let selected = i == panel.sel;
             let style = if selected {
                 Style::default()
@@ -7422,10 +7488,7 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
         PermissionMode::AllowAll => Style::default().fg(th.warning),
     };
     let perm = pantheon_api::ui_copy::permission(state.permission_mode).label;
-    left.push(Span::styled(
-        format!(" · {perm}"),
-        perm_style,
-    ));
+    left.push(Span::styled(format!(" · {perm}"), perm_style));
     // What the agent is doing right now, in the words the tool supplies
     // ("Reading src/main.rs"), so a live turn says more than "In progress".
     // Only while a turn runs; idle rows stay quiet.
@@ -7442,10 +7505,7 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
         let left_n = g.max_iterations.saturating_sub(g.iterations_used);
         let exhausted = left_n == 0;
         left.push(Span::styled(
-            format!(
-                " · goal {}/{}",
-                g.iterations_used, g.max_iterations
-            ),
+            format!(" · goal {}/{}", g.iterations_used, g.max_iterations),
             Style::default().fg(if exhausted { th.failure } else { th.emphasis }),
         ));
         if !g.criteria.is_empty() {
@@ -7470,7 +7530,10 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
             shown
         };
         left.push(Span::styled(
-            format!(" • {agents} agent{} · {tail}", if agents == 1 { "" } else { "s" }),
+            format!(
+                " • {agents} agent{} · {tail}",
+                if agents == 1 { "" } else { "s" }
+            ),
             Style::default().fg(th.primary),
         ));
     }
@@ -9045,9 +9108,7 @@ fn render_block(
             // missing probe so the fix is obvious.
             lines.push(Line::from(Span::styled(
                 "⚠ unverified claim",
-                Style::default()
-                    .fg(th.warning)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(th.warning).add_modifier(Modifier::BOLD),
             )));
             for f in findings {
                 lines.push(Line::from(vec![
@@ -9189,9 +9250,7 @@ fn render_help_table(lines: &mut Vec<Line>, cmd_lines: &[String], th: &theme::Th
                 // "Access and safety:"); without the weight it reads as one
                 // more dim line and the grouping is invisible.
                 let style = if t.ends_with(':') {
-                    Style::default()
-                        .fg(th.primary)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
                 } else {
                     dim
                 };
@@ -9765,8 +9824,7 @@ fn start_turn(
     // Depth directives (opt-in): say so when this turn runs hotter than the
     // session's level, so extra effort is never a silent spend. Mirrors the
     // runtime's rule - never downgrade, and never escalate an `Off` session.
-    if session.depth_directives()
-        && session.reasoning() != pantheon_api::model::ReasoningLevel::Off
+    if session.depth_directives() && session.reasoning() != pantheon_api::model::ReasoningLevel::Off
     {
         if let Some(want) = pantheon_api::depth::directive(&msg) {
             if want.rank() > session.reasoning().rank() {
@@ -10030,10 +10088,7 @@ fn do_goal_criteria(state: &mut TuiState, session: &Arc<Session>, rest: &str) {
 
 /// mirror the runtime goal's criteria into the TUI's active goal
 fn sync_goal_criteria(state: &mut TuiState, session: &Arc<Session>) {
-    let criteria = session
-        .goal()
-        .map(|g| g.criteria)
-        .unwrap_or_default();
+    let criteria = session.goal().map(|g| g.criteria).unwrap_or_default();
     if let Some(g) = state.goal.as_mut() {
         g.criteria = criteria;
     }
@@ -10101,7 +10156,11 @@ fn do_recurrences_at(state: &mut TuiState, path: &std::path::Path, cmd: &str) {
             state_word,
             fmt_age(r.last_ms)
         ));
-        state.add_status(format!("      {} - first seen {}", r.label, fmt_age(r.first_ms)));
+        state.add_status(format!(
+            "      {} - first seen {}",
+            r.label,
+            fmt_age(r.first_ms)
+        ));
     }
 }
 
@@ -10116,9 +10175,8 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
                     g.iterations_used, g.max_iterations
                 ));
                 if g.criteria.is_empty() {
-                    state.add_status(
-                        "criteria: none - /goal criteria add <claim> | <probe>".into(),
-                    );
+                    state
+                        .add_status("criteria: none - /goal criteria add <claim> | <probe>".into());
                 } else {
                     state.add_status(goal_criteria_summary(&g.criteria));
                 }
@@ -10137,7 +10195,11 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
     // from goal text so the criteria always belong to the objective above
     // them; `/goal criteria` alone lists them.
     if arg == "criteria" || arg.starts_with("criteria ") {
-        do_goal_criteria(state, session, arg.strip_prefix("criteria").unwrap_or("").trim());
+        do_goal_criteria(
+            state,
+            session,
+            arg.strip_prefix("criteria").unwrap_or("").trim(),
+        );
         return;
     }
     // `/goal iterations <n>` adjusts the cap; anything else - even text
@@ -12264,7 +12326,8 @@ fn tui_loop(
                             KeyCode::Down => match panel.tab {
                                 PermissionsTab::Rules => panel.move_sel(1),
                                 PermissionsTab::Presets => {
-                                    let last = pantheon_api::config_schema::PolicyPreset::all().len() - 1;
+                                    let last =
+                                        pantheon_api::config_schema::PolicyPreset::all().len() - 1;
                                     panel.preset_sel = (panel.preset_sel + 1).min(last);
                                 }
                             },
@@ -12335,8 +12398,9 @@ fn tui_loop(
                             ));
                         }
                         PermissionsKeyAction::ApplyPreset(idx) => {
-                            if let Some(preset) =
-                                pantheon_api::config_schema::PolicyPreset::all().get(idx).copied()
+                            if let Some(preset) = pantheon_api::config_schema::PolicyPreset::all()
+                                .get(idx)
+                                .copied()
                             {
                                 save_policy_preset(state, &session, preset);
                             }
@@ -12798,8 +12862,11 @@ fn tui_loop(
                     let mut insert: Option<String> = None;
                     let mut edit: Option<String> = None;
                     if let Some(mc) = state.arg_complete.as_mut() {
-                        let (_, _, prefix) = arg_completion_query(&state.input)
-                            .unwrap_or((mc.command, None, String::new()));
+                        let (_, _, prefix) = arg_completion_query(&state.input).unwrap_or((
+                            mc.command,
+                            None,
+                            String::new(),
+                        ));
                         match key.code {
                             KeyCode::Esc => close = true,
                             KeyCode::Up => mc.sel = mc.sel.saturating_sub(1),
@@ -12860,11 +12927,8 @@ fn tui_loop(
                                 }
                             }
                             KeyCode::Enter => {
-                                run_cmd = PaletteState::enter_choice(
-                                    &p.input,
-                                    &p.filtered(),
-                                    p.sel,
-                                );
+                                run_cmd =
+                                    PaletteState::enter_choice(&p.input, &p.filtered(), p.sel);
                                 state.palette = None;
                             }
                             // Tab completes instead of executing: the pick lands
@@ -13144,7 +13208,11 @@ fn tui_loop(
                             "/agent" => agent_profiles(&session)
                                 .into_iter()
                                 .map(|(n, current)| {
-                                    let hint = if current { "current".to_string() } else { String::new() };
+                                    let hint = if current {
+                                        "current".to_string()
+                                    } else {
+                                        String::new()
+                                    };
                                     (n, hint)
                                 })
                                 .collect(),
@@ -13227,7 +13295,11 @@ fn tui_loop(
                     && state.pending_confirm.is_none()
                     && state.last_search.is_some()
                 {
-                    let step = if key.code == KeyCode::Char('N') { -1 } else { 1 };
+                    let step = if key.code == KeyCode::Char('N') {
+                        -1
+                    } else {
+                        1
+                    };
                     state.search_step(step);
                     state.tick();
                     terminal.draw(|f| render(state, f))?;
@@ -14222,9 +14294,7 @@ fn export_transcript(blocks: &[TranscriptBlock], session_id: &str, format: &str)
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
-            BlockKind::AgentNote { sender, text, .. } => {
-                ("agent", format!("{sender}: {text}"))
-            }
+            BlockKind::AgentNote { sender, text, .. } => ("agent", format!("{sender}: {text}")),
             BlockKind::Status(t) => ("status", t.clone()),
             BlockKind::Todos(items) => {
                 use crate::todo_card::TodoStatus as CardStatus;
@@ -14404,7 +14474,9 @@ fn do_reasoning_directives(
         "off" | "false" | "0" => false,
         "" => !session.depth_directives(),
         other => {
-            state.add_status(format!("usage: /reasoning directives on|off (got {other:?})"));
+            state.add_status(format!(
+                "usage: /reasoning directives on|off (got {other:?})"
+            ));
             return;
         }
     };
@@ -14635,7 +14707,10 @@ fn do_import_from(
     home: &std::path::Path,
 ) {
     if !state.ready {
-        state.add_status(format!("/import {}: wait for the turn to finish", source.name()));
+        state.add_status(format!(
+            "/import {}: wait for the turn to finish",
+            source.name()
+        ));
         return;
     }
     let cwd = session.workspace_root();
@@ -14657,7 +14732,10 @@ fn do_import_from(
     let picked = match arg.trim().parse::<usize>() {
         Ok(n) if (1..=sessions.len()).contains(&n) => sessions.get(n - 1).cloned(),
         _ => {
-            state.add_status(format!("usage: /import [1-{}] or /import <harness>", sessions.len()));
+            state.add_status(format!(
+                "usage: /import [1-{}] or /import <harness>",
+                sessions.len()
+            ));
             return;
         }
     };
@@ -15678,10 +15756,7 @@ fn handle_slash_inner(
         let (provider, model) = session.default_model();
         let options = reasoning_options(&provider, &model);
         let current = session.reasoning().as_str();
-        let sel = options
-            .iter()
-            .position(|o| o.value == current)
-            .unwrap_or(0);
+        let sel = options.iter().position(|o| o.value == current).unwrap_or(0);
         state.inline_select = Some(InlineSelect {
             kind: InlineSelectKind::Reasoning,
             title: "Reasoning effort",
@@ -15828,8 +15903,7 @@ fn handle_slash_inner(
     }
     if cmd == "/plugin" {
         state.add_status(
-            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] (or /plugin <url|slug>)"
-                .into(),
+            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] (or /plugin <url|slug>)".into(),
         );
         return;
     }
@@ -15870,10 +15944,7 @@ fn handle_slash_inner(
     if cmd == "/queue" || cmd.starts_with("/queue ") {
         let arg = cmd.strip_prefix("/queue").unwrap_or("").trim();
         if arg.is_empty() {
-            state.add_status(format!(
-                "queue mode: {}",
-                state.queue_mode.as_str()
-            ));
+            state.add_status(format!("queue mode: {}", state.queue_mode.as_str()));
             state.add_status(
                 "steer folds text into the running turn; followup queues the newest (replacing);                  collect merges a burst into one turn; interrupt cancels and runs this next"
                     .to_string(),
@@ -15882,9 +15953,7 @@ fn handle_slash_inner(
             state.queue_mode = mode;
             state.add_status(format!("queue mode → {} (this session)", mode.as_str()));
         } else {
-            state.add_status(
-                "usage: /queue steer|followup|collect|interrupt".to_string(),
-            );
+            state.add_status("usage: /queue steer|followup|collect|interrupt".to_string());
         }
         return;
     }
@@ -16588,8 +16657,9 @@ fn handle_slash_inner(
         // Bare `/permissions` opens the panel; a trailing token is accepted
         // and ignored so a half-typed argument doesn't silently do nothing.
         let policy = session.policy_snapshot_caps();
-        state.permission_preset = crate::config::Config::load_or_report(&crate::terminal::data_dir())
-            .and_then(|c| c.policy);
+        state.permission_preset =
+            crate::config::Config::load_or_report(&crate::terminal::data_dir())
+                .and_then(|c| c.policy);
         state.permissions = Some(PermissionsPanel::new(policy));
         return;
     }
@@ -16702,11 +16772,9 @@ fn handle_slash_inner(
             "/env" => Some("usage: /env [set <name> <value>|unset <name>]".into()),
             "/mcp" => Some("usage: /mcp [reload]".into()),
             "/tools" => Some("usage: /tools [reload]".into()),
-            "/approvals" | "/schedule" | "/checkpoints" | "/todos" | "/inbox"
-            | "/voice" | "/doctor" | "/stats" | "/settings" | "/gateway" | "/sessions"
-            | "/new" | "/compress" | "/clear" | "/reset" => {
-                Some(format!("{word} takes no arguments"))
-            }
+            "/approvals" | "/schedule" | "/checkpoints" | "/todos" | "/inbox" | "/voice"
+            | "/doctor" | "/stats" | "/settings" | "/gateway" | "/sessions" | "/new"
+            | "/compress" | "/clear" | "/reset" => Some(format!("{word} takes no arguments")),
             _ => None,
         };
         if let Some(usage) = usage {
@@ -17544,7 +17612,12 @@ mod picker_render_tests {
                 output: vec![],
             },
         });
-        swarm_spawn(&mut s.blocks, Some("call-9".to_string()), None, "researcher");
+        swarm_spawn(
+            &mut s.blocks,
+            Some("call-9".to_string()),
+            None,
+            "researcher",
+        );
         s.input = "Yes, go ahead".to_string();
         let lines = draw_frame(&mut s, width, height);
         if let Ok(dir) = std::env::var("PANTHEON_SNAPSHOT_DIR") {
@@ -17869,8 +17942,14 @@ mod picker_render_tests {
         assert_eq!(blocks.len(), 1, "same call id must share one block");
         let text = swarm_text(&blocks[0]);
         assert!(text.contains("Swarm · 2 agents"), "got: {text}");
-        assert!(text.contains("researcher · ") && text.contains("running"), "got: {text}");
-        assert!(text.contains("coder · ") && text.contains("running"), "got: {text}");
+        assert!(
+            text.contains("researcher · ") && text.contains("running"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("coder · ") && text.contains("running"),
+            "got: {text}"
+        );
         assert_eq!(
             text.matches("researcher").count(),
             1,
@@ -17912,8 +17991,14 @@ mod picker_render_tests {
         swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "coder");
         swarm_complete(&mut blocks, Some("call-1"), "researcher");
         let text = swarm_text(&blocks[0]);
-        assert!(text.contains("researcher · ") && text.contains("done"), "got: {text}");
-        assert!(text.contains("coder · ") && text.contains("running"), "got: {text}");
+        assert!(
+            text.contains("researcher · ") && text.contains("done"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("coder · ") && text.contains("running"),
+            "got: {text}"
+        );
         swarm_complete(&mut blocks, Some("call-1"), "unknown-agent");
         let text = swarm_text(&blocks[0]);
         assert!(
@@ -18966,7 +19051,9 @@ mod slash_help_tests {
         // Every group the full list prints is a group the palette can name.
         for group in HELP_GROUPS {
             assert!(
-                COMMANDS.iter().any(|(name, _)| command_group(name) == *group),
+                COMMANDS
+                    .iter()
+                    .any(|(name, _)| command_group(name) == *group),
                 "empty group in the help table: {group}"
             );
         }
@@ -18993,7 +19080,10 @@ mod slash_help_tests {
         }
         // The three interaction types are visible in help: a bare picker or
         // panel command is tagged, a direct one is not.
-        assert!(joined.contains("open a picker (picker)") || joined.contains("(picker)"), "{joined}");
+        assert!(
+            joined.contains("open a picker (picker)") || joined.contains("(picker)"),
+            "{joined}"
+        );
         assert!(joined.contains("(panel)"), "{joined}");
         assert!(joined.contains("Ctrl+Shift+Tab"), "{joined}");
         // The only "previous session" hint must be the Ctrl+Shift+Tab
@@ -19067,12 +19157,18 @@ mod inline_select_tests {
 
     #[test]
     fn commands_declare_their_interaction_type() {
-        assert_eq!(command_interaction("/reasoning"), CommandInteraction::Inline);
+        assert_eq!(
+            command_interaction("/reasoning"),
+            CommandInteraction::Inline
+        );
         assert_eq!(command_interaction("/model"), CommandInteraction::Inline);
         assert_eq!(command_interaction("/theme"), CommandInteraction::Inline);
         assert_eq!(command_interaction("/plugins"), CommandInteraction::Panel);
         assert_eq!(command_interaction("/tools"), CommandInteraction::Panel);
-        assert_eq!(command_interaction("/permissions"), CommandInteraction::Panel);
+        assert_eq!(
+            command_interaction("/permissions"),
+            CommandInteraction::Panel
+        );
         assert_eq!(command_interaction("/sessions"), CommandInteraction::Panel);
         assert_eq!(command_interaction("/clear"), CommandInteraction::Direct);
         assert_eq!(command_interaction("/compress"), CommandInteraction::Direct);
@@ -19155,10 +19251,7 @@ mod slash_dispatch_tests {
         let lines = run(&mut s, &sess, &tx, "/temp");
         assert!(s.restart_temporary, "temp did not request a relaunch");
         assert!(s.shutting_down, "temp did not stop the current TUI");
-        assert!(
-            lines.iter().any(|l| l.contains("temporary")),
-            "{lines:?}"
-        );
+        assert!(lines.iter().any(|l| l.contains("temporary")), "{lines:?}");
     }
 
     #[test]
@@ -19646,10 +19739,7 @@ mod permissions_panel_tests {
     #[test]
     fn rows_include_open_ended_rules_from_the_policy() {
         let mut policy = Policy::coder();
-        policy.rules_insert(
-            Capability::Other("cloudflare.write".into()),
-            Decision::Deny,
-        );
+        policy.rules_insert(Capability::Other("cloudflare.write".into()), Decision::Deny);
         let p = PermissionsPanel::new(policy);
         assert!(
             p.rows()
@@ -19669,10 +19759,7 @@ mod permissions_panel_tests {
             .position(|r| r.capability == Capability::FilesystemRead)
             .expect("row");
         p.sel = idx;
-        assert_eq!(
-            p.cycle_selected().map(|(_, d)| d),
-            Some(Decision::Approval)
-        );
+        assert_eq!(p.cycle_selected().map(|(_, d)| d), Some(Decision::Approval));
         assert_eq!(p.cycle_selected().map(|(_, d)| d), Some(Decision::Deny));
         assert_eq!(p.cycle_selected().map(|(_, d)| d), Some(Decision::Allow));
         let row = p
@@ -19728,10 +19815,10 @@ mod permissions_panel_tests {
         let mut p = panel();
         p.input = "shell".to_string();
         let rows = p.rows();
+        assert!(rows.iter().all(|r| r.capability.token().contains("shell")));
         assert!(rows
             .iter()
-            .all(|r| r.capability.token().contains("shell")));
-        assert!(rows.iter().any(|r| r.capability == Capability::ShellExecute));
+            .any(|r| r.capability == Capability::ShellExecute));
     }
 
     #[test]
@@ -19749,7 +19836,10 @@ mod permissions_panel_tests {
     #[test]
     fn no_draft_until_the_first_edit() {
         let p = panel();
-        assert!(p.draft.is_none(), "an untouched panel must not write a file");
+        assert!(
+            p.draft.is_none(),
+            "an untouched panel must not write a file"
+        );
     }
 }
 
@@ -19897,7 +19987,11 @@ mod search_dispatch_tests {
         assert_eq!(s.jump_to_block, Some(2), "second hit is the gamma block");
         assert!(s.status_line.contains("2/2"), "{}", s.status_line);
         s.search_step(1);
-        assert_eq!(s.jump_to_block, Some(0), "past the last hit wraps to the first");
+        assert_eq!(
+            s.jump_to_block,
+            Some(0),
+            "past the last hit wraps to the first"
+        );
         s.search_step(-1);
         assert_eq!(s.jump_to_block, Some(2), "backwards wraps too");
     }
@@ -20087,7 +20181,8 @@ mod import_dispatch_tests {
         let dir = scratch("start");
         let sess = session_at(&dir);
         let cwd = sess.workspace_root();
-        let user = serde_json::json!({"type":"user","message":{"content":"fix the parser"}}).to_string();
+        let user =
+            serde_json::json!({"type":"user","message":{"content":"fix the parser"}}).to_string();
         let reply = serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":"on it"}]}}).to_string();
         write_claude_session(&dir, &cwd, "good", &format!("{user}\n{reply}"));
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -20152,7 +20247,13 @@ mod goal_criteria_dispatch_tests {
     use pantheon_runtime::session::Session;
     use std::sync::Arc;
 
-    fn fixture(name: &str) -> (TuiState, Arc<Session>, std::sync::mpsc::Sender<super::TuiEvent>) {
+    fn fixture(
+        name: &str,
+    ) -> (
+        TuiState,
+        Arc<Session>,
+        std::sync::mpsc::Sender<super::TuiEvent>,
+    ) {
         let dir = std::env::temp_dir().join(format!(
             "pantheon-goal-criteria-{}-{name}",
             std::process::id()
@@ -20171,15 +20272,19 @@ mod goal_criteria_dispatch_tests {
             reasoning_budget: None,
         };
         let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
-        let session = Arc::new(
-            Session::new(dir, Policy::coder(), model_policy, secrets).expect("session"),
-        );
+        let session =
+            Arc::new(Session::new(dir, Policy::coder(), model_policy, secrets).expect("session"));
         let (tx, _rx) = std::sync::mpsc::channel();
         let state = TuiState::new("goal-test".to_string(), "test/test".to_string(), 0);
         (state, session, tx)
     }
 
-    fn run(s: &mut TuiState, sess: &Arc<Session>, tx: &std::sync::mpsc::Sender<super::TuiEvent>, cmd: &str) -> String {
+    fn run(
+        s: &mut TuiState,
+        sess: &Arc<Session>,
+        tx: &std::sync::mpsc::Sender<super::TuiEvent>,
+        cmd: &str,
+    ) -> String {
         handle_slash(s, sess, cmd, tx);
         match s.blocks.last().map(|b| &b.kind) {
             Some(BlockKind::Command { lines, .. }) => lines.join("\n"),
@@ -20202,16 +20307,33 @@ mod goal_criteria_dispatch_tests {
     fn add_met_reopen_and_clear_stay_in_sync_with_the_session() {
         let (mut s, sess, tx) = fixture("roundtrip");
         run(&mut s, &sess, &tx, "/goal ship the feature");
-        let text = run(&mut s, &sess, &tx, "/goal criteria add tests pass | cargo test");
+        let text = run(
+            &mut s,
+            &sess,
+            &tx,
+            "/goal criteria add tests pass | cargo test",
+        );
         assert!(text.contains("criterion 1 added"), "{text}");
-        assert_eq!(s.goal.as_ref().unwrap().criteria.len(), 1, "mirrored into the TUI");
-        assert!(sess.goal().unwrap().criteria.len() == 1, "and into the runtime");
+        assert_eq!(
+            s.goal.as_ref().unwrap().criteria.len(),
+            1,
+            "mirrored into the TUI"
+        );
+        assert!(
+            sess.goal().unwrap().criteria.len() == 1,
+            "and into the runtime"
+        );
 
         let text = run(&mut s, &sess, &tx, "/goal criteria met 1");
         assert!(text.contains("only with evidence"), "{text}");
         assert!(!sess.goal().unwrap().criteria[0].met());
 
-        let text = run(&mut s, &sess, &tx, "/goal criteria met 1 cargo test: 376 passed");
+        let text = run(
+            &mut s,
+            &sess,
+            &tx,
+            "/goal criteria met 1 cargo test: 376 passed",
+        );
         assert!(text.contains("1/1 met"), "{text}");
         assert_eq!(
             sess.goal().unwrap().criteria[0].evidence.as_deref(),
@@ -20321,7 +20443,10 @@ mod verify_gate_dispatch_tests {
         let mut s = state_with("All tests pass.", Some(("shell", "cargo test")));
         s.apply_verify_gate();
         assert!(
-            !matches!(s.blocks.last().map(|b| &b.kind), Some(BlockKind::VerifyGate(_))),
+            !matches!(
+                s.blocks.last().map(|b| &b.kind),
+                Some(BlockKind::VerifyGate(_))
+            ),
             "a backed claim gets no card"
         );
 
@@ -20336,7 +20461,11 @@ mod verify_gate_dispatch_tests {
         }
         let len = s.blocks.len();
         s.apply_verify_gate();
-        assert_eq!(s.blocks.len(), len, "a second call must not duplicate the card");
+        assert_eq!(
+            s.blocks.len(),
+            len,
+            "a second call must not duplicate the card"
+        );
     }
 
     #[test]
@@ -20383,7 +20512,11 @@ mod recurrence_dispatch_tests {
         let path = dir.join(recurrence::FILE);
         let mut s = state();
         do_recurrences_at(&mut s, &path, "/recurrences");
-        assert!(lines(&s).contains("no failures recorded yet"), "{}", lines(&s));
+        assert!(
+            lines(&s).contains("no failures recorded yet"),
+            "{}",
+            lines(&s)
+        );
     }
 
     #[test]
@@ -20423,13 +20556,20 @@ mod recurrence_dispatch_tests {
 
         let mut s = state();
         do_recurrences_at(&mut s, &path, "/recurrences fixed verify:no-test-probe");
-        assert!(lines(&s).contains("marked verify:no-test-probe fixed"), "{}", lines(&s));
+        assert!(
+            lines(&s).contains("marked verify:no-test-probe fixed"),
+            "{}",
+            lines(&s)
+        );
 
         let mut s = state();
         do_recurrences_at(&mut s, &path, "/recurrences");
         let text = lines(&s);
         assert!(text.contains("fixed"), "{text}");
-        assert!(!text.contains("REOPENED"), "no hit after the fix yet: {text}");
+        assert!(
+            !text.contains("REOPENED"),
+            "no hit after the fix yet: {text}"
+        );
     }
 
     #[test]
@@ -20440,7 +20580,11 @@ mod recurrence_dispatch_tests {
         let path = dir.join(recurrence::FILE);
         let mut s = state();
         do_recurrences_at(&mut s, &path, "/recurrences fixed nope:nothing");
-        assert!(lines(&s).contains("no recorded class nope:nothing"), "{}", lines(&s));
+        assert!(
+            lines(&s).contains("no recorded class nope:nothing"),
+            "{}",
+            lines(&s)
+        );
         let mut s = state();
         do_recurrences_at(&mut s, &path, "/recurrences nonsense");
         assert!(lines(&s).contains("usage: /recurrences"), "{}", lines(&s));
@@ -20487,7 +20631,10 @@ mod depth_directive_dispatch_tests {
             reasoning_budget: None,
         };
         let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
-        Arc::new(Session::new(dir.to_path_buf(), Policy::coder(), model_policy, secrets).expect("session"))
+        Arc::new(
+            Session::new(dir.to_path_buf(), Policy::coder(), model_policy, secrets)
+                .expect("session"),
+        )
     }
 
     #[test]
@@ -20527,7 +20674,10 @@ mod depth_directive_dispatch_tests {
             Some(super::BlockKind::Status(t)) => t.clone(),
             other => panic!("expected status, got {other:?}"),
         };
-        assert!(text.contains("usage: /reasoning directives on|off"), "{text}");
+        assert!(
+            text.contains("usage: /reasoning directives on|off"),
+            "{text}"
+        );
         assert!(!sess.depth_directives());
     }
 }

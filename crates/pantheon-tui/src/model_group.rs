@@ -1168,10 +1168,7 @@ pub mod model {
     }
 
     /// `id (Label)` when a display label is set and differs from the id.
-    pub(crate) fn custom_name(
-        s: &pantheon_api::config::CustomProviderSection,
-        id: &str,
-    ) -> String {
+    pub(crate) fn custom_name(s: &pantheon_api::config::CustomProviderSection, id: &str) -> String {
         match s.label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
             Some(l) if l != id => format!("{id} ({l})"),
             _ => id.to_string(),
@@ -1279,10 +1276,9 @@ pub mod model {
                         config::sanitize_env_suffix(n)
                     ))))
                 );
-                if let Some(line) = custom_models_line(
-                    s,
-                    (cur_provider == *n).then_some(cur_model.as_str()),
-                ) {
+                if let Some(line) =
+                    custom_models_line(s, (cur_provider == *n).then_some(cur_model.as_str()))
+                {
                     println!("      {line}");
                 }
             }
@@ -2042,13 +2038,21 @@ pub mod model {
         // `--model` on its own keeps the provider already in `[model]`, the
         // same shorthand `/model <id>` gives inside the TUI.
         let provider_flag = flag(&rest, "--provider");
-        let model_flag = flag(&rest, "--model").map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        let model_flag = flag(&rest, "--model")
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
         let provider_flag = match (provider_flag, &model_flag) {
             (None, Some(_)) => {
                 let dd = data_dir();
                 config::init_env_and_catalog(&dd);
-                let current = Config::load(&dd).ok().and_then(|c| c.model).map(|m| m.provider);
-                match current.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+                let current = Config::load(&dd)
+                    .ok()
+                    .and_then(|c| c.model)
+                    .map(|m| m.provider);
+                match current
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                {
                     Some(p) => Some(p),
                     None => {
                         eprintln!(
@@ -3157,8 +3161,7 @@ pub mod provider {
                 if let Some(line) = crate::model::custom_models_line(
                     s,
                     (cur_provider == *n).then_some(cur_model.as_str()),
-                )
-                {
+                ) {
                     println!("      {line}");
                 }
                 print_template_status(n);

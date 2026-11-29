@@ -316,10 +316,8 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-recurrence-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-recurrence-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(FILE)
@@ -338,9 +336,18 @@ mod tests {
 
     #[test]
     fn verify_reasons_map_to_stable_classes_not_wording() {
-        assert_eq!(verify_class("no test command ran in this turn"), "verify:no-test-probe");
-        assert_eq!(verify_class("no build or compile command ran in this turn"), "verify:no-build-probe");
-        assert_eq!(verify_class("\"should work\" is a guess, not evidence"), "verify:should-work");
+        assert_eq!(
+            verify_class("no test command ran in this turn"),
+            "verify:no-test-probe"
+        );
+        assert_eq!(
+            verify_class("no build or compile command ran in this turn"),
+            "verify:no-build-probe"
+        );
+        assert_eq!(
+            verify_class("\"should work\" is a guess, not evidence"),
+            "verify:should-work"
+        );
         assert_eq!(tool_class("shell"), "tool:shell");
         assert_eq!(provider_class("RateLimited"), "provider:ratelimited");
     }
@@ -348,7 +355,10 @@ mod tests {
     #[test]
     fn append_then_load_round_trips_and_skips_junk() {
         let path = scratch("roundtrip");
-        append(&path, &[occ("verify:no-test-probe", 10), occ("tool:shell", 20)]);
+        append(
+            &path,
+            &[occ("verify:no-test-probe", 10), occ("tool:shell", 20)],
+        );
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -377,7 +387,10 @@ mod tests {
         append(&path, &[occ("verify:no-test-probe", 300)]);
         let rows = aggregate(&load(&path));
         assert_eq!(rows.len(), 2);
-        let v = rows.iter().find(|r| r.class == "verify:no-test-probe").unwrap();
+        let v = rows
+            .iter()
+            .find(|r| r.class == "verify:no-test-probe")
+            .unwrap();
         assert_eq!(v.hits, 3);
         assert_eq!(v.first_ms, 100);
         assert_eq!(v.last_ms, 300);
@@ -385,7 +398,10 @@ mod tests {
         assert!(v.reopened, "a hit after the fix reopens the class");
         let t = rows.iter().find(|r| r.class == "tool:shell").unwrap();
         assert!(!t.reopened);
-        assert_eq!(rows[0].class, "verify:no-test-probe", "newest activity first");
+        assert_eq!(
+            rows[0].class, "verify:no-test-probe",
+            "newest activity first"
+        );
     }
 
     #[test]

@@ -5225,7 +5225,9 @@ pub mod session_summary {
             if self.temporary {
                 out.push(Line::from(Span::styled(
                     "Temporary chat:",
-                    Style::default().fg(th.emphasis).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(th.emphasis)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 out.push(Line::from(Span::styled(
                     "  Nothing was saved and there is no session to resume.",
@@ -5235,7 +5237,9 @@ pub mod session_summary {
                 out.extend([
                     Line::from(Span::styled(
                         "Resume this session with:",
-                        Style::default().fg(th.emphasis).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(th.emphasis)
+                            .add_modifier(Modifier::BOLD),
                     )),
                     Line::from(Span::styled(
                         format!("  pantheon --resume {}", self.session_id),

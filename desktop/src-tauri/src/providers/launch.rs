@@ -205,8 +205,8 @@ fn declared_entry(package: &Path, name: &str) -> Result<PathBuf, String> {
     if bytes.len() > 64 * 1024 {
         return Err("The npm package metadata is too large.".into());
     }
-    let metadata: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "The npm package metadata is invalid.")?;
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "The npm package metadata is invalid.")?;
     let bin = metadata["bin"]
         .as_str()
         .or_else(|| metadata["bin"][name].as_str())

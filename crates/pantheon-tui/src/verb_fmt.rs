@@ -182,7 +182,11 @@ fn vertical(headers: &[&str], body: &[Vec<String>], width: usize) -> Vec<String>
         }
         for (c, header) in headers.iter().enumerate() {
             let value = clip(&row[c], width.saturating_sub(label_w + 4));
-            out.push(format!("  {:<label_w$}  {value}", header, label_w = label_w));
+            out.push(format!(
+                "  {:<label_w$}  {value}",
+                header,
+                label_w = label_w
+            ));
         }
     }
     out
@@ -289,10 +293,7 @@ mod tests {
         }
         for width in [20usize, 30, 40, 60, 80, 120, 200] {
             for line in table(&headers, &rows, &[0], width) {
-                assert!(
-                    display_width(&line) <= width,
-                    "width {width}: {line:?}"
-                );
+                assert!(display_width(&line) <= width, "width {width}: {line:?}");
             }
         }
     }

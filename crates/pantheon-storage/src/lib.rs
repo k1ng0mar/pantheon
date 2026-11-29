@@ -98,7 +98,7 @@ pub(crate) fn pid_is_alive(pid: i64) -> bool {
 
 mod core_group;
 mod init_lock;
-pub use init_lock::{InitLock, lock_path as init_lock_path};
+pub use init_lock::{lock_path as init_lock_path, InitLock};
 mod misc_group;
 mod privacy;
 pub use audit::{audit_line, export_jsonl};

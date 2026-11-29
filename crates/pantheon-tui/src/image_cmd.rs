@@ -6,9 +6,7 @@
 //! before an agent ever calls the tool.
 
 use pantheon_api::config::{Config, ImageProviderSection};
-use pantheon_providers::image::{
-    ImageRequest, catalog, generate_image, presets, resolve_spec,
-};
+use pantheon_providers::image::{catalog, generate_image, presets, resolve_spec, ImageRequest};
 
 const USAGE: &str = "\
 pantheon image <command>
@@ -77,7 +75,11 @@ fn load() -> Option<(std::path::PathBuf, Config)> {
 fn list() {
     let Some((_, cfg)) = load() else { return };
     let rows = catalog(&cfg);
-    println!("image services ({} configured, {} preset):", rows.iter().filter(|r| r.configured).count(), rows.iter().filter(|r| !r.configured).count());
+    println!(
+        "image services ({} configured, {} preset):",
+        rows.iter().filter(|r| r.configured).count(),
+        rows.iter().filter(|r| !r.configured).count()
+    );
     for r in &rows {
         let mark = if r.selected { "*" } else { " " };
         let state = if r.configured { "set" } else { "preset" };
@@ -103,7 +105,9 @@ fn list() {
             println!("      price: ${price:.4}/image");
         }
         if let Some(env) = &r.key_env {
-            let present = std::env::var(env).map(|v| !v.trim().is_empty()).unwrap_or(false);
+            let present = std::env::var(env)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
             println!(
                 "      key: {env} ({})",
                 if present { "present" } else { "not set" }
@@ -118,7 +122,9 @@ fn list() {
         .and_then(|s| s.endpoint.as_deref())
         .filter(|e| !e.trim().is_empty())
     {
-        println!("note: [image].endpoint is set inline ({endpoint}); it overrides the row's base_url");
+        println!(
+            "note: [image].endpoint is set inline ({endpoint}); it overrides the row's base_url"
+        );
     }
     if rows.iter().all(|r| !r.configured) {
         println!();
@@ -157,11 +163,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 fn test(args: &[String]) {
     let prompt = flag(args, "--prompt")
-        .or_else(|| {
-            args.iter()
-                .find(|a| !a.starts_with("--"))
-                .cloned()
-        })
+        .or_else(|| args.iter().find(|a| !a.starts_with("--")).cloned())
         .filter(|p| !p.trim().is_empty());
     let Some(prompt) = prompt else {
         println!("test needs --prompt <text>\n\n{USAGE}");
@@ -218,7 +220,11 @@ fn test(args: &[String]) {
                         images.join(format!(
                             "image-{}{}.{}",
                             stamp,
-                            if out.images.len() > 1 { format!("-{}", i + 1) } else { String::new() },
+                            if out.images.len() > 1 {
+                                format!("-{}", i + 1)
+                            } else {
+                                String::new()
+                            },
                             blob.extension()
                         ))
                     }
@@ -310,7 +316,10 @@ fn add(args: &[String]) {
         cfg.image = Some(section);
     }
     match cfg.save(&dir) {
-        Ok(()) => println!("saved image service '{id}' ({backend}) in {}", dir.join("config.toml").display()),
+        Ok(()) => println!(
+            "saved image service '{id}' ({backend}) in {}",
+            dir.join("config.toml").display()
+        ),
         Err(e) => println!("could not save config: {e}"),
     }
 }
@@ -373,10 +382,7 @@ fn select(args: &[String]) {
 /// `pantheon image keep <days>` - retention for `<data_dir>/images`; the sweep
 /// runs after a successful generation in the `image` tool.
 fn keep(args: &[String]) {
-    let Some(days) = args
-        .first()
-        .and_then(|d| d.trim().parse::<u64>().ok())
-    else {
+    let Some(days) = args.first().and_then(|d| d.trim().parse::<u64>().ok()) else {
         println!("keep needs a number of days (0 = keep forever)");
         return;
     };
@@ -389,7 +395,9 @@ fn keep(args: &[String]) {
             if days == 0 {
                 println!("generated images are kept forever");
             } else {
-                println!("generated images older than {days} day(s) are removed after each generation");
+                println!(
+                    "generated images older than {days} day(s) are removed after each generation"
+                );
             }
         }
         Err(e) => println!("could not save config: {e}"),
@@ -399,11 +407,9 @@ fn keep(args: &[String]) {
 /// `pantheon image upscale` - the high-resolution pass, as its own command and
 /// its own tool (`upscale`), never a flag on generation.
 fn upscale(args: &[String]) {
-    let Some(source) = flag(args, "--source").or_else(|| {
-        args.iter()
-            .find(|a| !a.starts_with("--"))
-            .cloned()
-    }) else {
+    let Some(source) =
+        flag(args, "--source").or_else(|| args.iter().find(|a| !a.starts_with("--")).cloned())
+    else {
         println!("upscale needs --source <path|url>\n\n{USAGE}");
         return;
     };

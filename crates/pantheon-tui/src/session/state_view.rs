@@ -167,7 +167,10 @@ fn settled_row(th: &Theme, interaction: &Interaction) -> Line<'static> {
             format!("{} {}", outcome.glyph(), outcome.word()),
             Style::default().fg(colour),
         ),
-        Span::styled(format!(" · {}", interaction.title), Style::default().fg(th.dim)),
+        Span::styled(
+            format!(" · {}", interaction.title),
+            Style::default().fg(th.dim),
+        ),
     ])
 }
 
@@ -234,7 +237,11 @@ fn notice_row(th: &Theme, notice: &Notice) -> Row {
         Some(ratio) => Row::Meter {
             label: format!("  {}", notice.detail),
             ratio,
-            style: Style::default().fg(if ratio >= 0.95 { th.failure } else { th.warning }),
+            style: Style::default().fg(if ratio >= 0.95 {
+                th.failure
+            } else {
+                th.warning
+            }),
         },
         None => Row::Text(Line::from(vec![
             Span::styled("  ", Style::default()),

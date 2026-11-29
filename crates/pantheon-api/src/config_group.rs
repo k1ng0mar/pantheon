@@ -430,8 +430,8 @@ pub mod config_schema {
                     Err(e) => Err(format!("{}: {e}", path.display())),
                 };
             }
-            let text = toml::to_string_pretty(self)
-                .map_err(|e| format!("serialize policy: {e}"))?;
+            let text =
+                toml::to_string_pretty(self).map_err(|e| format!("serialize policy: {e}"))?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -1581,7 +1581,9 @@ mod policy_file_tests {
     fn empty_rule_list_removes_the_file() {
         let dir = scratch_dir("empty");
         let path = PolicyFile::path(&dir);
-        PolicyFile::from_policy(&Policy::default()).save(&dir).unwrap();
+        PolicyFile::from_policy(&Policy::default())
+            .save(&dir)
+            .unwrap();
         assert!(!path.exists(), "empty overrides must leave no stub file");
         let _ = std::fs::remove_dir_all(&dir);
     }

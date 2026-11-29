@@ -270,10 +270,7 @@ pub fn active_subagent_names(records: &[SubAgentRecord]) -> Vec<String> {
 /// newest transcript note delivered by `agent`, if any. The sidebar shows
 /// what the subagent last reported; the full history stays in the transcript's
 /// `AgentNote` blocks.
-pub fn latest_note_for<'a>(
-    blocks: &'a [super::TranscriptBlock],
-    agent: &str,
-) -> Option<&'a str> {
+pub fn latest_note_for<'a>(blocks: &'a [super::TranscriptBlock], agent: &str) -> Option<&'a str> {
     blocks.iter().rev().find_map(|b| match &b.kind {
         BlockKind::AgentNote { sender, text, .. } if sender == agent && !text.trim().is_empty() => {
             Some(text.as_str())

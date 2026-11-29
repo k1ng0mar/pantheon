@@ -206,7 +206,6 @@ pub fn save_theme(
     cfg.save(data_dir)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

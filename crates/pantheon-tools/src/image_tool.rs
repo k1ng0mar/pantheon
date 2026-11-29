@@ -12,11 +12,11 @@
 //! rows, not blobs. The tool result names the path, the mime and the size so a
 //! later turn can act on the file (read it, attach it, copy it).
 
-use crate::tools::{ToolRegistry, tool_err};
+use crate::tools::{tool_err, ToolRegistry};
 use pantheon_api::capability::Capability;
 use pantheon_api::config::Config;
 use pantheon_api::error::Layer;
-use pantheon_providers::image::{ImageRequest, generate_image, resolve_spec};
+use pantheon_providers::image::{generate_image, resolve_spec, ImageRequest};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -109,7 +109,10 @@ fn schema_for(data_dir: &Path) -> pantheon_api::message::ToolSchema {
                     spec.max_reference_images
                 )
             });
-            notes.push(format!("It can edit and takes up to {} reference image(s).", spec.max_reference_images));
+            notes.push(format!(
+                "It can edit and takes up to {} reference image(s).",
+                spec.max_reference_images
+            ));
         } else {
             notes.push("It cannot take a source image, so text-to-image only.".to_string());
         }
@@ -137,10 +140,7 @@ fn schema_for(data_dir: &Path) -> pantheon_api::message::ToolSchema {
                 "description": "container for the returned bytes; the mime is sniffed either way"
             });
         }
-        if !matches!(
-            spec.backend,
-            pantheon_providers::image::Backend::ChatImage
-        ) {
+        if !matches!(spec.backend, pantheon_providers::image::Backend::ChatImage) {
             props["seed"] = serde_json::json!({
                 "type": "integer",
                 "description": "deterministic seed: reuse one to explore the same composition"
@@ -219,7 +219,11 @@ fn safe_stem(name: &str) -> Option<String> {
     let ok = n
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if ok { Some(n.to_string()) } else { None }
+    if ok {
+        Some(n.to_string())
+    } else {
+        None
+    }
 }
 
 fn run(args: &str, data_dir: &Path) -> Result<String, pantheon_api::error::PantheonError> {
@@ -304,13 +308,20 @@ fn run(args: &str, data_dir: &Path) -> Result<String, pantheon_api::error::Panth
     );
     let (out, cost) = match out {
         Ok(out) => {
-            let cost = out
-                .price
-                .map(|p| p * out.images.len() as f64);
+            let cost = out.price.map(|p| p * out.images.len() as f64);
             (out, cost)
         }
         Err(e) => {
-            record_generation(data_dir, &cfg, &model, 0, false, None, started.elapsed().as_millis() as i64, Some(e.code.clone()));
+            record_generation(
+                data_dir,
+                &cfg,
+                &model,
+                0,
+                false,
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(e.code.clone()),
+            );
             return Err(e);
         }
     };
@@ -498,16 +509,13 @@ fn sweep_old_images(data_dir: &Path, keep_days: Option<u64>) {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
-    let cutoff =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() {
             continue;
         }
-        let modified = meta
-            .modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         if modified < cutoff {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -588,7 +596,13 @@ fn run_upscale(args: &str, data_dir: &Path) -> Result<String, pantheon_api::erro
     let out = match pantheon_providers::image::upscale_image(&cfg, &req) {
         Ok(out) => out,
         Err(e) => {
-            record_upscale(data_dir, &cfg, false, started.elapsed().as_millis() as i64, Some(e.code.clone()));
+            record_upscale(
+                data_dir,
+                &cfg,
+                false,
+                started.elapsed().as_millis() as i64,
+                Some(e.code.clone()),
+            );
             return Err(e);
         }
     };
@@ -604,7 +618,13 @@ fn run_upscale(args: &str, data_dir: &Path) -> Result<String, pantheon_api::erro
         .ok_or_else(|| perr("IMAGE_EMPTY", "the upscaler returned no image".into()))?;
     let path: PathBuf = dir.join(format!("{stem}.{}", blob.extension()));
     std::fs::write(&path, &blob.bytes).map_err(|e| perr("IMAGE_WRITE", e.to_string()))?;
-    record_upscale(data_dir, &cfg, true, started.elapsed().as_millis() as i64, None);
+    record_upscale(
+        data_dir,
+        &cfg,
+        true,
+        started.elapsed().as_millis() as i64,
+        None,
+    );
     Ok(serde_json::json!({
         "path": path.display().to_string(),
         "mime": blob.mime,
@@ -617,14 +637,17 @@ fn run_upscale(args: &str, data_dir: &Path) -> Result<String, pantheon_api::erro
     .to_string())
 }
 
-fn record_upscale(
-    data_dir: &Path,
-    cfg: &Config,
-    ok: bool,
-    duration_ms: i64,
-    code: Option<String>,
-) {
-    record_generation(data_dir, cfg, &None, usize::from(ok), ok, None, duration_ms, code);
+fn record_upscale(data_dir: &Path, cfg: &Config, ok: bool, duration_ms: i64, code: Option<String>) {
+    record_generation(
+        data_dir,
+        cfg,
+        &None,
+        usize::from(ok),
+        ok,
+        None,
+        duration_ms,
+        code,
+    );
 }
 
 #[cfg(test)]
@@ -699,7 +722,10 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), png);
         assert_eq!(v["mime"], "image/png");
         assert_eq!(v["bytes"], png.len());
-        assert_eq!(v["model"], "stub-image", "the declared image model is picked");
+        assert_eq!(
+            v["model"], "stub-image",
+            "the declared image model is picked"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -803,9 +829,15 @@ mod tests {
         let schema = schema_for(&dir);
         let props = &schema.parameters["properties"];
         assert!(props.get("prompt").is_some());
-        assert!(props.get("source").is_none(), "no edit route -> no source knob");
+        assert!(
+            props.get("source").is_none(),
+            "no edit route -> no source knob"
+        );
         assert!(props.get("references").is_none());
-        assert!(props.get("n").is_none(), "single-image wire -> no batch knob");
+        assert!(
+            props.get("n").is_none(),
+            "single-image wire -> no batch knob"
+        );
         assert!(props.get("seed").is_some(), "templates take a seed");
         assert!(
             props.get("format").is_none(),

@@ -407,7 +407,8 @@ impl Supervisor {
         let ledger = Ledger::open_in_memory()?;
         let operations = OperationStore::open_in_memory()?;
         let leases = RunLeaseStore::open_in_memory()?;
-        let search = std::sync::Arc::new(pantheon_storage::search::SessionSearch::open_in_memory()?);
+        let search =
+            std::sync::Arc::new(pantheon_storage::search::SessionSearch::open_in_memory()?);
         let lease_id = format!("ephemeral_{}_{}", std::process::id(), new_run_id());
         let state_dir = std::env::temp_dir().join(format!(
             "pantheon-ephemeral-state-{}-{}",
@@ -1808,7 +1809,6 @@ impl Supervisor {
 /// turn timeout.
 pub const WRITER_CLAIM_STALE_MS: i64 = 10 * 60 * 1000;
 
-
 /// RAII guard for a turn's writer claim: dropped on success, error and
 /// panic alike, so a failed turn cannot leave the run permanently busy.
 pub struct TurnWriter {
@@ -1817,10 +1817,7 @@ pub struct TurnWriter {
 }
 
 impl TurnWriter {
-    pub fn claim(
-        supervisor: &Supervisor,
-        run_id: &str,
-    ) -> Result<Self, PantheonError> {
+    pub fn claim(supervisor: &Supervisor, run_id: &str) -> Result<Self, PantheonError> {
         supervisor.claim_writer(run_id)?;
         Ok(Self {
             supervisor: supervisor.clone(),

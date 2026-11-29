@@ -68,7 +68,7 @@ pub fn keyed(data_dir: &Path) -> Vec<Provider> {
 /// same way `/model` accepts either spelling.
 pub fn find(data_dir: &Path, provider_id: &str) -> Option<Provider> {
     let wanted = pantheon_providers::catalog::canonical_provider_id(provider_id);
-    keyed(data_dir).into_iter().find(|p| {
-        pantheon_providers::catalog::canonical_provider_id(&p.id) == wanted
-    })
+    keyed(data_dir)
+        .into_iter()
+        .find(|p| pantheon_providers::catalog::canonical_provider_id(&p.id) == wanted)
 }

@@ -701,8 +701,14 @@ fn command_auth_cached(provider_id: &str, cmd: &str, refresh_ms: Option<u64>) ->
 mod tests {
     #[test]
     fn custom_namespace_and_recovery() {
-        assert_eq!(super::canonical_provider_id("custom:llm-router"), "llm-router");
-        assert_eq!(super::canonical_provider_id("  CUSTOM:My-Router  "), "My-Router");
+        assert_eq!(
+            super::canonical_provider_id("custom:llm-router"),
+            "llm-router"
+        );
+        assert_eq!(
+            super::canonical_provider_id("  CUSTOM:My-Router  "),
+            "My-Router"
+        );
         // bare `custom` recovery depends on the process-wide registry (exactly
         // one custom provider), so it is not asserted here: parallel tests
         // register their own rows.
@@ -720,10 +726,7 @@ mod tests {
             super::normalize_endpoint("https://Example.COM:443/v1"),
             "https://example.com/v1"
         );
-        assert_eq!(
-            super::normalize_endpoint("http://host:80/"),
-            "http://host"
-        );
+        assert_eq!(super::normalize_endpoint("http://host:80/"), "http://host");
         // the path is significant: /v1 is a different endpoint than /
         assert_ne!(
             super::normalize_endpoint("http://host/v1"),

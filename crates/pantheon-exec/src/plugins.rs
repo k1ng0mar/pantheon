@@ -45,7 +45,6 @@ macro_rules! warn_plugin {
     }};
 }
 
-
 fn merr(code: &str, cause: String) -> PantheonError {
     PantheonError::new(
         code,
