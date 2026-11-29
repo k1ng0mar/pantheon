@@ -32,6 +32,17 @@ pub fn display_width(s: &str) -> usize {
         .sum()
 }
 
+/// Terminal width for a verb's output: `COLUMNS` when the shell exports it,
+/// else a readable 100 columns. A verb prints into a pipe as often as into a
+/// terminal, so the fallback is a width rather than zero.
+pub fn width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|w| *w >= 20)
+        .unwrap_or(100)
+}
+
 /// Clip to `width` display cells, ending with an ellipsis when cut.
 pub fn clip(s: &str, width: usize) -> String {
     let s = strip_control(s);

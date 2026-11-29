@@ -401,9 +401,6 @@ pub mod runs {
             Ok(l) => l,
             Err(r) => return r,
         };
-        if let Err(e) = ledger.ensure_home_session() {
-            return err_json(500, "LEDGER", &format!("home session: {e}"));
-        }
         let limit = query_usize(&req.query, "limit", 100).min(1000);
         let q = req.query.get("q").map(|s| s.to_lowercase());
         let status_filter = req.query.get("status").cloned();

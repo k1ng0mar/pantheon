@@ -3575,18 +3575,14 @@ pub mod acp {
         }
     }
 
-    /// `upl_<epochms>_<nnnn>`, the shape `uploads::resolve_in` accepts.
+    /// The upload id, from the one id helper: `upload_<stamp><4>`.
+    ///
+    /// The id is an opaque key: the file on disk is `<id>_<name>` and the
+    /// sidecar `<id>.json`, so `uploads::resolve_in` never parses it, and
+    /// records written with the old `upl_<epochms>_<nnnn>` spelling keep
+    /// resolving.
     fn new_upload_id() -> String {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let n = COUNTER
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(std::process::id() as u64)
-            % 10_000;
-        format!("upl_{ms}_{n:04}")
+        pantheon_api::ids::new(pantheon_api::ids::IdKind::Upload)
     }
 
     /// Write one upload: `<id>_<name>` plus the `<id>.json` sidecar that
@@ -3827,15 +3823,20 @@ pub mod acp {
         }
 
         #[test]
-        fn attachment_ids_match_the_shape_the_upload_resolver_requires() {
+        fn attachment_ids_come_from_the_shared_upload_id() {
             let id = new_upload_id();
-            assert!(id.starts_with("upl_"), "{id}");
-            let rest = id.strip_prefix("upl_").unwrap_or_default();
-            let parts: Vec<&str> = rest.split('_').collect();
-            assert_eq!(parts.len(), 2, "{id}");
-            assert!(parts
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
+            let parsed = pantheon_api::ids::parse(&id).expect("an upload id");
+            assert_eq!(parsed.kind, pantheon_api::ids::IdKind::Upload, "{id}");
+            assert_eq!(parsed.stamp.len(), 14, "{id}");
+            assert_eq!(parsed.tail.len(), 4, "{id}");
+            // Two ids made in one process still differ.
+            assert_ne!(new_upload_id(), id);
+            // The legacy spelling is accepted by the same parser, so a record
+            // written before this keeps resolving.
+            assert_eq!(
+                pantheon_api::ids::kind("upl_1764312900000_0003"),
+                Some(pantheon_api::ids::IdKind::Upload)
+            );
         }
 
         #[test]

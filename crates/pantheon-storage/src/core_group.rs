@@ -1499,9 +1499,11 @@ pub mod ledger {
         }
 
         /// Auto-create the home session on first access. Idempotent: when the
-        /// run row already exists this is a no-op. Every session-list and
-        /// delivery surface calls this before reading, so the permanent
-        /// session exists exactly when something reaches for it - never before.
+        /// run row already exists this is a no-op. Delivery surfaces call
+        /// this before writing, because the row has to exist before an event
+        /// lands in it; a session *list* does not, so opening one never
+        /// creates a session nobody asked for. A fresh install therefore has
+        /// no home row until the first delivery.
         /// The row is created directly (single statement, so two racing first
         /// accesses cannot both win) and gets a `RunStarted` birth event, which
         /// keeps `replay("home")` non-empty for the run-detail endpoints.

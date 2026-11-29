@@ -1231,7 +1231,8 @@ pub mod uploads {
     //! for preview/verify in the client.
     //!
     //! `POST /api/runs/:id/message` then takes an optional
-    //! `"attachments": ["upl_...", ...]` array; each id is resolved here and
+    //! `"attachments": ["upload_...", ...]` array (the legacy `"upl_..."`
+    //! spelling still resolves); each id is resolved here and
     //! its absolute path is appended to the `--say` text so the agent can
     //! read it with its file tools. Image attachments are passed as file
     //! paths only; they are not interpreted as pictures.
@@ -1240,7 +1241,6 @@ pub mod uploads {
     use pantheon_api::message::ImagePart;
     use pantheon_gateway::http::{Request, Response};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Hard cap on decoded upload size: 25 MiB.
     pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -1253,8 +1253,6 @@ pub mod uploads {
     /// Max extracted entries listed inline in the message text; beyond this
     /// the listing is summarized so one giant archive can't flood context.
     pub const MAX_ZIP_LISTED: usize = 50;
-
-    static ID_COUNTER: AtomicU32 = AtomicU32::new(0);
 
     /// Resolved upload: the metadata from the `<id>.json` sidecar plus the
     /// absolute path of the stored file.
@@ -1331,16 +1329,13 @@ pub mod uploads {
         removed
     }
 
-    /// `upl_<epochms>_<nnnn>`, mirroring `pantheon_runtime::new_scoped_id`
-    /// (which is private to that crate).
+    /// The upload id, from the one id helper: `upload_<stamp><4>`.
+    ///
+    /// Uploads written before this used `upl_<epochms>_<nnnn>`; the id is an
+    /// opaque key on disk (`<id>_<name>` plus `<id>.json`), and
+    /// [`valid_id_shape`] accepts both, so nothing has to be rewritten.
     fn new_upload_id() -> String {
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let sequence = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let n = sequence.wrapping_add(std::process::id()) % 10_000;
-        format!("upl_{ms}_{n:04}")
+        pantheon_api::ids::new(pantheon_api::ids::IdKind::Upload)
     }
 
     /// Minimal base64 decoder (standard + URL-safe alphabets, padding
@@ -1420,12 +1415,24 @@ pub mod uploads {
         clean_len * 3 / 4 <= MAX_UPLOAD_BYTES
     }
 
-    /// Upload ids have a fixed shape (`upl_<digits>_<digits>`); anything
-    /// else is not an upload and can never address a file on disk.
+    /// An upload id is either the current `upload_<stamp><4>` shape or the
+    /// legacy `upl_<epochms>_<nnnn>` spelling, and nothing else.
+    ///
+    /// This is the path-traversal guard: the id becomes part of a file name,
+    /// so a separator, a `..` or any surprising character must never pass,
+    /// which is why the shape is checked rather than the caller trusted.
     fn valid_id_shape(id: &str) -> bool {
-        let rest = match id.strip_prefix("upl_") {
-            Some(r) => r,
-            None => return false,
+        if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+            return false;
+        }
+        if pantheon_api::ids::kind(id) == Some(pantheon_api::ids::IdKind::Upload) {
+            return true;
+        }
+        // Legacy `upl_<digits>_<digits>`: the parser above maps `upl_` too,
+        // but a hand-written id must still be two digit runs with no extra
+        // separator, and this states that rule.
+        let Some(rest) = id.strip_prefix("upl_") else {
+            return false;
         };
         let mut parts = rest.split('_');
         match (parts.next(), parts.next(), parts.next()) {

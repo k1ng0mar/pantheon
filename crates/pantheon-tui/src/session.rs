@@ -16293,12 +16293,9 @@ fn handle_slash_inner(
         // a tab (parked sessions included). This is the one reopen UI;
         // /history remains a silent alias for compatibility. It routes
         // through switch_to_run, which maintains the open-tab list.
-        // The permanent home session is auto-created on first access and
-        // pinned first, ahead of every ordinary session.
-        match supervisor
-            .ensure_home_session()
-            .and_then(|_| supervisor.ledger_list_runs(50))
-        {
+        // Listing creates nothing: the home mailbox appears here once
+        // something has been delivered to it, not because a list was opened.
+        match supervisor.ledger_list_runs(50) {
             Ok(runs) => {
                 let runs = pantheon_storage::Ledger::pin_home_first(runs);
                 if runs.is_empty() {

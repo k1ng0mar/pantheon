@@ -1817,24 +1817,57 @@ timeout_ms = 5000
             // state each run is in. The run id is positional: `--metrics`
             // is the one real flag; any other `--*` in its slot is a
             // usage error, not a run id.
-            reject_flag_positional("runs", &args, 2, &["--metrics", "-m"], runs_help);
+            reject_flag_positional("runs", &args, 2, &["--metrics", "-m", "--json"], runs_help);
             if args.len() < 3 {
+                let as_json = args.iter().any(|a| a == "--json");
                 let sup = Supervisor::open(data_dir()).unwrap_or_else(|e| {
                     eprintln!("open runtime: {e}");
                     std::process::exit(1);
                 });
                 match sup.ledger_list_runs(50) {
-                    Ok(rows) if rows.is_empty() => println!("no runs yet"),
+                    Ok(rows) if rows.is_empty() && !as_json => println!("no runs yet"),
                     Ok(rows) => {
-                        println!("{:<34} {:<18} TITLE", "RUN", "STATUS");
-                        for (run_id, status, _ts, title, ..) in rows {
+                        if as_json {
+                            // Structured output only: the human table below is
+                            // never mixed in, so a script can parse stdout.
+                            let runs: Vec<serde_json::Value> = rows
+                                .iter()
+                                .map(|(run_id, status, ts, title, ..)| {
+                                    serde_json::json!({
+                                        "id": run_id,
+                                        "short": pantheon_api::ids::short(run_id),
+                                        "status": status,
+                                        "title": title,
+                                        "updated_ms": ts,
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::json!({ "runs": runs }));
+                        } else {
                             // Same status vocabulary as the TUI `/runs` view,
-                            // so the two never disagree about a run.
-                            // Run titles are model-generated.
-                            println!(
-                                "{run_id:<34} {status:<18} {}",
-                                crate::sanitize::strip_control(&title.unwrap_or_default())
-                            );
+                            // so the two never disagree about a run. Run
+                            // titles are model-generated, so control bytes
+                            // are stripped before they reach the terminal.
+                            let body: Vec<Vec<String>> = rows
+                                .iter()
+                                .map(|(run_id, status, _ts, title, ..)| {
+                                    vec![
+                                        run_id.clone(),
+                                        status.clone(),
+                                        crate::sanitize::strip_control(
+                                            title.clone().unwrap_or_default().as_str(),
+                                        ),
+                                    ]
+                                })
+                                .collect();
+                            for line in crate::verb_fmt::table(
+                                &["RUN", "STATUS", "TITLE"],
+                                &body,
+                                &[],
+                                crate::verb_fmt::width(),
+                            ) {
+                                println!("{line}");
+                            }
                         }
                     }
                     Err(e) => {

@@ -121,10 +121,13 @@ fn start_run(ledger: &Ledger, run_id: &str) {
 }
 
 #[test]
-fn home_session_auto_created_on_first_access() {
+fn listing_runs_does_not_create_the_home_session() {
     let ledger = Ledger::open_in_memory().unwrap();
+    // A list is a read: it never writes a row nobody asked for, so a fresh
+    // install stays empty until something is actually delivered.
+    assert!(ledger.list_runs(10).unwrap().is_empty());
     assert!(ledger.status(HOME_SESSION_ID).unwrap().is_none());
-    // Access surfaces call ensure before reading; after it, home exists.
+    // Delivery is a write: the row exists before the event lands in it.
     ledger.ensure_home_session().unwrap();
     assert_eq!(
         ledger.status(HOME_SESSION_ID).unwrap().as_deref(),
