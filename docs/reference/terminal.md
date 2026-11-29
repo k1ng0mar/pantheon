@@ -53,7 +53,8 @@ without a model turn.
 ## Look at past work
 
 ```sh
-pantheon runs                          # every conversation, status and title
+pantheon runs                     # every conversation, status and title
+pantheon runs [--json]            # the same list as JSON on stdout
 pantheon runs <run_id> [--metrics]     # the full record, or a line of counts
 pantheon audit <run_id> [OUT.jsonl]    # machine-readable record for scripts
 pantheon logs [agent|errors|gateway] [-n N] [-f] [--level LVL] [--since DUR] [--grep RE]

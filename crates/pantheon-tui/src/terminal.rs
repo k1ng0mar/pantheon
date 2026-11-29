@@ -664,10 +664,11 @@ fn parse_runs_metrics_id(args: &[String]) -> Option<String> {
 }
 
 fn runs_help() {
-    eprintln!("usage: pantheon runs [--metrics] [<run_id>]");
+    eprintln!("usage: pantheon runs [--metrics] [--json] [<run_id>]");
     eprintln!("  no run id: list runs and their status");
     eprintln!("  <run_id>:  full event trace for one run");
     eprintln!("  --metrics: one-line counts folded from the ledger");
+    eprintln!("  --json:    the list as JSON on stdout, nothing else");
 }
 
 /// Closest known verbs to `unknown`, nearest first (up to `max_n`).

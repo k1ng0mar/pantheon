@@ -200,6 +200,59 @@ fn grant_flips_parked_run_back_to_running() {
 }
 
 #[test]
+fn cancelling_while_parked_on_approval_refuses_a_late_grant() {
+    let dir = std::env::temp_dir().join(format!(
+        "pantheon-rt-cancel-approval-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sup = Supervisor::open(dir.clone()).unwrap();
+    sup.start_run("run_parked").unwrap();
+    sup.emit(Event::ApprovalRequested {
+        run_id: "run_parked".into(),
+        scope: "call_0_0".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        sup.ledger_status("run_parked").unwrap().as_deref(),
+        Some("awaiting_approval")
+    );
+
+    // The operator cancels while the approval is still open: the intent is
+    // recorded first, so the ledger is the authority on what happened.
+    sup.cancel_run_intent("run_parked", "user").unwrap();
+    assert_eq!(
+        sup.ledger_status("run_parked").unwrap().as_deref(),
+        Some("canceled")
+    );
+
+    // An answer that arrives after the cancel cannot resurrect the run, and
+    // the status stays terminal.
+    assert!(
+        sup.grant("run_parked", "call_0_0").is_err(),
+        "a late grant must be refused"
+    );
+    assert_eq!(
+        sup.ledger_status("run_parked").unwrap().as_deref(),
+        Some("canceled")
+    );
+
+    // One terminal event, and nothing left waiting: no unresolved call for the
+    // cancelled turn to resume into.
+    let entries = sup.replay("run_parked").unwrap();
+    let cancelled = entries
+        .iter()
+        .filter(|e| matches!(&e.event, Event::RunCanceled { .. }))
+        .count();
+    assert_eq!(cancelled, 1, "exactly one RunCanceled");
+    assert!(
+        crate::session::unfinished_calls(&entries).is_empty(),
+        "a cancelled turn leaves no pending call"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn replay_rebuilds_transcript_and_unfinished_calls() {
     use pantheon_api::message::Message;
     let dir = std::env::temp_dir().join(format!("pantheon-rt4-{}", std::process::id()));
