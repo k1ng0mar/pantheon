@@ -2227,7 +2227,9 @@ timeout_ms = 5000
                 "uninstall" => crate::skills::cmd_skills_uninstall(&args),
                 "doctor" => crate::skills::cmd_skills_doctor(&args),
                 _ => {
-                    eprintln!("usage: pantheon skills <list|info|import|update|uninstall|doctor> ...");
+                    eprintln!(
+                        "usage: pantheon skills <list|info|import|update|uninstall|doctor> ..."
+                    );
                     std::process::exit(2);
                 }
             }

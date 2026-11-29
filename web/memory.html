@@ -208,8 +208,7 @@ pantheon memory backend list|select NAME
 <h2 id="turning-experience-into-skills" class="text-xl font-bold tracking-tight mt-10 mb-3">Turning experience into skills</h2>
 <p class="my-3 leading-relaxed">When Pantheon discovers a procedure that works reliably, it can be saved as a skill: a documented, reusable how-to. Skills explain how to do something; they never grant permission to do it. That decision still belongs to you and your policy.</p>
 <pre><code>
-pantheon skills list
-pantheon skills search &lt;term&gt;      # filter by name, description and path
+pantheon skills list [&lt;term&gt;...]   # terms filter by name, description and path
 pantheon skills info &lt;name&gt;        # scope, origin, path, executables, what holds it back
 pantheon skills import &lt;name&gt;      # or --url / --repo / --clawhub / --hermes
 pantheon skills update [&lt;name&gt;]    # bundled copies to this build; local edits kept
