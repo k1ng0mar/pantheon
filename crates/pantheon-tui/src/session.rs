@@ -19365,7 +19365,7 @@ mod palette_tests {
     fn plugin_and_plugins_have_distinct_meanings() {
         let all = palette("").filtered();
         assert!(all.iter().any(|(n, _)| n == "/plugins"));
-        assert!(all.iter().any(|(n, _)| n.starts_with("/plugin import"));
+        assert!(all.iter().any(|(n, _)| n.starts_with("/plugin import")));
     }
 
     #[test]
