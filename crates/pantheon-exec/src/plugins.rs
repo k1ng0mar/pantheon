@@ -1250,8 +1250,9 @@ struct BundledHookManifest {
     #[serde(default)]
     description: String,
     /// Enabled by default after install. True only for the shipped-on set
-    /// (`noisegate`, `hookify`, `security-guidance`): each one is fail-open
-    /// and only helps if it runs before the operator thinks about it.
+    /// (`noisegate`, `hookify`, `security-guidance`, `self-improving-agent`):
+    /// each one is fail-open and only helps if it runs before the operator
+    /// thinks about it.
     #[serde(default)]
     enabled: bool,
 }

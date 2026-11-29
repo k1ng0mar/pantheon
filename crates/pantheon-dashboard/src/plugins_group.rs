@@ -598,9 +598,9 @@ pub mod plugins {
             std::fs::write(dir.join("config.toml"), toml).unwrap();
         }
 
-        /// Fresh install (no `[plugins]` entries): the shipped-on set
-        /// (`noisegate`, `hookify`, `security-guidance`) is on and the
-        /// rest are off - matching the runtime, TUI, and CLI resolution.
+        /// Fresh install (no `[plugins]` entries): a plugin that ships on
+        /// (`noisegate`, `doc-pack`, ...) is on and the rest are off -
+        /// matching the runtime, TUI, and CLI resolution.
         #[test]
         fn bundled_enabled_honors_manifest_default_on_fresh_config() {
             let dir = fresh_dir("fresh");
@@ -608,7 +608,7 @@ pub mod plugins {
             let app = scratch_app(dir.clone());
             assert!(bundled_enabled(&app, "noisegate", true));
             assert!(!bundled_enabled(&app, "security-guidance", false));
-            assert!(!bundled_enabled(&app, "doc-pack", false));
+            assert!(bundled_enabled(&app, "doc-pack", true));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -626,7 +626,7 @@ pub mod plugins {
             assert!(!bundled_enabled(&app, "noisegate", true));
             assert!(bundled_enabled(&app, "security-guidance", false));
             // Untouched plugins still follow their manifest default.
-            assert!(!bundled_enabled(&app, "doc-pack", false));
+            assert!(bundled_enabled(&app, "doc-pack", true));
             let _ = std::fs::remove_dir_all(&dir);
         }
 

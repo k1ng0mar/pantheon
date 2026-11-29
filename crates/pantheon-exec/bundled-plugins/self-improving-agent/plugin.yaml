@@ -6,4 +6,4 @@ license: MIT-0
 provides_hooks:
   - on_session_start
   - on_session_end
-enabled: false
+enabled: true

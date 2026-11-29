@@ -5,8 +5,9 @@ Excel (`.xlsx`), and PowerPoint (`.pptx`). Real implementation on top of
 `python-docx`, `openpyxl`, and `python-pptx` - Pantheon's first
 document-production capability.
 
-Opt-in: disabled by default. Enable with `[plugins.doc-pack] enabled = true`
-(or `pantheon plugins enable doc-pack`, depending on the surface you use).
+Ships enabled: the tools are only worth having if the model can see them when
+the document work arrives. Turn it off with `[plugins.doc-pack] enabled = false`
+(or `pantheon plugins uninstall doc-pack`, depending on the surface you use).
 
 ## Requirements
 

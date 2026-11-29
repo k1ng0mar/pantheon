@@ -3,10 +3,12 @@
 //!
 //! These cover the plugin contract, not the runtime wiring (the bundle
 //! mechanism is built by a separate workstream):
-//! - every manifest parses against the real schema; three ship enabled
-//!   (`noisegate`, `hookify`, `security-guidance`) because each is
-//!   fail-open and useful only before the operator thinks about it, and
-//!   the rest are opt-in (`enabled: false`)
+//! - every manifest parses against the real schema; six ship enabled and
+//!   the rest are opt-in (`enabled: false`). The shipped-on hooks are
+//!   `noisegate`, `hookify`, `security-guidance` and `self-improving-agent`
+//!   (each fail-open, and useful only before the operator thinks about it);
+//!   the shipped-on tools are `doc-pack` and `skill-vetter` (each useless
+//!   unless the model already has it when the work arrives)
 //! - doc-pack: real document round-trips through the Python libraries
 //!   when installed, and the missing-dependency error path otherwise
 //! - skill-vetter: flags a fixture evil plugin, passes a clean one,
@@ -103,10 +105,13 @@ fn python_has(module: &str) -> bool {
 // ------------------------------------------------------------ manifests ---
 
 #[test]
-fn doc_pack_manifest_parses_and_is_opt_in() {
+fn doc_pack_manifest_parses_and_ships_enabled() {
     let m = parse_tool_manifest("doc-pack");
     assert_eq!(m.name, "doc-pack");
-    assert!(!m.enabled, "bundled plugins ship opt-in");
+    // Enabled by default: a document task arrives without warning, and the
+    // tool schemas are the only way the model knows it can write one. A
+    // missing Python library fails that one tool with a named pip package.
+    assert!(m.enabled, "doc-pack ships enabled");
     assert_eq!(m.runner, "run.sh");
     let names: Vec<&str> = m.capabilities.iter().map(|c| c.name.as_str()).collect();
     for want in [
@@ -134,10 +139,12 @@ fn doc_pack_manifest_parses_and_is_opt_in() {
 }
 
 #[test]
-fn skill_vetter_manifest_parses_and_is_opt_in() {
+fn skill_vetter_manifest_parses_and_ships_enabled() {
     let m = parse_tool_manifest("skill-vetter");
     assert_eq!(m.name, "skill-vetter");
-    assert!(!m.enabled, "bundled plugins ship opt-in");
+    // Enabled by default: vetting is a check you run *before* installing
+    // someone else's code, so it has to be reachable without a detour.
+    assert!(m.enabled, "skill-vetter ships enabled");
     assert_eq!(m.runner, "run.sh");
     assert_eq!(m.capabilities.len(), 1);
     assert_eq!(m.capabilities[0].name, "vet_target");
@@ -146,28 +153,14 @@ fn skill_vetter_manifest_parses_and_is_opt_in() {
 }
 
 #[test]
-fn self_improving_agent_hook_manifest_is_opt_in() {
-    #[derive(serde::Deserialize)]
-    struct HookManifest {
-        name: String,
-        #[serde(default)]
-        provides_hooks: Vec<String>,
-        #[serde(default)]
-        hooks: Vec<String>,
-        #[serde(default)]
-        enabled: bool,
-    }
-    let text = std::fs::read_to_string(plugin_dir("self-improving-agent").join("plugin.yaml"))
-        .expect("plugin.yaml must exist");
-    let m: HookManifest = serde_yaml::from_str(&text).expect("plugin.yaml must parse");
+fn self_improving_agent_hook_manifest_ships_enabled() {
+    let m = parse_hook_manifest("self-improving-agent");
     assert_eq!(m.name, "self-improving-agent");
-    assert!(!m.enabled, "bundled plugins ship opt-in");
-    let all: Vec<&str> = m
-        .provides_hooks
-        .iter()
-        .chain(m.hooks.iter())
-        .map(|s| s.as_str())
-        .collect();
+    // Enabled by default: the logging protocol only helps if it reaches the
+    // model before the first mistake, and the hook is fail-open - an
+    // unreadable log dir yields no context, never a blocked turn.
+    assert!(m.enabled, "self-improving-agent ships enabled");
+    let all = hook_names(&m);
     assert!(all.contains(&"on_session_start"));
     assert!(all.contains(&"on_session_end"));
     assert!(
@@ -890,7 +883,8 @@ fn hermes_protocol_errors_are_fixed_shape_offline() {
 
 /// noisegate ships enabled: output never gets quieter if the operator has
 /// to find it first. The other shipped-on plugins (`hookify`,
-/// `security-guidance`) are pinned by their own tests; everything else
+/// `security-guidance`, `self-improving-agent`, `doc-pack`,
+/// `skill-vetter`) are pinned by their own tests; everything else
 /// is opt-in (`enabled: false`, asserted per-plugin above), and this test
 /// pins the exception so a drive-by "normalize all manifests" edit cannot
 /// silently flip it back to opt-in.

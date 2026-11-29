@@ -38,8 +38,7 @@ command that does it:
   would take.
 - **Hooks** - what runs on every turn anyway: `hookify` for the rules this repo
   would block, `security-guidance` for the patterns its dependencies are known
-  for, `noisegate` when the transcripts are already full of build output,
-  `doc-pack` and `planning-with-files` when documents are part of the work.
+  for, `noisegate` when the transcripts are already full of build output.
 - **Scheduled jobs** - recurring work this repo does by hand: `pantheon schedule
   "<task>" --cron "…"`, with the delivery target.
 - **Approvals** - anything that runs code from outside the repo is a separate

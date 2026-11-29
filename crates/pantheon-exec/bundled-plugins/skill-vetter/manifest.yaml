@@ -14,7 +14,7 @@ capabilities:
           type: string
           description: Absolute local path to a plugin/skill directory, file, or archive - or an http(s) URL pointing at one.
 runner: run.sh
-enabled: false
+enabled: true
 sandbox:
   level: high
   network: true

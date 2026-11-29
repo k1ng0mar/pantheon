@@ -5,7 +5,8 @@ to `/plugins` import-by-URL. Point it at a local directory (or an `http(s)`
 URL to a file/archive) and get a risk report with a `pass` / `review` /
 `block` verdict.
 
-Opt-in: disabled by default.
+Ships enabled: vetting is only useful if it can be reached before the install
+it is about. `[plugins.skill-vetter] enabled = false` turns it off.
 
 ## What it checks
 
