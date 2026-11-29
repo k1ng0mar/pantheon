@@ -109,9 +109,9 @@ Pipeline: read → plan → propose → approval? → write → verify → check
 
 ## 06 RUNTIME
 
-Shipped: `/models` (provider → model browser, filter, Enter switches the
-live default and saves it to `[model]`), `/model [provider id]` (show or
-switch without the browser), `/reasoning [off|minimal|low|medium|high|xhigh|max]` (effort
+Shipped: `/model` (provider → model browser, filter, Enter switches the
+live default and saves it to `[model]`; `/model <provider> <id>` switches
+without the browser), `/reasoning [off|minimal|low|medium|high|xhigh|max]` (effort
 for chat turns, saved to `[model].reasoning`; maps to `reasoning_effort`
 on the OpenAI wire and a thinking budget on the Anthropic wire),
 `/remember KEY TEXT` (agent-memory write
@@ -135,7 +135,7 @@ Removed from the surface: `/memory` (`/remember` covers it), `/policy`,
 | SANDBOX | tool card footer `sandbox: docker/pantheon-4f21` |
 | ESCALATION | `⚠ agent requested access outside sandbox` → permission flow |
 | RESOURCES | /status panel: model, tokens in/out, context window; local: device, VRAM, tok/s |
-| ROUTER VIEW | /models browser: providers → models, search across both, ctx window per model |
+| ROUTER VIEW | /model browser: providers → models, search across both, ctx window per model |
 
 ## 07 CONTROL
 
@@ -205,7 +205,7 @@ The interaction surface is one model, not per-feature handlers.
   added with `pantheon model` shows up on the next command with no restart),
   and Enter on one lists that provider's own `/models` answer. Model ids are
   never read from the curated catalog. `/model <id>` and `/model <provider>
-  <id>` switch directly; `/models` survives as a silent alias of the picker.
+  <id>` switch directly.
 - Slash command results render as a small report instead of a wall of lines:
   a `label: value` column, bold section headers, dim child rows, one `✗` for a
   failure, and prose clipped to the width (`render_command_result`).
@@ -237,7 +237,7 @@ The interaction surface is one model, not per-feature handlers.
   `status_line` is the form-fill prompt only, and nothing else writes it.
 
 - Slash commands: first-class palette with fuzzy search, autocomplete on args
-  (`/model cla` → model list). `/models` = full browser, `/model` = quick switcher.
+  (`/model cla` → model list). `/model` is the browser and the switcher.
 - Session tabs: a bar across the top, `[ 1 title ● │ 2 other ]`.
   Ctrl+Tab cycles, Alt+1-9 jumps (checked before the Char handler; Alt+1
   arrives as Char('1')+ALT). The active tab is bold cyan, inactive tabs dim,

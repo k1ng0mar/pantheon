@@ -975,8 +975,8 @@ pub fn reasoning_options(provider: &str, model: &str) -> Vec<InlineOption> {
 /// Open the one model picker: first the providers that have a key on file,
 /// then (on Enter) that provider's own live model list.
 ///
-/// Shared by `/model` and its retired `/models` spelling, so the two cannot
-/// drift into different lists.
+/// This is `/model`, and there is no second spelling: one picker cannot
+/// drift into two different lists.
 fn open_model_picker(state: &mut TuiState) {
     let data_dir = crate::terminal::data_dir();
     let keyed = live::keyed(&data_dir);
@@ -15742,12 +15742,6 @@ fn handle_slash_inner(
         }
         return;
     }
-    if cmd == "/models" || cmd.starts_with("/models ") {
-        // Retired spelling of `/model`: opens the same picker. The old
-        // provider filter is the picker's own search field.
-        open_model_picker(state);
-        return;
-    }
     if cmd == "/model" || cmd.starts_with("/model ") {
         let rest = cmd.strip_prefix("/model").unwrap_or("").trim();
         if rest.is_empty() {
@@ -20753,8 +20747,9 @@ mod arg_complete_tests {
             arg_completion_query("/restore bef"),
             Some(("/restore", None, "bef".to_string()))
         );
-        // `/models` is a different command and must not be captured
-        assert_eq!(arg_completion_query("/models"), None);
+        // `/model` is the only model command, so a near spelling is not a
+        // completion of anything.
+        assert_eq!(arg_completion_query("/model"), None);
         // `/agents` (plural) resolves to `/agent` completion only with a space
         assert_eq!(arg_completion_query("/agents"), None);
         assert_eq!(arg_completion_query("hello"), None);

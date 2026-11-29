@@ -2496,14 +2496,25 @@ pub mod migrate {
             println!("no known source detected under {}", roots[0].display());
             return;
         }
-        println!("{:<10} {:<7} ROOT", "SOURCE", "ITEMS");
-        for r in &rows {
-            println!(
-                "{:<10} {:<7} {}",
-                r["source"].as_str().unwrap_or("?"),
-                r["items"].as_i64().unwrap_or(0),
-                r["root"].as_str().unwrap_or("?")
-            );
+        // One table through the shared formatter, so a narrow terminal gets
+        // one field per line instead of a wrapped grid.
+        let table: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| {
+                vec![
+                    r["source"].as_str().unwrap_or("?").to_string(),
+                    r["items"].as_i64().unwrap_or(0).to_string(),
+                    r["root"].as_str().unwrap_or("?").to_string(),
+                ]
+            })
+            .collect();
+        for line in crate::verb_fmt::table(
+            &["SOURCE", "ITEMS", "ROOT"],
+            &table,
+            &[1],
+            crate::verb_fmt::width(),
+        ) {
+            println!("{line}");
         }
     }
 
@@ -2874,15 +2885,27 @@ pub mod migrate {
             print_json(&detected);
             return;
         }
-        println!("{:<12} {:<5} PATH", "KIND", "MAP");
-        for d in &detected {
-            println!(
-                "{:<12} {:<5} {}",
-                d.kind,
-                if d.mappable { "yes" } else { "no" },
-                d.path
-            );
-            println!("             {}", d.note);
+        // KIND | MAP | PATH | NOTE as one width-aware table: the note used to
+        // be a second line under each row, which lost it at a glance and
+        // broke the columns on a narrow terminal.
+        let rows: Vec<Vec<String>> = detected
+            .iter()
+            .map(|d| {
+                vec![
+                    d.kind.to_string(),
+                    if d.mappable { "yes" } else { "no" }.to_string(),
+                    d.path.clone(),
+                    d.note.clone(),
+                ]
+            })
+            .collect();
+        for line in crate::verb_fmt::table(
+            &["KIND", "MAP", "PATH", "NOTE"],
+            &rows,
+            &[],
+            crate::verb_fmt::width(),
+        ) {
+            println!("{line}");
         }
         println!(
             "\n{} detected, {} mappable, {} credential path(s)",
@@ -8199,13 +8222,24 @@ pub mod mcp {
                     println!("no resources advertised by '{server}'");
                     return;
                 }
-                for r in items {
-                    let mime = r.mime_type.as_deref().unwrap_or("-");
-                    let title = r.title.as_deref().unwrap_or(&r.name);
-                    println!("{:<40} {:<24} {}", r.uri, mime, title);
-                    if let Some(d) = r.description {
-                        println!("  {d}");
-                    }
+                let rows: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r.uri.clone(),
+                            r.mime_type.clone().unwrap_or_else(|| "-".to_string()),
+                            r.title.clone().unwrap_or_else(|| r.name.clone()),
+                            r.description.clone().unwrap_or_default(),
+                        ]
+                    })
+                    .collect();
+                for line in crate::verb_fmt::table(
+                    &["URI", "MIME", "TITLE", "DESCRIPTION"],
+                    &rows,
+                    &[],
+                    crate::verb_fmt::width(),
+                ) {
+                    println!("{line}");
                 }
             }
             Err(e) => {
@@ -8233,12 +8267,24 @@ pub mod mcp {
                     println!("no resource templates advertised by '{server}'");
                     return;
                 }
-                for t in items {
-                    let mime = t.mime_type.as_deref().unwrap_or("-");
-                    println!("{:<48} {:<24} {}", t.uri_template, mime, t.name);
-                    if let Some(d) = t.description {
-                        println!("  {d}");
-                    }
+                let rows: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|t| {
+                        vec![
+                            t.uri_template.clone(),
+                            t.mime_type.clone().unwrap_or_else(|| "-".to_string()),
+                            t.name.clone(),
+                            t.description.clone().unwrap_or_default(),
+                        ]
+                    })
+                    .collect();
+                for line in crate::verb_fmt::table(
+                    &["URI TEMPLATE", "MIME", "NAME", "DESCRIPTION"],
+                    &rows,
+                    &[],
+                    crate::verb_fmt::width(),
+                ) {
+                    println!("{line}");
                 }
             }
             Err(e) => {

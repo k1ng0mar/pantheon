@@ -6725,8 +6725,23 @@ pub mod codebase {
                 if json {
                     print_json(&nodes);
                 } else {
-                    for n in nodes {
-                        println!("{:<10} {:<48} {}:{}", n.kind, n.qualified, n.file, n.line);
+                    let rows: Vec<Vec<String>> = nodes
+                        .iter()
+                        .map(|n| {
+                            vec![
+                                n.kind.to_string(),
+                                n.qualified.clone(),
+                                format!("{}:{}", n.file, n.line),
+                            ]
+                        })
+                        .collect();
+                    for line in crate::verb_fmt::table(
+                        &["KIND", "SYMBOL", "LOCATION"],
+                        &rows,
+                        &[],
+                        crate::verb_fmt::width(),
+                    ) {
+                        println!("{line}");
                     }
                 }
             }
