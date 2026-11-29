@@ -88,7 +88,6 @@ pub mod vim;
 /// `/<skill>` is docs-only and doesn't show in the palette.
 /// Entries with `<...>` in the display name are still shown; the suffix
 /// is stripped when selected.
-
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show this list"),
     ("/model", "Pick a provider, then one of its models"),
