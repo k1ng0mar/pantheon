@@ -162,7 +162,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "/btw PROMPT",
         "run a task in the background (result lands here)",
     ),
-    ("/bg [ID]", "list background tasks, show one, or /bg cancel ID"),
+    (
+        "/bg [ID]",
+        "list background tasks, show one, or /bg cancel ID",
+    ),
     ("/fork [TURN]", "Branch this conversation into a new run"),
     ("/theme [name]", "Change the color theme"),
     (
@@ -4859,10 +4862,7 @@ fn refresh_tabs(state: &mut TuiState, session: &Arc<Session>) {
             .any(|s| s.status == self::activity::SubAgentStatus::Running);
     state.tabs.refresh_from_explicit(
         &titles,
-        |id| {
-            session.supervisor.has_active_lease(id).unwrap_or(false)
-                || (bg_busy && id == &active)
-        },
+        |id| session.supervisor.has_active_lease(id).unwrap_or(false) || (bg_busy && id == &active),
         &active,
     );
     // Re-apply the parked-decision dots: a refresh rebuilds the list

@@ -2365,7 +2365,10 @@ pub mod context_files {
             let soul = files.iter().find(|f| f.name == "SOUL.md").expect("soul");
             assert_eq!(soul.origin, Origin::Workspace);
             assert!(soul.content.contains("workspace soul"));
-            let agents = files.iter().find(|f| f.name == "AGENTS.md").expect("agents");
+            let agents = files
+                .iter()
+                .find(|f| f.name == "AGENTS.md")
+                .expect("agents");
             assert_eq!(agents.origin, Origin::Global);
         }
 
