@@ -19,12 +19,18 @@ pub mod apply {
 
     use crate::propose::{Proposal, ProposalKind, ProposalStatus};
     use crate::NightlyConfig;
+    use pantheon_api::capability::{Capability, Policy};
     use pantheon_api::logging::now_ms;
     use pantheon_api::provenance::TrustTier;
     use pantheon_memory::{
-        LayerKind, MemoryStore, Proposal as MemProposal, Provenance as MemProvenance,
+        LayerKind, MemoryBackend, Proposal as MemProposal, Provenance as MemProvenance,
     };
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// Cap on one stored record. A lesson or a persona note is a sentence or
+    /// two; a runaway digest is refused rather than written.
+    const MAX_RECORD_BYTES: usize = 4096;
 
     /// Where pending (awaiting approval) proposals live.
     pub fn pending_path(data_dir: &Path) -> PathBuf {
@@ -286,18 +292,35 @@ pub mod apply {
         Ok(true)
     }
 
+    /// Provenance for an approved nightly write. The origin is `nightly-approve`
+    /// because nothing reaches a nightly write without an operator grant
+    /// (`decide(approve = true)`): a nightly record is never written by the
+    /// unattended pass, so `trust` is the tier the operator configured rather
+    /// than a claim from a proposal. The memory gate lets that origin keep it.
     fn mem_provenance(source: &str, trust: TrustTier) -> MemProvenance {
         MemProvenance {
             source: source.to_string(),
-            origin: "nightly-pass".to_string(),
+            origin: "nightly-approve".to_string(),
             trust,
             recorded_at_ms: now_ms(),
         }
     }
 
-    fn memory_store(data_dir: &Path) -> Result<MemoryStore, String> {
-        MemoryStore::open(&data_dir.join("memory.db"))
-            .map_err(|e| format!("open memory store: {e}"))
+    /// The policy a nightly write runs under: the operator granted the
+    /// proposal, so `memory.write` is allowed. Validation, the secret scan and
+    /// the trust clamp still run in [`pantheon_memory::write_via`].
+    fn memory_policy() -> Policy {
+        Policy::default().allow(Capability::MemoryWrite)
+    }
+
+    /// The backend the runtime reads through. `native` resolves to the SQLite
+    /// store only when `<data_dir>/memory.db` already exists, and to
+    /// `MEMORY.md` otherwise ([`pantheon_memory::open_selected`]). Writing
+    /// through the same selection is what makes an approved record visible to
+    /// the next session: a direct `memory.db` write landed in a store the
+    /// runtime never opens on a Markdown install.
+    fn memory_backend(data_dir: &Path) -> Result<Arc<dyn MemoryBackend>, String> {
+        pantheon_memory::open_selected(data_dir).map_err(|e| format!("open memory backend: {e}"))
     }
 
     /// Apply a validated, human-approved skill/persona proposal.
@@ -342,23 +365,27 @@ pub mod apply {
                 Ok(())
             }
             ProposalKind::Persona { topic } => {
-                // Persona notes live in the memory store under the
+                // Persona notes live in the memory backend under the
                 // persona namespace: they shape future sessions without
                 // touching user config files. The runtime injects approved
                 // notes into fresh runs (see `crate::persona`); only
                 // `decide(approve = true)` writes here, so the trust-tier
                 // rule (evals + replay + human yes) holds by construction.
-                let store = memory_store(data_dir)?;
+                let backend = memory_backend(data_dir)?;
                 let key = format!("{}{topic}", crate::persona::PERSONA_KEY_PREFIX);
-                store
-                    .put(&MemProposal {
+                pantheon_memory::write_via(
+                    backend.as_ref(),
+                    &memory_policy(),
+                    MemProposal {
                         layer: LayerKind::Agent,
                         namespace: crate::persona::PERSONA_NAMESPACE.to_string(),
-                        key: key.clone(),
+                        key,
                         value: proposal.body.clone(),
                         provenance: mem_provenance("nightly", trust),
-                    })
-                    .map_err(|e| format!("store persona note: {e}"))?;
+                    },
+                    MAX_RECORD_BYTES,
+                )
+                .map_err(|e| format!("store persona note: {e}"))?;
                 Ok(())
             }
             ProposalKind::MemoryLesson { .. } => {
@@ -389,8 +416,12 @@ pub mod apply {
         }
     }
 
-    /// Apply a memory lesson at the configured trust tier. Idempotent: the
-    /// key is derived from the lesson text, so re-applying is a no-op write.
+    /// Apply a memory lesson at the configured trust tier.
+    ///
+    /// The record goes through the session's selected backend, so the agent
+    /// reading memory next sees it whichever store the install uses. Idempotent:
+    /// the key is derived from the lesson text, so re-applying is a no-op
+    /// write.
     pub fn apply_memory_lesson(
         data_dir: &Path,
         proposal: &Proposal,
@@ -399,16 +430,20 @@ pub mod apply {
         let ProposalKind::MemoryLesson { key } = &proposal.kind else {
             return Err("apply_memory_lesson takes only MemoryLesson proposals".into());
         };
-        let store = memory_store(data_dir)?;
-        store
-            .put(&MemProposal {
+        let backend = memory_backend(data_dir)?;
+        pantheon_memory::write_via(
+            backend.as_ref(),
+            &memory_policy(),
+            MemProposal {
                 layer: LayerKind::Agent,
                 namespace: "nightly".to_string(),
                 key: key.clone(),
                 value: proposal.body.clone(),
                 provenance: mem_provenance("nightly", trust),
-            })
-            .map_err(|e| format!("store lesson: {e}"))?;
+            },
+            MAX_RECORD_BYTES,
+        )
+        .map_err(|e| format!("store lesson: {e}"))?;
         Ok(())
     }
 
@@ -460,7 +495,7 @@ pub mod apply {
         use crate::propose::{ProposalKind, ProposalStatus};
         use crate::NightlyConfig;
         use pantheon_api::provenance::TrustTier;
-        use pantheon_memory::{LayerKind, MemoryStore};
+        use pantheon_memory::LayerKind;
 
         fn lesson(id: &str, key: &str) -> Proposal {
             Proposal {
@@ -477,9 +512,13 @@ pub mod apply {
             }
         }
 
+        /// Read the lesson back the way a session would, through the selected
+        /// backend. On a fresh data dir that is `memory/nightly.md`, so a
+        /// direct `memory.db` read would miss the record (and create an empty
+        /// database on the way).
         fn record_trust(data_dir: &Path, key: &str) -> TrustTier {
-            let store = MemoryStore::open(&data_dir.join("memory.db")).expect("memory store");
-            let rec = store
+            let backend = pantheon_memory::open_selected(data_dir).expect("memory backend");
+            let rec = backend
                 .get(LayerKind::Agent, "nightly", key)
                 .expect("memory read")
                 .expect("lesson stored");

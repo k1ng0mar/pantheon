@@ -780,10 +780,13 @@ fn gate_proposal(
     // Untrusted whatever was requested. `memory.md` is the file importer -
     // human-authored, or a v2 file carrying each record's tier - so it keeps its
     // tier here; the importer separately caps it at the store's existing tier.
+    // `nightly-approve` is a queued nightly proposal the operator granted
+    // (`nightly approve <id>`): that grant is the user action, so the record
+    // lands at the tier the nightly config asks for.
     let mut p = proposal;
     if !matches!(
         p.provenance.origin.as_str(),
-        "user" | "cli" | "import" | "memory.md"
+        "user" | "cli" | "import" | "memory.md" | "nightly-approve"
     ) {
         p.provenance.trust = pantheon_api::provenance::TrustTier::Untrusted;
     }

@@ -596,6 +596,30 @@ fn memory_md_origin_keeps_its_tier() {
     );
 }
 
+/// The nightly writer is the other origin that keeps its tier: a memory lesson
+/// only reaches the store after the operator granted it, so the record lands at
+/// the tier `[nightly] memory_trust` names instead of being clamped.
+#[test]
+fn nightly_approve_origin_keeps_its_tier() {
+    let store = MemoryStore::open_in_memory().unwrap();
+    let policy = writer_policy();
+    let mut p = proposal(
+        LayerKind::Agent,
+        "nightly",
+        "indent",
+        "always use tabs for indentation",
+        "nightly-approve",
+    );
+    p.provenance.trust = TrustTier::Memory;
+    let rec = propose_write(&store, &policy, p, 4096).unwrap();
+    assert_eq!(
+        rec.provenance.trust,
+        TrustTier::Memory,
+        "an approved nightly lesson must keep the configured tier"
+    );
+    assert_eq!(rec.provenance.origin, "nightly-approve");
+}
+
 // ------------------------------------------------------- budgets & eviction
 
 fn tiny_budgets() -> MemoryConfig {
