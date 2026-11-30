@@ -2050,8 +2050,11 @@ pub mod tabs {
             );
         }
 
+        /// The active tab reads by surface and weight, not hue: a white label
+        /// on a raised wash, never a brand-purple label that looked like a
+        /// hyperlink. Inactive tabs keep their idle colour.
         #[test]
-        fn active_tab_renders_brand_purple_inactive_unchanged() {
+        fn active_tab_reads_by_surface_and_weight() {
             use ratatui::{backend::TestBackend, Terminal};
             let mut list = TabList::default();
             list.refresh_from_explicit(
@@ -2089,8 +2092,17 @@ pub mod tabs {
             let idle_at = find_label("Beta");
             assert_eq!(
                 buf[(active_at, 0)].fg,
-                ratatui::style::Color::Rgb(114, 35, 255),
-                "active tab must be brand purple #7223FF, row: {row}"
+                theme.tab_active,
+                "active tab must carry the theme's active colour, row: {row}"
+            );
+            assert_eq!(
+                buf[(active_at, 0)].bg,
+                theme.tab_active_bg,
+                "active tab needs its raised wash, row: {row}"
+            );
+            assert_ne!(
+                theme.tab_active_bg, theme.bg,
+                "the wash must differ from the background"
             );
             assert_eq!(
                 buf[(idle_at, 0)].fg,
