@@ -178,12 +178,17 @@ fn resumed_turn_appends_the_new_prompt_to_the_transcript() {
 }
 
 #[test]
-fn first_turn_gets_the_preamble_and_later_turns_do_not() {
-    let first = assemble_turn(Vec::new(), "sys", "", "", "hi", &[]);
-    let second = assemble_turn(first.clone(), "sys", "", "", "again", &[]);
-    let preambles = |m: &[Message]| m.iter().filter(|x| x.content == TRUST_PREAMBLE).count();
-    assert_eq!(preambles(&first), 1);
-    assert_eq!(preambles(&second), 1, "preamble is not repeated every turn");
+fn first_turn_gets_one_system_row_and_later_turns_do_not() {
+    let core = "composed core";
+    let first = assemble_turn(Vec::new(), core, "", "", "hi", &[]);
+    let second = assemble_turn(first.clone(), core, "", "", "again", &[]);
+    let systems = |m: &[Message]| m.iter().filter(|x| x.role == Role::System).count();
+    assert_eq!(systems(&first), 1);
+    assert_eq!(systems(&second), 1, "system prompt is not repeated every turn");
+    assert_eq!(
+        first[0].content, core,
+        "the composed core is the single system row"
+    );
 }
 
 #[test]
@@ -327,8 +332,9 @@ fn the_runtime_does_not_print_to_stdout() {
 #[test]
 fn temporal_preamble_tells_the_model_never_to_quote_hints() {
     assert!(
-        TEMPORAL_PREAMBLE.contains("never quote"),
-        "{TEMPORAL_PREAMBLE}"
+        pantheon_runtime::prompt::TEMPORAL.contains("never quote"),
+        "{}",
+        pantheon_runtime::prompt::TEMPORAL
     );
 }
 
