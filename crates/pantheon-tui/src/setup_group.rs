@@ -1183,7 +1183,7 @@ pub mod setup_wizard {
     use crate::config_schema::PolicyPreset;
     use crate::setup::{CustomProviderSpec, SetupAnswers};
     use crate::setup_providers;
-    use pantheon_api::config::{McpServerEntry, ToolGroup};
+    use pantheon_api::config::{McpServerEntry, ToolGroup, ToolsSection};
 
     /// One screen of the wizard's linear spine. Esc moves to the
     /// previous screen; Esc on the first screen cancels the wizard.
