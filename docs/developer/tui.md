@@ -219,12 +219,14 @@ The interaction surface is one model, not per-feature handlers.
 - A slash command's first token is a name, so `is_slash_command` refuses a path
   separator and a token that exists on disk: `/tmp/1ED92789-….jpg` is a
   message, not a command. Both dispatch sites ask it (`submit_text` and
-  `PaletteState::enter_choice`), and the palette hands path-shaped filter text
-  back to the composer (`PaletteState::escape_for`) instead of filtering on it,
-  because a terminal that delivers a paste as keystrokes types the path through
-  the palette. Esc hands the typed text back too, so a wrong guess loses
-  nothing, and a name that matches nothing still runs as a command so typos
-  survive.
+  `PaletteState::enter_choice`).
+- The `/` palette is a suggestion list, not a mode. It suggests while the typed
+  text can still name a command; an empty filter browses every command, and
+  backspacing out of it closes the popup. A path, a word with a space in it, or
+  a name nothing matches is handed back to the composer
+  (`PaletteState::hand_back`), so the next keystroke is ordinary text: nothing
+  is lost, no key is trapped, and no empty "no matching command" box stands in
+  front of the message being typed. Esc dismisses the list and keeps the text.
 - Pasted paths are files in `session/files.rs`: `scan` turns the draft's tokens
   into `ComposerFile`s (cached by the draft text, because measuring an image
   reads the file), `chip_line` draws one width-clipped row above the box, and

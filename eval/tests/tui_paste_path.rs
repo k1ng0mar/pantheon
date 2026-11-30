@@ -56,13 +56,22 @@ fn commands_and_paths_are_told_apart() {
 }
 
 #[test]
-fn the_palette_escapes_to_a_path_and_keeps_a_typo() {
-    assert_eq!(
-        PaletteState::escape_for("tmp/1ED.jpg").as_deref(),
-        Some("/tmp/1ED.jpg")
-    );
-    assert_eq!(PaletteState::escape_for("modle"), None);
-    assert_eq!(PaletteState::escape_for(""), None);
+fn the_palette_hands_paths_and_typos_back() {
+    let hand_back = |input: &str| {
+        PaletteState {
+            input: input.to_string(),
+            sel: 0,
+            skills: Vec::new(),
+        }
+        .hand_back()
+    };
+    assert_eq!(hand_back("tmp/1ED.jpg").as_deref(), Some("/tmp/1ED.jpg"));
+    // A typo names nothing, so the popup gets out of the way instead of
+    // trapping the keys behind an empty "no matching command" box.
+    assert_eq!(hand_back("modle").as_deref(), Some("/modle"));
+    // An empty filter is the browse list, and a live prefix keeps the keys.
+    assert_eq!(hand_back(""), None);
+    assert_eq!(hand_back("mod"), None);
     // Nothing to run for a path, even from the no-match fallback.
     assert_eq!(PaletteState::enter_choice("tmp/1ED.jpg", &[], 0), None);
     assert_eq!(

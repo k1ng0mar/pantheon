@@ -444,7 +444,9 @@ fn squash(s: &str) -> String {
 }
 
 /// `/` palette: filter by name/description, Up/Down, Enter, Esc, Tab to
-/// insert. Owns the keyboard while open, same as the `@` mention picker.
+/// insert. A suggestion list, not a mode: while its filter still names a
+/// command it takes the keys, and otherwise the typed text goes back to the
+/// composer so ordinary typing never gets stuck behind it.
 #[derive(Debug, Default)]
 pub struct PaletteState {
     /// filter text, no leading `/`
@@ -575,10 +577,21 @@ impl PaletteState {
         self.sel = sel.clamp(0, len as isize - 1) as usize;
     }
 
-    /// The text the palette must hand back to the composer when its filter
-    /// stops being able to name a command. `None` while it still can.
-    pub fn escape_for(input: &str) -> Option<String> {
-        filter_is_path(input).then(|| format!("/{input}"))
+    /// The text the palette must hand back to the composer once its filter
+    /// stops being able to name a command.
+    ///
+    /// The popup is a suggestion list, not a mode: an empty filter browses
+    /// every command and a filter that still names one keeps the keys. A
+    /// path, a word with a space in it, or a name nothing matches returns to
+    /// the composer as typed, so the next keystroke is ordinary text.
+    pub fn hand_back(&self) -> Option<String> {
+        if self.input.is_empty() {
+            return None;
+        }
+        if !filter_is_path(&self.input) && !self.filtered().is_empty() {
+            return None;
+        }
+        Some(format!("/{}", self.input))
     }
 }
 
@@ -5984,7 +5997,8 @@ fn render_arg_complete(f: &mut Frame, area: Rect, state: &TuiState) {
 
 /// The `/` command palette: a centered popup listing the filtered
 /// registry entries with their descriptions. The selected row is
-/// highlighted; the footer names the keys.
+/// highlighted and the title names the keys; with nothing to suggest it does
+/// not draw at all.
 fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
     let Some(p) = state.palette.as_ref() else {
         return;
@@ -5992,16 +6006,20 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
     let th = &state.theme;
     let items = p.filtered();
     let rows = items.len().min(10);
+    if rows == 0 {
+        // Nothing to suggest: no popup at all. The palette closes itself on
+        // the same keystroke, and an empty box saying "no matching command"
+        // would only stand in front of the message being typed.
+        return;
+    }
     // Width: longest "name  desc" row, clamped to the terminal.
     let mut inner_w = format!("/{}_", p.input).len();
     for (name, desc) in items.iter().take(rows) {
         inner_w = inner_w.max(format!("  {name:<22} {desc}").len());
     }
     let inner_w = (inner_w as u16 + 4).clamp(30, area.width.saturating_sub(4).max(30));
-    // The empty state adds a "no matching command" line below the blank
-    // separator: reserve a row for it or the border clips it.
-    let body_rows = rows + usize::from(items.is_empty());
-    let height = (body_rows as u16 + 4).min(area.height.saturating_sub(4).max(6));
+    // The typed line, the blank separator under it, the rows and the border.
+    let height = (rows as u16 + 4).min(area.height.saturating_sub(4).max(6));
     let x = area.x + (area.width.saturating_sub(inner_w)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 3;
     let popup = Rect::new(x, y, inner_w, height);
@@ -6009,7 +6027,7 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
     let mut lines: Vec<Line> = Vec::with_capacity(rows + 2);
     lines.push(Line::from(vec![
         Span::styled(
-            "/ ",
+            "/",
             Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
         ),
         Span::styled(p.input.clone(), Style::default().fg(th.primary)),
@@ -6055,12 +6073,6 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
             Span::styled(tail.to_string(), tail_style),
         ]));
     }
-    if items.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  no matching command",
-            Style::default().fg(th.dim),
-        )));
-    }
     // The header names the group the selected command belongs to, read from
     // the same table `/help all` uses: the palette teaches the shape of the
     // product while it filters, instead of showing ninety peers.
@@ -6072,11 +6084,7 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         Block::bordered()
             .title(format!(
                 " {group} ({}/{} · Enter run · Esc dismiss) ",
-                if items.is_empty() {
-                    0
-                } else {
-                    (p.sel + 1).min(items.len())
-                },
+                (p.sel + 1).min(items.len()),
                 items.len()
             ))
             .border_style(Style::default().fg(th.primary)),
@@ -12238,6 +12246,9 @@ fn tui_loop(
             // keystrokes, so a leading `/` from a dropped absolute path
             // can't open the command palette.
             if let CtEvent::Paste(text) = event {
+                // A paste is the draft, not a command name: the suggestion
+                // list would only cover what was just dropped in.
+                state.palette = None;
                 if !state.is_inputting {
                     state.is_inputting = true;
                 }
@@ -13036,23 +13047,22 @@ fn tui_loop(
                     continue;
                 }
                 if state.palette.is_some() {
-                    // The `/` command palette owns the keyboard while
-                    // open: type to filter, Up/Down to move, Enter to run
-                    // the selected command, Tab to insert it into the
-                    // composer without running, Esc to dismiss.
+                    // The `/` command palette suggests over what was typed:
+                    // Up/Down move, Enter runs the selected command, Tab
+                    // inserts it into the composer, Esc dismisses, and text
+                    // that cannot name a command goes back to the composer
+                    // below instead of being filtered on.
                     let mut run_cmd: Option<String> = None;
                     let mut insert_cmd: Option<String> = None;
+                    let mut esc_typed: Option<String> = None;
                     if let Some(p) = state.palette.as_mut() {
                         match key.code {
-                            // Esc keeps what was typed: the palette never
-                            // owned the composer's text, so handing the filter
-                            // back loses nothing instead of dropping it.
+                            // Esc dismisses the list and keeps what was
+                            // typed: the popup never owned the composer's
+                            // text, so handing it back loses nothing.
                             KeyCode::Esc => {
-                                let typed = p.input.clone();
+                                esc_typed = Some(p.input.clone());
                                 state.palette = None;
-                                if !typed.is_empty() {
-                                    state.composer_insert_str(&format!("/{typed}"));
-                                }
                             }
                             KeyCode::Enter => {
                                 run_cmd =
@@ -13080,8 +13090,15 @@ fn tui_loop(
                             KeyCode::Up => p.move_sel(-1),
                             KeyCode::Down => p.move_sel(1),
                             KeyCode::Backspace => {
-                                p.input.pop();
-                                p.sel = 0;
+                                if p.input.is_empty() {
+                                    // The empty filter is the browse list;
+                                    // backspacing out of it closes the popup
+                                    // instead of trapping the keys behind it.
+                                    state.palette = None;
+                                } else {
+                                    p.input.pop();
+                                    p.sel = 0;
+                                }
                             }
                             KeyCode::Char(c) => {
                                 p.input.push(c);
@@ -13090,19 +13107,24 @@ fn tui_loop(
                             _ => {}
                         }
                     }
-                    // A path can never name a command, so a filter that has
-                    // become one is handed back to the composer instead of
-                    // being filtered on: `/tmp/1ED….jpg` typed by hand, or
-                    // pasted as keystrokes by a terminal without bracketed
-                    // paste, stays a path.
-                    let filter = state
-                        .palette
-                        .as_ref()
-                        .map(|p| p.input.clone())
-                        .unwrap_or_default();
-                    if let Some(text) = PaletteState::escape_for(&filter) {
+                    if let Some(typed) = esc_typed {
+                        if !typed.is_empty() && state.input.is_empty() {
+                            state.set_composer_text(format!("/{typed}"));
+                        }
+                    }
+                    // The popup is a suggestion list, not a mode: once the
+                    // typed text cannot name a command - a path, a word with
+                    // a space in it, a name nothing matches - it returns to
+                    // the composer and the next keystroke is ordinary text.
+                    // Nothing is lost and no key is trapped.
+                    let hand_back = state.palette.as_ref().and_then(|p| p.hand_back());
+                    if let Some(text) = hand_back {
                         state.palette = None;
-                        state.composer_insert_str(&text);
+                        // A paste can land in the composer while the popup
+                        // is open: never overwrite a draft with the filter.
+                        if state.input.is_empty() {
+                            state.set_composer_text(text);
+                        }
                         state.is_inputting = true;
                         state.tick();
                         terminal.draw(|f| render(state, f))?;
@@ -19616,20 +19638,26 @@ mod palette_tests {
     }
 
     #[test]
-    fn the_palette_hands_paths_back_to_the_composer() {
+    fn the_palette_hands_a_non_command_back_to_the_composer() {
         assert_eq!(
-            super::PaletteState::escape_for("tmp/1ED.jpg").as_deref(),
+            palette("tmp/1ED.jpg").hand_back().as_deref(),
             Some("/tmp/1ED.jpg")
         );
-        // A filter that can still name a command stays in the palette.
-        assert_eq!(super::PaletteState::escape_for("modle"), None);
-        assert_eq!(super::PaletteState::escape_for(""), None);
+        // A typo names nothing, so the popup gets out of the way and the
+        // text keeps being typed in the composer.
+        assert_eq!(palette("modle").hand_back().as_deref(), Some("/modle"));
+        // A word with a space in it is a message being typed, not a filter.
+        assert_eq!(
+            palette("goal fix the tests").hand_back().as_deref(),
+            Some("/goal fix the tests")
+        );
+        // The empty filter is the browse list: it stays.
+        assert_eq!(palette("").hand_back(), None);
+        // A live prefix keeps the keys.
+        assert_eq!(palette("mod").hand_back(), None);
         // `/tmp` is as long as a command name and exists on disk: a path.
         if std::path::Path::new("/tmp").exists() {
-            assert_eq!(
-                super::PaletteState::escape_for("tmp").as_deref(),
-                Some("/tmp")
-            );
+            assert_eq!(palette("tmp").hand_back().as_deref(), Some("/tmp"));
         }
     }
 
