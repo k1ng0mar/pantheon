@@ -162,7 +162,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "/btw PROMPT",
         "run a task in the background (result lands here)",
     ),
-    ("/bg [ID]", "list background tasks, or show one's output"),
+    ("/bg [ID]", "list background tasks, show one, or /bg cancel ID"),
     ("/fork [TURN]", "Branch this conversation into a new run"),
     ("/theme [name]", "Change the color theme"),
     (
@@ -4852,9 +4852,17 @@ fn refresh_tabs(state: &mut TuiState, session: &Arc<Session>) {
         let title = session.supervisor.ledger_title(id).ok().flatten();
         titles.push((id.clone(), title));
     }
+    let bg_busy = state.bg_tasks.iter().any(|t| t.status.is_active())
+        || state
+            .subagents
+            .iter()
+            .any(|s| s.status == self::activity::SubAgentStatus::Running);
     state.tabs.refresh_from_explicit(
         &titles,
-        |id| session.supervisor.has_active_lease(id).unwrap_or(false),
+        |id| {
+            session.supervisor.has_active_lease(id).unwrap_or(false)
+                || (bg_busy && id == &active)
+        },
         &active,
     );
     // Re-apply the parked-decision dots: a refresh rebuilds the list
@@ -5410,7 +5418,13 @@ fn render_main(state: &mut TuiState, f: &mut Frame) {
             Constraint::Length(1), // plugin / version line
         ])
         .areas(f.area());
-        let tab_hits = crate::tabs::render_tab_bar(f, tab_area, &state.tabs, &state.theme);
+        let tab_hits = crate::tabs::render_tab_bar(
+            f,
+            tab_area,
+            &state.tabs,
+            &state.theme,
+            state.spinner_tick,
+        );
         state.tab_bar_area = Some(tab_area);
         state.tab_hits = tab_hits;
         render_splash(f, splash_area, state);
@@ -5428,7 +5442,13 @@ fn render_main(state: &mut TuiState, f: &mut Frame) {
             Constraint::Min(1),    // body: transcript+composer | sidebar
         ]);
         let [tab_area, body_area] = outer.areas(f.area());
-        let tab_hits = crate::tabs::render_tab_bar(f, tab_area, &state.tabs, &state.theme);
+        let tab_hits = crate::tabs::render_tab_bar(
+            f,
+            tab_area,
+            &state.tabs,
+            &state.theme,
+            state.spinner_tick,
+        );
         state.tab_bar_area = Some(tab_area);
         state.tab_hits = tab_hits;
         render_body(state, f, body_area);
@@ -11037,6 +11057,30 @@ fn resolve_active_design(roots: &[std::path::PathBuf], pkgs: &[String]) -> Optio
 
 fn do_bg(state: &mut TuiState, cmd: &str) {
     let arg = cmd.strip_prefix("/bg").map(str::trim).unwrap_or("");
+    if let Some(id) = arg.strip_prefix("cancel ") {
+        let id = id.trim().trim_start_matches("bg-");
+        let found = id.parse::<u64>().ok().and_then(|id| {
+            state.bg_tasks.iter().find(|t| t.id == id).map(|t| {
+                (
+                    t.id,
+                    t.status.is_active(),
+                    Arc::clone(&t.cancel),
+                )
+            })
+        });
+        match found {
+            None => state.add_status(format!("unknown background task '{id}' (see /bg)")),
+            Some((id, active, cancel)) => {
+                if active {
+                    cancel.store(true, Ordering::SeqCst);
+                    state.add_status(format!("bg-{id}: cancel requested"));
+                } else {
+                    state.add_status(format!("bg-{id}: already finished"));
+                }
+            }
+        }
+        return;
+    }
     if arg.is_empty() {
         if state.bg_tasks.is_empty() {
             state.add_status("no background tasks".into());
@@ -16060,7 +16104,7 @@ fn handle_slash_inner(
         if arg.is_empty() {
             state.add_status(format!("queue mode: {}", state.queue_mode.as_str()));
             state.add_status(
-                "steer folds text into the running turn; followup queues the newest (replacing);                  collect merges a burst into one turn; interrupt cancels and runs this next"
+                "steer folds text into the running turn; followup queues the newest (replacing); collect merges a burst into one turn; interrupt cancels and runs this next"
                     .to_string(),
             );
         } else if let Some(mode) = pantheon_api::config::QueueMode::parse(arg) {
@@ -18604,7 +18648,10 @@ mod streaming_response_tests {
             "new turn must not start at the old total"
         );
         assert_eq!(state.session_tokens, 500, "session spend stays cumulative");
-        assert_eq!(state.tokens_used, 120, "the context meter keeps its last turn");
+        assert_eq!(
+            state.tokens_used, 120,
+            "the context meter keeps its last turn"
+        );
     }
 
     #[test]

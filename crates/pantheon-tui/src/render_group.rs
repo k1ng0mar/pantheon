@@ -1807,6 +1807,24 @@ pub mod tabs {
     const DOT_ATTENTION: &str = "◆";
     const DOT_IDLE: &str = "○";
 
+    /// Pulse cadence: about 1.4 s per cycle at the loop's 100 ms redraw.
+    const PULSE_TICKS: u64 = 14;
+
+    /// The dot a running tab draws this frame: fill, mid, then hollow, so the
+    /// dot throbs instead of sitting still.
+    fn pulse_dot(pulse: u64) -> &'static str {
+        match (pulse % PULSE_TICKS) * 3 / PULSE_TICKS {
+            0 => "●",
+            1 => "◉",
+            _ => "○",
+        }
+    }
+
+    /// True during the bright half of the cycle, when a busy label lifts.
+    fn pulse_phase(pulse: u64) -> bool {
+        (pulse % PULSE_TICKS) < PULSE_TICKS / 2
+    }
+
     /// Click target in the tab bar, with its x-range relative to the
     /// bar's left edge.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1827,6 +1845,12 @@ pub mod tabs {
     /// session. When the bar overflows, a window around the active tab keeps it
     /// visible.
     ///
+    /// `pulse` is the event loop's frame counter. A busy tab cycles its dot
+    /// through three glyphs and brightens its label during the first half of
+    /// the cycle, so "the agent is occupied" reads without the transcript.
+    /// Colourless themes keep the static glyphs: motion is never the only
+    /// signal.
+    ///
     /// Returns clickable x-ranges for the mouse handler. An empty list still renders
     /// `+`.
     pub fn render_tab_bar(
@@ -1834,6 +1858,7 @@ pub mod tabs {
         area: Rect,
         tabs: &TabList,
         theme: &crate::session::theme::Theme,
+        pulse: u64,
     ) -> Vec<(u16, u16, TabHit)> {
         let mut hits: Vec<(u16, u16, TabHit)> = Vec::new();
         if area.width == 0 || area.height == 0 {
@@ -1913,7 +1938,7 @@ pub mod tabs {
             let (dot, dot_color) = if tab.approval {
                 (DOT_APPROVAL, theme.warning)
             } else if tab.busy {
-                (DOT_BUSY, theme.success)
+                (pulse_dot(pulse), theme.success)
             } else if tab.attention {
                 (DOT_ATTENTION, theme.warning)
             } else {
@@ -1925,9 +1950,14 @@ pub mod tabs {
                     format!(" {dot} "),
                     wash.fg(dot_color).add_modifier(Modifier::BOLD),
                 ));
+                let label_color = if tab.busy && pulse_phase(pulse) && theme.name != "no-color" {
+                    theme.success
+                } else {
+                    theme.tab_active
+                };
                 line_spans.push(Span::styled(
                     tab.label(),
-                    wash.fg(theme.tab_active).add_modifier(Modifier::BOLD),
+                    wash.fg(label_color).add_modifier(Modifier::BOLD),
                 ));
                 line_spans.push(Span::styled(" × ", wash.fg(theme.dim)));
             } else {
@@ -1964,6 +1994,17 @@ pub mod tabs {
         }
 
         #[test]
+        fn pulse_cycles_without_staying_still() {
+            let dots: Vec<&str> = (0..PULSE_TICKS).map(pulse_dot).collect();
+            assert!(dots.iter().any(|d| *d == "●"));
+            assert!(dots.iter().any(|d| *d == "◉"));
+            assert!(dots.iter().any(|d| *d == "○"));
+            assert!(pulse_phase(0));
+            assert!(!pulse_phase(PULSE_TICKS / 2));
+            assert_eq!(pulse_dot(0), pulse_dot(PULSE_TICKS));
+        }
+
+        #[test]
         fn shift_tab_is_not_previous_tab() {
             // Shift+Tab must reach the permission-mode cycle, not tab
             // switching: most terminals report it as BackTab+SHIFT.
@@ -1993,7 +2034,7 @@ pub mod tabs {
             let mut term = Terminal::new(backend).unwrap();
             let hits: std::sync::Mutex<Vec<(u16, u16, TabHit)>> = std::sync::Mutex::new(vec![]);
             term.draw(|f| {
-                let h = render_tab_bar(f, f.area(), &list, &theme);
+                let h = render_tab_bar(f, f.area(), &list, &theme, 0);
                 *hits.lock().unwrap() = h;
             })
             .unwrap();
@@ -2026,7 +2067,7 @@ pub mod tabs {
             let backend = TestBackend::new(80, 1);
             let mut term = Terminal::new(backend).unwrap();
             term.draw(|f| {
-                render_tab_bar(f, f.area(), &list, &theme);
+                render_tab_bar(f, f.area(), &list, &theme, 0);
             })
             .unwrap();
             let buf = term.backend().buffer().clone();
