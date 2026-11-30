@@ -1433,10 +1433,7 @@ pub mod setup_wizard {
             }
         };
         let tools = pick_tools(data_dir);
-        let mcp_servers = match pick_extensions(data_dir) {
-            Some(servers) => servers,
-            None => Vec::new(),
-        };
+        let mcp_servers = pick_extensions(data_dir).unwrap_or_default();
         // The shared setup path resolves every `None` answer to a recommended
         // default, so a tools-only run cannot go through it without seeding
         // answers the user never gave. Write the two sections this path owns
