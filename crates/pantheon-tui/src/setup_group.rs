@@ -1317,8 +1317,7 @@ pub mod setup_wizard {
         let Some(key_env) = pick_model_key_env(data_dir, &provider, custom.as_ref()) else {
             return;
         };
-        let Some(model) =
-            pick_model(&provider, custom.as_ref(), Some(key_env.as_str()), &note)
+        let Some(model) = pick_model(&provider, custom.as_ref(), Some(key_env.as_str()), &note)
         else {
             return;
         };
