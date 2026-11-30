@@ -6298,6 +6298,20 @@ Extracted:
                 format!("{system_prompt}\n\n{block}")
             }
         };
+        // Context files: `SOUL.md`, `AGENTS.md` and `BULLETPROOF.md` from
+        // the data dir, with a workspace copy replacing the global one by
+        // name. Global text is operator context; workspace text keeps the
+        // untrusted envelope. `MEMORY.md` is recalled through the memory
+        // backend instead, bounded and trust-tagged.
+        let system_prompt = {
+            let data_dir = self.supervisor.data_dir();
+            let block = crate::context_files::block(&data_dir, &self.workspace_root());
+            if block.is_empty() {
+                system_prompt
+            } else {
+                format!("{system_prompt}\n\n{block}")
+            }
+        };
         // Project instructions: `AGENTS.md` / `CLAUDE.md` in the workspace
         // (or the nearest ancestor up to the repository root). A coding
         // session that ignores the repo's own build/test/style guidance is

@@ -5418,13 +5418,8 @@ fn render_main(state: &mut TuiState, f: &mut Frame) {
             Constraint::Length(1), // plugin / version line
         ])
         .areas(f.area());
-        let tab_hits = crate::tabs::render_tab_bar(
-            f,
-            tab_area,
-            &state.tabs,
-            &state.theme,
-            state.spinner_tick,
-        );
+        let tab_hits =
+            crate::tabs::render_tab_bar(f, tab_area, &state.tabs, &state.theme, state.spinner_tick);
         state.tab_bar_area = Some(tab_area);
         state.tab_hits = tab_hits;
         render_splash(f, splash_area, state);
@@ -5442,13 +5437,8 @@ fn render_main(state: &mut TuiState, f: &mut Frame) {
             Constraint::Min(1),    // body: transcript+composer | sidebar
         ]);
         let [tab_area, body_area] = outer.areas(f.area());
-        let tab_hits = crate::tabs::render_tab_bar(
-            f,
-            tab_area,
-            &state.tabs,
-            &state.theme,
-            state.spinner_tick,
-        );
+        let tab_hits =
+            crate::tabs::render_tab_bar(f, tab_area, &state.tabs, &state.theme, state.spinner_tick);
         state.tab_bar_area = Some(tab_area);
         state.tab_hits = tab_hits;
         render_body(state, f, body_area);
@@ -11060,13 +11050,11 @@ fn do_bg(state: &mut TuiState, cmd: &str) {
     if let Some(id) = arg.strip_prefix("cancel ") {
         let id = id.trim().trim_start_matches("bg-");
         let found = id.parse::<u64>().ok().and_then(|id| {
-            state.bg_tasks.iter().find(|t| t.id == id).map(|t| {
-                (
-                    t.id,
-                    t.status.is_active(),
-                    Arc::clone(&t.cancel),
-                )
-            })
+            state
+                .bg_tasks
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| (t.id, t.status.is_active(), Arc::clone(&t.cancel)))
         });
         match found {
             None => state.add_status(format!("unknown background task '{id}' (see /bg)")),

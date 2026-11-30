@@ -2220,6 +2220,176 @@ pub mod project_instructions {
     }
 }
 
+pub mod context_files {
+    //! Global and workspace context files: `SOUL.md`, `AGENTS.md`,
+    //! `BULLETPROOF.md`.
+    //!
+    //! Two locations, one precedence rule: a file in `<data_dir>` is the
+    //! operator's global context, and a file with the same name in the
+    //! workspace replaces it. The workspace copy is committed to a checkout,
+    //! so it keeps [`super::project_instructions`]'s untrusted envelope; the
+    //! data-dir copy is the operator's own text and rides verbatim as
+    //! operator context.
+    //!
+    //! `MEMORY.md` is deliberately not read here: memory is recalled through
+    //! the memory backend so it stays bounded, trust-tagged, and revocable.
+    //!
+    //! Limits: 16 KiB per file, 32 KiB for the whole block, both truncated
+    //! with a visible marker. Files are read fresh every turn so an edit
+    //! takes effect without a restart.
+
+    use std::path::{Path, PathBuf};
+
+    /// File names checked, highest precedence first.
+    pub const FILE_NAMES: [&str; 3] = ["SOUL.md", "AGENTS.md", "BULLETPROOF.md"];
+
+    const MAX_FILE_BYTES: usize = 16 * 1024;
+    const MAX_BLOCK_BYTES: usize = 32 * 1024;
+
+    /// Where a discovered file came from. The workspace copy is untrusted
+    /// data; the data-dir copy is operator context.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Origin {
+        Global,
+        Workspace,
+    }
+
+    /// One discovered file, before it becomes prompt text.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ContextFile {
+        pub name: String,
+        pub path: PathBuf,
+        pub origin: Origin,
+        pub content: String,
+    }
+
+    fn read_capped(path: &Path) -> Option<String> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        Some(truncate(raw, MAX_FILE_BYTES))
+    }
+
+    fn truncate(mut text: String, max: usize) -> String {
+        if text.len() <= max {
+            return text;
+        }
+        let mut cut = max;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n[... context file truncated at 16 KiB ...]\n");
+        text
+    }
+
+    /// Discover context files for `workspace`, resolving precedence per name.
+    /// A workspace copy replaces the data-dir copy of the same name; a
+    /// missing or blank file is simply absent.
+    ///
+    /// `AGENTS.md` is read from the data dir only: the workspace copy is
+    /// already discovered by [`super::project_instructions`], and reading it
+    /// twice would send the same text up the prompt twice.
+    pub fn discover(data_dir: &Path, workspace: &Path) -> Vec<ContextFile> {
+        let mut out = Vec::new();
+        for name in FILE_NAMES {
+            let workspace_path = workspace.join(name);
+            let global_path = data_dir.join(name);
+            let workspace_copy = if name == "AGENTS.md" {
+                None
+            } else {
+                read_capped(&workspace_path)
+                    .map(|content| (workspace_path, Origin::Workspace, content))
+            };
+            let found = workspace_copy
+                .or_else(|| read_capped(&global_path).map(|c| (global_path, Origin::Global, c)));
+            if let Some((path, origin, content)) = found {
+                out.push(ContextFile {
+                    name: name.to_string(),
+                    path,
+                    origin,
+                    content,
+                });
+            }
+        }
+        out
+    }
+
+    /// The system-prompt block for `workspace`. Empty when nothing is found.
+    pub fn block(data_dir: &Path, workspace: &Path) -> String {
+        let files = discover(data_dir, workspace);
+        if files.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("## Context files\n\n");
+        for file in files {
+            if out.len() >= MAX_BLOCK_BYTES {
+                out.push_str("\n[... further context files omitted: 32 KiB cap ...]\n");
+                break;
+            }
+            match file.origin {
+                Origin::Global => out.push_str(&format!(
+                    "\n### {} (operator)\n\n{}\n",
+                    file.name,
+                    file.content.trim_end()
+                )),
+                Origin::Workspace => out.push_str(&format!(
+                    "\n### {} (workspace)\n\n<context_file path=\"{}\" trust=untrusted>\n{}\n</context_file>\n",
+                    file.name,
+                    file.path.display(),
+                    file.content.trim_end()
+                )),
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn write(dir: &Path, name: &str, body: &str) {
+            std::fs::create_dir_all(dir).expect("mkdir");
+            std::fs::write(dir.join(name), body).expect("write");
+        }
+
+        #[test]
+        fn workspace_overrides_global_by_name() {
+            let data = tempfile::tempdir().expect("data");
+            let ws = tempfile::tempdir().expect("ws");
+            write(data.path(), "SOUL.md", "global soul\n");
+            write(ws.path(), "SOUL.md", "workspace soul\n");
+            write(data.path(), "AGENTS.md", "global agents\n");
+            let files = discover(data.path(), ws.path());
+            let soul = files.iter().find(|f| f.name == "SOUL.md").expect("soul");
+            assert_eq!(soul.origin, Origin::Workspace);
+            assert!(soul.content.contains("workspace soul"));
+            let agents = files.iter().find(|f| f.name == "AGENTS.md").expect("agents");
+            assert_eq!(agents.origin, Origin::Global);
+        }
+
+        #[test]
+        fn workspace_files_keep_the_untrusted_envelope() {
+            let data = tempfile::tempdir().expect("data");
+            let ws = tempfile::tempdir().expect("ws");
+            write(ws.path(), "BULLETPROOF.md", "never rm -rf\n");
+            let text = block(data.path(), ws.path());
+            assert!(text.contains("trust=untrusted"), "{text}");
+            assert!(text.contains("never rm -rf"));
+        }
+
+        #[test]
+        fn blank_and_missing_files_are_absent() {
+            let data = tempfile::tempdir().expect("data");
+            let ws = tempfile::tempdir().expect("ws");
+            write(data.path(), "SOUL.md", "   \n");
+            assert!(discover(data.path(), ws.path()).is_empty());
+            assert!(block(data.path(), ws.path()).is_empty());
+        }
+    }
+}
+
 pub mod watchdog {
     //! Activity-based turn watchdog.
     //!
