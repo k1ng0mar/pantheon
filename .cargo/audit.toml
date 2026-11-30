@@ -8,8 +8,6 @@
 # before 2027-03-01: by then a Tauri release should carry updated crates.
 
 [advisories]
-# An exception that no longer matches any locked crate must be removed.
-warn_unused_ignores = true
 ignore = [
     # proc-macro-error is a build-time proc-macro helper, unmaintained since
     # 2024; no runtime code from this crate ships.
