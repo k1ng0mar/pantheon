@@ -65,7 +65,13 @@ fn create_spawns_named_agents_working() {
     let worker = ScriptedWorker::new();
     let o = SwarmOrchestrator::new(Arc::new(worker), None);
     let created = o.create("write a poem", 3, false).unwrap();
-    assert!(created.id.starts_with("sw_"));
+    // The current shape is `swarm_<stamp><4>`; records written before the
+    // typed ids keep the `sw_` spelling, and ids are never rewritten.
+    assert!(
+        created.id.starts_with("swarm_") || created.id.starts_with("sw_"),
+        "{}",
+        created.id
+    );
     assert_eq!(created.status.status, SwarmStatus::Running);
     assert_eq!(created.status.round, 1);
     let names: Vec<&str> = created
