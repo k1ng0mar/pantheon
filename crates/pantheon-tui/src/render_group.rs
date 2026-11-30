@@ -1995,9 +1995,9 @@ pub mod tabs {
         #[test]
         fn pulse_cycles_without_staying_still() {
             let dots: Vec<&str> = (0..PULSE_TICKS).map(pulse_dot).collect();
-            assert!(dots.iter().any(|d| *d == "●"));
-            assert!(dots.iter().any(|d| *d == "◉"));
-            assert!(dots.iter().any(|d| *d == "○"));
+            assert!(dots.contains(&"●"));
+            assert!(dots.contains(&"◉"));
+            assert!(dots.contains(&"○"));
             assert!(pulse_phase(0));
             assert!(!pulse_phase(PULSE_TICKS / 2));
             assert_eq!(pulse_dot(0), pulse_dot(PULSE_TICKS));
