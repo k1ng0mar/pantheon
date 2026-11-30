@@ -1174,8 +1174,9 @@ fn approved_persona_reaches_overlay_denied_does_not() {
     // Approval writes the note to the persona namespace.
     pantheon_nightly::queue_for_approval(h.dir.path(), &persona, Some(&binding)).unwrap();
     assert!(decide(h.dir.path(), &cfg, &persona.id, true).unwrap());
-    let store = pantheon_memory::MemoryStore::open(&h.dir.path().join("memory.db")).unwrap();
-    let notes = pantheon_nightly::approved_notes(&store);
+    // Read through the session's backend, the way the overlay does: a fresh
+    // data dir keeps approved notes in `memory/persona.md`, not `memory.db`.
+    let notes = pantheon_nightly::approved_notes(h.backend.as_ref());
     assert_eq!(notes.len(), 1);
     let block = pantheon_nightly::overlay_block(&notes);
     assert!(block.contains("keep replies terse"));
@@ -1187,7 +1188,7 @@ fn approved_persona_reaches_overlay_denied_does_not() {
     };
     pantheon_nightly::queue_for_approval(h.dir.path(), &denied, Some(&binding)).unwrap();
     assert!(decide(h.dir.path(), &cfg, &denied.id, false).unwrap());
-    let notes = pantheon_nightly::approved_notes(&store);
+    let notes = pantheon_nightly::approved_notes(h.backend.as_ref());
     assert_eq!(notes.len(), 1, "denied persona must not inject");
     assert!(!pantheon_nightly::overlay_block(&notes).contains("other"));
 }
