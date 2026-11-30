@@ -264,41 +264,50 @@ mod markdown_backend_tests {
         }
     }
 
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("pantheon-mdmem-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("scratch dir");
+        p
+    }
+
     #[test]
     fn agent_records_round_trip_through_memory_md() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mem = MarkdownMemory::new(dir.path().to_path_buf());
+        let dir = scratch("roundtrip");
+        let mem = MarkdownMemory::new(dir.clone());
         mem.write(
             &policy(),
             proposal(LayerKind::Agent, "project", "build in /srv"),
             1024,
         )
         .expect("write");
-        assert!(dir.path().join("MEMORY.md").exists(), "file is the store");
+        assert!(dir.join("MEMORY.md").exists(), "file is the store");
         // A fresh open reads the file back, so the record survives a restart.
-        let reopened = MarkdownMemory::new(dir.path().to_path_buf());
+        let reopened = MarkdownMemory::new(dir.clone());
         let rows = reopened.list_agent("nyx").expect("list");
         assert!(
             rows.iter()
                 .any(|(k, v)| k == "project" && v.contains("/srv")),
             "{rows:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn non_agent_layers_are_refused_rather_than_dropped() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mem = MarkdownMemory::new(dir.path().to_path_buf());
+        let dir = scratch("layers");
+        let mem = MarkdownMemory::new(dir.clone());
         let err = mem
             .write(&policy(), proposal(LayerKind::Global, "k", "v"), 1024)
             .expect_err("global must be refused");
         assert_eq!(err.code, "MEM_MARKDOWN_LAYER");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_secret_looking_write_is_refused_and_never_reaches_the_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mem = MarkdownMemory::new(dir.path().to_path_buf());
+        let dir = scratch("secret");
+        let mem = MarkdownMemory::new(dir.clone());
         let err = mem
             .write(
                 &policy(),
@@ -307,8 +316,9 @@ mod markdown_backend_tests {
             )
             .expect_err("secret must be refused");
         assert_eq!(err.code, "MEM_SECRET");
-        let text = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap_or_default();
+        let text = std::fs::read_to_string(dir.join("MEMORY.md")).unwrap_or_default();
         assert!(!text.contains("hunter2"), "secret reached the file: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

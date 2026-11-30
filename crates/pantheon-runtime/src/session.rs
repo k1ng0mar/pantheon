@@ -6305,7 +6305,7 @@ Extracted:
         // backend instead, bounded and trust-tagged.
         let system_prompt = {
             let data_dir = self.supervisor.data_dir();
-            let block = crate::context_files::block(&data_dir, &self.workspace_root());
+            let block = crate::context_files::block(data_dir, &self.workspace_root());
             if block.is_empty() {
                 system_prompt
             } else {
