@@ -2979,9 +2979,7 @@ impl TuiState {
                 // estimate then instead of a misleading authoritative zero.
                 if usage.input_tokens > 0 || usage.output_tokens > 0 || usage.total_tokens > 0 {
                     self.tokens_used = usage.total_tokens as u32;
-                    self.session_tokens = self
-                        .session_tokens
-                        .saturating_add(usage.total_tokens as u64);
+                    self.session_tokens = self.session_tokens.saturating_add(usage.total_tokens);
                     self.turn_estimate = 0;
                     // per-turn in/out for the live status bar; providers that
                     // only report totals leave these at their given split.
