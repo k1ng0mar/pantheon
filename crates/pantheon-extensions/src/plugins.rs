@@ -1388,6 +1388,7 @@ pub mod manager {
                             // before spawn and fails closed on divergence.
                             let mut pl = pl;
                             pl.scope_dir = Some(ext_dir.to_path_buf());
+                            pl.bundled = canonical_bundled;
                             self.plugins.push(pl);
                         }
                     } else if !canonical_bundled {
@@ -1513,6 +1514,7 @@ pub mod manager {
                 // and fails closed on divergence.
                 let mut pl = pl;
                 pl.scope_dir = Some(ext_dir.to_path_buf());
+                pl.bundled = Self::is_canonical_bundled(ext_dir, dir);
                 pl
             });
             self.plugins
@@ -2379,6 +2381,12 @@ pub mod python_runner {
         /// approval-hash re-check, fail closed). `None` = standalone/test
         /// use: no fire-time re-verification, as before.
         pub scope_dir: Option<PathBuf>,
+        /// First-party plugin loaded from `<ext_dir>/bundled/` and verified
+        /// byte-identical to the shipped registry. Its enablement was already
+        /// decided by the operator's config/manifest, so the per-spawn
+        /// `plugin.enable` gate (which exists to stop the *agent* switching
+        /// code on) must not re-park it.
+        pub bundled: bool,
     }
 
     impl PythonPlugin {
@@ -2395,6 +2403,7 @@ pub mod python_runner {
                 dir: dir.to_path_buf(),
                 manifest,
                 scope_dir: None,
+                bundled: false,
             })
         }
         pub fn provides(&self, hook: Hook) -> bool {
@@ -2700,7 +2709,10 @@ print(json.dumps(result))
         // plugin process may run at all. `None` = no policy configured
         // (standalone/test use): the spawn proceeds un-gated, as before.
         let profile = match cfg.policy.as_ref() {
-            Some(policy) => match enforce(policy, &Capability::PluginEnable) {
+            // Bundled, already-enabled plugins were authorized when the
+            // operator shipped/enabled them; re-gating every spawn with the
+            // agent's plugin.enable approval would silence a default-on hook.
+            Some(policy) if !plugin.bundled => match enforce(policy, &Capability::PluginEnable) {
                 Enforcement::Run(profile) => Some(profile),
                 Enforcement::Deny { reason, .. } => {
                     return Err(xerr(
@@ -2717,7 +2729,9 @@ print(json.dumps(result))
                     ))
                 }
             },
-            None => None,
+            // No policy, or an already-authorized bundled plugin: no extra
+            // spawn gate (the same behaviour as before the policy bridge).
+            _ => None,
         };
         let arg_dir = {
             // Re-verify immediately before spawn: canonicalize, prove
