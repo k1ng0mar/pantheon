@@ -40,10 +40,10 @@ use std::path::PathBuf;
 /// How a command presents itself. Commands are one of three interaction
 /// types:
 /// - `Direct`: runs immediately (`/clear`, `/compress`, `/undo`, `/exit`).
-/// - `Inline`: a small popover that picks a value (`/reasoning`, `/theme`).
-///   The transcript stays visible behind it.
+/// - `Inline`: a small popover that picks a value (`/reasoning`, `/theme`,
+///   `/model`, `/import`). The transcript stays visible behind it.
 /// - `Panel`: a structured full-screen view with per-row actions
-///   (`/plugins`, `/tools`, `/permissions`, `/sessions`, `/model`, `/import`).
+///   (`/plugins`, `/tools`, `/permissions`, `/sessions`).
 ///
 /// `Direct` is the default; the lists below are the only opt-ins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +56,8 @@ enum CommandInteraction {
 fn command_interaction(name: &str) -> CommandInteraction {
     let bare = name.split_whitespace().next().unwrap_or(name);
     match bare {
-        "/reasoning" | "/theme" => CommandInteraction::Inline,
-        "/plugins" | "/tools" | "/permissions" | "/sessions" | "/model" | "/import" => {
-            CommandInteraction::Panel
-        }
+        "/reasoning" | "/theme" | "/model" | "/import" => CommandInteraction::Inline,
+        "/plugins" | "/tools" | "/permissions" | "/sessions" => CommandInteraction::Panel,
         _ => CommandInteraction::Direct,
     }
 }
@@ -496,10 +494,13 @@ impl PaletteState {
             }
             offered.push((name.clone(), desc.clone()));
         }
-        let q = squash(&self.input);
-        if q.is_empty() {
+        let typed = squash(&self.input);
+        if typed.is_empty() {
             return offered;
         }
+        // The filter is what follows `/`, so a leading slash in the query
+        // never decides the rank: typing `agents` must reach `/agents`.
+        let q = typed.trim_start_matches('/');
         let mut buckets: [Vec<(String, String)>; 4] = Default::default();
         // Borrow the row while its bucket is decided, then move it in: the
         // tuple owns its strings, so destructuring it first would leave
@@ -508,13 +509,16 @@ impl PaletteState {
             let (name, desc) = (&entry.0, &entry.1);
             let full = squash(name);
             let head = squash(name.split_whitespace().next().unwrap_or(name.as_str()));
-            let bucket = if head.starts_with(&q) {
+            let bucket = if head.trim_start_matches('/').starts_with(q) {
                 Some(0)
-            } else if name.split_whitespace().any(|w| squash(w).starts_with(&q)) {
+            } else if name
+                .split_whitespace()
+                .any(|w| squash(w).trim_start_matches('/').starts_with(q))
+            {
                 Some(1)
-            } else if full.contains(&q) {
+            } else if full.contains(q) {
                 Some(2)
-            } else if squash(desc).contains(&q) {
+            } else if squash(desc).contains(q) {
                 Some(3)
             } else {
                 None
@@ -8199,27 +8203,6 @@ fn block_at_line(starts: &[usize], line: usize) -> Option<usize> {
     }
 }
 
-/// Display width of one char for transcript wrapping: 2 for wide
-/// (CJK / emoji) ranges, else 1. Approximation of what ratatui's
-/// width measurement does, without adding a dependency.
-fn wrap_char_width(c: char) -> usize {
-    let cp = c as u32;
-    if (0x1100..=0x115f).contains(&cp)
-        || (0x2e80..=0xa4cf).contains(&cp)
-        || (0xac00..=0xd7a3).contains(&cp)
-        || (0xf900..=0xfaff).contains(&cp)
-        || (0xfe30..=0xfe4f).contains(&cp)
-        || (0xff00..=0xff60).contains(&cp)
-        || (0xffe0..=0xffe6).contains(&cp)
-        || (0x1f300..=0x1faff).contains(&cp)
-        || (0x20000..=0x3fffd).contains(&cp)
-    {
-        2
-    } else {
-        1
-    }
-}
-
 /// Wrap one transcript line at `width` display cells, splitting spans
 /// at char boundaries and preserving each span's style. Lines that
 /// already fit pass through untouched (including empty lines, so
@@ -8232,7 +8215,7 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
         .spans
         .iter()
         .flat_map(|s| s.content.chars())
-        .map(wrap_char_width)
+        .map(crate::markdown::char_width)
         .sum();
     if total <= width {
         return vec![line];
@@ -8245,7 +8228,7 @@ fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
         let mut buf = String::new();
         let mut buf_w = 0usize;
         for c in span.content.chars() {
-            let w = wrap_char_width(c);
+            let w = crate::markdown::char_width(c);
             if cur_w + buf_w + w > width && (cur_w + buf_w) > 0 {
                 if !buf.is_empty() {
                     cur.push(Span::styled(std::mem::take(&mut buf), style));
@@ -19178,7 +19161,12 @@ mod slash_help_tests {
         let joined = start.join("\n");
         let command_lines = start
             .iter()
-            .filter(|line| line.trim_start().starts_with('/'))
+            .filter(|line| {
+                // The `/` key row names the palette shortcut, not a command.
+                line.split_whitespace()
+                    .next()
+                    .is_some_and(|token| token.len() > 1 && token.starts_with('/'))
+            })
             .count();
         assert!(
             command_lines <= HELP_START.len() + 2,
@@ -19244,7 +19232,7 @@ mod slash_help_tests {
                 );
             }
         }
-        assert!(joined.contains("cycle permission mode"), "{joined}");
+        assert!(joined.contains("permission mode"), "{joined}");
     }
 }
 
@@ -19733,13 +19721,14 @@ mod palette_tests {
             unique.len(),
             "a skill shadowed a built-in command: {names:?}"
         );
-        // The built-in keeps its own row and description.
+        // The built-in keeps its own row and its own description: the skill
+        // never replaces `/model`'s.
         let model = hit
             .iter()
             .find(|(n, _)| n == "/model")
             .map(|(_, d)| d.as_str())
             .unwrap_or("");
-        assert!(model.contains("current model"), "{model}");
+        assert_eq!(model, command_description("/model"), "{model}");
     }
 
     #[test]

@@ -327,6 +327,17 @@ impl Interaction {
         self.status == InteractionStatus::Pending
     }
 
+    /// The title to show once it has settled.
+    ///
+    /// A settled prompt is an answer, not a question: `Awaiting approval ·
+    /// shell` would claim the gate is still open, so the settled line names
+    /// only what the prompt was about.
+    pub fn settled_title(&self) -> &str {
+        self.title
+            .strip_prefix("Awaiting approval · ")
+            .unwrap_or(self.title.as_str())
+    }
+
     /// True when this is the "trust this tool" value pick rather than a plain
     /// selection.
     pub fn is_trust(&self) -> bool {
@@ -1023,30 +1034,21 @@ mod tests {
         assert_eq!(focused.lane, Lane::Foreground);
     }
 
+    /// A confirmation is the second urgent prompt: both stay wanted, so the
+    /// tie between them is broken by the one raised first.
     #[test]
     fn the_earliest_interaction_wins_a_priority_tie() {
         let mut center = ActivityCenter::default();
-        let mut first = Facts {
-            now_ms: 100,
-            clarify: Some(ClarifyFacts {
-                subject: "call-1".to_string(),
-                question: "Which database?".to_string(),
-                options: vec!["SQLite".to_string(), "Postgres".to_string()],
-            }),
-            ..Facts::default()
-        };
-        center.sync(&first, &[]);
-        first.now_ms = 200;
-        first.clarify = Some(ClarifyFacts {
-            subject: "call-2".to_string(),
-            question: "Which port?".to_string(),
-            options: Vec::new(),
-        });
-        center.sync(&first, &[]);
+        let mut facts = approval_facts();
+        facts.now_ms = 100;
+        center.sync(&facts, &[]);
+        facts.now_ms = 200;
+        facts.confirm = Some("force push?".to_string());
+        center.sync(&facts, &[]);
         assert_eq!(center.pending_count(), 2);
         let focused = center.focused().expect("pending");
-        assert_eq!(focused.subject, "clarify:call-1");
-        assert!(focused.detail[1].contains("1) SQLite"));
+        assert_eq!(focused.subject, "tool:shell");
+        assert_eq!(focused.kind, InteractionKind::Approval);
     }
 
     #[test]

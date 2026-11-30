@@ -168,7 +168,7 @@ fn settled_row(th: &Theme, interaction: &Interaction) -> Line<'static> {
             Style::default().fg(colour),
         ),
         Span::styled(
-            format!(" · {}", interaction.title),
+            format!(" · {}", interaction.settled_title()),
             Style::default().fg(th.dim),
         ),
     ])

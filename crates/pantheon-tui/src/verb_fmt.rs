@@ -192,12 +192,12 @@ fn vertical(headers: &[&str], body: &[Vec<String>], width: usize) -> Vec<String>
             out.push(String::new());
         }
         for (c, header) in headers.iter().enumerate() {
+            // Pad and clip by display cells, never by char count: a CJK label
+            // is one char wider than one cell, and a label longer than its
+            // column would push the line past the terminal width.
+            let label = pad(header, label_w, Align::Left);
             let value = clip(&row[c], width.saturating_sub(label_w + 4));
-            out.push(format!(
-                "  {:<label_w$}  {value}",
-                header,
-                label_w = label_w
-            ));
+            out.push(format!("  {label}  {value}").trim_end().to_string());
         }
     }
     out
@@ -214,13 +214,11 @@ pub fn fields(pairs: &[(&str, String)], width: usize) -> Vec<String> {
     pairs
         .iter()
         .map(|(label, value)| {
-            let room = width.saturating_sub(label_w + 4);
-            format!(
-                "  {:<label_w$}  {}",
-                label,
-                clip(value, room),
-                label_w = label_w
-            )
+            // Same rule as `vertical`: cells, not chars, decide the label
+            // column, and a value gets what is left of the line.
+            let label = pad(label, label_w, Align::Left);
+            let value = clip(value, width.saturating_sub(label_w + 4));
+            format!("  {label}  {value}").trim_end().to_string()
         })
         .collect()
 }
