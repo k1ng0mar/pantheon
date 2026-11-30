@@ -1,11 +1,10 @@
 # Advisory exceptions for the Tauri lock file only.
 #
 # Each entry names one RUSTSEC id and why the lock still contains the crate.
-# These are transitive dependencies of tauri 2's Linux portal stack; the
-# root workspace lock is audited with no exceptions above. All four are
-# either "unmaintained" notices or an iterator-impl unsoundness reachable
-# only through Tauri's D-Bus glue, not through Pantheon's own code. Review
-# before 2027-03-01: by then a Tauri release should carry updated crates.
+# These are transitive dependencies of tauri 2's Linux and crypto stacks; the
+# root workspace lock is audited with no exceptions above. Review all of them
+# before 2026-12-31. Entries whose crate has a patched major release are not a
+# permanent answer: the real fix is the parent dependency upgrade named below.
 
 [advisories]
 ignore = [
@@ -20,4 +19,9 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # Scalar-multiplication bug in curve25519-dalek 4's AVX-512 backend,
+    # reached through x25519-dalek 2. The fix is >=5.1.0, which needs a
+    # major-version bump of x25519-dalek and a review of its call sites in
+    # desktop/src-tauri. Not a lockfile-only change. Review by 2026-12-31.
+    "RUSTSEC-2026-0620",
 ]
