@@ -268,14 +268,19 @@ mod markdown_backend_tests {
     fn agent_records_round_trip_through_memory_md() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mem = MarkdownMemory::new(dir.path().to_path_buf());
-        mem.write(&policy(), proposal(LayerKind::Agent, "project", "build in /srv"), 1024)
-            .expect("write");
+        mem.write(
+            &policy(),
+            proposal(LayerKind::Agent, "project", "build in /srv"),
+            1024,
+        )
+        .expect("write");
         assert!(dir.path().join("MEMORY.md").exists(), "file is the store");
         // A fresh open reads the file back, so the record survives a restart.
         let reopened = MarkdownMemory::new(dir.path().to_path_buf());
         let rows = reopened.list_agent("nyx").expect("list");
         assert!(
-            rows.iter().any(|(k, v)| k == "project" && v.contains("/srv")),
+            rows.iter()
+                .any(|(k, v)| k == "project" && v.contains("/srv")),
             "{rows:?}"
         );
     }

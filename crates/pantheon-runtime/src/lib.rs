@@ -19,10 +19,10 @@ macro_rules! log_warn {
 /// with a model-visible change-approach reason (dsh steal, plan doc §10).
 pub mod session;
 
-pub mod prompt;
 pub mod capacity;
 mod control_group;
 mod orchestration_group;
+pub mod prompt;
 mod support_group;
 pub use control_group::agui;
 pub use control_group::agui::{

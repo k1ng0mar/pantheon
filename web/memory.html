@@ -174,6 +174,10 @@
   <main class="doc max-w-3xl mx-auto px-6 pt-24 pb-16">
 <h1 id="memory" class="text-3xl font-bold tracking-tight mb-2">Memory</h1><div class="hairline my-6"></div>
 <p class="my-3 leading-relaxed">Pantheon remembers things for you: your name, your preferences, facts from past conversations. Every memory says where it came from and how much to trust it, so something the model guessed is never treated like something you said.</p>
+<h2 id="where-it-is-kept" class="text-xl font-bold tracking-tight mt-10 mb-3">Where it is kept</h2>
+<p class="my-3 leading-relaxed">A fresh install keeps memory in <code>&lt;data_dir&gt;/MEMORY.md</code>: one Markdown file you can read, edit, diff and back up. An agent with its own namespace gets <code>memory/&lt;namespace&gt;.md</code>. The file is the store, not an export.</p>
+<p class="my-3 leading-relaxed">A data dir that already contains <code>memory.db</code> keeps using it, so the change never strands records you have. To move over, run <code>pantheon memory export</code> and then set <code>backend = &quot;markdown&quot;</code> in <code>[memory]</code>. <code>pantheon memory backend select sqlite</code> switches back. External backends (<code>http</code>, <code>stdio</code>) work as before.</p>
+<p class="my-3 leading-relaxed">Markdown memory holds agent-layer records; the other layers need the <code>sqlite</code> backend and are refused rather than silently dropped.</p>
 <h2 id="layers" class="text-xl font-bold tracking-tight mt-10 mb-3">Layers</h2>
 <p class="my-3 leading-relaxed">Memories live at different scopes, from broad to narrow:</p>
 <pre><code>

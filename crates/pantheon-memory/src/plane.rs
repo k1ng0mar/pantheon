@@ -254,9 +254,8 @@ pub mod backend {
             if !db.exists() {
                 return Ok(Arc::new(crate::MarkdownMemory::new(data_dir.to_path_buf())));
             }
-            let store = MemoryStore::open(&db).map_err(|e| {
-                merr("MEM_NATIVE_OPEN", format!("opening {}: {e}", db.display()))
-            })?;
+            let store = MemoryStore::open(&db)
+                .map_err(|e| merr("MEM_NATIVE_OPEN", format!("opening {}: {e}", db.display())))?;
             return Ok(Arc::new(store));
         }
         let registry = BackendRegistry::with_plugins(data_dir);
