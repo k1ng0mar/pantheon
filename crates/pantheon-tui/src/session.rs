@@ -19721,14 +19721,15 @@ mod palette_tests {
             unique.len(),
             "a skill shadowed a built-in command: {names:?}"
         );
-        // The built-in keeps its own row and its own description: the skill
-        // never replaces `/model`'s.
-        let model = hit
-            .iter()
-            .find(|(n, _)| n == "/model")
-            .map(|(_, d)| d.as_str())
-            .unwrap_or("");
-        assert_eq!(model, command_description("/model"), "{model}");
+        // A skill named after a command is dropped, not merged: typing
+        // `model` offers the built-in once, with its own description.
+        let mut typed = palette("model");
+        typed.skills = p.skills.clone();
+        let rows = typed.filtered();
+        let model: Vec<&(String, String)> =
+            rows.iter().filter(|(name, _)| name == "/model").collect();
+        assert_eq!(model.len(), 1, "the skill shadowed /model: {rows:?}");
+        assert_eq!(model[0].1, command_description("/model"));
     }
 
     #[test]
