@@ -131,7 +131,7 @@ fn selection_round_trips_through_toml() {
 }
 
 #[test]
-fn open_selected_defaults_to_persistent_native() {
+fn open_selected_defaults_to_markdown_on_a_fresh_dir() {
     let dir = std::env::temp_dir().join(format!(
         "pantheon-opensel-{}-{:x}",
         std::process::id(),
@@ -143,7 +143,7 @@ fn open_selected_defaults_to_persistent_native() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let backend = open_selected(&dir).unwrap();
-    // Persistent file exists after first write.
+    // The Markdown file is the store, created by the first write.
     let policy = pantheon_api::capability::Policy::coder_with_memory();
     let prov = crate::Provenance {
         source: "test".into(),
@@ -164,6 +164,48 @@ fn open_selected_defaults_to_persistent_native() {
         4096,
     )
     .unwrap();
-    assert!(dir.join("memory.db").exists());
+    assert!(dir.join("MEMORY.md").exists(), "markdown is the store");
+    assert!(!dir.join("memory.db").exists(), "no database is created");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_selected_keeps_an_existing_database() {
+    let dir = std::env::temp_dir().join(format!(
+        "pantheon-opensel-legacy-{}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // An install that already has a database is never moved off it.
+    crate::MemoryStore::open(&dir.join("memory.db")).unwrap();
+    let backend = open_selected(&dir).unwrap();
+    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    crate::write_via(
+        backend.as_ref(),
+        &policy,
+        crate::Proposal {
+            layer: crate::LayerKind::Agent,
+            namespace: "nyx".into(),
+            key: "k".into(),
+            value: "v".into(),
+            provenance: crate::Provenance {
+                source: "test".into(),
+                origin: "user".into(),
+                trust: pantheon_api::provenance::TrustTier::User,
+                recorded_at_ms: 0,
+            },
+        },
+        4096,
+    )
+    .unwrap();
+    assert!(
+        !dir.join("MEMORY.md").exists(),
+        "legacy installs keep writing their database"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
