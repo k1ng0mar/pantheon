@@ -1655,10 +1655,14 @@ pub struct TuiState {
     pub model: String,
     pub elapsed: Duration,
     pub start_time: Instant,
+    /// cumulative tokens for the session, summed on each Usage event. This is
+    /// the live number shown in the composer; unlike `tokens_used` it does not
+    /// reset on each turn.
+    pub session_tokens: u64,
     /// authoritative cumulative tokens (snapped on each Usage event)
     pub tokens_used: u32,
     /// live estimate of this turn's streamed tokens (chars / 4), added to
-    /// tokens_used for the counter; snapped away when Usage lands
+    /// session_tokens for the counter; snapped away when Usage lands
     pub turn_estimate: u32,
     pub tokens_max: u32,
     /// context warning threshold %, from `[tui] context_warn_pct` (80).
@@ -1992,6 +1996,7 @@ impl Default for TuiState {
             model: String::new(),
             elapsed: Duration::ZERO,
             start_time: Instant::now(),
+            session_tokens: 0,
             tokens_used: 0,
             turn_estimate: 0,
             tokens_max: 0,
@@ -2541,6 +2546,7 @@ impl TuiState {
             model,
             elapsed: Duration::ZERO,
             start_time: Instant::now(),
+            session_tokens: 0,
             tokens_used: 0,
             turn_estimate: 0,
             tokens_max,
@@ -2970,6 +2976,9 @@ impl TuiState {
                 // estimate then instead of a misleading authoritative zero.
                 if usage.input_tokens > 0 || usage.output_tokens > 0 || usage.total_tokens > 0 {
                     self.tokens_used = usage.total_tokens as u32;
+                    self.session_tokens = self
+                        .session_tokens
+                        .saturating_add(usage.total_tokens as u64);
                     self.turn_estimate = 0;
                     // per-turn in/out for the live status bar; providers that
                     // only report totals leave these at their given split.
@@ -4279,6 +4288,7 @@ impl TuiState {
         self.clarifies.remove(&id);
         self.tabs.set_approval(&id, false);
         self.tokens_used = 0;
+        self.session_tokens = 0;
         self.cost_cents = 0;
         was_running
     }
@@ -5070,6 +5080,7 @@ fn new_conversation_in_place(state: &mut TuiState, session: &Arc<Session>, statu
     state.scroll_offset = 0;
     state.clear_transient_modals();
     state.tokens_used = 0;
+    state.session_tokens = 0;
     state.turn_estimate = 0;
     state.turn_in = None;
     state.turn_out = None;
@@ -5107,6 +5118,7 @@ fn new_tab(state: &mut TuiState, session: &Arc<Session>, status: &str) {
     // the old tab's transient state must not leak into the new one.
     state.clear_transient_modals();
     state.tokens_used = 0;
+    state.session_tokens = 0;
     state.turn_estimate = 0;
     state.turn_in = None;
     state.turn_out = None;
@@ -5176,6 +5188,7 @@ fn switch_to_run(state: &mut TuiState, session: &Arc<Session>, id: &str, verb: &
     // (model is global session config), so there's nothing per-tab to reload; it
     // re-fills from the new tab's Usage events and its context limit below.
     state.tokens_used = 0;
+    state.session_tokens = 0;
     state.turn_estimate = 0;
     state.turn_in = None;
     state.turn_out = None;
@@ -7683,7 +7696,7 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
 /// second - and this line is where they are visible while the work is
 /// happening, instead of only in a report afterwards.
 fn composer_token_line(state: &TuiState, th: &theme::Theme) -> Option<Line<'static>> {
-    let live = state.tokens_used + state.turn_estimate;
+    let live = state.session_tokens + state.turn_estimate as u64;
     let mut parts: Vec<String> = Vec::new();
     // A confirmed cancel is in flight: the run stops at its next boundary, so
     // say so here rather than leaving the counter as the only sign of life.
@@ -7692,20 +7705,11 @@ fn composer_token_line(state: &TuiState, th: &theme::Theme) -> Option<Line<'stat
     }
     if live > 0 {
         let toks = if state.turn_estimate > 0 {
-            format!("~{} toks", statusbar::fmt_count(live as u64))
+            format!("~{} toks", statusbar::fmt_count(live))
         } else {
-            format!("{} toks", statusbar::fmt_count(live as u64))
+            format!("{} toks", statusbar::fmt_count(live))
         };
-        parts.push(if state.tokens_max > 0 {
-            format!(
-                "{} • {} / {} ctx",
-                toks,
-                statusbar::fmt_count(live as u64),
-                statusbar::fmt_count(state.tokens_max as u64)
-            )
-        } else {
-            toks
-        });
+        parts.push(toks);
     }
     parts.extend(statusbar::band_segments(
         state.cost_cents,
@@ -17623,7 +17627,7 @@ mod picker_render_tests {
             ls.get(bottom + 1).cloned().unwrap_or_default()
         };
         assert!(!lines(&s).join("\n").contains("tok"), "idle must stay base");
-        s.tokens_used = 100;
+        s.session_tokens = 100;
         assert!(
             !provider_row(&s).contains("tok"),
             "provider row must not duplicate tokens: {}",
@@ -17631,7 +17635,7 @@ mod picker_render_tests {
         );
         assert_eq!(
             token_line(&s).trim(),
-            "100 toks • 100 / 256.0k ctx",
+            "100 toks",
             "token line format wrong: {}",
             token_line(&s)
         );
@@ -17640,7 +17644,7 @@ mod picker_render_tests {
         });
         assert_eq!(
             token_line(&s).trim(),
-            "~107 toks • 107 / 256.0k ctx",
+            "~107 toks",
             "estimate must tick on first delta: {}",
             token_line(&s)
         );
@@ -17649,7 +17653,7 @@ mod picker_render_tests {
         });
         assert_eq!(
             token_line(&s).trim(),
-            "~109 toks • 109 / 256.0k ctx",
+            "~109 toks",
             "estimate must tick on second delta: {}",
             token_line(&s)
         );
@@ -17663,16 +17667,16 @@ mod picker_render_tests {
         });
         assert_eq!(
             token_line(&s).trim(),
-            "150 toks • 150 / 256.0k ctx",
-            "final must settle: {}",
+            "250 toks",
+            "usage accumulates across turns: {}",
             token_line(&s)
         );
-        // No known limit: toks only, never an invented limit.
-        s.tokens_max = 0;
+        // The context limit is a meter, not a second copy of the count.
+        s.tokens_max = 256_000;
         assert_eq!(
             token_line(&s).trim(),
-            "150 toks",
-            "unknown limit must show toks only: {}",
+            "250 toks",
+            "the window must never repeat the counter: {}",
             token_line(&s)
         );
     }
@@ -18301,11 +18305,9 @@ mod picker_render_tests {
     fn composer_ctx_appears_only_at_nearly_full() {
         // The `ctx NN%` element in the provider row appears only at
         // or above the single shared threshold (default 80%, from
-        // `[tui] context_warn_pct`, the same value the sidebar
-        // meter warns at). The token line below the box always shows
-        // the ctx ratio (`N / N ctx`) once tokens are nonzero, so
-        // this test checks the percentage element specifically, not
-        // the word "ctx" anywhere in the frame.
+        // `[tui] context_warn_pct`, the same value the sidebar context
+        // meter warns at. The composer's token line is now one cumulative
+        // counter, so this test checks only the percentage element.
         let mut s = test_state();
         s.tokens_max = 1000;
         s.tokens_used = 500;
@@ -18593,14 +18595,16 @@ mod streaming_response_tests {
     fn begin_turn_resets_live_estimate_not_cumulative_tokens() {
         let mut state = test_state();
         state.ready = true;
-        state.tokens_used = 500;
+        state.session_tokens = 500;
+        state.tokens_used = 120;
         state.turn_estimate = 42;
         assert!(state.begin_turn("hi".into()));
         assert_eq!(
             state.turn_estimate, 0,
             "new turn must not start at the old total"
         );
-        assert_eq!(state.tokens_used, 500, "session spend stays cumulative");
+        assert_eq!(state.session_tokens, 500, "session spend stays cumulative");
+        assert_eq!(state.tokens_used, 120, "the context meter keeps its last turn");
     }
 
     #[test]

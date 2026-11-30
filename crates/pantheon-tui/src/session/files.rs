@@ -294,7 +294,7 @@ mod tests {
         let uploads = dir.join("uploads");
         let text = format!("look at {}", shot.display());
         let staged = stage(&text, &scan(&text), &uploads);
-        assert!(staged.display.contains("[image 1×1,"), "{}", staged.display);
+        assert!(staged.display.contains("[image, 1×1"), "{}", staged.display);
         assert!(
             staged.attachments.starts_with("\n\n[attachments]\n"),
             "{:?}",

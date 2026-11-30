@@ -88,7 +88,7 @@ fn a_pasted_image_is_a_chip_and_an_upload() {
     assert!(chips.contains("1×1"), "{chips}");
 
     let staged = stage(&text, &files, &uploads);
-    assert!(staged.display.contains("[image 1×1,"), "{}", staged.display);
+    assert!(staged.display.contains("[image, 1×1"), "{}", staged.display);
     // The runtime's own parser is the acceptance test: it must find the
     // picture, resolve it inside the uploads dir, and read it back.
     let found = pantheon_api::message::attachment_images(&staged.attachments, &uploads);
