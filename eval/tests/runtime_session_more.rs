@@ -184,7 +184,11 @@ fn first_turn_gets_one_system_row_and_later_turns_do_not() {
     let second = assemble_turn(first.clone(), core, "", "", "again", &[]);
     let systems = |m: &[Message]| m.iter().filter(|x| x.role == Role::System).count();
     assert_eq!(systems(&first), 1);
-    assert_eq!(systems(&second), 1, "system prompt is not repeated every turn");
+    assert_eq!(
+        systems(&second),
+        1,
+        "system prompt is not repeated every turn"
+    );
     assert_eq!(
         first[0].content, core,
         "the composed core is the single system row"

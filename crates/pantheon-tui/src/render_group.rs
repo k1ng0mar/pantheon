@@ -1802,7 +1802,6 @@ pub mod tabs {
     const TAB_SEP: &str = "  ";
     /// Status dot: every tab carries one. Green = turn running, amber =
     /// parked on approval/input (the look-at-me state), grey = idle.
-    const DOT_BUSY: &str = "●";
     const DOT_APPROVAL: &str = "●";
     const DOT_ATTENTION: &str = "◆";
     const DOT_IDLE: &str = "○";
