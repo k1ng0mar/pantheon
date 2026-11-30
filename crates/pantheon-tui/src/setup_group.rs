@@ -1175,6 +1175,7 @@ pub mod setup_wizard {
     use crate::setup_graph::{sections, Answers, Mode, Section};
     use crate::widget::{Chrome, Item};
 
+    use crate::config::{Config, ModelSection};
     use crate::config_schema::PolicyPreset;
     use crate::setup::{CustomProviderSpec, SetupAnswers};
     use crate::setup_providers;
@@ -1306,7 +1307,7 @@ pub mod setup_wizard {
         let Some(model) = pick_model(&provider, custom.as_ref(), key_env.as_deref(), &note) else {
             return;
         };
-        write_model(data_dir, &provider, &model, key_env, custom);
+        write_model(data_dir, &provider, &model, Some(key_env), custom);
     }
 
     /// Write only `[model]` (plus a typed custom endpoint row). Everything the
