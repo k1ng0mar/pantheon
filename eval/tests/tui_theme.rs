@@ -27,10 +27,11 @@ fn themes_are_visually_distinct() {
     assert_ne!(primaries[0], primaries[1]);
     assert_ne!(primaries[0], primaries[2]);
     // The default theme preserves today's look (post-redesign palette:
-    // violet primary with the muted grey dim).
+    // violet primary over the readable grey dim, which clears 3:1 on the
+    // near-black background; the idle tab keeps the darker tint).
     let p = Theme::pantheon();
     assert_eq!(format!("{:?}", p.primary), "Rgb(147, 95, 255)");
-    assert_eq!(format!("{:?}", p.dim), "Rgb(107, 114, 128)");
+    assert_eq!(format!("{:?}", p.dim), "Rgb(139, 147, 161)");
 }
 
 #[test]
