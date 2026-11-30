@@ -108,22 +108,27 @@ pub mod render {
         (head, body, status, foot)
     }
 
-    /// Where the rows go, before anything is drawn: the wizard's body minus
-    /// its header, note and footer rows, or the flat box's inner area. The
-    /// window size comes from this rect, so a framed screen shows as many rows
-    /// as it really has room for.
+    /// The wizard's body rect, derived from the same border-inset rectangle
+    /// [`draw_wizard_frame`] lays out. Matching the two is what keeps
+    /// `set_visible_rows` from asking for rows the draw will clip.
+    fn wizard_body_rect(area: Rect, c: &Chrome) -> Rect {
+        let inner = wizard_box(&c.part).inner(area);
+        let [_head, body, _status, _foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(if c.status.is_empty() { 0 } else { 1 }),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        body
+    }
+
+    /// Where the rows go, before anything is drawn: the wizard's body or the
+    /// flat box's inner area. The window size comes from this rect, so a
+    /// framed screen shows as many rows as it really has room for.
     fn body_rect(area: Rect, chrome: Option<&Chrome>) -> Rect {
         match chrome {
-            Some(c) => {
-                let panel = wizard_box(&c.part).inner(area);
-                let fixed = 1 + 1 + if c.status.is_empty() { 0 } else { 1 };
-                Rect::new(
-                    panel.x,
-                    panel.y + 1,
-                    panel.width,
-                    panel.height.saturating_sub(fixed),
-                )
-            }
+            Some(c) => wizard_body_rect(area, c),
             None => {
                 let [main, _foot] =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
@@ -413,6 +418,27 @@ pub mod render {
         ];
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
         f.render_widget(Paragraph::new(Span::raw("")), foot);
+    }
+
+    #[cfg(test)]
+    mod wizard_layout_tests {
+        use super::*;
+
+        /// The wizard's row budget must come from the border-inset rectangle,
+        /// not the outer area: with a status line the old arithmetic left two
+        /// rows too many and the last visible row was clipped.
+        #[test]
+        fn wizard_body_leaves_room_for_borders_header_status_and_footer() {
+            let area = Rect::new(0, 0, 60, 12);
+            let chrome = Chrome::part("Agent · model").status("fetching models…");
+            let body = body_rect(area, Some(&chrome));
+            // 12 minus 2 borders, 1 header, 1 status, 1 footer.
+            assert_eq!(body.height, 7, "body height: {body:?}");
+            assert_eq!(body.y, 2, "body starts inside the top border: {body:?}");
+
+            let plain = Chrome::part("Agent · model");
+            assert_eq!(body_rect(area, Some(&plain)).height, 8);
+        }
     }
 }
 

@@ -1,0 +1,25 @@
+# Advisory exceptions for the Tauri lock file only.
+#
+# Each entry names one RUSTSEC id and why the lock still contains the crate.
+# These are transitive dependencies of tauri 2's Linux portal stack; the
+# root workspace lock is audited with no exceptions above. All four are
+# either "unmaintained" notices or an iterator-impl unsoundness reachable
+# only through Tauri's D-Bus glue, not through Pantheon's own code. Review
+# before 2027-03-01: by then a Tauri release should carry updated crates.
+
+[advisories]
+# An exception that no longer matches any locked crate must be removed.
+warn_unused_ignores = true
+ignore = [
+    # proc-macro-error is a build-time proc-macro helper, unmaintained since
+    # 2024; no runtime code from this crate ships.
+    "RUSTSEC-2024-0370",
+    # Unsound Iterator/DoubleEndedIterator impls for glib::VariantStrIter;
+    # reached only through Tauri's D-Bus portal layer.
+    "RUSTSEC-2024-0429",
+    # zvariant, zbus_names and zvariant_derive were declared unmaintained on
+    # 2026-10-16; replacements are tracked upstream in zbus 5.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]

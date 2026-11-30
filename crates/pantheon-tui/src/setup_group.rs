@@ -1,9 +1,11 @@
 pub mod setup {
     //! `pantheon setup`: first-run configuration wizard.
     //!
-    //! Five steps (model+fallback, execution policy, tools, provider-backed
-    //! tool groups, memory backend). Non-interactive friendly: every step can
-    //! be preset with a flag, so scripted setup never blocks on stdin.
+    //! Recommended asks for a provider, a model, then the recommended backends
+    //! for web search, browser, memory and computer use. Full asks every screen,
+    //! including Tools and the optional gateway tokens; Blank provisions the
+    //! runtime without configuring an agent. Non-interactive friendly: every
+    //! step can be preset with a flag, so scripted setup never blocks on stdin.
     //! Anything missing after the flags is prompted for.
     //!
     //! Provider-backed groups (web search, browser, STT, TTS, memory)
@@ -1140,7 +1142,9 @@ pub mod setup_wizard {
     //! second implementation of it. Every screen here is a `Select`, a
     //! `MultiSelect`, a `TextInput`, or a `Confirm` from `pantheon-tui`, drawn by
     //! the same event loop that draws a session. The branch is resolved from the
-    //! answers, so the step indicator counts the screens this run actually has.
+    //! answers, so the branch is resolved from what the operator chose rather
+    //! than a fixed step count that a skipped screen would make a lie. The
+    //! part name comes from one table shared by every screen.
     //!
     //! Three entry modes. Recommended asks the fewest questions that give a
     //! working agent: provider, model, then the recommended providers for web
@@ -1230,8 +1234,12 @@ pub mod setup_wizard {
         Keep,
         /// Provider, key and model only.
         Model,
+        /// Tools and MCP servers only; the model and policy stay as they are.
+        Tools,
         /// Walk every screen again.
         Everything,
+        /// Provision from scratch: Blank Slate inside the wizard.
+        StartOver,
     }
 
     /// The current settings, as the answers row of the first screen. `None`
@@ -1273,7 +1281,7 @@ pub mod setup_wizard {
     }
 
     /// The first screen on a configured install: the current settings in the
-    /// header, then three choices. Esc keeps everything.
+    /// header, then five choices. Esc keeps everything.
     fn pick_entry(summary: &[(String, String)]) -> Option<Entry> {
         let mut chrome = Chrome::part("Setup");
         for (label, value) in summary {
@@ -1282,15 +1290,20 @@ pub mod setup_wizard {
         let items = vec![
             Item::new("Keep everything", "keep").desc("change nothing; Enter opens the session"),
             Item::new("Change the model", "model").desc("provider, key and model only"),
+            Item::new("Change tools and integrations", "tools")
+                .desc("tool groups and MCP servers only"),
             Item::new("Reconfigure everything", "all")
                 .desc("walk every screen again; only what you answer is written"),
+            Item::new("Start over", "reset").desc("clear the agent setup and provision again"),
         ];
         let chrome = chrome.status(
             "safe to rerun: nothing changes unless you pick it, and your data is never touched",
         );
         crate::prompt::pick_with(chrome, items).map(|v| match v.as_str() {
             "model" => Entry::Model,
+            "tools" => Entry::Tools,
             "all" => Entry::Everything,
+            "reset" => Entry::StartOver,
             _ => Entry::Keep,
         })
     }
@@ -1304,7 +1317,9 @@ pub mod setup_wizard {
         let Some(key_env) = pick_model_key_env(data_dir, &provider, custom.as_ref()) else {
             return;
         };
-        let Some(model) = pick_model(&provider, custom.as_ref(), Some(key_env.as_str()), &note) else {
+        let Some(model) =
+            pick_model(&provider, custom.as_ref(), Some(key_env.as_str()), &note)
+        else {
             return;
         };
         write_model(data_dir, &provider, &model, Some(key_env), custom);
@@ -1321,9 +1336,17 @@ pub mod setup_wizard {
         key_env: Option<String>,
         custom: Option<CustomProviderSpec>,
     ) {
+        // A file that exists but does not parse is never overwritten with a
+        // fresh default: the same rule the full setup path applies. Abort
+        // before touching anything on disk.
         let mut cfg = match Config::load(data_dir) {
-            Ok(c) => c,
-            Err(_) => Config::default(),
+            Ok(cfg) => cfg,
+            Err(e) if e.code == "CONFIG_OPEN" => Config::default(),
+            Err(e) => {
+                eprintln!("pantheon: could not change the model: {}", e.cause);
+                eprintln!("pantheon: fix: {}", e.remediation);
+                return;
+            }
         };
         let old = cfg.model.clone();
         cfg.model = Some(ModelSection {
@@ -1365,6 +1388,77 @@ pub mod setup_wizard {
         }
     }
 
+    /// Provision the runtime with no agent: the Blank Slate answers, shared
+    /// by the first-run mode screen and the "Start over" menu entry. Sections
+    /// the wizard does not own are kept by `run_setup`'s merge.
+    fn commit_blank(data_dir: &Path) {
+        commit(
+            data_dir,
+            SetupAnswers {
+                provider: None,
+                model: None,
+                api_key_env: None,
+                fallback_provider: None,
+                fallback_model: None,
+                policy: None,
+                tools: None,
+                websearch: None,
+                browser: None,
+                stt: None,
+                tts: None,
+                memory: None,
+                computer: None,
+                key: None,
+                custom_provider: None,
+                skipped_tools: Vec::new(),
+                skipped_stt: false,
+                skipped_tts: false,
+                // Blank provisions no agent and no skills, so the
+                // skill-deps screen never runs here.
+                skill_deps_skipped: Vec::new(),
+                mcp_servers: Vec::new(),
+            },
+        );
+    }
+
+    /// "Change tools and integrations": the Tools checklist and the Extensions
+    /// screen, then a write of only those two sections. Provider, model, policy
+    /// and every section with no screen are carried through unchanged.
+    fn run_tools_only(data_dir: &Path) {
+        let mut cfg = match Config::load(data_dir) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("pantheon: could not change tools: {}", e.cause);
+                eprintln!("pantheon: fix: {}", e.remediation);
+                return;
+            }
+        };
+        let tools = pick_tools(data_dir);
+        let mcp_servers = match pick_extensions(data_dir) {
+            Some(servers) => servers,
+            None => Vec::new(),
+        };
+        // The shared setup path resolves every `None` answer to a recommended
+        // default, so a tools-only run cannot go through it without seeding
+        // answers the user never gave. Write the two sections this path owns
+        // directly and leave the rest of the document untouched.
+        cfg.tools = ToolsSection::from_enabled(&tools);
+        if !mcp_servers.is_empty() {
+            let mut section = cfg.mcp.take().unwrap_or_default();
+            for (name, entry) in mcp_servers {
+                section.servers.insert(name, entry);
+            }
+            cfg.mcp = Some(section);
+        }
+        match cfg.save(data_dir) {
+            Ok(()) => println!(
+                "pantheon: wrote tools and integrations to {}",
+                Config::path(data_dir).display()
+            ),
+            Err(e) => eprintln!("pantheon: could not write the config: {e}"),
+        }
+    }
+
     /// Run the wizard to completion, then write the result.
     ///
     /// Esc on the first screen cancels with nothing committed (the
@@ -1380,6 +1474,16 @@ pub mod setup_wizard {
             match pick_entry(&summary) {
                 Some(Entry::Model) => {
                     run_model_only(data_dir);
+                    return;
+                }
+                Some(Entry::Tools) => {
+                    run_tools_only(data_dir);
+                    return;
+                }
+                Some(Entry::StartOver) => {
+                    // Blank Slate keeps runtime state and all the sections the
+                    // wizard does not own; it clears the agent setup only.
+                    commit_blank(data_dir);
                     return;
                 }
                 Some(Entry::Everything) => {}
@@ -1411,33 +1515,7 @@ pub mod setup_wizard {
                         if m == Mode::Blank {
                             // No agent, no model, no tools. Provision the
                             // runtime and stop.
-                            commit(
-                                data_dir,
-                                SetupAnswers {
-                                    provider: None,
-                                    model: None,
-                                    api_key_env: None,
-                                    fallback_provider: None,
-                                    fallback_model: None,
-                                    policy: None,
-                                    tools: None,
-                                    websearch: None,
-                                    browser: None,
-                                    stt: None,
-                                    tts: None,
-                                    memory: None,
-                                    computer: None,
-                                    key: None,
-                                    custom_provider: None,
-                                    skipped_tools: Vec::new(),
-                                    skipped_stt: false,
-                                    skipped_tts: false,
-                                    // Blank provisions no agent and no skills, so the
-                                    // skill-deps screen never runs here.
-                                    skill_deps_skipped: Vec::new(),
-                                    mcp_servers: Vec::new(),
-                                },
-                            );
+                            commit_blank(data_dir);
                             return;
                         }
                         mode = m;

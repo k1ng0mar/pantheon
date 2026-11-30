@@ -62,6 +62,8 @@ jobs:
       - name: Desktop Tauri advisories
         # Separate lock file, excluded from the root workspace. Auditing
         # only the root lock leaves the whole desktop Rust tree unchecked.
+        # The same audit.toml applies: its exceptions are transitive Tauri
+        # crates, named one by one with a review date.
         run: cargo audit --file desktop/src-tauri/Cargo.lock
 
   sandbox-root:
