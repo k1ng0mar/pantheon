@@ -182,7 +182,7 @@ fn open_selected_keeps_an_existing_database() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // An install that already has a database is never moved off it.
-    crate::MemoryStore::open(&dir.join("memory.db")).unwrap();
+    pantheon_memory::MemoryStore::open(&dir.join("memory.db")).unwrap();
     let backend = open_selected(&dir).unwrap();
     let policy = pantheon_api::capability::Policy::coder_with_memory();
     crate::write_via(
