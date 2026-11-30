@@ -2,6 +2,14 @@
 
 Pantheon remembers things for you: your name, your preferences, facts from past conversations. Every memory says where it came from and how much to trust it, so something the model guessed is never treated like something you said.
 
+## Where it is kept
+
+A fresh install keeps memory in `<data_dir>/MEMORY.md`: one Markdown file you can read, edit, diff and back up. An agent with its own namespace gets `memory/<namespace>.md`. The file is the store, not an export.
+
+A data dir that already contains `memory.db` keeps using it, so the change never strands records you have. To move over, run `pantheon memory export` and then set `backend = "markdown"` in `[memory]`. `pantheon memory backend select sqlite` switches back. External backends (`http`, `stdio`) work as before.
+
+Markdown memory holds agent-layer records; the other layers need the `sqlite` backend and are refused rather than silently dropped.
+
 ## Layers
 
 Memories live at different scopes, from broad to narrow:

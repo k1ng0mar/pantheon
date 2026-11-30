@@ -100,6 +100,213 @@ fn unsupported(op: &str) -> PantheonError {
     )
 }
 
+/// Markdown-native memory: `MEMORY.md` is the store.
+///
+/// Records are agent-layer entries in the same format the CLI already
+/// imports and exports, so an operator can read and edit them directly. Each
+/// call loads the namespace's file into a scratch in-memory store, applies
+/// the same capability, provenance, secret-scan and validation gates as the
+/// SQLite store, and writes the file back atomically.
+///
+/// One file per namespace: the default namespace is `MEMORY.md`; any other
+/// agent namespace is `memory/<name>.md`. Non-agent layers are refused
+/// rather than silently dropped on the next write.
+#[derive(Debug)]
+pub struct MarkdownMemory {
+    data_dir: std::path::PathBuf,
+    /// Used only to load the operator's own file into the scratch store.
+    /// Callers' policies still gate the recall and write they asked for.
+    load_policy: Policy,
+}
+
+impl MarkdownMemory {
+    pub fn new(data_dir: std::path::PathBuf) -> Self {
+        Self {
+            data_dir,
+            load_policy: Policy::default()
+                .allow(Capability::MemoryRead)
+                .allow(Capability::MemoryWrite),
+        }
+    }
+
+    fn file_for(&self, namespace: &str) -> std::path::PathBuf {
+        if namespace == "nyx" {
+            return self.data_dir.join("MEMORY.md");
+        }
+        let safe: String = namespace
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.data_dir.join("memory").join(format!("{safe}.md"))
+    }
+
+    fn load(&self, namespaces: &[&str]) -> Result<MemoryStore, PantheonError> {
+        let store = MemoryStore::open_in_memory()?;
+        for ns in namespaces {
+            let path = self.file_for(ns);
+            if path.exists() {
+                let _ = crate::markdown::import_agent(&store, &self.load_policy, ns, &path);
+            }
+        }
+        Ok(store)
+    }
+
+    fn flush(&self, store: &MemoryStore, namespace: &str) -> Result<(), PantheonError> {
+        let path = self.file_for(namespace);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        crate::markdown::export_agent(store, namespace, &path)
+    }
+}
+
+impl MemoryBackend for MarkdownMemory {
+    fn recall(
+        &self,
+        policy: &Policy,
+        namespaces: &[&str],
+        layers: &[LayerKind],
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Recalled>, PantheonError> {
+        let store = self.load(namespaces)?;
+        recall(&store, policy, namespaces, layers, query, limit)
+    }
+
+    fn write(
+        &self,
+        policy: &Policy,
+        proposal: Proposal,
+        max_bytes: usize,
+    ) -> Result<MemoryRecord, PantheonError> {
+        if proposal.layer != LayerKind::Agent {
+            return Err(merr(
+                "MEM_MARKDOWN_LAYER",
+                format!(
+                    "markdown memory stores agent-layer records only; {:?} needs the sqlite backend",
+                    proposal.layer
+                ),
+                "set [memory] backend = \"sqlite\" for layered memory",
+            ));
+        }
+        let namespace = proposal.namespace.clone();
+        let store = self.load(&[namespace.as_str()])?;
+        let record = propose_write(&store, policy, proposal, max_bytes)?;
+        self.flush(&store, &namespace)?;
+        Ok(record)
+    }
+
+    fn list_agent(&self, namespace: &str) -> Result<Vec<(String, String)>, PantheonError> {
+        self.load(&[namespace])?.list_agent(namespace)
+    }
+
+    fn get(
+        &self,
+        layer: LayerKind,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<MemoryRecord>, PantheonError> {
+        self.load(&[namespace])?.get(layer, namespace, key)
+    }
+
+    fn forget(&self, layer: LayerKind, namespace: &str, key: &str) -> Result<bool, PantheonError> {
+        let store = self.load(&[namespace])?;
+        let removed = store.forget(layer, namespace, key)?;
+        if removed {
+            self.flush(&store, namespace)?;
+        }
+        Ok(removed)
+    }
+
+    fn confirm(
+        &self,
+        policy: &Policy,
+        layer: LayerKind,
+        namespace: &str,
+        key: &str,
+    ) -> Result<MemoryRecord, PantheonError> {
+        let store = self.load(&[namespace])?;
+        let record = confirm_write(&store, policy, layer, namespace, key)?;
+        self.flush(&store, namespace)?;
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod markdown_backend_tests {
+    use super::*;
+    use pantheon_api::provenance::TrustTier;
+
+    fn policy() -> Policy {
+        Policy::default()
+            .allow(Capability::MemoryRead)
+            .allow(Capability::MemoryWrite)
+    }
+
+    fn proposal(layer: LayerKind, key: &str, value: &str) -> Proposal {
+        Proposal {
+            layer,
+            namespace: "nyx".into(),
+            key: key.into(),
+            value: value.into(),
+            provenance: Provenance {
+                source: "user".into(),
+                origin: "user".into(),
+                trust: TrustTier::User,
+                recorded_at_ms: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn agent_records_round_trip_through_memory_md() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mem = MarkdownMemory::new(dir.path().to_path_buf());
+        mem.write(&policy(), proposal(LayerKind::Agent, "project", "build in /srv"), 1024)
+            .expect("write");
+        assert!(dir.path().join("MEMORY.md").exists(), "file is the store");
+        // A fresh open reads the file back, so the record survives a restart.
+        let reopened = MarkdownMemory::new(dir.path().to_path_buf());
+        let rows = reopened.list_agent("nyx").expect("list");
+        assert!(
+            rows.iter().any(|(k, v)| k == "project" && v.contains("/srv")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn non_agent_layers_are_refused_rather_than_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mem = MarkdownMemory::new(dir.path().to_path_buf());
+        let err = mem
+            .write(&policy(), proposal(LayerKind::Global, "k", "v"), 1024)
+            .expect_err("global must be refused");
+        assert_eq!(err.code, "MEM_MARKDOWN_LAYER");
+    }
+
+    #[test]
+    fn a_secret_looking_write_is_refused_and_never_reaches_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mem = MarkdownMemory::new(dir.path().to_path_buf());
+        let err = mem
+            .write(
+                &policy(),
+                proposal(LayerKind::Agent, "leak", "password = hunter2"),
+                1024,
+            )
+            .expect_err("secret must be refused");
+        assert_eq!(err.code, "MEM_SECRET");
+        let text = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap_or_default();
+        assert!(!text.contains("hunter2"), "secret reached the file: {text}");
+    }
+}
+
 impl MemoryBackend for MemoryStore {
     fn recall(
         &self,

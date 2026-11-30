@@ -814,18 +814,29 @@ fn cli_fire(hook: Hook, session: &str, platform: &str) -> Result<Option<String>,
 fn memory_file() -> PathBuf {
     std::env::var_os("PANTHEON_MEMORY_FILE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("MEMORY.md")
-        })
+        .unwrap_or_else(|| data_dir().join("MEMORY.md"))
 }
 
 fn open_memory() -> MemoryStore {
-    MemoryStore::open(&data_dir().join("memory.db")).unwrap_or_else(|e| {
+    let db = data_dir().join("memory.db");
+    let fresh = !db.exists();
+    let store = MemoryStore::open(&db).unwrap_or_else(|e| {
         eprintln!("open memory: {e}");
         std::process::exit(1);
-    })
+    });
+    // A Markdown-native install has no database yet. Importing MEMORY.md
+    // once, as the database is created, keeps the agent records these
+    // verbs are about to read and rewrite.
+    if fresh {
+        let md = memory_file();
+        if md.exists() {
+            let policy = pantheon_api::capability::Policy::default()
+                .allow(pantheon_api::capability::Capability::MemoryRead)
+                .allow(pantheon_api::capability::Capability::MemoryWrite);
+            let _ = pantheon_memory::markdown::import_agent(&store, &policy, "nyx", &md);
+        }
+    }
+    store
 }
 
 fn memory_help() {

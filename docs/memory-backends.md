@@ -34,6 +34,13 @@ Provider **discovery**, **selection**, **initialization**, and
 
 ## Transports
 
+- **`markdown`** — the default for a fresh install: `MEMORY.md` in the
+  data dir, one file per agent namespace. Records are the same `# key`
+  sections the CLI already imports and exports, so the file can be read,
+  edited and versioned directly. Agent-layer only; other layers are
+  refused, not dropped.
+- **`sqlite`** — the previous local store, still used automatically when
+  a data dir already has `memory.db`, and selectable by name.
 - **`http`** — any service exposing Pantheon's `/v1/memory` JSON
   protocol (recall GET, write POST, list_agent GET), Bearer key
   optional. Vendor products fronted through a user-run thin bridge.

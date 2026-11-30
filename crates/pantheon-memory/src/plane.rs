@@ -241,12 +241,21 @@ pub mod backend {
     /// than configured hides the corruption.
     pub fn open_selected(data_dir: &Path) -> Result<Arc<dyn MemoryBackend>, PantheonError> {
         let sel = load_selection_result(data_dir)?;
+        if sel.name == "markdown" {
+            return Ok(Arc::new(crate::MarkdownMemory::new(data_dir.to_path_buf())));
+        }
         if sel.name == "native" {
-            let store = MemoryStore::open(&data_dir.join("memory.db")).map_err(|e| {
-                merr(
-                    "MEM_NATIVE_OPEN",
-                    format!("opening {}: {e}", data_dir.join("memory.db").display()),
-                )
+            let db = data_dir.join("memory.db");
+            // Fresh installs get the Markdown store; a data dir that already
+            // holds a SQLite database keeps it, so the default change never
+            // strands records an operator already has. Moving over is explicit:
+            // `pantheon memory export` writes MEMORY.md, then set
+            // `[memory] backend = "markdown"`.
+            if !db.exists() {
+                return Ok(Arc::new(crate::MarkdownMemory::new(data_dir.to_path_buf())));
+            }
+            let store = MemoryStore::open(&db).map_err(|e| {
+                merr("MEM_NATIVE_OPEN", format!("opening {}: {e}", db.display()))
             })?;
             return Ok(Arc::new(store));
         }
