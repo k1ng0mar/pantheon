@@ -872,8 +872,9 @@ impl InlineSelect {
 /// that opens their popup. `takes_args` and `arg_completion_query` read the
 /// same list: a command Tab offers arguments for is a command that takes
 /// them, whichever table it came from.
-const COMPLETION_COMMANDS: [&str; 6] =
-    ["/model", "/theme", "/skills", "/agent", "/resume", "/restore"];
+const COMPLETION_COMMANDS: [&str; 6] = [
+    "/model", "/theme", "/skills", "/agent", "/resume", "/restore",
+];
 
 /// Commands whose first argument is one of a fixed set of verbs. Completion
 /// covers that first token only: later arguments are names, ids or free text
