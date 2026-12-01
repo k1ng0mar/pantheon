@@ -1383,6 +1383,40 @@ pub mod setup_wizard {
         );
     }
 
+    /// "Set up later": write the minimal config a session needs to open.
+    ///
+    /// No model and no provider, and every tool group written off, so the
+    /// capability policy is ask-by-default and nothing runs unasked. Every
+    /// feature that needs configuration then says so on its own surface,
+    /// instead of failing in a way that reads as a broken agent.
+    ///
+    /// A config that exists but does not parse is refused, never replaced:
+    /// the operator's evidence of what went wrong has to survive.
+    pub fn setup_later(data_dir: &Path) {
+        let mut cfg = match Config::load(data_dir) {
+            Ok(cfg) => cfg,
+            Err(e) if e.code == "CONFIG_OPEN" => Config::default(),
+            Err(e) => {
+                eprintln!("pantheon: refusing to overwrite the config: {}", e.cause);
+                eprintln!("pantheon: fix: {}", e.remediation);
+                return;
+            }
+        };
+        // A deferred setup has no agent, so it keeps no model pin: "later"
+        // must not leave a half-resolved provider and model behind.
+        cfg.model = None;
+        // Every group off, written explicitly: an absent `[tools]` means every
+        // group on, which is the opposite of "nothing is configured yet".
+        cfg.tools = ToolsSection::from_enabled(&[]);
+        match cfg.save(data_dir) {
+            Ok(()) => println!(
+                "pantheon: set up later; wrote {} (no model, every tool group off)",
+                Config::path(data_dir).display()
+            ),
+            Err(e) => eprintln!("pantheon: could not write the config: {e}"),
+        }
+    }
+
     /// "Change tools and integrations": the Tools checklist and the Extensions
     /// screen, then a write of only those two sections. Provider, model and
     /// every section with no screen are carried through unchanged.
@@ -1449,6 +1483,18 @@ pub mod setup_wizard {
                 // Keep, or Esc at the menu: nothing is written.
                 _ => return,
             }
+        }
+        // A fresh install: ask whether to configure an agent at all, before
+        // any provider screen. "Set up later" writes the minimal config and
+        // returns, so the app opens instead of stranding the operator in a
+        // wizard they declined.
+        match pick_setup_now() {
+            Some(true) => {}
+            Some(false) => {
+                setup_later(data_dir);
+                return;
+            }
+            None => return,
         }
         // --- Mode → provider → key → model, with back navigation --------
         // Asked first, because mode decides every other screen. Blank
@@ -2006,6 +2052,22 @@ pub mod setup_wizard {
     // ---------------------------------------------------------------------------
     // screens
     // ---------------------------------------------------------------------------
+
+    /// The first screen of a fresh install: configure an agent now, or defer.
+    ///
+    /// `None` is Esc: the operator left the wizard, so nothing is written
+    /// and the entry point reports that setup did not finish.
+    fn pick_setup_now() -> Option<bool> {
+        let items = vec![
+            Item::new("Set up now", "now")
+                .desc("pick a provider and a model, then the tool groups you want"),
+            Item::new("Set up later", "later")
+                .desc("open the app now; nothing is configured, and every tool asks first"),
+        ];
+        let chrome = Chrome::part("Setup")
+            .status("Set up later writes no model and leaves every tool group off");
+        crate::prompt::pick_with(chrome, items).map(|v| v == "now")
+    }
 
     /// The mode screen. `None` means Esc: the user changed their mind
     /// about being here, so the wizard cancels instead of inventing an

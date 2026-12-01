@@ -763,12 +763,15 @@ pub mod entry {
         Repair,
     }
 
-    /// The three states a bare `pantheon` invocation can find the install in.
+    /// The states a bare `pantheon` invocation can find the install in.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ConfigState {
         /// Parseable config with a model: open a session.
         Ready,
-        /// No config file, or one with no model: first run, open setup.
+        /// Parseable config with no model: "set up later". A session still
+        /// opens, and the features that need a model say so.
+        Deferred,
+        /// No config file at all: first run, open setup.
         Missing,
         /// Config exists but does not parse: repair guidance, not setup.
         Broken,
@@ -777,13 +780,14 @@ pub mod entry {
     impl Entry {
         /// The resolution itself, separated from the terminal so it is testable.
         ///
-        /// Tri-state on purpose: a config with no model cannot produce an
-        /// answer, so it is not a usable agent no matter what else it declares,
-        /// and a config that does not parse is a repair job rather than a
-        /// first run. Anything less than a model and a provider means setup.
+        /// Tri-state on purpose: a config that does not parse is a repair job
+        /// rather than a first run, and only a *missing* file means "nothing
+        /// is set up". A file that parses without a model was a deliberate
+        /// "set up later", so it opens a session instead of sending the
+        /// operator back into the wizard they declined.
         pub fn resolve_state(state: ConfigState, resume: Option<String>) -> Entry {
             match state {
-                ConfigState::Ready => Entry::Session { resume },
+                ConfigState::Ready | ConfigState::Deferred => Entry::Session { resume },
                 ConfigState::Missing => Entry::Setup { resume },
                 ConfigState::Broken => Entry::Repair,
             }
@@ -792,8 +796,9 @@ pub mod entry {
 
     /// Whether the install can open a session right now.
     ///
-    /// A missing config file, an unreadable one, or one without a model all mean
-    /// the same thing to a user on first run: nothing is set up.
+    /// A config that parses opens a session, with or without a model: "set up
+    /// later" writes exactly that, and the header and the first turn say what
+    /// is missing. Only having no config file at all means nothing is set up.
     ///
     /// This does not treat a *malformed* config as "not configured".
     /// Overwriting a file the user broke would destroy the evidence of what went
@@ -802,7 +807,10 @@ pub mod entry {
     /// owns that message; here it simply means "not a usable session", which routes
     /// the user to setup, which will not overwrite the file.
     pub fn is_configured(data_dir: &Path) -> bool {
-        matches!(config_state(data_dir), ConfigState::Ready)
+        matches!(
+            config_state(data_dir),
+            ConfigState::Ready | ConfigState::Deferred
+        )
     }
 
     /// The full three-way read of the install state.
@@ -825,7 +833,10 @@ pub mod entry {
                 if usable {
                     ConfigState::Ready
                 } else {
-                    ConfigState::Missing
+                    // The file parses and sets no model: "set up later". The
+                    // selection and every other answer it holds are real, so
+                    // this opens a session; it is not a first run.
+                    ConfigState::Deferred
                 }
             }
             Err(e) if e.code == "CONFIG_OPEN" => ConfigState::Missing,
@@ -849,10 +860,12 @@ pub mod entry {
                 // and no way to answer it without a terminal.
                 crate::setup_wizard::run_setup_flow(&data_dir);
                 // Re-read after setup: setup writes the config, and if the user
-                // quit early there may be nothing usable. Falling into a session
-                // with no model would look like a broken agent rather than an
-                // unfinished install.
-                if is_configured(&data_dir) {
+                // quit early there may be none at all. A written file is the
+                // whole condition to open: "Set up later" writes one with no
+                // model, and that session opens with the header saying what is
+                // missing. Only a cancelled wizard leaves no file, and there is
+                // nothing to open then.
+                if crate::config::Config::path(&data_dir).exists() {
                     launch(data_dir, resume, None, false);
                 } else {
                     eprintln!("pantheon: setup did not finish, so there is no session to open.");
