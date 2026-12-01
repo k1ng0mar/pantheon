@@ -142,8 +142,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/temp", "Restart without saving this conversation"),
     ("/rewind", "Roll back the last turn"),
     ("/undo", "Undo the last reply"),
-    ("/edit <turn-id> <text>", "Rewind that turn and resubmit it edited"),
-    ("/continue [text]", "Continue from where the last reply stopped"),
+    (
+        "/edit <turn-id> <text>",
+        "Rewind that turn and resubmit it edited",
+    ),
+    (
+        "/continue [text]",
+        "Continue from where the last reply stopped",
+    ),
     ("/checkpoint [NAME]", "Save a checkpoint of this turn"),
     ("/checkpoints", "Show saved checkpoints"),
     ("/restore NAME", "Return to a saved checkpoint"),
@@ -19665,7 +19671,8 @@ mod slash_dispatch_tests {
             ("/pin", "usage: /pin <message-id>"),
             ("/edit", "usage: /edit <turn-id>"),
         ] {
-            let (mut s, sess, tx) = fixture(&format!("dispatch-only-{}", cmd.trim_start_matches('/')));
+            let (mut s, sess, tx) =
+                fixture(&format!("dispatch-only-{}", cmd.trim_start_matches('/')));
             let lines = run(&mut s, &sess, &tx, cmd);
             assert!(
                 lines.iter().any(|l| l.contains(want)),
