@@ -1557,16 +1557,6 @@ pub mod commands {
                 category: "session",
             },
             CommandMeta {
-                name: "edit",
-                desc: "rewind a turn and resubmit it edited",
-                category: "session",
-            },
-            CommandMeta {
-                name: "continue",
-                desc: "continue from where the last reply stopped",
-                category: "session",
-            },
-            CommandMeta {
                 name: "checkpoint",
                 desc: "save a named snapshot of the current turn",
                 category: "session",
@@ -1734,11 +1724,6 @@ pub mod commands {
             CommandMeta {
                 name: "migrate",
                 desc: "import from other harnesses (hermes, openclaw, omp, claude)",
-                category: "runtime",
-            },
-            CommandMeta {
-                name: "env",
-                desc: "secret names and status (never values)",
                 category: "runtime",
             },
             CommandMeta {

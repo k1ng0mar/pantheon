@@ -142,14 +142,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/temp", "Restart without saving this conversation"),
     ("/rewind", "Roll back the last turn"),
     ("/undo", "Undo the last reply"),
-    (
-        "/edit <turn> <text>",
-        "Rewind that turn and resubmit it edited",
-    ),
-    (
-        "/continue [text]",
-        "Continue from where the last reply stopped",
-    ),
     ("/checkpoint [NAME]", "Save a checkpoint of this turn"),
     ("/checkpoints", "Show saved checkpoints"),
     ("/restore NAME", "Return to a saved checkpoint"),
@@ -242,10 +234,9 @@ const COMMANDS: &[(&str, &str)] = &[
         "/oauth [status|logout|login]",
         "Connect or disconnect an app",
     ),
-    ("/env", "Show secret names and status"),
     (
         "/secrets",
-        "Masked secret entry, or list, rotate and delete stored secrets",
+        "Masked entry for a key or token, plus list, rotate and delete",
     ),
     ("/voice", "Show speech backends"),
     ("/clear", "Clear the visible transcript"),
@@ -337,8 +328,8 @@ const HELP_GROUPS: &[&str] = &[
 fn command_group(name: &str) -> &'static str {
     let bare = name.split_whitespace().next().unwrap_or(name);
     match bare {
-        // Session edits: the turn's history and the next reply.
-        "/edit" | "/continue" | "/clear-context" => "Conversation",
+        // Session edits: the turn's history.
+        "/clear-context" => "Conversation",
         "/secrets" => "Access and safety",
         "/help" | "/exit" | "/new" | "/temp" | "/sessions" | "/resume" | "/runs" | "/title"
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
@@ -346,7 +337,7 @@ fn command_group(name: &str) -> &'static str {
         | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project" | "/worktree"
         | "/status" | "/stats" => "Conversation",
         "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
-        "/permissions" | "/approvals" | "/approve" | "/deny" | "/env" | "/oauth" | "/mcp"
+        "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp"
         | "/agent" | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
         "/skills" | "/plugins" | "/plugin" | "/tools" | "/design" | "/voice" | "/gateway"
         | "/send" | "/schedule" | "/<skill>" => "Extensions",
@@ -14889,108 +14880,6 @@ fn do_pin(state: &mut TuiState, session: &Arc<Session>, arg: &str) {
     }
 }
 
-fn turn_drop_block(
-    state: &TuiState,
-    session: &Arc<Session>,
-    run_id: &str,
-    turn_id: &str,
-) -> Option<(usize, usize)> {
-    let entries = session.supervisor.replay(run_id).ok()?;
-    let turn_ids = crate::checkpoint::effective_turn_ids(&entries);
-    let idx = turn_ids.iter().position(|id| id == turn_id)?;
-    let drop_block = timeline::build_turns(&state.blocks)
-        .get(idx)
-        .map(|t| t.block_start)?;
-    Some((drop_block, turn_ids.len() - idx))
-}
-
-fn do_edit(
-    state: &mut TuiState,
-    session: &Arc<Session>,
-    tx: &std::sync::mpsc::Sender<TuiEvent>,
-    arg: &str,
-) {
-    if !state.ready {
-        state.add_status("/edit: wait for the turn to finish".into());
-        return;
-    }
-    // active_run clears on completion; the session id is the run for
-    // run-scoped commands issued between turns.
-    let run_id = state
-        .active_run
-        .clone()
-        .unwrap_or_else(|| state.session_id.clone());
-    let Some((selector, text)) = arg.split_once(' ') else {
-        state.add_status("usage: /edit <turn> <new text> - rewind and resubmit".into());
-        return;
-    };
-    let selector = selector.trim();
-    let text = text.trim();
-    if selector.is_empty() || text.is_empty() {
-        state.add_status("usage: /edit <turn> <new text> - rewind and resubmit".into());
-        return;
-    }
-    // Accept the turn number the app prints (`/checkpoints` says "turn 2",
-    // `/fork` takes one) as well as the ledger's `turn_…` id, which nothing
-    // in the app ever shows.
-    let turn_id = match selector.parse::<usize>() {
-        Ok(n) if n >= 1 => session
-            .supervisor
-            .replay(&run_id)
-            .ok()
-            .map(|e| crate::checkpoint::effective_turn_ids(&e))
-            .and_then(|ids| ids.get(n - 1).cloned()),
-        Ok(_) => None,
-        Err(_) => Some(selector.to_string()),
-    };
-    let Some(turn_id) = turn_id else {
-        state.add_status(format!("/edit: unknown turn '{selector}'"));
-        return;
-    };
-    let Some((drop_block, turns_dropped)) = turn_drop_block(state, session, &run_id, &turn_id)
-    else {
-        state.add_status(format!("/edit: unknown turn '{selector}'"));
-        return;
-    };
-    rewind_to_turn(
-        state,
-        session,
-        &turn_id,
-        drop_block,
-        turns_dropped as u32,
-        "edited turn",
-    );
-    // `rewind_to_turn` restores the old prompt as a draft. `/edit`
-    // immediately replaces it with the edited prompt, so clear that draft
-    // before adding the replacement user block.
-    state.clear_composer();
-    state.add_user_message(text.to_string());
-    state.add_status("edited and resubmitted".into());
-    start_turn(state, session, tx, text.to_string());
-}
-
-fn do_continue(
-    state: &mut TuiState,
-    session: &Arc<Session>,
-    tx: &std::sync::mpsc::Sender<TuiEvent>,
-    arg: &str,
-) {
-    if !state.ready {
-        state.add_status("/continue: wait for the turn to finish".into());
-        return;
-    }
-    // No active_run check: between turns the session id is the run
-    // to continue from.
-    let prompt = if arg.trim().is_empty() {
-        "Continue from where you left off.".to_string()
-    } else {
-        arg.trim().to_string()
-    };
-    state.add_user_message(prompt.clone());
-    state.add_status("continuing response".into());
-    start_turn(state, session, tx, prompt);
-}
-
 /// `/import`: hand a session another harness wrote in this folder to a fresh
 /// turn.
 ///
@@ -15247,25 +15136,23 @@ fn handle_slash(
             || t.starts_with("Error:")
             || t.starts_with("failed")
     });
-    // Never persist secret material: `/env set NAME VALUE` keeps the
-    // command shape for context but the value is redacted.
-    let cmd = redact_command_for_transcript(&cmd);
+    // Nothing redacts here: no slash command takes a secret value any more.
+    // `/secrets` types it into a masked form that never reaches the
+    // transcript, and `/secrets rotate` takes a name only.
     state.blocks.push(TranscriptBlock {
         kind: BlockKind::Command { cmd, lines, failed },
     });
     state.scroll_to_bottom();
 }
 
-/// Strip secret values from a slash command before it is persisted in the
-/// transcript. `/env set NAME VALUE` is stored as `/env set NAME ••••`
-/// the command name and argument count survive for context, the value
-/// never reaches the ledger.
-fn redact_command_for_transcript(cmd: &str) -> String {
-    if let Some(rest) = cmd.strip_prefix("/env set ") {
-        let name = rest.split_whitespace().next().unwrap_or("?");
-        return format!("/env set {name} ••••");
+/// Presence of one secret, for `/secrets list`: the name and whether the
+/// broker resolves it, never the value (nor its length).
+fn secret_status(broker: &pantheon_secrets::SecretsBroker, name: &str) -> &'static str {
+    match broker.resolve(name) {
+        Ok(Some(_)) => "present",
+        Ok(None) => "absent",
+        Err(_) => "error resolving",
     }
-    cmd.to_string()
 }
 
 /// `/voice`: `[stt]`/`[tts]` backend status. Reports backend, provider,
@@ -15522,16 +15409,6 @@ fn handle_slash_inner(
     if cmd == "/pin" || cmd.starts_with("/pin ") {
         let arg = cmd.strip_prefix("/pin").map(str::trim).unwrap_or("");
         do_pin(state, session, arg);
-        return;
-    }
-    if cmd == "/edit" || cmd.starts_with("/edit ") {
-        let arg = cmd.strip_prefix("/edit").map(str::trim).unwrap_or("");
-        do_edit(state, session, tx, arg);
-        return;
-    }
-    if cmd == "/continue" || cmd.starts_with("/continue ") {
-        let arg = cmd.strip_prefix("/continue").map(str::trim).unwrap_or("");
-        do_continue(state, session, tx, arg);
         return;
     }
     if cmd == "/clear-context" {
@@ -16945,15 +16822,26 @@ fn handle_slash_inner(
         return;
     }
     if cmd == "/secrets list" {
+        // Names and status only; a value is never printed, whichever vault
+        // holds it. One report for both kinds: the names the broker resolves
+        // (a key in `.env` or the platform vault) and the ones typed into
+        // the masked form.
+        let names = session.secrets.names();
+        if names.is_empty() {
+            state.add_status("no secrets configured".into());
+        } else {
+            state.add_status("secrets (names and status only, values never shown):".into());
+            for n in &names {
+                state.add_status(format!("  {n}: {}", secret_status(&session.secrets, n)));
+            }
+        }
         let data_dir = crate::terminal::data_dir();
         let store = pantheon_secrets::SecureFormStore::new(&session.secrets, &data_dir);
         let config_text = std::fs::read_to_string(data_dir.join("config.toml")).unwrap_or_default();
         let refs = pantheon_secrets::SecureFormStore::references(&config_text);
         let entries = store.list();
-        if entries.is_empty() {
-            state.add_status("no secrets stored".into());
-        } else {
-            state.add_status("secrets (names, scopes and update times only):".into());
+        if !entries.is_empty() {
+            state.add_status("stored secure-form secrets (scope, update time):".into());
             for e in &entries {
                 let used = refs.get(&e.name).cloned().unwrap_or_default().join(", ");
                 let used = if used.is_empty() {
@@ -16973,6 +16861,10 @@ fn handle_slash_inner(
                 ));
             }
         }
+        state.add_status(
+            "set or rotate with: /secrets (masked entry) · remove with: /secrets delete <name>"
+                .into(),
+        );
         return;
     }
     if cmd == "/permissions" || cmd.starts_with("/permissions ") {
@@ -17014,81 +16906,13 @@ fn handle_slash_inner(
         state.add_status(format!("rotating {name}: type the new value (masked)"));
         return;
     }
-    // --- env --------------------------------------------------------------
-    if cmd == "/env" {
-        let names = session.secrets.names();
-        if names.is_empty() {
-            state.add_status("no secrets configured".into());
-        } else {
-            state.add_status("secrets (names only, values never shown):".to_string());
-            for n in &names {
-                let present = session.secrets.describe(n);
-                state.add_status(format!("  {n}: {present}"));
-            }
-        }
-        state.add_status("set with: /env set <name> <value> (prefer /secrets: masked entry, never in the transcript)".into());
-        state.add_status("unset with: /env unset <name>".into());
-        return;
-    }
-    if let Some(rest) = cmd.strip_prefix("/env set ") {
-        let rest = rest.trim();
-        let Some(sp) = rest.find(char::is_whitespace) else {
-            state.add_status("usage: /env set <name> <value>".into());
-            return;
-        };
-        let (name, value) = (rest[..sp].trim(), rest[sp..].trim());
-        if name.is_empty() || value.is_empty() {
-            state.add_status("usage: /env set <name> <value>".into());
-            return;
-        }
-        // Validate the name: must be a valid env var name.
-        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || name
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false)
-        {
-            state.add_status(format!(
-                "invalid name {name:?}: use letters, digits, underscores"
-            ));
-            return;
-        }
-        match session
-            .secrets
-            .set(name, pantheon_secrets::SecretValue::new(value))
-        {
-            Ok(()) => state.add_status(format!("set {name} (value hidden)")),
-            Err(e) => state.add_status(format!("env set: {e}")),
-        }
-        return;
-    }
-    if let Some(name) = cmd.strip_prefix("/env unset ") {
-        let name = name.trim();
-        if name.is_empty() {
-            state.add_status("usage: /env unset <name>".into());
-            return;
-        }
-        // `delete` is a no-op for unknown names by design; the TUI says
-        // what actually happened instead of claiming a removal.
-        if !session.secrets.names().iter().any(|n| n == name) {
-            state.add_status(format!("no secret named {name}"));
-            return;
-        }
-        match session.secrets.delete(name) {
-            Ok(()) => state.add_status(format!("unset {name}")),
-            Err(e) => state.add_status(format!("env unset: {e}")),
-        }
-        return;
-    }
     // Bare-only built-ins with trailing words are usage errors, not "unknown command"
-    // (e.g. bare `/env set`, `/mcp bogus`, `/sessions extra`): every word above is a
+    // (e.g. `/mcp bogus`, `/sessions extra`): every word above is a
     // built-in, so no custom command or skill can claim it, and usage is the honest
     // answer rather than a did-you-mean.
     {
         let word = cmd.split_whitespace().next().unwrap_or(cmd);
         let usage: Option<String> = match word {
-            "/env" => Some("usage: /env [set <name> <value>|unset <name>]".into()),
             "/mcp" => Some("usage: /mcp [reload]".into()),
             "/tools" => Some("usage: /tools [reload]".into()),
             "/approvals" | "/schedule" | "/checkpoints" | "/todos" | "/inbox" | "/voice"
@@ -18680,31 +18504,9 @@ mod picker_render_tests {
     }
 }
 
-/// Item 5: redaction test - `/env set NAME VALUE` must reach the
-/// transcript with the value masked, never the raw secret (the P1 fix
-/// for the `/env set` transcript leak).
 #[cfg(test)]
-mod transcript_redaction_tests {
+mod block_at_line_tests {
     use super::*;
-
-    #[test]
-    fn env_set_value_masked_in_transcript() {
-        assert_eq!(
-            redact_command_for_transcript("/env set FOO bar"),
-            "/env set FOO ••••"
-        );
-        // Secrets with spaces/special chars: only the name survives.
-        assert_eq!(
-            redact_command_for_transcript("/env set API_KEY sk-live-abc 123"),
-            "/env set API_KEY ••••"
-        );
-    }
-
-    #[test]
-    fn other_commands_pass_through_untouched() {
-        assert_eq!(redact_command_for_transcript("/help"), "/help");
-        assert_eq!(redact_command_for_transcript("/env list"), "/env list");
-    }
 
     #[test]
     fn block_at_line_resolves_headers_and_bodies() {
@@ -19631,9 +19433,6 @@ mod slash_dispatch_tests {
     fn bare_only_commands_with_args_print_usage() {
         let (mut s, sess, tx) = fixture("bare-only");
         for (cmd, want) in [
-            ("/env set", "usage: /env"),
-            ("/env unset", "usage: /env"),
-            ("/env bogus", "usage: /env"),
             ("/mcp bogus", "usage: /mcp [reload]"),
             ("/tools bogus", "usage: /tools [reload]"),
             ("/sessions extra", "/sessions takes no arguments"),
@@ -19684,26 +19483,20 @@ mod slash_dispatch_tests {
         );
     }
 
-    /// `/edit`, `/continue` and `/clear-context` used to answer when typed
-    /// while appearing in neither table: /help never listed them,
-    /// completion never suggested them, and the built-in check did not
-    /// know them. Each one answers, is catalogued, and is built-in now.
+    /// `/clear-context` used to answer when typed while appearing in neither
+    /// table: /help never listed it, completion never suggested it, and the
+    /// built-in check did not know it. It answers, is catalogued, and is
+    /// built-in now.
     #[test]
     fn dispatch_only_commands_answer_and_are_catalogued() {
-        // `/edit` takes the turn number the app prints, or the ledger's id.
-        let (mut s, sess, tx) = fixture("dispatch-only-edit");
+        let (mut s, sess, tx) = fixture("dispatch-only-clear-context");
         s.ready = true;
-        let lines = run(&mut s, &sess, &tx, "/edit");
+        let lines = run(&mut s, &sess, &tx, "/clear-context");
         assert!(
-            lines.iter().any(|l| l.contains("usage: /edit <turn")),
+            lines.iter().any(|l| l.contains("no turns yet")),
             "{lines:?}"
         );
-        let lines = run(&mut s, &sess, &tx, "/edit 1 a new prompt");
-        assert!(
-            lines.iter().any(|l| l.contains("unknown turn '1'")),
-            "a fresh session has no turns: {lines:?}"
-        );
-        for name in ["/edit", "/continue", "/clear-context", "/secrets"] {
+        for name in ["/clear-context", "/secrets"] {
             assert!(
                 COMMANDS
                     .iter()
@@ -19718,22 +19511,14 @@ mod slash_dispatch_tests {
     }
 
     /// The session-editing commands answer honestly on a fresh session:
-    /// nothing to clear, nothing to continue, and the masked entry opens.
+    /// nothing to clear, and the masked entry opens.
     #[test]
-    fn clear_context_continue_and_secrets_answer_on_a_fresh_session() {
+    fn clear_context_and_secrets_answer_on_a_fresh_session() {
         let (mut s, sess, tx) = fixture("fresh-commands");
         s.ready = true;
         let lines = run(&mut s, &sess, &tx, "/clear-context");
         assert!(
             lines.iter().any(|l| l.contains("no turns yet")),
-            "{lines:?}"
-        );
-        s.ready = false;
-        let lines = run(&mut s, &sess, &tx, "/continue");
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("wait for the turn to finish")),
             "{lines:?}"
         );
         let lines = run(&mut s, &sess, &tx, "/secrets");

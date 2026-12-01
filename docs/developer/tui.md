@@ -216,7 +216,7 @@ The interaction surface is one model, not per-feature handlers.
   `└` line under the echo, in the success colour (failure when the command
   failed), saying which value it now has and whether it was saved
   (`TuiState::announce`, the `↳` marker in the capture). Report-only commands
-  (`/status`, `/settings`, `/env`, `/help`) announce nothing.
+  (`/status`, `/settings`, `/secrets list`, `/help`) announce nothing.
 - `/skills` and `/skills lint` are Panels (`PanelKind::Skills`) over the same
   discovery `/skills` always used; Enter fills `/<name> ` into the composer.
   The `/` palette offers every installed skill as `/<name>` next to the
