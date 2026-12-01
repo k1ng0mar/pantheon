@@ -448,6 +448,196 @@ pub mod approval {
         }
     }
 
+    /// How far one approval answer reaches. All three are bound to the exact
+    /// invocation the operator saw - tool and argument bytes - so none of them
+    /// authorizes a different call.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum InvocationChoice {
+        /// This call only: the ledger's `ApprovalGranted` scope.
+        #[default]
+        Once,
+        /// This invocation for the rest of the session.
+        Session,
+        /// This invocation from now on, persisted under the data dir.
+        Always,
+    }
+
+    impl InvocationChoice {
+        /// canonical spelling, for the card, the CLI and the log line.
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Once => "once",
+                Self::Session => "session",
+                Self::Always => "always",
+            }
+        }
+
+        /// inverse of [`Self::as_str`]. an unknown word is `None`, never a
+        /// silent fallback to a broader choice.
+        pub fn parse(s: &str) -> Option<Self> {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "once" => Some(Self::Once),
+                "session" => Some(Self::Session),
+                "always" => Some(Self::Always),
+                _ => None,
+            }
+        }
+    }
+
+    const INVOCATIONS_FILE: &str = "invocation-approvals.json";
+
+    /// One invocation the operator approved for longer than one call: the
+    /// tool name and the exact argument bytes. Never a call id, and never a
+    /// capability: a capability-wide grant would let an unrelated call ride it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct InvocationApproval {
+        pub tool: String,
+        pub args: String,
+    }
+
+    /// The operator's "always" answers, persisted under the data dir.
+    ///
+    /// `once` lives in the ledger for one call and `session` in the session's
+    /// memory; this is the durable half. A corrupt file reads as empty
+    /// (fail-closed: nothing is approved) and is never overwritten, so the
+    /// approvals it once held are not silently thrown away.
+    #[derive(Debug, Default)]
+    pub struct InvocationApprovals {
+        path: PathBuf,
+        keys: Vec<InvocationApproval>,
+        corrupt: bool,
+    }
+
+    fn load_invocations(path: &Path) -> (Vec<InvocationApproval>, bool) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Vec<InvocationApproval>>(&text) {
+                Ok(keys) => (keys, false),
+                Err(_) => (Vec::new(), true),
+            },
+            Err(_) => (Vec::new(), false),
+        }
+    }
+
+    impl InvocationApprovals {
+        pub fn path(data_dir: &Path) -> PathBuf {
+            data_dir.join(INVOCATIONS_FILE)
+        }
+
+        pub fn load(data_dir: &Path) -> Self {
+            let path = Self::path(data_dir);
+            let (keys, corrupt) = load_invocations(&path);
+            if corrupt {
+                let msg = format!(
+                    "WARNING: corrupt invocation approval store {}: approvals read as empty (fail-closed) and the file will not be overwritten; repair or remove it by hand",
+                    path.display()
+                );
+                crate::logging::warn("approval", &msg);
+                eprintln!("{msg}");
+            }
+            Self {
+                path,
+                keys,
+                corrupt,
+            }
+        }
+
+        /// true when this exact invocation is approved: same tool, same
+        /// argument bytes.
+        pub fn is_granted(&self, tool: &str, args: &str) -> bool {
+            self.keys.iter().any(|k| k.tool == tool && k.args == args)
+        }
+
+        pub fn keys(&self) -> &[InvocationApproval] {
+            &self.keys
+        }
+
+        pub fn len(&self) -> usize {
+            self.keys.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.keys.is_empty()
+        }
+
+        /// remember an "always" answer. Same write exclusion and re-read as
+        /// [`ApprovalStore::record`], so two processes approving at once
+        /// cannot lose each other's entries.
+        pub fn grant(&mut self, tool: &str, args: &str) -> Result<(), PantheonError> {
+            let _guard = lock_for_write(&self.path)?;
+            self.refresh_under_lock()?;
+            if !self.is_granted(tool, args) {
+                self.keys.push(InvocationApproval {
+                    tool: tool.to_string(),
+                    args: args.to_string(),
+                });
+            }
+            self.save()
+        }
+
+        /// forget one invocation's "always" answer. true when one existed.
+        pub fn revoke(&mut self, tool: &str, args: &str) -> Result<bool, PantheonError> {
+            let _guard = lock_for_write(&self.path)?;
+            self.refresh_under_lock()?;
+            let before = self.keys.len();
+            self.keys.retain(|k| !(k.tool == tool && k.args == args));
+            let removed = self.keys.len() != before;
+            if removed {
+                self.save()?;
+            }
+            Ok(removed)
+        }
+
+        fn refresh_under_lock(&mut self) -> Result<(), PantheonError> {
+            let (keys, corrupt) = load_invocations(&self.path);
+            if corrupt {
+                self.corrupt = true;
+                return Err(merr(
+                    "APPROVAL_CORRUPT",
+                    format!(
+                        "refusing to overwrite corrupt invocation approval store {}; repair or remove it by hand first",
+                        self.path.display()
+                    ),
+                ));
+            }
+            self.corrupt = false;
+            self.keys = keys;
+            Ok(())
+        }
+
+        fn save(&self) -> Result<(), PantheonError> {
+            if self.corrupt {
+                return Err(merr(
+                    "APPROVAL_CORRUPT",
+                    format!(
+                        "refusing to overwrite corrupt invocation approval store {}; repair or remove it by hand first",
+                        self.path.display()
+                    ),
+                ));
+            }
+            let text = serde_json::to_string_pretty(&self.keys)
+                .map_err(|e| merr("APPROVAL_WRITE", format!("serialize: {e}")))?;
+            let tmp = self.path.with_extension("json.tmp");
+            {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp)
+                    .map_err(|e| merr("APPROVAL_WRITE", format!("write: {e}")))?;
+                f.write_all(text.as_bytes())
+                    .map_err(|e| merr("APPROVAL_WRITE", format!("write: {e}")))?;
+                f.sync_all()
+                    .map_err(|e| merr("APPROVAL_WRITE", format!("fsync: {e}")))?;
+            }
+            std::fs::rename(&tmp, &self.path)
+                .map_err(|e| merr("APPROVAL_WRITE", format!("rename: {e}")))?;
+            if let Some(parent) = self.path.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// true for plugins shipped with pantheon: `<scope_dir>/bundled/<name>`.
     /// only these skip approval; everything else is third-party.
     pub fn is_bundled(scope_dir: &Path, plugin_dir: &Path) -> bool {

@@ -2773,6 +2773,13 @@ pub struct Session {
     /// set) = no routes: routed calls are refused, direct
     /// `delegate(agent = ...)` calls work as before.
     delegation_section: Mutex<Option<pantheon_api::config::DelegationSection>>,
+    /// Invocations approved for the rest of this session: tool name plus the
+    /// exact argument bytes, never a call id. Cleared with the session.
+    invocation_grants: Mutex<std::collections::HashSet<String>>,
+    /// The operator's "always" answers for tool invocations, persisted under
+    /// the data dir. Consulted before parking a call, so a repeated
+    /// invocation does not ask twice across sessions.
+    always_grants: Mutex<pantheon_api::approval::InvocationApprovals>,
     /// Serializes UI action submissions. The replay-check -> audit-emit
     /// -> dispatch sequence in `submit_ui_action` must be atomic:
     /// without this, two concurrent submissions with the same nonce
@@ -3018,6 +3025,10 @@ impl Session {
             stt_section: Mutex::new(None),
             budget_section: Mutex::new(None),
             delegation_section: Mutex::new(None),
+            invocation_grants: Mutex::new(std::collections::HashSet::new()),
+            always_grants: Mutex::new(pantheon_api::approval::InvocationApprovals::load(
+                &data_dir,
+            )),
             ui_action_lock: Mutex::new(()),
         };
         // Ledger rows (and the search sidecar) scrub every value this
@@ -5015,6 +5026,90 @@ Extracted:
         }
     }
 
+    /// The key an invocation approval is bound to: tool and argument bytes.
+    /// `NUL` cannot appear in either, so the pair cannot be forged by moving
+    /// a separator between field boundaries.
+    fn invocation_key(tool: &str, args: &str) -> String {
+        format!("{tool}\u{0}{args}")
+    }
+
+    /// Whether this exact invocation is already approved for the session, or by
+    /// an "always" answer.
+    ///
+    /// Bound to the tool and the argument bytes, never a call id or a
+    /// capability: approving `shell` running `git status` must not authorize
+    /// `shell` running `git push`, and a second identical call need not ask.
+    pub fn invocation_approved(&self, tool: &str, args: &str) -> bool {
+        let key = Self::invocation_key(tool, args);
+        if self
+            .invocation_grants
+            .lock()
+            .map(|set| set.contains(&key))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.always_grants
+            .lock()
+            .map(|store| store.is_granted(tool, args))
+            .unwrap_or(false)
+    }
+
+    /// Record an operator answer for one invocation. `Session` keeps it until
+    /// the session ends; `Always` also persists it under the data dir.
+    /// `Once` records nothing here: the ledger's `ApprovalGranted` for this
+    /// call is the whole answer.
+    pub fn remember_invocation(
+        &self,
+        tool: &str,
+        args: &str,
+        choice: pantheon_api::approval::InvocationChoice,
+    ) {
+        use pantheon_api::approval::InvocationChoice;
+        match choice {
+            InvocationChoice::Once => {}
+            InvocationChoice::Session => {
+                if let Ok(mut set) = self.invocation_grants.lock() {
+                    set.insert(Self::invocation_key(tool, args));
+                }
+            }
+            InvocationChoice::Always => {
+                if let Ok(mut set) = self.invocation_grants.lock() {
+                    set.insert(Self::invocation_key(tool, args));
+                }
+                match self.always_grants.lock() {
+                    Ok(mut store) => {
+                        if let Err(e) = store.grant(tool, args) {
+                            eprintln!("pantheon: could not persist the approval: {e}");
+                        }
+                    }
+                    Err(_) => eprintln!("pantheon: could not record the approval"),
+                }
+            }
+        }
+    }
+
+    /// Split an approval scope (`call_id:tool:args`) into the tool and its
+    /// arguments. `None` when the scope carries no tool segment.
+    fn scope_invocation(scope: &str) -> Option<(&str, &str)> {
+        let mut parts = scope.splitn(3, ':');
+        parts.next()?;
+        let tool = parts.next()?;
+        let args = parts.next().unwrap_or("");
+        Some((tool, args))
+    }
+
+    /// Record an operator answer for a parked scope.
+    pub fn remember_scope_choice(
+        &self,
+        scope: &str,
+        choice: pantheon_api::approval::InvocationChoice,
+    ) {
+        if let Some((tool, args)) = Self::scope_invocation(scope) {
+            self.remember_invocation(tool, args, choice);
+        }
+    }
+
     /// The final gate outcome for one capability, with the session's
     /// permission mode applied on top of the deterministic policy.
     ///
@@ -5034,6 +5129,12 @@ Extracted:
         use pantheon_api::capability::Decision;
         let mut decision = loop_.policy.check(cap);
         if decision == Decision::Approval && self.session_granted(cap) {
+            decision = Decision::Allow;
+        }
+        // An invocation the operator answered for this session (or always)
+        // does not park again. The approval is bound to the tool and these
+        // exact argument bytes, so it settles this call and no other.
+        if decision == Decision::Approval && self.invocation_approved(call_name, call_args) {
             decision = Decision::Allow;
         }
         let judge_verdict = if matches!(decision, Decision::Approval) {
@@ -7276,11 +7377,15 @@ Extracted:
                 *tool_calls_used += 1;
             }
             // Split remaining by grant status: granted calls re-execute now,
-            // ungranted ones park the run.
+            // ungranted ones park the run. An invocation the operator
+            // answered for this session (or always) counts as granted too:
+            // the approval is bound to the tool and these exact argument
+            // bytes, so it settles this call and no other.
             let (granted, ungranted): (Vec<ToolCallRef>, Vec<ToolCallRef>) =
                 rest.into_iter().partition(|tc| {
                     let scope = approval_scope(&tc.id, &tc.name, &tc.arguments);
                     grants.iter().any(|g| g == &scope)
+                        || self.invocation_approved(&tc.name, &tc.arguments)
                 });
             if !ungranted.is_empty() {
                 // Report the capability that actually needs approval, not

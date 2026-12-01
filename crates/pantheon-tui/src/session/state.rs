@@ -357,7 +357,9 @@ impl Interaction {
     pub fn hints(&self) -> Vec<Hint> {
         match self.kind {
             InteractionKind::Approval => vec![
-                Hint::new("a", "approve"),
+                Hint::new("y", "once"),
+                Hint::new("s", "session"),
+                Hint::new("a", "always"),
                 Hint::new("d", "deny"),
                 Hint::new("t", "trust…"),
                 Hint::new("esc", "cancel"),

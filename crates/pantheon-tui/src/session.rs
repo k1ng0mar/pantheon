@@ -13664,8 +13664,21 @@ fn tui_loop(
                                             "trust this tool: [s] this session · [a] always".into();
                                     }
                                 }
-                                'a' | 'A' | 'y' | 'Y' => {
+                                'y' | 'Y' | 's' | 'S' | 'a' | 'A' => {
                                     if let Some((run, scope)) = state.pending_approval.take() {
+                                        // How far this answer reaches. Every
+                                        // choice is bound to this exact
+                                        // invocation: the tool and these
+                                        // argument bytes.
+                                        let choice = match c {
+                                            'y' | 'Y' => {
+                                                pantheon_api::approval::InvocationChoice::Once
+                                            }
+                                            's' | 'S' => {
+                                                pantheon_api::approval::InvocationChoice::Session
+                                            }
+                                            _ => pantheon_api::approval::InvocationChoice::Always,
+                                        };
                                         if settle_approval_card(
                                             state,
                                             &session.supervisor,
@@ -13675,6 +13688,11 @@ fn tui_loop(
                                         )
                                         .is_ok()
                                         {
+                                            // The ledger grant settles this
+                                            // parked call; this records what
+                                            // the answer covers beyond it.
+                                            session.remember_scope_choice(&scope, choice);
+
                                             let tool =
                                                 parse_scope(&scope).map(|(_, t, _)| t.to_string());
                                             if let Some(tool) = tool.as_deref() {
@@ -13693,7 +13711,8 @@ fn tui_loop(
                                                 tool.as_deref(),
                                                 Some(true),
                                             );
-                                            state.status_line = "granted; resuming".into();
+                                            state.status_line =
+                                                format!("granted ({}); resuming", choice.as_str());
                                             // Resume: chat_turn with empty
                                             // message rebuilds from the ledger
                                             // and continues the loop.
