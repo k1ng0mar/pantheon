@@ -80,8 +80,9 @@ fn import_proposals_go_through_policy_gate() {
 #[test]
 fn import_refuses_without_write_capability() {
     let store = MemoryStore::open_in_memory().unwrap();
-    // Default `coder()` does NOT grant MemoryWrite.
-    let policy = pantheon_api::capability::Policy::baseline();
+    // No tool group selected grants nothing, and memory.write is what the
+    // import needs - so it is refused before the file is read.
+    let policy = pantheon_api::capability::Policy::from_tool_selection(&[]);
     let tmp = std::env::temp_dir().join(format!(
         "pantheon-mem-md-{}-{}",
         std::process::id(),
