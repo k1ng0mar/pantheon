@@ -6401,8 +6401,7 @@ pub mod gateway {
                 parts.next();
                 let tool = parts.next().unwrap_or("");
                 let args = parts.next().unwrap_or("");
-                let mut store =
-                    pantheon_api::approval::InvocationApprovals::load(&self.data_dir);
+                let mut store = pantheon_api::approval::InvocationApprovals::load(&self.data_dir);
                 if let Err(e) = store.grant(tool, args) {
                     self.push_outbound(gateway, thread_id, format!("error: {e}"));
                     return;

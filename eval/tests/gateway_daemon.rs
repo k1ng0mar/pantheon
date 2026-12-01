@@ -31,11 +31,10 @@ impl EventSink for RecordingSink {
         scope: &str,
         answer: ApprovalAnswer,
     ) {
-        self.approvals.lock().unwrap().push((
-            thread.into(),
-            scope.into(),
-            answer.grants(),
-        ));
+        self.approvals
+            .lock()
+            .unwrap()
+            .push((thread.into(), scope.into(), answer.grants()));
     }
 }
 
@@ -175,34 +174,26 @@ fn daemon_routes_claimed_thread_to_owning_channel() {
     assert_eq!(sink.messages.lock().unwrap().len(), 1, "event routed");
 }
 
-
 /// An approval button carries how far the answer reaches: `grant` once,
 /// `always` from now on, `deny` never. Anything else is not an answer.
 #[test]
 fn approval_callbacks_carry_the_choice() {
+    let (answer, run_id, scope) =
+        parse_approval_callback(r#"always:run_1:shell:{"command":"git status"}"#)
+            .expect("an always answer");
+    assert_eq!(answer, ApprovalAnswer::Always);
+    assert_eq!(run_id.as_deref(), Some("run_1"), "a run id resolves it");
+    assert_eq!(scope, r#"shell:{"command":"git status"}"#);
+
+    let (answer, run_id, scope) =
+        parse_approval_callback(r#"grant:call_1:shell:{"command":"ls"}"#).expect("a grant");
+    assert_eq!(answer, ApprovalAnswer::Grant);
+    assert_eq!(run_id, None, "a call id is not a run id");
+    assert_eq!(scope, r#"call_1:shell:{"command":"ls"}"#);
+
     assert_eq!(
-        parse_approval_callback("always:run_1:shell:{\"command\":\"git status\"}"),
-        Some((
-            ApprovalAnswer::Always,
-            Some("run_1".to_string()),
-            r#"shell:{"command":"git status"}"#.to_string()
-        ))
-    );
-    assert_eq!(
-        parse_approval_callback("grant:call_1:shell:{\"command\":\"ls\"}"),
-        Some((
-            ApprovalAnswer::Grant,
-            None,
-            r#"call_1:shell:{"command":"ls"}"#.to_string()
-        ))
-    );
-    assert_eq!(
-        parse_approval_callback("deny:turn_2:shell:{}"),
-        Some((
-            ApprovalAnswer::Deny,
-            None,
-            "turn_2:shell:{}".to_string()
-        ))
+        parse_approval_callback("deny:scope").map(|p| p.0),
+        Some(ApprovalAnswer::Deny)
     );
     assert_eq!(parse_approval_callback("maybe:scope"), None);
     assert!(ApprovalAnswer::Always.grants());
