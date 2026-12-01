@@ -6245,7 +6245,7 @@ pub mod gateway {
             sender: Option<&str>,
             run_id: Option<&str>,
             scope: &str,
-            grant: bool,
+            answer: pantheon_gateway::channel::ApprovalAnswer,
         ) {
             if let Some(mgr) = &self.inner.hooks {
                 let mut extra = HashMap::new();
@@ -6261,7 +6261,7 @@ pub mod gateway {
                 let _ = mgr.fire(Hook::PreGatewayDispatch, thread_id, self.gateway, extra);
             }
             self.inner
-                .on_approval(self.gateway, thread_id, sender, run_id, scope, grant);
+                .on_approval(self.gateway, thread_id, sender, run_id, scope, answer);
         }
     }
 
@@ -6349,7 +6349,7 @@ pub mod gateway {
             sender: Option<&str>,
             _callback_run_id: Option<&str>,
             scope: &str,
-            grant: bool,
+            answer: pantheon_gateway::channel::ApprovalAnswer,
         ) {
             if !self.allowed(sender) {
                 self.push_outbound(gateway, thread_id, "not authorized".into());
@@ -6382,15 +6382,33 @@ pub mod gateway {
                 );
                 return;
             };
+            let grant = answer.grants();
             let result = if grant {
                 sup.grant(&run_id, scope)
             } else {
                 sup.deny(&run_id, scope)
             };
-            match result {
-                Ok(()) => self.after_approval(gateway, thread_id, &run_id, scope, grant),
-                Err(e) => self.push_outbound(gateway, thread_id, format!("error: {e}")),
+            if let Err(e) = result {
+                self.push_outbound(gateway, thread_id, format!("error: {e}"));
+                return;
             }
+            // "Always" outlives this call: record the tool and its exact
+            // argument bytes, the same key the app's card writes, so the same
+            // invocation stops asking and a different one still asks. The
+            // scope is `call_id:tool:args`.
+            if answer.outlives_the_call() {
+                let mut parts = scope.splitn(3, ':');
+                parts.next();
+                let tool = parts.next().unwrap_or("");
+                let args = parts.next().unwrap_or("");
+                let mut store =
+                    pantheon_api::approval::InvocationApprovals::load(&self.data_dir);
+                if let Err(e) = store.grant(tool, args) {
+                    self.push_outbound(gateway, thread_id, format!("error: {e}"));
+                    return;
+                }
+            }
+            self.after_approval(gateway, thread_id, &run_id, scope, grant);
         }
 
         /// The decision is recorded: ack the user, and on grant hand the
@@ -7590,7 +7608,7 @@ pub mod gateway {
                 Some("999"),
                 None,
                 "shell.exec",
-                true,
+                pantheon_gateway::channel::ApprovalAnswer::Grant,
             );
             let sent = queue.lock().unwrap();
             assert_eq!(sent.len(), 1);

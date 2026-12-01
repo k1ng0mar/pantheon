@@ -23,8 +23,27 @@ pub mod channel {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum ApprovalAnswer {
+        /// This call only.
         Grant,
+        /// Refused.
         Deny,
+        /// This exact call now, and the same tool call from now on. The
+        /// arguments are on the frame the button belongs to, so the answer
+        /// never widens past the invocation the operator saw.
+        Always,
+    }
+
+    impl ApprovalAnswer {
+        /// True when the answer allows the call it answers.
+        pub fn grants(self) -> bool {
+            !matches!(self, Self::Deny)
+        }
+
+        /// True when the answer outlives this call: the same tool with the
+        /// same argument bytes stops asking.
+        pub fn outlives_the_call(self) -> bool {
+            matches!(self, Self::Always)
+        }
     }
     /// What a surface hands the runtime (normalized inbound).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,10 +63,11 @@ pub mod channel {
     /// Parse an approval button callback (`callback_data` / `custom_id`) into
     /// `(answer, run_id, scope)`.
     ///
-    /// Two formats are accepted:
-    /// - `grant:{run_id}:{scope}` / `deny:{run_id}:{scope}` - sent by phone
-    ///   approval notifications for locally-started runs. The run id lets the
-    ///   daemon resolve the pending approval directly.
+    /// Two formats are accepted, and each verb has an `always` twin:
+    /// - `grant:{run_id}:{scope}` / `always:{run_id}:{scope}` /
+    ///   `deny:{run_id}:{scope}` - sent by the approval frames for
+    ///   locally-started runs. The run id lets the daemon resolve the pending
+    ///   approval directly.
     /// - legacy `grant:{scope}` / `deny:{scope}` - no run id; the daemon
     ///   falls back to its thread→run map.
     ///
@@ -57,6 +77,7 @@ pub mod channel {
         let (verb, rest) = data.split_once(':')?;
         let answer = match verb {
             "grant" => ApprovalAnswer::Grant,
+            "always" => ApprovalAnswer::Always,
             "deny" => ApprovalAnswer::Deny,
             _ => return None,
         };
@@ -938,6 +959,7 @@ pub mod telegram {
                     "text": text,
                     "reply_markup": {"inline_keyboard": [[
                         {"text": "Grant", "callback_data": format!("grant:{}", frame.text)},
+                        {"text": "Always", "callback_data": format!("always:{}", frame.text)},
                         {"text": "Deny", "callback_data": format!("deny:{}", frame.text)}
                     ]]}
                 })
@@ -1418,6 +1440,7 @@ pub mod discord {
                         "type": 1,
                         "components": [
                             {"type": 2, "style": 2, "label": "Grant", "custom_id": format!("grant:{}", frame.text)},
+                            {"type": 2, "style": 1, "label": "Always", "custom_id": format!("always:{}", frame.text)},
                             {"type": 2, "style": 2, "label": "Deny", "custom_id": format!("deny:{}", frame.text)}
                         ]
                     }]

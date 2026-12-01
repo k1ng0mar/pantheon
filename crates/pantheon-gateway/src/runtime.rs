@@ -284,14 +284,15 @@ pub mod daemon {
         /// An approval button was clicked. `run_id` is `Some` when the
         /// callback carries one (`grant:{run_id}:{scope}`); `None` for the
         /// plain `grant:{scope}` format, where the sink falls back to its
-        /// thread→run map.
+        /// thread→run map. `answer` says how far the decision reaches:
+        /// `Always` also remembers the tool and its exact arguments.
         fn on_approval(
             &self,
             thread_id: &str,
             sender: Option<&str>,
             run_id: Option<&str>,
             scope: &str,
-            grant: bool,
+            answer: crate::channels::channel::ApprovalAnswer,
         );
     }
 
@@ -409,7 +410,7 @@ pub mod daemon {
                     event.sender.as_deref(),
                     event.run_id.as_deref(),
                     scope,
-                    matches!(answer, crate::channels::channel::ApprovalAnswer::Grant),
+                    *answer,
                 );
                 event.thread_id.clone()
             }
@@ -895,7 +896,7 @@ pub mod daemon {
                 _sender: Option<&str>,
                 _run_id: Option<&str>,
                 _scope: &str,
-                _grant: bool,
+                _answer: crate::channels::channel::ApprovalAnswer,
             ) {
                 self.order.lock().unwrap().push("sink".to_string());
             }

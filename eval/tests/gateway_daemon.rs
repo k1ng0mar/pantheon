@@ -3,7 +3,8 @@
 //! from `pantheon-gateway/src/daemon_tests.rs`; runs under
 //! `cargo test -p pantheon-eval`, not beside the code.
 use pantheon_gateway::channel::{
-    Channel, ChannelEnvelope, ChannelError, ChannelEvent, MemoryChannel,
+    parse_approval_callback, ApprovalAnswer, Channel, ChannelEnvelope, ChannelError, ChannelEvent,
+    MemoryChannel,
 };
 use pantheon_gateway::daemon::{ChannelDaemon, EventSink, UpdateCursor, MAX_SEND_ATTEMPTS};
 use pantheon_gateway::OutboundMessage;
@@ -28,12 +29,13 @@ impl EventSink for RecordingSink {
         _sender: Option<&str>,
         _run_id: Option<&str>,
         scope: &str,
-        grant: bool,
+        answer: ApprovalAnswer,
     ) {
-        self.approvals
-            .lock()
-            .unwrap()
-            .push((thread.into(), scope.into(), grant));
+        self.approvals.lock().unwrap().push((
+            thread.into(),
+            scope.into(),
+            answer.grants(),
+        ));
     }
 }
 
@@ -171,4 +173,40 @@ fn daemon_routes_claimed_thread_to_owning_channel() {
         "telegram never saw the discord reply"
     );
     assert_eq!(sink.messages.lock().unwrap().len(), 1, "event routed");
+}
+
+
+/// An approval button carries how far the answer reaches: `grant` once,
+/// `always` from now on, `deny` never. Anything else is not an answer.
+#[test]
+fn approval_callbacks_carry_the_choice() {
+    assert_eq!(
+        parse_approval_callback("always:run_1:shell:{\"command\":\"git status\"}"),
+        Some((
+            ApprovalAnswer::Always,
+            Some("run_1".to_string()),
+            r#"shell:{"command":"git status"}"#.to_string()
+        ))
+    );
+    assert_eq!(
+        parse_approval_callback("grant:call_1:shell:{\"command\":\"ls\"}"),
+        Some((
+            ApprovalAnswer::Grant,
+            None,
+            r#"call_1:shell:{"command":"ls"}"#.to_string()
+        ))
+    );
+    assert_eq!(
+        parse_approval_callback("deny:turn_2:shell:{}"),
+        Some((
+            ApprovalAnswer::Deny,
+            None,
+            "turn_2:shell:{}".to_string()
+        ))
+    );
+    assert_eq!(parse_approval_callback("maybe:scope"), None);
+    assert!(ApprovalAnswer::Always.grants());
+    assert!(ApprovalAnswer::Always.outlives_the_call());
+    assert!(!ApprovalAnswer::Grant.outlives_the_call());
+    assert!(!ApprovalAnswer::Deny.grants());
 }
