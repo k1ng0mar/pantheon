@@ -1592,11 +1592,6 @@ pub mod commands {
                 category: "session",
             },
             CommandMeta {
-                name: "pin",
-                desc: "pin a message for quick access",
-                category: "session",
-            },
-            CommandMeta {
                 name: "steer",
                 desc: "redirect the running turn mid-flight (normal message when idle)",
                 category: "session",

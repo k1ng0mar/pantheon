@@ -143,7 +143,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/rewind", "Roll back the last turn"),
     ("/undo", "Undo the last reply"),
     (
-        "/edit <turn-id> <text>",
+        "/edit <turn> <text>",
         "Rewind that turn and resubmit it edited",
     ),
     (
@@ -200,7 +200,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/clear-context", "Drop the context and keep the run"),
     ("/export [md|json]", "Save this conversation to a file"),
     ("/yank [N]", "Copy the last answer to the clipboard"),
-    ("/pin <message-id>", "Pin a message for quick access"),
     ("/steer <text>", "Redirect the running turn"),
     ("/runs [N]", "Show recent runs"),
     ("/resume [ID]", "Reopen a run by id"),
@@ -339,7 +338,7 @@ fn command_group(name: &str) -> &'static str {
     let bare = name.split_whitespace().next().unwrap_or(name);
     match bare {
         // Session edits: the turn's history and the next reply.
-        "/pin" | "/edit" | "/continue" | "/clear-context" => "Conversation",
+        "/edit" | "/continue" | "/clear-context" => "Conversation",
         "/secrets" => "Access and safety",
         "/help" | "/exit" | "/new" | "/temp" | "/sessions" | "/resume" | "/runs" | "/title"
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
@@ -14866,6 +14865,11 @@ fn do_steer(
     }
 }
 
+/// `/pin <message-id>`: pin a message for quick access.
+///
+/// A silent alias, never in `/help`: the pin table is the dashboard's
+/// (`POST /api/runs/:id/pin-message` lists and shows them), and the TUI never
+/// shows a message id, so there is nothing here to type it from.
 fn do_pin(state: &mut TuiState, session: &Arc<Session>, arg: &str) {
     let run_id = state
         .active_run
@@ -14916,25 +14920,42 @@ fn do_edit(
         .active_run
         .clone()
         .unwrap_or_else(|| state.session_id.clone());
-    let Some((turn_id, text)) = arg.split_once(' ') else {
-        state.add_status("usage: /edit <turn-id> <new text> - rewind and resubmit".into());
+    let Some((selector, text)) = arg.split_once(' ') else {
+        state.add_status("usage: /edit <turn> <new text> - rewind and resubmit".into());
         return;
     };
-    let turn_id = turn_id.trim();
+    let selector = selector.trim();
     let text = text.trim();
-    if turn_id.is_empty() || text.is_empty() {
-        state.add_status("usage: /edit <turn-id> <new text> - rewind and resubmit".into());
+    if selector.is_empty() || text.is_empty() {
+        state.add_status("usage: /edit <turn> <new text> - rewind and resubmit".into());
         return;
     }
-    let Some((drop_block, turns_dropped)) = turn_drop_block(state, session, &run_id, turn_id)
+    // Accept the turn number the app prints (`/checkpoints` says "turn 2",
+    // `/fork` takes one) as well as the ledger's `turn_…` id, which nothing
+    // in the app ever shows.
+    let turn_id = match selector.parse::<usize>() {
+        Ok(n) if n >= 1 => session
+            .supervisor
+            .replay(&run_id)
+            .ok()
+            .map(|e| crate::checkpoint::effective_turn_ids(&e))
+            .and_then(|ids| ids.get(n - 1).cloned()),
+        Ok(_) => None,
+        Err(_) => Some(selector.to_string()),
+    };
+    let Some(turn_id) = turn_id else {
+        state.add_status(format!("/edit: unknown turn '{selector}'"));
+        return;
+    };
+    let Some((drop_block, turns_dropped)) = turn_drop_block(state, session, &run_id, &turn_id)
     else {
-        state.add_status(format!("/edit: unknown turn '{turn_id}'"));
+        state.add_status(format!("/edit: unknown turn '{selector}'"));
         return;
     };
     rewind_to_turn(
         state,
         session,
-        turn_id,
+        &turn_id,
         drop_block,
         turns_dropped as u32,
         "edited turn",
@@ -15496,6 +15517,8 @@ fn handle_slash_inner(
         do_steer(state, session, tx, arg);
         return;
     }
+    // Pinning is a dashboard operation; the id is not shown anywhere in the
+    // TUI, so this stays a silent alias and never appears in /help.
     if cmd == "/pin" || cmd.starts_with("/pin ") {
         let arg = cmd.strip_prefix("/pin").map(str::trim).unwrap_or("");
         do_pin(state, session, arg);
@@ -19661,29 +19684,26 @@ mod slash_dispatch_tests {
         );
     }
 
-    /// `/pin`, `/edit`, `/continue`, `/clear-context` and `/secrets` used to
-    /// answer when typed while appearing in neither table: /help never listed
-    /// them, completion never suggested them, and the built-in check did not
+    /// `/edit`, `/continue` and `/clear-context` used to answer when typed
+    /// while appearing in neither table: /help never listed them,
+    /// completion never suggested them, and the built-in check did not
     /// know them. Each one answers, is catalogued, and is built-in now.
     #[test]
     fn dispatch_only_commands_answer_and_are_catalogued() {
-        for (cmd, want) in [
-            ("/pin", "usage: /pin <message-id>"),
-            ("/edit", "usage: /edit <turn-id>"),
-        ] {
-            let (mut s, sess, tx) =
-                fixture(&format!("dispatch-only-{}", cmd.trim_start_matches('/')));
-            let lines = run(&mut s, &sess, &tx, cmd);
-            assert!(
-                lines.iter().any(|l| l.contains(want)),
-                "{cmd}: expected {want:?} in {lines:?}"
-            );
-            assert!(
-                !lines.iter().any(|l| l.contains("unknown command")),
-                "{cmd}: {lines:?}"
-            );
-        }
-        for name in ["/pin", "/edit", "/continue", "/clear-context", "/secrets"] {
+        // `/edit` takes the turn number the app prints, or the ledger's id.
+        let (mut s, sess, tx) = fixture("dispatch-only-edit");
+        s.ready = true;
+        let lines = run(&mut s, &sess, &tx, "/edit");
+        assert!(
+            lines.iter().any(|l| l.contains("usage: /edit <turn")),
+            "{lines:?}"
+        );
+        let lines = run(&mut s, &sess, &tx, "/edit 1 a new prompt");
+        assert!(
+            lines.iter().any(|l| l.contains("unknown turn '1'")),
+            "a fresh session has no turns: {lines:?}"
+        );
+        for name in ["/edit", "/continue", "/clear-context", "/secrets"] {
             assert!(
                 COMMANDS
                     .iter()
@@ -19702,10 +19722,10 @@ mod slash_dispatch_tests {
     #[test]
     fn clear_context_continue_and_secrets_answer_on_a_fresh_session() {
         let (mut s, sess, tx) = fixture("fresh-commands");
+        s.ready = true;
         let lines = run(&mut s, &sess, &tx, "/clear-context");
-        assert!(!lines.is_empty(), "the command must answer");
         assert!(
-            !lines.iter().any(|l| l.contains("unknown command")),
+            lines.iter().any(|l| l.contains("no turns yet")),
             "{lines:?}"
         );
         s.ready = false;
