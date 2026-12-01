@@ -180,14 +180,13 @@
 display_name = &quot;Default&quot;
 agents_file  = &quot;agents/default/AGENTS.md&quot;
 soul_file    = &quot;agents/default/SOUL.md&quot;
-policy       = &quot;coder_memory&quot;
 
 [agents.zeus]
 inherits     = &quot;default&quot;
 display_name = &quot;Zeus&quot;
 soul_file    = &quot;agents/zeus/SOUL.md&quot;
 </code></pre>
-<p class="my-3 leading-relaxed"><code>pantheon setup</code> creates the <code>default</code> agent for you. Add more for specialists: a researcher, a coder, a planner. Each one inherits the shared defaults but keeps its own name, memory, and permission level. Pick the active one with <code>agent = &quot;zeus&quot;</code>. If you define no agents at all, Pantheon just runs anonymously, like before.</p>
+<p class="my-3 leading-relaxed"><code>pantheon setup</code> creates the <code>default</code> agent for you. Add more for specialists: a researcher, a coder, a planner. Each one inherits the shared defaults but keeps its own name and memory. Pick the active one with <code>agent = &quot;zeus&quot;</code>. What an agent may do is not per-agent: every agent runs under the <code>[tools]</code> selection, so an agent profile can never widen it. If you define no agents at all, Pantheon just runs anonymously, like before.</p>
 <p class="my-3 leading-relaxed">To open the terminal as a different agent for one session without changing the config:</p>
 <pre><code>
 pantheon --profile zeus   # -p zeus and --agent zeus work too

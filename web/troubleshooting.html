@@ -193,7 +193,7 @@
 <h3 id="cannot-reach-the-ai-provider" class="font-bold mt-6 mb-2">Cannot reach the AI provider</h3>
 <p class="my-3 leading-relaxed">Make sure the API key is set in the environment variable named in your config (for example <code>OPENAI_API_KEY</code>). <code>pantheon doctor</code> tells you exactly which one is missing.</p>
 <h3 id="memory-is-not-saving" class="font-bold mt-6 mb-2">Memory is not saving</h3>
-<p class="my-3 leading-relaxed">Writing memories needs permission (the <code>coder_memory</code> policy, or an explicit grant). Anything the model suggests stays <code>untrusted</code> until you confirm it.</p>
+<p class="my-3 leading-relaxed">Writing memories needs permission (the Memory tool group, or an approval for that exact write). Anything the model suggests stays <code>untrusted</code> until you confirm it.</p>
 <h3 id="a-plugin-will-not-load" class="font-bold mt-6 mb-2">A plugin will not load</h3>
 <p class="my-3 leading-relaxed">Usually a typo in its manifest file. Run <code>pantheon doctor &lt;dir&gt;</code> first, then <code>pantheon extensions</code> to see what actually loaded.</p>
 <h3 id="the-gateway-refuses-everyone" class="font-bold mt-6 mb-2">The gateway refuses everyone</h3>

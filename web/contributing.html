@@ -177,7 +177,7 @@
 <h2 id="where-code-belongs" class="text-xl font-bold tracking-tight mt-10 mb-3">Where code belongs</h2>
 <table class="my-6"><thead><tr><th>You are adding...</th><th>It belongs in...</th><th>Because</th></tr></thead><tbody>
 <tr><td>An event type</td><td><code>pantheon-api/src/events.rs</code></td><td>The Event enum is the single source of truth</td></tr>
-<tr><td>A capability or policy preset</td><td><code>pantheon-api</code> capability/policy</td><td>Policies are defined in code on purpose</td></tr>
+<tr><td>A capability policy</td><td><code>pantheon-api</code> capability + <code>[tools]</code> groups</td><td>Built from the tool selection, never a named preset</td></tr>
 <tr><td>A model provider adapter</td><td><code>pantheon-providers</code></td><td>Transport + normalization only; no business logic</td></tr>
 <tr><td>A built-in tool</td><td><code>pantheon-tools/src/builtins.rs</code></td><td>Tools declare capabilities; the gate applies them</td></tr>
 <tr><td>A plugin manifest feature</td><td><code>pantheon-extensions</code></td><td>Manifest, hooks, manager live together</td></tr>

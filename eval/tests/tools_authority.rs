@@ -110,7 +110,13 @@ fn the_policy_and_approval_stores_are_refused_by_name() {
     let reg = fx.registry();
     for name in ["policy.toml", "invocation-approvals.json"] {
         let path = fx.data_dir().join(name);
-        let err = reg.execute("write_file", &serde_json::json!({"path": path.display().to_string(), "content": "x"}).to_string()).expect_err("refused");
+        let err = reg
+            .execute(
+                "write_file",
+                &serde_json::json!({"path": path.display().to_string(), "content": "x"})
+                    .to_string(),
+            )
+            .expect_err("refused");
         assert_eq!(err.code, "TOOL_AUTHORITY", "{name}: {err}");
     }
 }
@@ -154,9 +160,15 @@ fn shell_refuses_a_command_that_names_the_data_dir() {
 fn shell_refuses_the_shorthand_data_dir() {
     let fx = Fixture::new();
     let reg = fx.registry();
-    for command in ["cat ~/.pantheon/config.toml", "cat $PANTHEON_DATA_DIR/policy.toml"] {
+    for command in [
+        "cat ~/.pantheon/config.toml",
+        "cat $PANTHEON_DATA_DIR/policy.toml",
+    ] {
         let err = reg
-            .execute("shell", &serde_json::json!({ "command": command }).to_string())
+            .execute(
+                "shell",
+                &serde_json::json!({ "command": command }).to_string(),
+            )
             .expect_err("the shorthand must be refused");
         assert_eq!(err.code, "TOOL_AUTHORITY", "{command}: {err}");
     }

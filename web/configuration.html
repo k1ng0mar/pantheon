@@ -266,13 +266,22 @@ model = &quot;gpt-4o-mini&quot;
 <p class="my-3 leading-relaxed">Approved persona notes are written to the <code>persona</code> memory namespace and injected into every session&#x27;s system prompt as a <code>&lt;nightly_persona&gt;</code> block. Unapproved persona notes live only in the approval queue and are never injected.</p>
 <p class="my-3 leading-relaxed">Commands: <code>/nightly</code> (run one pass now), <code>/nightly on|off</code> (toggle), <code>/nightly status</code>. From the shell: <code>pantheon nightly [--dry-run] [on|off|status|log|pending] [--approve ID] [--deny ID]</code>. To run it on a schedule: <code>pantheon schedule nightly --cron &#x27;0 3 * * *&#x27;</code>.</p>
 <h2 id="permissions" class="text-xl font-bold tracking-tight mt-10 mb-3">Permissions</h2>
-<p class="my-3 leading-relaxed"><code>policy = &quot;reader&quot; | &quot;coder&quot; | &quot;coder_memory&quot;</code>.</p>
+<p class="my-3 leading-relaxed">Which tool groups are enabled is the whole permission story:</p>
+<pre><code>
+[tools]
+terminal = true    # shell calls allowed
+files    = true    # file reads and writes allowed
+browser  = false   # browser tools are not registered at all
+memory   = false   # memory is read-only; writes stay on ask
+</code></pre>
 <ul class="list-disc pl-6 my-3 space-y-1">
-<li><code>reader</code>: can look, cannot change anything.</li>
-<li><code>coder</code>: can read and write files, run commands.</li>
-<li><code>coder_memory</code>: like <code>coder</code>, plus it may write memories.</li>
+<li>An absent <code>[tools]</code> section means every group enabled, which is what a fresh install gets.</li>
+<li>Selecting a group promotes its normal operations to allow.</li>
+<li>Dangerous operations stay ask whatever is selected: file delete, git push, shell going online, media generation and schedule writes.</li>
+<li>A group that is not selected never permits its operation.</li>
+<li>Pantheon&#x27;s own files are forbidden to every tool: config, policy, the approval stores, the ledger and prompt files, whatever is selected.</li>
 </ul>
-<p class="my-3 leading-relaxed">Every tool says what permission it needs; the policy answers allow, deny, or ask you.</p>
+<p class="my-3 leading-relaxed">The capability policy is built from that selection (<code>Policy::from_tool_selection</code>), the same way for the terminal, the dashboard, the gateway and a delegated sub-agent. There is no named policy preset and no per-agent permission level. Every tool says what permission it needs; the policy answers allow, deny, or ask you.</p>
 <h2 id="limits" class="text-xl font-bold tracking-tight mt-10 mb-3">Limits</h2>
 <pre><code>
 [budget]
@@ -336,7 +345,6 @@ agent = &quot;zeus&quot;   # which agent this install runs as; must name a table
 display_name = &quot;Default&quot;
 agents_file  = &quot;agents/default/AGENTS.md&quot;   # its instructions
 soul_file    = &quot;agents/default/SOUL.md&quot;     # its personality
-policy       = &quot;coder_memory&quot;
 
 [agents.zeus]
 inherits     = &quot;default&quot;                    # copies default&#x27;s settings, then overrides
@@ -345,14 +353,14 @@ soul_file    = &quot;agents/zeus/SOUL.md&quot;
 </code></pre>
 <p class="my-3 leading-relaxed"><code>agent = &quot;zeus&quot;</code> picks which agent this install runs as (it must name a table above). No <code>[agents]</code> table means anonymous runs. See <a href="agents.html">Agents</a>.</p>
 <blockquote><strong>Removed keys.</strong> Older configs may carry a top-level <code>profile = &quot;...&quot;</code> label or a</blockquote>
-<blockquote><code>[tools]</code> table. Both were inert - <code>profile</code> never selected an agent (that is</blockquote>
-<blockquote>what <code>agent</code> does), and <code>profile</code> never selected an agent (that is</blockquote>
-<blockquote>what <code>agent</code> does) and was removed; old files still load and the key is</blockquote>
-<blockquote>ignored.</blockquote>
+<blockquote><code>policy = &quot;reader&quot; | &quot;coder&quot; | &quot;coder_memory&quot;</code> line, here or under <code>[agents.*]</code>.</blockquote>
+<blockquote>Both were removed and are dropped silently on load: <code>profile</code> never selected an</blockquote>
+<blockquote>agent (that is what <code>agent</code> does), and the policy now comes from <code>[tools]</code> for</blockquote>
+<blockquote>every agent rather than from a per-agent preset.</blockquote>
 <p class="my-3 leading-relaxed">&gt;</p>
-<blockquote><code>[tools]</code> is <strong>not</strong> removed and <strong>not</strong> inert: it gates tool-group</blockquote>
-<blockquote>registration (absent means every group enabled; the runtime registers only</blockquote>
-<blockquote>the enabled groups). It is documented below.</blockquote>
+<blockquote><code>[tools]</code> is <strong>not</strong> removed and <strong>not</strong> inert: it is the permission</blockquote>
+<blockquote>selection (absent means every group enabled; the runtime registers only</blockquote>
+<blockquote>the enabled groups). It is documented above.</blockquote>
 <h2 id="delegation-routes" class="text-xl font-bold tracking-tight mt-10 mb-3">Delegation routes</h2>
 <pre><code>
 [delegation]

@@ -3026,9 +3026,7 @@ impl Session {
             budget_section: Mutex::new(None),
             delegation_section: Mutex::new(None),
             invocation_grants: Mutex::new(std::collections::HashSet::new()),
-            always_grants: Mutex::new(pantheon_api::approval::InvocationApprovals::load(
-                &data_dir,
-            )),
+            always_grants: Mutex::new(pantheon_api::approval::InvocationApprovals::load(&data_dir)),
             ui_action_lock: Mutex::new(()),
         };
         // Ledger rows (and the search sidecar) scrub every value this

@@ -194,12 +194,10 @@ pantheon gateway restart|stop|status|run
 <pre><code>
 [agents.support]
 display_name = &quot;Support&quot;
-policy = &quot;reader&quot;
 soul_file = &quot;agents/support/SOUL.md&quot;
 
 [agents.coder]
 display_name = &quot;Coder&quot;
-policy = &quot;coder&quot;
 soul_file = &quot;agents/coder/SOUL.md&quot;
 
 [gateway.channels.support-bot]
@@ -212,6 +210,7 @@ platform = &quot;telegram&quot;
 token_secret = &quot;CODER_BOT_TOKEN&quot;
 profile = &quot;coder&quot;
 </code></pre>
+<p class="my-3 leading-relaxed">Every bot runs under the same <code>[tools]</code> selection as the terminal, so a group you turned off is off on Discord and Telegram too; what an agent may do is never per-agent.</p>
 <p class="my-3 leading-relaxed">Each channel gets its own poller, its own outbound queue, and its own agent runtime: a message on the support bot is answered by the support agent with the support memory namespace, and the coder bot never sees it. Thread ids are namespaced per channel, so two bots&#x27; conversations can&#x27;t collide. Leave <code>token_secret</code> out and the channel falls back to the platform&#x27;s standard token (<code>PANTHEON_TELEGRAM_BOT_TOKEN</code>); leave <code>profile</code> out and it uses the default profile. Channels that don&#x27;t declare a <code>platform</code> keep the old single-bot behavior exactly. An unknown <code>profile</code> stops the gateway at startup with a clear error instead of serving the wrong agent.</p>
 <p class="my-3 leading-relaxed">Deliver to a specific bot with <code>pantheon run --say ... --deliver support-bot</code>.</p>
 <h2 id="voice-api-mobile" class="text-xl font-bold tracking-tight mt-10 mb-3">Voice API (mobile)</h2>
