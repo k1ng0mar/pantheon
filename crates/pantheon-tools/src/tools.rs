@@ -275,10 +275,10 @@ impl ToolRegistry {
                              run it through a session where an operator can approve this call, or widen the policy preset"
                         ), "check tool name and arguments"))
                 }
-                Decision::Deny => {
+                Decision::Deny | Decision::Forbidden => {
                     return Err(tool_err("TOOL_DENIED", Layer::Execution, false, format!(
                             "tool '{name}' needs capability {cap:?}, which the policy denies; \
-                             widen the policy preset to allow it"
+                             harness boundaries cannot be widened"
                         ), "check tool name and arguments"))
                 }
             }

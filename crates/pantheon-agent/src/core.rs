@@ -24,6 +24,7 @@ pub mod capability {
         Allow,
         NeedsApproval { capability: Capability },
         Deny { capability: Capability },
+        Forbidden { capability: Capability },
     }
 
     /// Check a capability against a policy. Never panics, never defaults to allow.
@@ -34,6 +35,9 @@ pub mod capability {
                 capability: cap.clone(),
             },
             Decision::Deny => Verdict::Deny {
+                capability: cap.clone(),
+            },
+            Decision::Forbidden => Verdict::Forbidden {
                 capability: cap.clone(),
             },
         }
@@ -51,6 +55,11 @@ pub mod capability {
             Verdict::Deny { capability } => Err(cerr(
                 "CAP_DENIED",
                 format!("capability {capability:?} denied by policy"),
+                false,
+            )),
+            Verdict::Forbidden { capability } => Err(cerr(
+                "CAP_FORBIDDEN",
+                format!("capability {capability:?} is a harness boundary and cannot be granted"),
                 false,
             )),
         }
@@ -1125,6 +1134,10 @@ pub mod tool {
                     Verdict::Deny { capability } => Err(aerr(
                         "CAP_DENIED",
                         format!("capability {capability:?} denied by policy"),
+                    )),
+                    Verdict::Forbidden { capability } => Err(aerr(
+                        "CAP_FORBIDDEN",
+                        format!("capability {capability:?} is a harness boundary and cannot be granted"),
                     )),
                     Verdict::Allow => Ok(GateOutcome::Allow),
                 }

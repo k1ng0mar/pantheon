@@ -60,9 +60,9 @@ pub fn enforce(policy: &Policy, capability: &Capability) -> Enforcement {
     let profile = profile_for(SandboxLevel::for_capability(capability));
     match policy.check(capability) {
         Decision::Allow => Enforcement::Run(profile),
-        Decision::Deny => Enforcement::Deny {
+        Decision::Deny | Decision::Forbidden => Enforcement::Deny {
             capability: capability.clone(),
-            reason: "not granted by policy (default-deny); add an explicit rule to use it"
+            reason: "not granted by policy (default-deny); harness boundaries cannot be widened"
                 .to_string(),
         },
         Decision::Approval => Enforcement::RequireApproval {

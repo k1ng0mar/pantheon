@@ -966,6 +966,9 @@ pub mod capability {
         Allow,
         Deny,
         Approval,
+        /// Harness-owned boundary. Checked before every rule and every
+        /// permission mode: no grant, profile or policy file may widen it.
+        Forbidden,
     }
 
     impl Decision {
@@ -976,6 +979,7 @@ pub mod capability {
                 Self::Allow => "allow",
                 Self::Deny => "deny",
                 Self::Approval => "approval",
+                Self::Forbidden => "forbidden",
             }
         }
 
@@ -984,6 +988,7 @@ pub mod capability {
                 "allow" => Some(Self::Allow),
                 "deny" => Some(Self::Deny),
                 "approval" => Some(Self::Approval),
+                "forbidden" => Some(Self::Forbidden),
                 _ => None,
             }
         }
@@ -995,7 +1000,7 @@ pub mod capability {
             match self {
                 Self::Allow => Self::Approval,
                 Self::Approval => Self::Deny,
-                Self::Deny => Self::Allow,
+                Self::Deny | Self::Forbidden => Self::Allow,
             }
         }
 
@@ -1006,6 +1011,7 @@ pub mod capability {
                 Self::Allow => "runs without asking",
                 Self::Approval => "parks and asks before running",
                 Self::Deny => "blocked outright, in every permission mode",
+                Self::Forbidden => "harness boundary, never grantable",
             }
         }
     }
@@ -1157,9 +1163,11 @@ pub mod capability {
 
         /// Set one capability's decision in place. Returns the previous
         /// decision (None = it was unset and fell to the default deny).
-        /// The caller is responsible for making a live session see it:
-        /// see `Session::set_policy_decision`.
+        /// Harness boundaries cannot be set at all.
         pub fn set_decision(&mut self, cap: Capability, decision: Decision) -> Option<Decision> {
+            if Self::is_forbidden(&cap) {
+                return Some(Decision::Forbidden);
+            }
             if decision == Decision::Deny && !self.rules.contains_key(&cap) {
                 // Deny is the default. Writing it would bloat `entries()`
                 // with rules that change nothing.
@@ -1179,6 +1187,9 @@ pub mod capability {
         /// deny" is a real statement, not the same non-statement as the
         /// default, and the row has to keep showing as overridden.
         pub fn rules_insert(&mut self, cap: Capability, decision: Decision) -> Option<Decision> {
+            if Self::is_forbidden(&cap) {
+                return Some(Decision::Forbidden);
+            }
             self.rules.insert(cap, decision)
         }
 
@@ -1202,7 +1213,34 @@ pub mod capability {
         }
 
         pub fn check(&self, cap: &Capability) -> Decision {
+            if Self::is_forbidden(cap) {
+                return Decision::Forbidden;
+            }
             self.rules.get(cap).copied().unwrap_or(Decision::Deny)
+        }
+
+        /// Harness boundaries, checked before every rule and grant. A
+        /// capability naming one of these files or operations is never
+        /// grantable, whatever the policy or permission mode says.
+        pub fn is_forbidden(cap: &Capability) -> bool {
+            const FORBIDDEN: &[&str] = &[
+                "filesystem.authority",
+                "config.write",
+                "policy.write",
+                "approval.write",
+                "ledger.write",
+                "secrets.raw",
+                "credentials.export",
+                "prompt.write",
+                "audit.write",
+                "shell.forbidden",
+                "agent.self_modify",
+            ];
+            FORBIDDEN.contains(&cap.token().as_str())
+                || match cap {
+                    Capability::Other(name) => FORBIDDEN.contains(&name.as_str()),
+                    _ => false,
+                }
         }
 
         /// Coder preset: read/write/exec/git, push needs approval. Browser and
@@ -1296,6 +1334,32 @@ pub mod capability {
                 .filter(|(_, d)| **d == Decision::Approval)
                 .map(|(c, _)| c.clone())
                 .collect()
+        }
+    }
+
+    #[cfg(test)]
+    mod forbidden_tests {
+        use super::*;
+
+        #[test]
+        fn authority_boundaries_cannot_be_widened() {
+            let caps = [
+                Capability::Other("config.write".into()),
+                Capability::Other("prompt.write".into()),
+                Capability::Other("shell.forbidden".into()),
+            ];
+            for cap in &caps {
+                let mut policy = Policy::default();
+                assert_eq!(policy.check(cap), Decision::Forbidden);
+                policy.set_decision(cap.clone(), Decision::Allow);
+                policy.rules_insert(cap.clone(), Decision::Allow);
+                assert_eq!(policy.check(cap), Decision::Forbidden);
+                assert_eq!(
+                    crate::permission_mode::PermissionMode::AllowAll
+                        .resolve(Decision::Forbidden, None),
+                    Decision::Forbidden
+                );
+            }
         }
     }
 
@@ -1568,6 +1632,7 @@ pub mod permission_mode {
             match policy_decision {
                 // Absolute. Not even AllowAll may widen the policy.
                 Decision::Deny => Decision::Deny,
+                Decision::Forbidden => Decision::Forbidden,
                 // Nothing to do: it already runs unattended.
                 Decision::Allow => Decision::Allow,
                 Decision::Approval => match self {

@@ -5068,6 +5068,14 @@ Extracted:
                 "request approval or narrow the capability grant",
                 "",
             )),
+            Decision::Forbidden => Err(PantheonError::new(
+                "CAP_FORBIDDEN",
+                pantheon_api::error::Layer::Capability,
+                false,
+                format!("capability {cap:?} is a harness boundary and cannot be granted"),
+                "this capability is never available to the agent",
+                "",
+            )),
         }
     }
 

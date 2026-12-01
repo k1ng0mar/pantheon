@@ -7,8 +7,8 @@
 //! font + the UTF-8 braille block, so the splash works in a plain terminal, no
 //! Kitty graphics, no Sixel.
 //!
-//! splash opens like the brand loop: top-to-bottom sweep resolved by an 8x8
-//! ordered dither, a diagonal glint, then a dissolve, on a loop.
+//! splash reveals once: top-to-bottom sweep resolved by an 8x8 ordered
+//! dither, a diagonal glint, then a dissolve that holds the finished lockup.
 //! `PANTHEON_LOGO=static` holds the finished lockup, `=block` uses half-block
 //! cells for fonts missing braille, `=off` drops the artwork.
 //!
@@ -70,9 +70,8 @@ const BAYER8: [[f64; 8]; 8] = [
     ],
 ];
 
-// --- reveal timeline (seconds, looping)
+// --- reveal timeline (seconds, once)
 
-const LOOP: f64 = 9.0;
 const SWEEP_START: f64 = 0.5;
 const SWEEP_END: f64 = 3.0;
 const WORD_START: f64 = 2.5;
@@ -81,8 +80,6 @@ const GLINT_START: f64 = 3.0;
 const GLINT_END: f64 = 6.8;
 const GLINT_FROM: f64 = -0.35;
 const GLINT_SPAN: f64 = 2.1;
-const DISSOLVE_START: f64 = 7.2;
-const DISSOLVE_END: f64 = 8.6;
 
 /// lockup colours: violet down the mark, pale lavender for the wordmark
 const MARK_TOP: (u8, u8, u8) = (185, 156, 255);
@@ -212,7 +209,6 @@ fn ease(p: f64) -> f64 {
 struct Phase {
     sweep: f64,
     word: f64,
-    dissolve: f64,
     glint: f64,
 }
 
@@ -222,19 +218,16 @@ impl Phase {
             return Self {
                 sweep: 1.2,
                 word: 1.0,
-                dissolve: 0.0,
                 glint: GLINT_FROM,
             };
         }
-        let t = t.rem_euclid(LOOP);
+        // One reveal per launch. The glint is the last visible stage; the
+        // old dissolve faded the lockup out to restart the loop, so stopping
+        // here holds the finished, fully lit frame forever.
+        let t = t.min(GLINT_END);
         Self {
             sweep: -0.15 + 1.35 * ease((t - SWEEP_START) / (SWEEP_END - SWEEP_START)),
             word: ((t - WORD_START) / (WORD_END - WORD_START)).clamp(0.0, 1.0),
-            dissolve: if t > DISSOLVE_START {
-                ((t - DISSOLVE_START) / (DISSOLVE_END - DISSOLVE_START)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
             glint: GLINT_FROM + ((t - GLINT_START) / (GLINT_END - GLINT_START)) * GLINT_SPAN,
         }
     }
@@ -247,11 +240,6 @@ impl Phase {
             (self.word * 1.7 - jitter * 0.7).clamp(0.0, 1.0)
         } else {
             ((self.sweep - ny) / 0.2).clamp(0.0, 1.0)
-        };
-        let reached = if self.dissolve > 0.0 {
-            reached * (1.0 - (self.dissolve * 1.7 - jitter * 0.7)).clamp(0.0, 1.0)
-        } else {
-            reached
         };
         reached >= BAYER8[y & 7][x & 7] * 0.7 + jitter * 0.3
     }
@@ -533,6 +521,25 @@ mod tests {
     #[test]
     fn raster_is_the_documented_size() {
         assert_eq!(LOCKUP.len(), ROW_BYTES * LOCKUP_H);
+    }
+
+    #[test]
+    fn reveal_holds_the_finished_frame_once() {
+        let first = Phase::new(GLINT_END, false);
+        let later = Phase::new(GLINT_END + 20.0, false);
+        for y in 0..8 {
+            for x in 0..8 {
+                let ny = y as f64 / 8.0;
+                assert_eq!(first.lit(x, y, ny, false), later.lit(x, y, ny, false));
+                assert_eq!(first.glint_at(ny, ny), later.glint_at(ny, ny));
+            }
+        }
+        // The finished frame is the fully swept lockup, not a dissolved one.
+        for y in 0..8 {
+            for x in 0..8 {
+                assert!(first.lit(x, y, 0.0, false));
+            }
+        }
     }
 
     #[test]
