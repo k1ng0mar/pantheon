@@ -23,19 +23,11 @@ use std::path::{Path, PathBuf};
 
 fn registry() -> ProfileRegistry {
     let mut reg = ProfileRegistry::new();
-    reg.insert(
-        "default",
-        AgentProfile {
-            policy: Some("coder".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    reg.insert("default", AgentProfile::default()).unwrap();
     reg.insert(
         "nyx",
         AgentProfile {
             display_name: Some("Nyx".into()),
-            policy: Some("coder".into()),
             ..Default::default()
         },
     )
@@ -44,7 +36,6 @@ fn registry() -> ProfileRegistry {
         "zeus",
         AgentProfile {
             display_name: Some("Zeus".into()),
-            policy: Some("coder".into()),
             ..Default::default()
         },
     )
@@ -53,8 +44,6 @@ fn registry() -> ProfileRegistry {
         "athena",
         AgentProfile {
             display_name: Some("Athena".into()),
-            // Read-only peer. The point of the permission tests.
-            policy: Some("reader".into()),
             ..Default::default()
         },
     )
@@ -64,7 +53,7 @@ fn registry() -> ProfileRegistry {
 
 fn runtime(dir: &Path, name: &str) -> AgentRuntime {
     let reg = registry();
-    let eff = reg.resolve(name, "coder").unwrap();
+    let eff = reg.resolve(name).unwrap();
     AgentRuntime::new(
         Supervisor::open(dir.to_path_buf()).unwrap(),
         reg,
@@ -113,7 +102,6 @@ fn a_child_profile_inherits_but_keeps_its_own_memory() {
         "default",
         AgentProfile {
             display_name: Some("Base".into()),
-            policy: Some("coder".into()),
             soul_file: Some("soul/base.md".into()),
             ..Default::default()
         },
@@ -128,7 +116,7 @@ fn a_child_profile_inherits_but_keeps_its_own_memory() {
         },
     )
     .unwrap();
-    let eff = reg.resolve("zeus", "coder").unwrap();
+    let eff = reg.resolve("zeus").unwrap();
     assert_eq!(
         eff.display_name.value, "Zeus",
         "the child overrides the name"
@@ -151,15 +139,16 @@ fn a_child_profile_inherits_but_keeps_its_own_memory() {
 }
 
 #[test]
-fn a_peer_resolves_its_own_policy_not_the_coordinators() {
-    let dir = tmp("peerpolicy");
+fn a_peer_keeps_its_own_identity_and_memory() {
+    let dir = tmp("peeridentity");
     let nyx = runtime(&dir, "nyx");
     let athena = nyx.for_profile("athena").unwrap();
-    assert_eq!(nyx.policy_preset(), "coder");
-    assert_eq!(
-        athena.policy_preset(),
-        "reader",
-        "a read-only peer must not inherit the coordinator's write preset"
+    assert_eq!(nyx.profile().name, "nyx");
+    assert_eq!(athena.profile().name, "athena");
+    assert_ne!(
+        nyx.memory_namespace(),
+        athena.memory_namespace(),
+        "a peer resolves its own namespace, never the coordinator's"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -332,16 +321,17 @@ fn failure_is_recorded_and_a_retry_reuses_the_same_task() {
 // -------------------------------------------------------------- security
 
 #[test]
-fn a_delegated_agent_retains_its_own_permissions() {
+fn a_delegated_agent_keeps_its_own_identity() {
     let dir = tmp("perms");
     let nyx = runtime(&dir, "nyx");
     let athena = nyx.for_profile("athena").unwrap();
 
-    // The receiving agent's policy is what governs its work, not the
-    // coordinator's. Athena resolves `reader`; Nyx's `coder` never applies.
-    assert_eq!(athena.policy_preset(), "reader");
-    assert_eq!(nyx.policy_preset(), "coder");
-    assert_eq!(athena.profile().policy.value, "reader");
+    // The receiving agent's identity is what governs its work, not the
+    // coordinator's. What it may do comes from the install's `[tools]`
+    // selection, so it is never per-agent policy state.
+    assert_eq!(athena.profile().name, "athena");
+    assert_eq!(nyx.profile().name, "nyx");
+    assert_ne!(athena.profile().agent_id, nyx.profile().agent_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -414,7 +404,7 @@ fn two_agents_cannot_share_one_namespace() {
         },
     )
     .unwrap();
-    let problems = reg.problems("coder");
+    let problems = reg.problems();
     assert!(
         problems
             .iter()

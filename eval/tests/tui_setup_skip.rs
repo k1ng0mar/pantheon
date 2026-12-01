@@ -101,7 +101,6 @@ fn recommended_answers() -> SetupAnswers {
         api_key_env: None,
         fallback_provider: None,
         fallback_model: None,
-        policy: None,
         tools: Some(tools),
         websearch: Some(websearch),
         browser: Some(browser),

@@ -2193,9 +2193,9 @@ fn agent_table_problems(all: &std::collections::HashMap<String, AgentIdentity>) 
             problems.push(e.to_string());
         }
     }
-    // `problems` covers registry-wide rules: unknown policies, namespace
-    // clashes, inheritance cycles, nonexistent parents.
-    problems.extend(reg.problems("coder").into_iter().map(|e| e.to_string()));
+    // `problems` covers registry-wide rules: namespace clashes, inheritance
+    // cycles, nonexistent parents.
+    problems.extend(reg.problems().into_iter().map(|e| e.to_string()));
     problems
 }
 
@@ -2719,6 +2719,11 @@ pub fn unknown_inner_keys(text: &str) -> Vec<String> {
     found
 }
 
+/// top-level keys this repository used to write and no longer understands.
+/// a stale key is dropped silently on load: the old value has no meaning any
+/// more, and warning on every start would be noise, not a fix.
+const RETIRED_CONFIG_KEYS: &[&str] = &["policy"];
+
 /// unknown top-level keys in a config document, sorted. pure so the load
 /// policy is unit-testable without touching the filesystem.
 pub fn unknown_config_keys(text: &str) -> Vec<String> {
@@ -2728,7 +2733,9 @@ pub fn unknown_config_keys(text: &str) -> Vec<String> {
     };
     let mut unknown: Vec<String> = table
         .keys()
-        .filter(|k| !KNOWN_CONFIG_KEYS.contains(&k.as_str()))
+        .filter(|k| {
+            !KNOWN_CONFIG_KEYS.contains(&k.as_str()) && !RETIRED_CONFIG_KEYS.contains(&k.as_str())
+        })
         .cloned()
         .collect();
     unknown.sort();
@@ -4506,6 +4513,9 @@ mod fix_pass4_leaf1_tests {
             "[modle]\nprovider = \"openai\"\n[model]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n";
         assert_eq!(unknown_config_keys(text), vec!["modle".to_string()]);
         assert!(unknown_config_keys("[model]\nprovider = \"openai\"\n").is_empty());
+        // A retired key is dropped silently: it parses, means nothing now, and
+        // must not warn on every start.
+        assert!(unknown_config_keys("policy = \"reader\"\n").is_empty());
         // unparseable documents report nothing here - the parse-error path
         // owns that case.
         assert!(unknown_config_keys("[model\n").is_empty());

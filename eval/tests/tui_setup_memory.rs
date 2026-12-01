@@ -45,7 +45,6 @@ fn native_memory_needs_no_followups_and_leaves_working_state() {
         api_key_env: None,
         fallback_provider: None,
         fallback_model: None,
-        policy: None,
         tools: Some(vec![ToolGroup::Memory]),
         websearch: None,
         browser: None,
