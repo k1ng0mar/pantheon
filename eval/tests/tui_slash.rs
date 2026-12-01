@@ -359,3 +359,49 @@ fn design_is_registered_in_the_command_catalog() {
         "palette suggests /design: {completions:?}"
     );
 }
+
+// ---------------------------------------------------- /queue and /theme ---
+
+#[test]
+fn queue_and_theme_announce_what_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = pantheon_tui::session::ANNOUNCE_MARK;
+    let mut state = TuiState::default();
+
+    // `/queue collect`: one line saying what the mode now is, and no report.
+    state.cmd_capture = Some(("/queue collect".to_string(), Vec::new()));
+    pantheon_tui::session::do_queue(&mut state, "collect");
+    let (_, lines) = state.cmd_capture.take().expect("the capture is closed");
+    assert_eq!(
+        lines,
+        vec![format!("{mark} Set the queue mode to collect (this session)")],
+        "{lines:?}"
+    );
+
+    // Bare `/queue` only reports, so it announces nothing: two rows of report
+    // and not one change.
+    state.cmd_capture = Some(("/queue".to_string(), Vec::new()));
+    pantheon_tui::session::do_queue(&mut state, "");
+    let (_, lines) = state.cmd_capture.take().expect("the capture is closed");
+    assert!(
+        lines.iter().all(|l| !l.starts_with(mark)),
+        "a report must not announce a change: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("queue mode: collect")),
+        "{lines:?}"
+    );
+
+    // `/theme light`: applied, saved, and announced the same way.
+    state.cmd_capture = Some(("/theme light".to_string(), Vec::new()));
+    pantheon_tui::session::do_theme(&mut state, "light", dir.path());
+    let (_, lines) = state.cmd_capture.take().expect("the capture is closed");
+    assert_eq!(
+        lines,
+        vec![format!(
+            "{mark} Set the theme to light and saved it for new sessions"
+        )],
+        "{lines:?}"
+    );
+    assert_eq!(state.theme.name, "light");
+}

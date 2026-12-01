@@ -212,6 +212,11 @@ The interaction surface is one model, not per-feature handlers.
 - Slash command results render as a small report instead of a wall of lines:
   a `label: value` column, bold section headers, dim child rows, one `✗` for a
   failure, and prose clipped to the width (`render_command_result`).
+- A command that changes something announces it once, above the report: one
+  `└` line under the echo, in the success colour (failure when the command
+  failed), saying which value it now has and whether it was saved
+  (`TuiState::announce`, the `↳` marker in the capture). Report-only commands
+  (`/status`, `/settings`, `/env`, `/help`) announce nothing.
 - `/skills` and `/skills lint` are Panels (`PanelKind::Skills`) over the same
   discovery `/skills` always used; Enter fills `/<name> ` into the composer.
   The `/` palette offers every installed skill as `/<name>` next to the
@@ -227,6 +232,14 @@ The interaction surface is one model, not per-feature handlers.
   (`PaletteState::hand_back`), so the next keystroke is ordinary text: nothing
   is lost, no key is trapped, and no empty "no matching command" box stands in
   front of the message being typed. Esc dismisses the list and keeps the text.
+- One row per command (`palette_rows`), not per usage form: `/goal` is one row
+  even though `COMMANDS` lists `clear`, `iterations` and `criteria` under it,
+  and a row still matches on every form sharing its name, so typing `clear`
+  reaches `/goal`. The name sits in one shared column (capped at 14) and the
+  description wraps under it with `wrap_words`, measured in display cells, so a
+  long description is read rather than cut. The selected command's whole block
+  is reversed and the window follows the selection, so the list never hides the
+  highlighted row.
 - Pasted paths are files in `session/files.rs`: `scan` turns the draft's tokens
   into `ComposerFile`s (cached by the draft text, because measuring an image
   reads the file), `chip_line` draws one width-clipped row above the box, and

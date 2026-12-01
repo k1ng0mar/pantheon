@@ -349,6 +349,92 @@ fn command_description(name: &str) -> &'static str {
         .unwrap_or("")
 }
 
+/// Marker that makes a captured line an announcement rather than report text.
+///
+/// `TuiState::announce` writes it, and `render_command_result` draws that line
+/// as the `└` branch under the command's echo.
+pub const ANNOUNCE_MARK: &str = "↳";
+
+/// One palette row per command, keyed the way `/help` keys its table.
+///
+/// `COMMANDS` lists every usage form (`/goal`, `/goal clear`, `/goal criteria
+/// add C | P`), which is ninety rows for forty-five commands; the palette
+/// shows each command once and offers the arguments on Tab. A bare name that
+/// only exists as a usage form (`/plugin`) takes that form's description.
+fn palette_rows() -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for (name, desc) in COMMANDS {
+        if name.starts_with("/<") {
+            continue;
+        }
+        let bare = name.split_whitespace().next().unwrap_or(*name);
+        match rows.iter().position(|(n, _)| n.as_str() == bare) {
+            // The bare entry is the command's own description; a usage form
+            // only names it when the command has no bare entry.
+            Some(i) => {
+                if *name == bare {
+                    rows[i].1 = (*desc).to_string();
+                }
+            }
+            None => rows.push((bare.to_string(), (*desc).to_string())),
+        }
+    }
+    rows
+}
+
+/// Rank bucket of one palette row for `q`: 0 when the name starts the query,
+/// 1 when a word in any usage form does, 2 when a usage form contains it, 3
+/// when the description does, and `None` when nothing matches.
+///
+/// The usage forms that share the name are what makes `/goal clear` suggest
+/// `/goal` without a second row for every argument.
+fn palette_bucket(name: &str, desc: &str, q: &str) -> Option<usize> {
+    let mut forms: Vec<&str> = vec![name];
+    for (form, _) in COMMANDS {
+        if form.split_whitespace().next().unwrap_or(*form) == name {
+            forms.push(*form);
+        }
+    }
+    if squash(name).trim_start_matches('/').starts_with(q) {
+        return Some(0);
+    }
+    if forms.iter().any(|form| {
+        form.split_whitespace()
+            .any(|w| squash(w).trim_start_matches('/').starts_with(q))
+    }) {
+        return Some(1);
+    }
+    if forms.iter().any(|form| squash(form).contains(q)) {
+        return Some(2);
+    }
+    if squash(desc).contains(q) {
+        return Some(3);
+    }
+    None
+}
+
+/// Whether a command takes an argument, so Tab leaves a space after it.
+///
+/// True for a command with any usage form in `COMMANDS`, optional or not, and
+/// for every verb command: that trailing space is what
+/// `arg_completion_query` needs on its way to the verb list.
+fn takes_args(name: &str) -> bool {
+    let bare = name.split_whitespace().next().unwrap_or(name);
+    COMMANDS.iter().any(|(form, _)| {
+        let head = form.split_whitespace().next().unwrap_or(*form);
+        head == bare && form.len() > bare.len()
+    }) || VERB_COMMANDS.iter().any(|(cmd, _)| *cmd == bare)
+}
+
+/// Whether the typed text is exactly a usage form from `COMMANDS`.
+///
+/// Enter runs such a form rather than the row it matches: the `/goal` row
+/// matches `/goal clear`, and clearing the goal is what the operator typed.
+fn is_usage_form(typed: &str) -> bool {
+    let typed = squash(typed);
+    COMMANDS.iter().any(|(form, _)| squash(form) == typed)
+}
+
 /// `(picker)` / `(panel)` marker for a bare command that opens one.
 ///
 /// Only the entry that *is* the bare command (or takes optional arguments)
@@ -469,29 +555,24 @@ impl PaletteState {
         }
     }
 
-    /// matching registry entries, ranked, plus every installed skill as
-    /// `/<name>`; `<...>` command entries are offered too, with the suffix
-    /// stripped on Enter.
+    /// One row per command, ranked, plus every installed skill as `/<name>`.
     ///
-    /// Rank order: name starts the query, then any word in the name starts
-    /// it, then the name contains it, then the description contains it. So
-    /// `agents` offers `/agents` before `/settings` (whose desc happens to
-    /// mention agents), and `/` separators never decide a match.
+    /// A row matches on every usage form that shares its name, so typing
+    /// `clear` reaches `/goal` instead of a second row for `/goal clear`.
+    ///
+    /// Rank order: name starts the query, then any word in any usage form
+    /// starts it, then a usage form contains it, then the description
+    /// contains it. So `agents` offers `/agents` before `/settings` (whose
+    /// desc happens to mention agents), and `/` separators never decide a
+    /// match.
     pub fn filtered(&self) -> Vec<(String, String)> {
-        let mut offered: Vec<(String, String)> = COMMANDS
-            .iter()
-            .filter(|(name, _desc)| !name.starts_with("/<"))
-            .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
-            .collect();
+        let mut offered = palette_rows();
         for (name, desc) in &self.skills {
             let bare = name.split_whitespace().next().unwrap_or(name.as_str());
             // A built-in command of the same name keeps its meaning: the
             // skill stays runnable by typing it, but the palette never
             // offers two rows that mean different things.
-            if offered
-                .iter()
-                .any(|(n, _)| n.split_whitespace().next().unwrap_or(n.as_str()) == bare)
-            {
+            if offered.iter().any(|(n, _)| n.as_str() == bare) {
                 continue;
             }
             offered.push((name.clone(), desc.clone()));
@@ -504,27 +585,10 @@ impl PaletteState {
         // never decides the rank: typing `agents` must reach `/agents`.
         let q = typed.trim_start_matches('/');
         let mut buckets: [Vec<(String, String)>; 4] = Default::default();
-        // Borrow the row while its bucket is decided, then move it in: the
-        // tuple owns its strings, so destructuring it first would leave
-        // `entry` partially moved.
+        // `palette_bucket` decides the rank from the row alone, so the row is
+        // moved into its bucket afterwards without a borrow to unwind.
         for entry in offered {
-            let (name, desc) = (&entry.0, &entry.1);
-            let full = squash(name);
-            let head = squash(name.split_whitespace().next().unwrap_or(name.as_str()));
-            let bucket = if head.trim_start_matches('/').starts_with(q) {
-                Some(0)
-            } else if name
-                .split_whitespace()
-                .any(|w| squash(w).trim_start_matches('/').starts_with(q))
-            {
-                Some(1)
-            } else if full.contains(q) {
-                Some(2)
-            } else if squash(desc).contains(q) {
-                Some(3)
-            } else {
-                None
-            };
+            let bucket = palette_bucket(&entry.0, &entry.1, q);
             if let Some(b) = bucket {
                 buckets[b].push(entry);
             }
@@ -540,6 +604,11 @@ impl PaletteState {
     /// a typed path runs nothing at all: it is a message, not a command.
     pub fn enter_choice(input: &str, matches: &[(String, String)], sel: usize) -> Option<String> {
         let typed = format!("/{}", input.trim());
+        // A typed usage form runs as typed: `/goal clear` clears the goal, so
+        // the `/goal` row it matches must not swallow the verb.
+        if is_usage_form(&typed) {
+            return Some(typed);
+        }
         if let Some((name, _)) = matches.iter().find(|(name, _)| {
             name.split_whitespace()
                 .next()
@@ -840,6 +909,11 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
     ("/plugins", &["search", "import"]),
     ("/plugin", &["import", "search"]),
     ("/project", &["new", "set", "clear", "list", "move"]),
+    // The criteria and iteration forms left the palette, so the verbs are
+    // reachable by typing the command and pressing Tab.
+    ("/goal", &["clear", "iterations", "criteria"]),
+    // `/swarm tree` is a report; `new` and `retry` are the forms that act.
+    ("/swarm", &["new", "retry", "tree"]),
     ("/worktree", &["move", "list", "path"]),
     ("/oauth", &["status", "logout", "login"]),
     ("/mcp", &["reload"]),
@@ -1044,6 +1118,69 @@ fn theme_options(state: &TuiState) -> Vec<InlineOption> {
             },
         })
         .collect()
+}
+
+/// `/theme [name]`: pick a theme, or set one and save it for new sessions.
+///
+/// `arg` is what follows `/theme`. The inline picker, a typed name and the
+/// tests all reach the same code, and a change is announced once
+/// ([`TuiState::announce`]) instead of printed as two rows.
+pub fn do_theme(state: &mut TuiState, arg: &str, data_dir: &std::path::Path) {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let options = theme_options(state);
+        let sel = options
+            .iter()
+            .position(|o| o.value == state.theme.name)
+            .unwrap_or(0);
+        state.inline_select = Some(InlineSelect {
+            kind: InlineSelectKind::Theme,
+            title: "Theme",
+            options,
+            sel,
+        });
+        return;
+    }
+    if !state.set_theme(arg) {
+        state.add_status(format!(
+            "unknown theme '{arg}'; try: {}",
+            theme::Theme::all_names().join(", ")
+        ));
+        return;
+    }
+    let applied = state.theme.name;
+    match theme::save_theme(data_dir, applied) {
+        Ok(()) => state.announce(format!(
+            "Set the theme to {applied} and saved it for new sessions"
+        )),
+        Err(e) => state.add_status(format!(
+            "Set the theme to {applied} for this session; saving it failed: {}",
+            e.cause
+        )),
+    }
+}
+
+/// `/queue [mode]`: say or set what a message sent mid-turn does.
+///
+/// `arg` is what follows `/queue`. Bare is a report and announces nothing; a
+/// mode is a change, and says what it now is.
+pub fn do_queue(state: &mut TuiState, arg: &str) {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        state.add_status(format!("queue mode: {}", state.queue_mode.as_str()));
+        state.add_status(
+            "steer folds text into the running turn; followup queues the newest (replacing); collect merges a burst into one turn; interrupt cancels and runs this next"
+                .to_string(),
+        );
+        return;
+    }
+    match pantheon_api::config::QueueMode::parse(arg) {
+        Some(mode) => {
+            state.queue_mode = mode;
+            state.announce(format!("Set the queue mode to {} (this session)", mode.as_str()));
+        }
+        None => state.add_status("usage: /queue steer|followup|collect|interrupt".to_string()),
+    }
 }
 
 /// Installed skill names, discovered exactly as `/skills` lists them.
@@ -4546,6 +4683,23 @@ impl TuiState {
         self.scroll_to_bottom();
     }
 
+    /// Say what a command changed, one line under its echo.
+    ///
+    /// A command that changes a setting says which value it now has and whether
+    /// it was saved, before any report or warning it prints;
+    /// `render_command_result` draws the line as `└ …` in the success colour
+    /// (failure when the command failed). Report-only commands (`/status`,
+    /// `/settings`, `/help`) never call this: they changed nothing to announce.
+    pub fn announce(&mut self, text: String) {
+        if self.cmd_capture.is_some() {
+            self.add_status(format!("{ANNOUNCE_MARK} {text}"));
+            return;
+        }
+        // Outside a slash command (the inline picker, the permissions panel)
+        // there is no echo to sit under, so the sentence is the whole line.
+        self.add_status(text);
+    }
+
     /// Report a failure the operator has to see.
     ///
     /// Failures used to go to `status_line`, which only the form-fill prompt
@@ -5890,24 +6044,17 @@ fn apply_inline_selection(
                 level,
                 session.reasoning_budget(),
             ) {
-                Ok(()) => state.add_status(format!("reasoning → {} (saved)", level.as_str())),
+                Ok(()) => state.announce(format!(
+                    "Set reasoning to {} and saved it for new sessions",
+                    level.as_str()
+                )),
                 Err(e) => state.add_status(format!(
-                    "reasoning → {} for this session; save failed: {e}",
+                    "Set reasoning to {} for this session; saving it failed: {e}",
                     level.as_str()
                 )),
             }
         }
-        InlineSelectKind::Theme => {
-            if state.set_theme(&option.value) {
-                let applied = state.theme.name;
-                match theme::save_theme(&crate::terminal::data_dir(), applied) {
-                    Ok(()) => state.add_status(format!("theme: {applied}")),
-                    Err(e) => state.add_status(format!("theme applied, not saved: {}", e.cause)),
-                }
-            } else {
-                state.add_status(format!("unknown theme '{}'", option.value));
-            }
-        }
+        InlineSelectKind::Theme => do_theme(state, &option.value, &crate::terminal::data_dir()),
     }
 }
 
@@ -5995,36 +6142,128 @@ fn render_arg_complete(f: &mut Frame, area: Rect, state: &TuiState) {
     f.render_widget(para, popup);
 }
 
-/// The `/` command palette: a centered popup listing the filtered
-/// registry entries with their descriptions. The selected row is
-/// highlighted and the title names the keys; with nothing to suggest it does
-/// not draw at all.
+/// Split `text` into lines no wider than `width` display cells.
+///
+/// Words are never cut, so a word wider than the line takes a line of its own
+/// and the caller clips that line. Measured with `markdown::char_width`, so CJK
+/// and emoji count the cells they occupy instead of as chars.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let w: usize = word.chars().map(crate::markdown::char_width).sum();
+        if used > 0 && used + 1 + w > width {
+            out.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        if used > 0 {
+            line.push(' ');
+            used += 1;
+        }
+        line.push_str(word);
+        used += w;
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// One palette row as `(name column, description column)` lines.
+///
+/// The first line carries the name, later lines repeat only the padding, so a
+/// wrapped description reads as one paragraph under the shared name column.
+fn palette_lines(name: &str, desc: &str, name_w: usize, desc_w: usize) -> Vec<(String, String)> {
+    let cells: usize = name.chars().map(crate::markdown::char_width).sum();
+    let pad = " ".repeat(name_w.saturating_sub(cells));
+    let indent = " ".repeat(name_w + 2);
+    wrap_words(desc, desc_w)
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            if i == 0 {
+                (format!("  {name}{pad}  "), chunk)
+            } else {
+                (format!("  {indent}"), chunk)
+            }
+        })
+        .collect()
+}
+
+/// First block of a window `rows` tall that still contains `sel`.
+///
+/// A block can be several lines tall, so the window starts as early as the
+/// selection allows and stops at `rows`: the selected command is never drawn
+/// outside the popup.
+fn window_start(sizes: &[usize], sel: usize, rows: usize) -> usize {
+    if sizes.is_empty() {
+        return 0;
+    }
+    let sel = sel.min(sizes.len() - 1);
+    let mut start = sel;
+    let mut used = sizes[sel];
+    while start > 0 {
+        let prev = sizes[start - 1];
+        if used + prev > rows {
+            break;
+        }
+        used += prev;
+        start -= 1;
+    }
+    start
+}
+
+/// The `/` command palette: a centered popup listing one row per command, the
+/// description wrapped under the shared name column, the whole block of the
+/// selected command highlighted and always inside the window. The title names
+/// the group and the keys; with nothing to suggest it does not draw at all.
 fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
     let Some(p) = state.palette.as_ref() else {
         return;
     };
     let th = &state.theme;
     let items = p.filtered();
-    let rows = items.len().min(10);
-    if rows == 0 {
+    if items.is_empty() {
         // Nothing to suggest: no popup at all. The palette closes itself on
-        // the same keystroke, and an empty box saying "no matching command"
-        // would only stand in front of the message being typed.
+        // the same keystroke, and an empty box would only stand in front of
+        // the message being typed.
         return;
     }
-    // Width: longest "name  desc" row, clamped to the terminal.
-    let mut inner_w = format!("/{}_", p.input).len();
-    for (name, desc) in items.iter().take(rows) {
-        inner_w = inner_w.max(format!("  {name:<22} {desc}").len());
-    }
-    let inner_w = (inner_w as u16 + 4).clamp(30, area.width.saturating_sub(4).max(30));
-    // The typed line, the blank separator under it, the rows and the border.
-    let height = (rows as u16 + 4).min(area.height.saturating_sub(4).max(6));
-    let x = area.x + (area.width.saturating_sub(inner_w)) / 2;
+    // Width from the terminal, so a description wraps instead of being cut:
+    // 44 cells is the narrow end of readable, 88 the wide end.
+    let popup_w = area.width.saturating_sub(8).clamp(44, 88).min(area.width);
+    let text_w = popup_w.saturating_sub(2) as usize; // inside the border
+    // One name column for the whole list, capped so a long name cannot push
+    // every description off the row.
+    let name_w = items
+        .iter()
+        .map(|(name, _)| name.chars().map(crate::markdown::char_width).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+        .min(14);
+    let desc_x = 2 + name_w + 2;
+    let desc_w = text_w.saturating_sub(desc_x).max(12);
+    let blocks: Vec<Vec<(String, String)>> = items
+        .iter()
+        .map(|(name, desc)| palette_lines(name, desc, name_w, desc_w))
+        .collect();
+    let sizes: Vec<usize> = blocks.iter().map(Vec::len).collect();
+    // Height: the typed line, the blank under it, the rows and the border, up
+    // to half the screen so the transcript stays visible behind the popup.
+    let half = (area.height / 2).max(6);
+    let height = half.min(area.height);
+    let body_rows = usize::from(height.saturating_sub(4));
+    let start = window_start(&sizes, p.sel, body_rows);
+    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 3;
-    let popup = Rect::new(x, y, inner_w, height);
+    let popup = Rect::new(x, y, popup_w, height);
     f.render_widget(Clear, popup);
-    let mut lines: Vec<Line> = Vec::with_capacity(rows + 2);
+    let mut lines: Vec<Line> = Vec::with_capacity(body_rows + 2);
     lines.push(Line::from(vec![
         Span::styled(
             "/",
@@ -6034,25 +6273,10 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         Span::styled("▌", Style::default().fg(th.primary)),
     ]));
     lines.push(Line::from(""));
-    for (i, (name, desc)) in items.iter().take(rows).enumerate() {
-        let row = format!("  {name:<22} {desc}");
-        // Middle-ellipsis the description when the popup is narrower
-        // than the row: the command name stays readable.
-        let row = if row.len() > inner_w as usize - 2 {
-            let keep = inner_w as usize - 5;
-            format!("{}...", row.chars().take(keep).collect::<String>())
-        } else {
-            row
-        };
-        // The name column is 24 chars wide ("  " + 22 padded): split the
-        // row there so the command name keeps its primary color. The
-        // selected row renders reversed, like every other picker.
-        let split = row
-            .char_indices()
-            .nth(24)
-            .map(|(b, _)| b)
-            .unwrap_or(row.len());
-        let (head, tail) = row.split_at(split);
+    let mut drawn = 0usize;
+    'rows: for (i, block) in blocks.iter().enumerate().skip(start) {
+        // The whole block of the selected command is reversed, so a wrapped
+        // description cannot read as a second row.
         let row_style = if i == p.sel {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
@@ -6068,10 +6292,16 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             Style::default().fg(th.dim)
         };
-        lines.push(Line::from(vec![
-            Span::styled(head.to_string(), head_style),
-            Span::styled(tail.to_string(), tail_style),
-        ]));
+        for (head, tail) in block {
+            if drawn >= body_rows {
+                break 'rows;
+            }
+            drawn += 1;
+            lines.push(Line::from(vec![
+                Span::styled(head.clone(), head_style),
+                Span::styled(tail.clone(), tail_style),
+            ]));
+        }
     }
     // The header names the group the selected command belongs to, read from
     // the same table `/help all` uses: the palette teaches the shape of the
@@ -8727,6 +8957,9 @@ fn fmt_elapsed(ms: u64) -> String {
 ///
 /// Commands print three shapes, so the renderer recognises exactly those and
 /// leaves anything else as it is:
+/// - a `↳` line announced by [`TuiState::announce`] is drawn first, as the
+///   `└` branch under the echo, in the success colour (failure when the
+///   command failed): that is what the command changed;
 /// - `label: value` rows are aligned in one column with a dim label, which
 ///   turns `/status`, `/settings` and `/env` into something readable;
 /// - a short `heading:` line becomes a bold section header;
@@ -8753,9 +8986,29 @@ fn render_command_result(
         .max()
         .unwrap_or(0)
         .min(16);
+    // Announcements first: a command that changed something says what it
+    // changed before it prints a report or a warning. `TuiState::announce`
+    // marks the captured line, and the marker becomes the `└` branch under the
+    // echo in the success colour (failure when the command failed).
+    let announce_color = if failed { th.failure } else { th.success };
+    for raw in body.iter().take(MAX_LINES) {
+        if let Some(text) = raw.trim_start().strip_prefix(ANNOUNCE_MARK) {
+            lines.push(Line::from(vec![
+                Span::styled("  └ ", Style::default().fg(announce_color)),
+                Span::styled(
+                    clip_to_width(text.trim(), width.saturating_sub(4)),
+                    Style::default().fg(announce_color),
+                ),
+            ]));
+        }
+    }
     let mut last_blank = true; // no blank line right under the echo
     for raw in body.iter().take(MAX_LINES) {
         let text = raw.trim_end();
+        // Drawn above as the announcement, not as part of the report.
+        if text.trim_start().starts_with(ANNOUNCE_MARK) {
+            continue;
+        }
         if text.trim().is_empty() {
             if !last_blank {
                 lines.push(Line::from(""));
@@ -10302,7 +10555,7 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
     if arg == "clear" {
         state.goal = None;
         session.set_goal(None);
-        state.add_status("goal cleared".into());
+        state.announce("Cleared the goal".into());
         return;
     }
     // `/goal criteria ...` edits the ideal-state criteria. Kept separate
@@ -10346,7 +10599,9 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
         max_iterations,
         criteria: Vec::new(),
     });
-    state.add_status(format!("goal set ({max_iterations} iterations): {text}"));
+    state.announce(format!(
+        "Set the goal ({max_iterations} iterations): {text}"
+    ));
 }
 
 /// `/todos` - inspect the session's todo list. Read-only: the agent
@@ -10572,7 +10827,7 @@ fn do_nightly(state: &mut TuiState, tx: &std::sync::mpsc::Sender<TuiEvent>, cmd:
         crate::nightly_cli::NightlySub::On => {
             match crate::nightly_cli::persist_nightly_enabled(&data_dir, true) {
                 Ok(()) => {
-                    state.add_status("nightly pass: on (persisted to [nightly])".into());
+                    state.announce("Turned the nightly pass on and saved it to [nightly]".into());
                     // Explicit `true` enables the pass even with no model
                     // pin - say so, and show how to pin one, instead of
                     // pretending a pinned model is in play.
@@ -10587,7 +10842,9 @@ fn do_nightly(state: &mut TuiState, tx: &std::sync::mpsc::Sender<TuiEvent>, cmd:
         }
         crate::nightly_cli::NightlySub::Off => {
             match crate::nightly_cli::persist_nightly_enabled(&data_dir, false) {
-                Ok(()) => state.add_status("nightly pass: off (persisted to [nightly])".into()),
+                Ok(()) => {
+                    state.announce("Turned the nightly pass off and saved it to [nightly]".into())
+                }
                 Err(e) => state.add_status(format!("nightly: {e}")),
             }
         }
@@ -13071,13 +13328,14 @@ fn tui_loop(
                             }
                             // Tab completes instead of executing: the pick lands
                             // in the composer so arguments can be typed, and a
-                            // command that takes arguments gets a trailing space.
+                            // command that takes arguments gets a trailing space
+                            // (`takes_args`) so a second Tab completes them.
                             KeyCode::Tab => {
                                 let matches = p.filtered();
                                 insert_cmd = matches.get(p.sel).map(|(name, _)| {
                                     let bare =
                                         name.split_whitespace().next().unwrap_or(name.as_str());
-                                    if name.contains(' ') {
+                                    if takes_args(bare) {
                                         format!("{bare} ")
                                     } else {
                                         bare.to_string()
@@ -14205,8 +14463,8 @@ fn save_policy_preset(
                 panel.baseline = policy.clone();
                 panel.draft = None;
             }
-            state.add_status(format!(
-                "policy preset → {} (saved to config.toml)",
+            state.announce(format!(
+                "Applied the {} policy preset and saved it to config.toml",
                 preset.as_str()
             ));
         }
@@ -14327,7 +14585,9 @@ fn apply_model_switch(state: &mut TuiState, session: &Arc<Session>, provider: &s
     // config changes. `persist_model_choice` stays for an explicit save
     // command; nothing calls it from a picker any more.
     let _ = persist_model_choice;
-    state.add_status(format!("model → {provider}/{model} for this session"));
+    state.announce(format!(
+        "Set the model to {provider}/{model} for this session; the default model is unchanged"
+    ));
     // Key warning against the *resolved* key env var, not only a catalog row's
     // explicit `key_env`: the default `PANTHEON_KEY_<ID>` and custom-provider keys get
     // the same warning before the first 401. `<data_dir>/.env` counts as set - the
@@ -15585,14 +15845,16 @@ fn handle_slash_inner(
                     let _ = supervisor.start_run(&state.session_id);
                 }
                 match supervisor.ledger_set_run_project(&state.session_id, Some(&name)) {
-                    Ok(()) => state.add_status(format!("session → project \u{201c}{name}\u{201d}")),
+                    Ok(()) => state.announce(format!(
+                        "Set this session's project to \u{201c}{name}\u{201d}"
+                    )),
                     Err(e) => state.add_status(format!("/project: {e}")),
                 }
                 return;
             }
             "clear" => {
                 match supervisor.ledger_set_run_project(&state.session_id, None) {
-                    Ok(()) => state.add_status("session removed from its project".into()),
+                    Ok(()) => state.announce("Removed this session from its project".into()),
                     Err(e) => state.add_status(format!("/project: {e}")),
                 }
                 return;
@@ -15936,11 +16198,13 @@ fn handle_slash_inner(
             return;
         }
         match persist_reasoning(&crate::terminal::data_dir(), session.reasoning(), budget) {
-            Ok(()) => state.add_status(match budget {
-                Some(b) => format!("reasoning budget → {b} (saved)"),
-                None => "reasoning budget cleared (saved)".into(),
+            Ok(()) => state.announce(match budget {
+                Some(b) => format!("Set the reasoning budget to {b} tokens and saved it"),
+                None => "Cleared the reasoning budget and saved it".to_string(),
             }),
-            Err(e) => state.add_status(format!("budget set for this session; save failed: {e}")),
+            Err(e) => state.add_status(format!(
+                "Set the budget for this session; saving it failed: {e}"
+            )),
         }
         return;
     }
@@ -15964,9 +16228,12 @@ fn handle_slash_inner(
                     level,
                     session.reasoning_budget(),
                 ) {
-                    Ok(()) => state.add_status(format!("reasoning → {} (saved)", level.as_str())),
+                    Ok(()) => state.announce(format!(
+                        "Set reasoning to {} and saved it for new sessions",
+                        level.as_str()
+                    )),
                     Err(e) => state.add_status(format!(
-                        "reasoning → {} for this session; save failed: {e}",
+                        "Set reasoning to {} for this session; saving it failed: {e}",
                         level.as_str()
                     )),
                 }
@@ -16064,49 +16331,17 @@ fn handle_slash_inner(
         return;
     }
     if cmd == "/theme" || cmd.starts_with("/theme ") {
-        // Live theme switching with persistence: the name goes to
-        // `[tui] theme` in config.toml so the next launch restores it.
-        let arg = cmd.strip_prefix("/theme").unwrap_or("").trim();
-        if arg.is_empty() {
-            let options = theme_options(state);
-            let sel = options
-                .iter()
-                .position(|o| o.value == state.theme.name)
-                .unwrap_or(0);
-            state.inline_select = Some(InlineSelect {
-                kind: InlineSelectKind::Theme,
-                title: "Theme",
-                options,
-                sel,
-            });
-        } else if state.set_theme(arg) {
-            let applied = state.theme.name;
-            match theme::save_theme(&crate::terminal::data_dir(), applied) {
-                Ok(()) => state.add_status(format!("theme: {applied}")),
-                Err(e) => state.add_status(format!("theme applied, not saved: {}", e.cause)),
-            }
-        } else {
-            state.add_status(format!(
-                "unknown theme '{arg}'; try: {}",
-                theme::Theme::all_names().join(", ")
-            ));
-        }
+        // Live theme switching with persistence: the name goes to `[tui]
+        // theme` in config.toml so the next launch restores it.
+        do_theme(
+            state,
+            cmd.strip_prefix("/theme").unwrap_or(""),
+            &crate::terminal::data_dir(),
+        );
         return;
     }
     if cmd == "/queue" || cmd.starts_with("/queue ") {
-        let arg = cmd.strip_prefix("/queue").unwrap_or("").trim();
-        if arg.is_empty() {
-            state.add_status(format!("queue mode: {}", state.queue_mode.as_str()));
-            state.add_status(
-                "steer folds text into the running turn; followup queues the newest (replacing); collect merges a burst into one turn; interrupt cancels and runs this next"
-                    .to_string(),
-            );
-        } else if let Some(mode) = pantheon_api::config::QueueMode::parse(arg) {
-            state.queue_mode = mode;
-            state.add_status(format!("queue mode → {} (this session)", mode.as_str()));
-        } else {
-            state.add_status("usage: /queue steer|followup|collect|interrupt".to_string());
-        }
+        do_queue(state, cmd.strip_prefix("/queue").unwrap_or(""));
         return;
     }
     if cmd == "/vim" || cmd.starts_with("/vim ") {
@@ -16134,12 +16369,15 @@ fn handle_slash_inner(
         }
         let word = if enabled { "on" } else { "off" };
         match vim::save_vim(&crate::terminal::data_dir(), enabled) {
-            Ok(()) => state.add_status(if enabled {
-                "vim mode: on (-- NORMAL --)".into()
+            Ok(()) => state.announce(if enabled {
+                "Turned vim mode on (-- NORMAL --) and saved it for new sessions".to_string()
             } else {
-                "vim mode: off".into()
+                "Turned vim mode off and saved it for new sessions".to_string()
             }),
-            Err(e) => state.add_status(format!("vim {word} (not saved: {})", e.cause)),
+            Err(e) => state.add_status(format!(
+                "Turned vim mode {word} for this session; saving it failed: {}",
+                e.cause
+            )),
         }
         return;
     }
@@ -19697,10 +19935,19 @@ mod palette_tests {
             all.iter().all(|(n, _)| !n.starts_with("/<")),
             "dynamic /<skill> entry offered: {all:?}"
         );
+        // One row per command, not per usage form: the arguments are reachable
+        // by typing them or on Tab, not as rows of their own.
+        let mut bare: Vec<String> = COMMANDS
+            .iter()
+            .filter(|(name, _)| !name.starts_with("/<"))
+            .map(|(name, _)| name.split_whitespace().next().unwrap_or(*name).to_string())
+            .collect();
+        bare.sort();
+        bare.dedup();
         assert_eq!(
             all.len(),
-            COMMANDS.len() - 1,
-            "palette should offer every command except the dynamic /<skill> entry"
+            bare.len(),
+            "palette should offer one row per command"
         );
     }
 
@@ -19783,7 +20030,17 @@ mod palette_tests {
     fn plugin_and_plugins_have_distinct_meanings() {
         let all = palette("").filtered();
         assert!(all.iter().any(|(n, _)| n == "/plugins"));
-        assert!(all.iter().any(|(n, _)| n.starts_with("/plugin import")));
+        // `/plugin` has no bare entry, so it takes the description of its
+        // only usage form.
+        let plugin = all
+            .iter()
+            .find(|(n, _)| n == "/plugin")
+            .map(|(_, d)| d.as_str());
+        assert_eq!(
+            plugin,
+            Some("Install a plugin from a URL or clawhub slug"),
+            "{all:?}"
+        );
     }
 
     #[test]
@@ -19815,6 +20072,194 @@ mod palette_tests {
         );
         assert_eq!(normalize_command_alias("/quit").as_deref(), Some("/exit"));
         assert_eq!(normalize_command_alias("/collab"), None);
+    }
+
+    #[test]
+    fn a_usage_form_suggests_its_command_once() {
+        // `/goal clear` is the `/goal` row: one command, arguments on Tab.
+        let hit = palette("goal clear").filtered();
+        assert_eq!(hit.first().map(|(n, _)| n.as_str()), Some("/goal"), "{hit:?}");
+        assert_eq!(
+            hit.iter().filter(|(n, _)| n == "/goal").count(),
+            1,
+            "{hit:?}"
+        );
+        // the verb alone reaches the command too, so clearing the goal is one
+        // word away from the empty palette
+        let verb = palette("clear").filtered();
+        assert!(verb.iter().any(|(n, _)| n == "/goal"), "{verb:?}");
+        // and a typed usage form still runs as typed
+        assert_eq!(
+            PaletteState::enter_choice("goal clear", &hit, 0).as_deref(),
+            Some("/goal clear")
+        );
+    }
+
+    #[test]
+    fn tab_leaves_a_space_only_for_commands_that_take_arguments() {
+        for name in ["/goal", "/theme", "/vim", "/plugin", "/swarm", "/model"] {
+            assert!(takes_args(name), "{name} takes arguments");
+        }
+        for name in ["/clear", "/exit", "/todos", "/checkpoints", "/stats"] {
+            assert!(!takes_args(name), "{name} takes none");
+        }
+        // that space is what the verb popup needs to open
+        assert_eq!(
+            arg_completion_query("/goal "),
+            Some(("/goal", None, String::new()))
+        );
+        assert!(arg_completion_candidates("/goal", None).contains(&"clear".to_string()));
+        assert!(arg_completion_candidates("/swarm", None).contains(&"retry".to_string()));
+    }
+
+    #[test]
+    fn wrap_words_keeps_every_word() {
+        assert_eq!(wrap_words("", 10), vec![String::new()]);
+        // a word wider than the line takes a line of its own, never cut
+        assert_eq!(
+            wrap_words("abcdefghij bc", 4),
+            vec!["abcdefghij".to_string(), "bc".to_string()]
+        );
+        assert_eq!(
+            wrap_words("one two three", 7),
+            vec!["one two".to_string(), "three".to_string()]
+        );
+        // CJK cells count two wide, so three fit a six-cell line
+        assert_eq!(
+            wrap_words("日本語 語", 6),
+            vec!["日本語".to_string(), "語".to_string()]
+        );
+    }
+
+    #[test]
+    fn every_palette_line_fits_the_popup() {
+        let items = palette("").filtered();
+        for width in [44u16, 60, 88] {
+            let text_w = width.saturating_sub(2) as usize;
+            let name_w = items
+                .iter()
+                .map(|(n, _)| n.chars().map(crate::markdown::char_width).sum::<usize>())
+                .max()
+                .unwrap_or(0)
+                .min(14);
+            let desc_x = 2 + name_w + 2;
+            let desc_w = text_w.saturating_sub(desc_x).max(12);
+            for (name, desc) in &items {
+                let block = palette_lines(name, desc, name_w, desc_w);
+                assert!(!block.is_empty(), "{name} drew nothing");
+                for (i, (head, tail)) in block.iter().enumerate() {
+                    let cells: usize = head.chars().map(crate::markdown::char_width).sum();
+                    assert!(cells >= desc_x, "{name} drifted out of the name column");
+                    if i > 0 {
+                        assert!(head.trim().is_empty(), "{name} repeats its name: {head:?}");
+                    }
+                    let tail_cells: usize = tail.chars().map(crate::markdown::char_width).sum();
+                    assert!(
+                        desc_x + tail_cells <= text_w || !tail.contains(' '),
+                        "{name} overflows a {width}-cell popup: {head}{tail}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_description_wraps_in_full_under_the_name_column() {
+        let desc = "steer folds text into the running turn; followup queues the newest \
+                    (replacing); collect merges a burst into one turn; interrupt cancels \
+                    and runs this next";
+        let block = palette_lines("/queue", desc, 6, 20);
+        assert!(block.len() > 2, "must wrap: {block:?}");
+        // the name is drawn once, and every later line keeps the indent
+        assert_eq!(
+            block.iter().filter(|(head, _)| head.contains("/queue")).count(),
+            1,
+            "{block:?}"
+        );
+        let joined: String = block
+            .iter()
+            .map(|(head, tail)| format!("{head}{tail}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for word in desc.split_whitespace() {
+            assert!(joined.contains(word), "lost {word}: {block:?}");
+        }
+    }
+
+    #[test]
+    fn the_selected_command_is_drawn_past_the_first_rows() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut state = TuiState::new("test-session".into(), "test/test".into(), 0);
+        let rows = palette("").filtered();
+        assert!(rows.len() > 30, "need a long list: {}", rows.len());
+        state.palette = Some(PaletteState {
+            input: String::new(),
+            sel: 30,
+            skills: Vec::new(),
+        });
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        term.draw(|f| render_palette(f, f.area(), &state)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let lines: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        let selected = rows[30].0.clone();
+        let y = lines
+            .iter()
+            .position(|l| l.contains(selected.as_str()))
+            .unwrap_or_else(|| panic!("the selected row is not drawn:\n{}", lines.join("\n")));
+        // the whole block of the selection is reversed, not only its name
+        let reversed = (0..buf.area.width)
+            .filter(|x| {
+                buf[(*x, y as u16)]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            })
+            .count();
+        assert!(
+            reversed > selected.len(),
+            "the selected block must be reversed: {selected}"
+        );
+    }
+
+    #[test]
+    fn an_announcement_is_one_branch_under_the_echo() {
+        let th = crate::session::theme::Theme::pantheon();
+        let mut lines: Vec<Line> = Vec::new();
+        render_command_result(
+            &mut lines,
+            &[
+                format!("{ANNOUNCE_MARK} Set the theme to light and saved it for new sessions"),
+                "theme: light".to_string(),
+            ],
+            false,
+            &th,
+            100,
+        );
+        assert_eq!(lines[0].spans[0].content.as_ref(), "  └ ");
+        assert_eq!(lines[0].spans[1].style.fg, Some(th.success));
+        assert!(lines[0].spans[1].content.contains("Set the theme to light"));
+        // drawn once: the marker line is not repeated as a report row
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // a failed command announces in the failure colour
+        let mut failed: Vec<Line> = Vec::new();
+        render_command_result(
+            &mut failed,
+            &[format!("{ANNOUNCE_MARK} nothing changed")],
+            true,
+            &th,
+            100,
+        );
+        assert_eq!(failed[0].spans[1].style.fg, Some(th.failure));
+        // a report-only result has no branch at all
+        let mut report: Vec<Line> = Vec::new();
+        render_command_result(&mut report, &["theme: light".to_string()], false, &th, 100);
+        assert!(report.iter().all(|l| !l.spans[0].content.contains('└')));
     }
 }
 
