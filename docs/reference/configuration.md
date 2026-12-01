@@ -124,13 +124,23 @@ Commands: `/nightly` (run one pass now), `/nightly on|off` (toggle), `/nightly s
 
 ## Permissions
 
-`policy = "reader" | "coder" | "coder_memory"`.
+Which tool groups are enabled is the whole permission story:
 
-- `reader`: can look, cannot change anything.
-- `coder`: can read and write files, run commands.
-- `coder_memory`: like `coder`, plus it may write memories.
+```toml
+[tools]
+terminal = true    # shell calls allowed
+files    = true    # file reads and writes allowed
+browser  = false   # browser tools are not registered at all
+memory   = false   # memory is read-only; writes stay on ask
+```
 
-Every tool says what permission it needs; the policy answers allow, deny, or ask you.
+- An absent `[tools]` section means every group enabled, which is what a fresh install gets.
+- Selecting a group promotes its normal operations to allow.
+- Dangerous operations stay ask whatever is selected: file delete, git push, shell going online, media generation and schedule writes.
+- A group that is not selected never permits its operation.
+- Pantheon's own files are forbidden to every tool: config, policy, the approval stores, the ledger and prompt files, whatever is selected.
+
+The capability policy is built from that selection (`Policy::from_tool_selection`), the same way for the terminal, the dashboard, the gateway and a delegated sub-agent. There is no named policy preset and no per-agent permission level. Every tool says what permission it needs; the policy answers allow, deny, or ask you.
 
 ## Limits
 
@@ -210,7 +220,6 @@ agent = "zeus"   # which agent this install runs as; must name a table below
 display_name = "Default"
 agents_file  = "agents/default/AGENTS.md"   # its instructions
 soul_file    = "agents/default/SOUL.md"     # its personality
-policy       = "coder_memory"
 
 [agents.zeus]
 inherits     = "default"                    # copies default's settings, then overrides
@@ -221,14 +230,14 @@ soul_file    = "agents/zeus/SOUL.md"
 `agent = "zeus"` picks which agent this install runs as (it must name a table above). No `[agents]` table means anonymous runs. See [Agents](../user-guide/agents.md).
 
 > **Removed keys.** Older configs may carry a top-level `profile = "..."` label or a
-> `[tools]` table. Both were inert - `profile` never selected an agent (that is
-> what `agent` does), and `profile` never selected an agent (that is
-> what `agent` does) and was removed; old files still load and the key is
-> ignored.
+> `policy = "reader" | "coder" | "coder_memory"` line, here or under `[agents.*]`.
+> Both were removed and are dropped silently on load: `profile` never selected an
+> agent (that is what `agent` does), and the policy now comes from `[tools]` for
+> every agent rather than from a per-agent preset.
 >
-> `[tools]` is **not** removed and **not** inert: it gates tool-group
-> registration (absent means every group enabled; the runtime registers only
-> the enabled groups). It is documented below.
+> `[tools]` is **not** removed and **not** inert: it is the permission
+> selection (absent means every group enabled; the runtime registers only
+> the enabled groups). It is documented above.
 
 ## Delegation routes
 

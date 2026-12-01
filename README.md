@@ -74,7 +74,7 @@ pantheon setup
 pantheon
 ```
 
-`setup` asks which provider and model to use, where your API key lives and how strict permissions should be. The config file names the environment variable holding the key. The key itself never lands in config.
+`setup` asks which provider and model to use, where your API key lives, and which tool groups the agent may use. It can be deferred with "Set up later", which opens the app with no model and every tool group off. The config file names the environment variable holding the key. The key itself never lands in config.
 
 Type `/help` inside the app. For scripts, run one task and exit:
 

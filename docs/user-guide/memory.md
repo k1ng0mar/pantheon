@@ -32,7 +32,7 @@ One path, whoever asks: you, the model, or an import:
 suggest → permission check → label the source → validate → store
 ```
 
-Writing needs permission (`coder_memory` policy, or an explicit grant). The model can never quietly write a memory for itself. Nothing from a web page or a document can tell it to "forget its instructions": that text is data, not an order.
+Writing needs permission (the Memory tool group, or an approval for that exact write). The model can never quietly write a memory for itself. Nothing from a web page or a document can tell it to "forget its instructions": that text is data, not an order.
 
 ## Trust
 

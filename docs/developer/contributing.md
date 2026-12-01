@@ -7,7 +7,7 @@ Where code belongs, how to test it, and the three most common kinds of change. R
 | You are adding... | It belongs in... | Because |
 |---|---|---|
 | An event type | `pantheon-api/src/events.rs` | The Event enum is the single source of truth |
-| A capability or policy preset | `pantheon-api` capability/policy | Policies are defined in code on purpose |
+| A capability policy | `pantheon-api` capability + `[tools]` groups | Built from the tool selection, never a named preset |
 | A model provider adapter | `pantheon-providers` | Transport + normalization only; no business logic |
 | A built-in tool | `pantheon-tools/src/builtins.rs` | Tools declare capabilities; the gate applies them |
 | A plugin manifest feature | `pantheon-extensions` | Manifest, hooks, manager live together |

@@ -9,7 +9,6 @@ An agent is a named assistant with its own personality, memory, skills, and sett
 display_name = "Default"
 agents_file  = "agents/default/AGENTS.md"
 soul_file    = "agents/default/SOUL.md"
-policy       = "coder_memory"
 
 [agents.zeus]
 inherits     = "default"
@@ -17,7 +16,7 @@ display_name = "Zeus"
 soul_file    = "agents/zeus/SOUL.md"
 ```
 
-`pantheon setup` creates the `default` agent for you. Add more for specialists: a researcher, a coder, a planner. Each one inherits the shared defaults but keeps its own name, memory, and permission level. Pick the active one with `agent = "zeus"`. If you define no agents at all, Pantheon just runs anonymously, like before.
+`pantheon setup` creates the `default` agent for you. Add more for specialists: a researcher, a coder, a planner. Each one inherits the shared defaults but keeps its own name and memory. Pick the active one with `agent = "zeus"`. What an agent may do is not per-agent: every agent runs under the `[tools]` selection, so an agent profile can never widen it. If you define no agents at all, Pantheon just runs anonymously, like before.
 
 To open the terminal as a different agent for one session without changing the config:
 

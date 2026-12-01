@@ -30,7 +30,7 @@ this (`src-tauri/src/providers/acp.rs`):
 | Standard | Applies Pantheon's `build` mode and shows every approval the runtime asks for in the approval bar. |
 | Accept edits | Same, and edit calls are answered without asking. |
 | Plan mode | `session/set_mode plan`: Pantheon's host-enforced read-only posture. Edits and commands are declined, not merely unapproved. |
-| Full access | Answers every permission request itself. Pantheon's own policy preset can still refuse an action, so this removes prompts, not the runtime's gate. |
+| Full access | Answers every permission request itself. Pantheon's own tool selection can still leave an operation on ask or forbid it, so this removes prompts, not the runtime's gate. |
 
 `src/approval-modes.ts` is the UI copy for those modes. This build has no
 agent-reviewed mode, so offering `review` made every pick fail at launch.

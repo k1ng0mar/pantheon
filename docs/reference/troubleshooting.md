@@ -30,7 +30,7 @@ Make sure the API key is set in the environment variable named in your config (f
 
 ### Memory is not saving
 
-Writing memories needs permission (the `coder_memory` policy, or an explicit grant). Anything the model suggests stays `untrusted` until you confirm it.
+Writing memories needs permission (the Memory tool group, or an approval for that exact write). Anything the model suggests stays `untrusted` until you confirm it.
 
 ### A plugin will not load
 

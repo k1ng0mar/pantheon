@@ -42,7 +42,7 @@ Linux also needs `bwrap` installed; without it every `High` call is refused rath
 pantheon setup
 ```
 
-It asks a few questions: which AI provider, which model, where your API key lives, and how strict you want permissions to be. That creates `~/.pantheon/config.toml`.
+It asks a few questions: which AI provider, which model, where your API key lives, and which tool groups the agent may use. It can also be deferred: "Set up later" opens the app with no model and every tool group off, and every feature that needs configuration says so instead of failing. That creates `~/.pantheon/config.toml`.
 
 The wizard is a framed screen: the part of setup you are in sits in the panel title, the answers you have already given sit under it, and the keys that work on that screen sit at the bottom. Esc backs out of one field or one screen, and nothing you typed is lost on the way.
 
@@ -52,7 +52,7 @@ If you are scripting the install (CI, a fresh machine), you can answer the quest
 
 ```sh
 pantheon setup --provider openai --model gpt-4o-mini \
- --api-key-env OPENAI_API_KEY --policy coder
+ --api-key-env OPENAI_API_KEY
 ```
 
 Your API key itself is never stored in the config file. Only the *name* of the environment variable holding it. Set that variable before you run Pantheon:

@@ -64,7 +64,7 @@ pantheon logs [agent|errors|gateway] [-n N] [-f] [--level LVL] [--since DUR] [--
 
 ```sh
 pantheon setup [--provider P] [--model M] [--api-key-env ENV] [--key SECRET]
-               [--policy reader|coder|coder_memory] [--memory BACKEND]
+               [--memory BACKEND]
                [--fallback-provider P] [--fallback-model M]
 pantheon update [--check] [--version TAG] [--repo OWNER/REPO]
 pantheon model [--auxiliary KIND]     # pick a provider, keys go to .env

@@ -34,12 +34,10 @@ One gateway can run several bots on the same platform, each served by a differen
 ```toml
 [agents.support]
 display_name = "Support"
-policy = "reader"
 soul_file = "agents/support/SOUL.md"
 
 [agents.coder]
 display_name = "Coder"
-policy = "coder"
 soul_file = "agents/coder/SOUL.md"
 
 [gateway.channels.support-bot]
@@ -52,6 +50,8 @@ platform = "telegram"
 token_secret = "CODER_BOT_TOKEN"
 profile = "coder"
 ```
+
+Every bot runs under the same `[tools]` selection as the terminal, so a group you turned off is off on Discord and Telegram too; what an agent may do is never per-agent.
 
 Each channel gets its own poller, its own outbound queue, and its own agent runtime: a message on the support bot is answered by the support agent with the support memory namespace, and the coder bot never sees it. Thread ids are namespaced per channel, so two bots' conversations can't collide. Leave `token_secret` out and the channel falls back to the platform's standard token (`PANTHEON_TELEGRAM_BOT_TOKEN`); leave `profile` out and it uses the default profile. Channels that don't declare a `platform` keep the old single-bot behavior exactly. An unknown `profile` stops the gateway at startup with a clear error instead of serving the wrong agent.
 
