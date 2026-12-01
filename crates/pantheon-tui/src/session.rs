@@ -20794,8 +20794,9 @@ mod goal_criteria_dispatch_tests {
             reasoning_budget: None,
         };
         let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
-        let session =
-            Arc::new(Session::new(dir, Policy::baseline(), model_policy, secrets).expect("session"));
+        let session = Arc::new(
+            Session::new(dir, Policy::baseline(), model_policy, secrets).expect("session"),
+        );
         let (tx, _rx) = std::sync::mpsc::channel();
         let state = TuiState::new("goal-test".to_string(), "test/test".to_string(), 0);
         (state, session, tx)

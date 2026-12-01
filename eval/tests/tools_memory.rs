@@ -333,11 +333,7 @@ fn confirm_is_approval_gated_under_default_policy() {
 
     // The gated entry point denies: Approval is not Allow.
     let err = reg
-        .execute_gated(
-            &Policy::baseline(),
-            "memory_confirm",
-            r#"{"key":"poison"}"#,
-        )
+        .execute_gated(&Policy::baseline(), "memory_confirm", r#"{"key":"poison"}"#)
         .unwrap_err();
     assert_eq!(err.code, "TOOL_DENIED");
     assert!(err.cause.contains("MemoryConfirm"), "{}", err.cause);

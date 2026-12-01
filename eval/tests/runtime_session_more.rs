@@ -295,7 +295,10 @@ fn policy_follows_the_tool_selection() {
     let search = Policy::from_tool_selection(&[ToolGroup::WebSearch]);
     assert_eq!(search.check(&Capability::NetworkOutbound), Decision::Allow);
     assert_eq!(search.check(&Capability::ShellExecute), Decision::Approval);
-    assert_eq!(search.check(&Capability::FilesystemWrite), Decision::Approval);
+    assert_eq!(
+        search.check(&Capability::FilesystemWrite),
+        Decision::Approval
+    );
 
     // Files on: read and write are allowed, deleting still parks.
     let files = Policy::from_tool_selection(&[ToolGroup::Files]);

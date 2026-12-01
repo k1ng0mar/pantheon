@@ -1554,5 +1554,4 @@ decision = "allow"
         // The unreadable rule never widened anything: unlisted stays deny.
         assert_eq!(policy.check(&Capability::ShellExecute), Decision::Deny);
     }
-
 }

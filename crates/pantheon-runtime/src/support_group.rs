@@ -116,11 +116,7 @@ pub mod agent_runtime {
         /// ledger, same event stream, same collaboration database, different
         /// identity. Not a subprocess, and not a second runtime subsystem.
         pub fn for_profile(&self, name: &str) -> Result<Self, PantheonError> {
-            let effective = self
-                .inner
-                .profiles
-                .resolve(name)
-                .map_err(profile_err)?;
+            let effective = self.inner.profiles.resolve(name).map_err(profile_err)?;
             Ok(Self {
                 inner: Arc::new(AgentRuntimeInner {
                     supervisor: self.inner.supervisor.clone(),

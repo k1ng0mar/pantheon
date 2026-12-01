@@ -330,12 +330,12 @@ fn run_delivered_task(
                 // agent may do comes from the config's `[tools]` selection,
                 // which every session shares.
                 let effective = match reg.resolve(name) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            eprintln!("resolve --agent {name:?}: {e}");
-                            std::process::exit(1);
-                        }
-                    };
+                    Ok(e) => e,
+                    Err(e) => {
+                        eprintln!("resolve --agent {name:?}: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 let agent = match pantheon_runtime::AgentRuntime::new(
                     session.supervisor.clone(),
                     reg,
@@ -1242,16 +1242,11 @@ pub fn run() {
             match args[2].as_str() {
                 "import" => {
                     let path = args.get(3).map(PathBuf::from).unwrap_or_else(memory_file);
-                    let n = markdown::import_agent(
-                        &store,
-                        &Policy::baseline(),
-                        &namespace,
-                        &path,
-                    )
-                    .unwrap_or_else(|e| {
-                        eprintln!("memory import: {e}");
-                        std::process::exit(1);
-                    });
+                    let n = markdown::import_agent(&store, &Policy::baseline(), &namespace, &path)
+                        .unwrap_or_else(|e| {
+                            eprintln!("memory import: {e}");
+                            std::process::exit(1);
+                        });
                     println!("imported {n} memories from {}", path.display());
                 }
                 "export" => {
