@@ -1096,7 +1096,11 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                     .ok_or_else(|| "--grant-choice needs once or always".to_string())?;
                 match pantheon_api::approval::InvocationChoice::parse(&v) {
                     Some(c) => out.grant_choice = Some(c),
-                    None => return Err(format!("--grant-choice: unknown choice {v:?} (once|always)")),
+                    None => {
+                        return Err(format!(
+                            "--grant-choice: unknown choice {v:?} (once|always)"
+                        ))
+                    }
                 }
             }
             "--deny" => out.deny_scope = take_value(&mut i),
@@ -1778,8 +1782,7 @@ timeout_ms = 5000
                     let tool = parts.next().unwrap_or("");
                     let args = parts.next().unwrap_or("");
                     let dd = data_dir();
-                    let mut store =
-                        pantheon_api::approval::InvocationApprovals::load(dd.as_path());
+                    let mut store = pantheon_api::approval::InvocationApprovals::load(dd.as_path());
                     if let Err(e) = store.grant(tool, args) {
                         eprintln!("approval: {e}");
                         std::process::exit(1);
