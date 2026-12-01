@@ -34,8 +34,9 @@ fn setup_later_writes_a_session_ready_config_with_nothing_allowed() {
         );
     }
 
-    // The policy built from that selection allows nothing: every fixed
-    // capability still asks, so a deferred install cannot act on its own.
+    // The only allows a deferred install has are the two that ride on
+    // discovery and job listing, neither of which has a side effect of its
+    // own. Every fixed capability still asks, so it cannot act unasked.
     let policy = cfg.policy();
     for cap in Capability::all_fixed() {
         assert_eq!(
@@ -45,7 +46,13 @@ fn setup_later_writes_a_session_ready_config_with_nothing_allowed() {
             cap.token()
         );
     }
-    assert!(policy.granted().is_empty(), "nothing is granted");
+    let mut granted: Vec<String> = policy.granted().iter().map(|c| c.token()).collect();
+    granted.sort();
+    assert_eq!(
+        granted,
+        vec!["load_tools".to_string(), "schedule".to_string()],
+        "no capability with a side effect may be granted"
+    );
 }
 
 #[test]
