@@ -88,7 +88,7 @@ pub mod vim;
 /// is stripped when selected.
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show this list"),
-    ("/model", "Pick a provider, then one of its models"),
+    ("/model [provider] [model]", "Pick a provider, then one of its models"),
     ("/reasoning [LVL]", "Set how much the model thinks"),
     (
         "/reasoning budget <tokens|off>",
