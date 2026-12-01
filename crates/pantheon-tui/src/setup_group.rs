@@ -19,7 +19,6 @@ pub mod setup {
     //! Secrets: the wizard only asks for the ENV VAR NAME, never the value.
 
     use crate::config::{Config, FallbackEntry, MemorySection, ModelSection};
-    use crate::config_schema::PolicyPreset;
     use crate::setup_providers::{self, ProviderAnswer, ProviderMeta};
     use pantheon_api::config::{
         BrowserSection, ComputerUseSection, McpSection, McpServerEntry, ToolGroup, ToolsSection,
@@ -65,7 +64,6 @@ pub mod setup {
         pub api_key_env: Option<String>,
         pub fallback_provider: Option<String>,
         pub fallback_model: Option<String>,
-        pub policy: Option<PolicyPreset>,
         /// Tool groups from the Tools screen. `None` = the screen never ran;
         /// treated as all enabled (absent = enabled).
         pub tools: Option<Vec<ToolGroup>>,
@@ -196,17 +194,7 @@ pub mod setup {
             }
         }
 
-        // 2. Execution policy.
-        let policy = answers.policy.unwrap_or_else(|| {
-            println!("Execution policy:");
-            println!("  reader       read-only, nothing executes");
-            println!("  coder        shell + edits allowed (recommended)");
-            println!("  coder_memory coder + memory writes");
-            let a = prompt("Policy", Some("coder"));
-            PolicyPreset::parse(&a).unwrap_or(PolicyPreset::Coder)
-        });
-
-        // 3. Provider-backed tool groups. One kind-driven flow serves web
+        // 2. Provider-backed tool groups. One kind-driven flow serves web
         // search, browser, STT, TTS, and memory: the rows come from the
         // owning crate's registry, the follow-ups from the provider kind
         // (keyless / cloud key env / self-hosted URL / local detect+install).
@@ -378,7 +366,6 @@ pub mod setup {
             title_gen: None,
             stt: stt.as_ref().map(voice_section),
             tts: tts.as_ref().map(voice_section),
-            policy: Some(policy),
             // Setup never picks a permission mode: a fresh install starts on
             // the conservative `Ask` default, and the operator opts into
             // `smart` or `allow_all` afterwards.
@@ -446,7 +433,7 @@ pub mod setup {
         };
 
         // Merge, don't clobber: the wizard manages a fixed set of sections (model, the
-        // tool/provider sections, policy, server, skill_deps). Everything else the
+        // tool/provider sections, server, skill_deps). Everything else the
         // operator added by hand - [budget], [nightly], [agents.*],
         // [custom_providers.*], aux model pins, [gateway], [voice], [plugins] -
         // survives a setup re-run, and the wizard names what it kept on stderr.
@@ -527,7 +514,6 @@ pub mod setup {
         }
         cfg.stt = fresh.stt;
         cfg.tts = fresh.tts;
-        cfg.policy = fresh.policy;
         cfg.memory = fresh.memory;
         cfg.server = fresh.server;
         cfg.tools = fresh.tools;
@@ -577,9 +563,6 @@ pub mod setup {
         }
         if before.computer_use != cfg.computer_use {
             changed.push("computer use");
-        }
-        if before.policy != cfg.policy {
-            changed.push("permissions");
         }
         if before.mcp != cfg.mcp {
             changed.push("mcp");
@@ -926,7 +909,6 @@ pub mod setup {
         );
         eprintln!("  --fallback-provider ID fallback provider");
         eprintln!("  --fallback-model MODEL fallback model");
-        eprintln!("  --policy POLICY        execution policy: reader | coder | coder_memory");
         eprintln!("  --websearch-provider ID [--websearch-key-env NAME] [--websearch-url URL]");
         eprintln!("  --browser-provider ID   [--browser-key-env NAME]   [--browser-url URL]");
         eprintln!("  --stt-provider ID       [--stt-key-env NAME]       [--stt-url URL]");
@@ -958,7 +940,6 @@ pub mod setup {
                 "api-key-env",
                 "fallback-provider",
                 "fallback-model",
-                "policy",
                 "websearch-provider",
                 "websearch-key-env",
                 "websearch-url",
@@ -988,7 +969,6 @@ pub mod setup {
                 "api-key-env",
                 "fallback-provider",
                 "fallback-model",
-                "policy",
                 "websearch-provider",
                 "websearch-key-env",
                 "websearch-url",
@@ -1063,16 +1043,6 @@ pub mod setup {
             std::process::exit(0);
         }
         let flag = |name: &str| parsed.flag(name);
-        let policy = flag("policy")
-            .and_then(|p| PolicyPreset::parse(&p))
-            .or_else(|| {
-                let bad = flag("policy");
-                if let Some(b) = bad {
-                    eprintln!("setup: unknown policy {b:?} (reader|coder|coder_memory)");
-                    std::process::exit(2);
-                }
-                None
-            });
         // Provider answers from flags: ids are validated against the
         // registries in run_setup; key env / URL ride along where given.
         let websearch = flag("websearch-provider").map(|id| ProviderAnswer {
@@ -1105,7 +1075,6 @@ pub mod setup {
             api_key_env: flag("api-key-env"),
             fallback_provider: flag("fallback-provider"),
             fallback_model: flag("fallback-model"),
-            policy,
             tools: None,
             websearch,
             browser,
@@ -1180,7 +1149,6 @@ pub mod setup_wizard {
     use crate::widget::{Chrome, Item};
 
     use crate::config::{Config, ModelSection};
-    use crate::config_schema::PolicyPreset;
     use crate::setup::{CustomProviderSpec, SetupAnswers};
     use crate::setup_providers;
     use pantheon_api::config::{McpServerEntry, ToolGroup, ToolsSection};
@@ -1234,7 +1202,7 @@ pub mod setup_wizard {
         Keep,
         /// Provider, key and model only.
         Model,
-        /// Tools and MCP servers only; the model and policy stay as they are.
+        /// Tools and MCP servers only; the model stays as it is.
         Tools,
         /// Walk every screen again.
         Everything,
@@ -1273,10 +1241,6 @@ pub mod setup_wizard {
             ("key".to_string(), key),
             ("tools off".to_string(), off.to_string()),
             ("mcp".to_string(), mcp.to_string()),
-            (
-                "permissions".to_string(),
-                format!("{:?}", cfg.policy.unwrap_or(PolicyPreset::Coder)).to_lowercase(),
-            ),
         ])
     }
 
@@ -1399,7 +1363,6 @@ pub mod setup_wizard {
                 api_key_env: None,
                 fallback_provider: None,
                 fallback_model: None,
-                policy: None,
                 tools: None,
                 websearch: None,
                 browser: None,
@@ -1421,8 +1384,8 @@ pub mod setup_wizard {
     }
 
     /// "Change tools and integrations": the Tools checklist and the Extensions
-    /// screen, then a write of only those two sections. Provider, model, policy
-    /// and every section with no screen are carried through unchanged.
+    /// screen, then a write of only those two sections. Provider, model and
+    /// every section with no screen are carried through unchanged.
     fn run_tools_only(data_dir: &Path) {
         let mut cfg = match Config::load(data_dir) {
             Ok(cfg) => cfg,
@@ -1762,7 +1725,6 @@ pub mod setup_wizard {
                 // setup: these stay None so `run_setup` writes no fallback.
                 fallback_provider: None,
                 fallback_model: None,
-                policy: Some(PolicyPreset::Coder),
                 tools: Some(tools),
                 websearch,
                 browser,
@@ -1832,10 +1794,10 @@ pub mod setup_wizard {
         let branch: Vec<Section> = sections(&answers);
         let wants = |s: Section| branch.contains(&s);
 
-        // The Tools screen is one multi-select over every capability instead of a
-        // policy preset; Policy stays the default coder preset, and there is no
-        // permissions screen. Session search is default-on and hidden from the
-        // options.
+        // The Tools screen is one multi-select over every capability, and its
+        // answer is the whole permission story: each selected group promotes
+        // its normal operations, and there is no permissions screen. Session
+        // search is default-on and hidden from the options.
         let tools = if wants(Section::Tools) {
             pick_tools(data_dir)
         } else {
@@ -1858,8 +1820,6 @@ pub mod setup_wizard {
         answers.gateways_enabled = true;
         let branch: Vec<Section> = sections(&answers);
         let wants = |s: Section| branch.contains(&s);
-
-        let policy = Some(PolicyPreset::Coder);
 
         // Skill dependencies: third-party packages the skill library needs.
         // One screen with a status line per package (found/missing, which
@@ -1982,7 +1942,9 @@ pub mod setup_wizard {
                 // setup: these stay None so `run_setup` writes no fallback.
                 fallback_provider: None,
                 fallback_model: None,
-                policy,
+                // The Tools screen's answer is the whole permission story:
+                // each selected group promotes its normal operations, and
+                // everything unselected stays on ask.
                 tools: Some(tools),
                 websearch,
                 browser,
@@ -3546,8 +3508,7 @@ pub mod setup_graph {
         }
         // The Tools screen always runs in Full: it is the one place the user
         // sees every capability, and its answers gate the provider screens
-        // below. Policy stays the default coder preset - there is no
-        // permissions screen anymore.
+        // below and decide the policy - there is no permissions screen.
         out.push(Section::Tools);
         // Skill dependencies come right after the Tools screen: the skills
         // are part of the toolset, so their third-party packages are

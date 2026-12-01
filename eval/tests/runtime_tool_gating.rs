@@ -30,7 +30,7 @@ fn gating_session(tag: &str) -> Session {
     };
     Session::new(
         dir,
-        Policy::coder(),
+        Policy::baseline(),
         model_policy,
         pantheon_secrets::SecretsBroker::new(),
     )

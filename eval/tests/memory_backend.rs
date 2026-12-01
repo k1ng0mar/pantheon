@@ -144,7 +144,7 @@ fn open_selected_defaults_to_markdown_on_a_fresh_dir() {
     std::fs::create_dir_all(&dir).unwrap();
     let backend = open_selected(&dir).unwrap();
     // The Markdown file is the store, created by the first write.
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let prov = crate::Provenance {
         source: "test".into(),
         origin: "user".into(),
@@ -184,7 +184,7 @@ fn open_selected_keeps_an_existing_database() {
     // An install that already has a database is never moved off it.
     pantheon_memory::MemoryStore::open(&dir.join("memory.db")).unwrap();
     let backend = open_selected(&dir).unwrap();
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     crate::write_via(
         backend.as_ref(),
         &policy,

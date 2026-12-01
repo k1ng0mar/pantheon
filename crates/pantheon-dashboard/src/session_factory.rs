@@ -1,15 +1,15 @@
 //! Build a [`Session`](pantheon_runtime::session::Session) for the dashboard
 //! maintenance endpoints (compress) without depending on the TUI crate.
 //!
-//! Mirrors `pantheon-tui`'s `resume_after_grant`: coder policy, resolved
-//! model policy, secrets broker, tool enablement, reused shared config types
-//! from `pantheon-api` and the TUI's resolution rules. Only what `compress_now`
-//! reads gets resolved (default model, compression/vision auxiliaries + keys);
-//! the other aux slots are inert for compression and handled by the TUI.
+//! Mirrors `pantheon-tui`'s `resume_after_grant`: the `[tools]` policy,
+//! resolved model policy, secrets broker, tool enablement, reused shared config
+//! types from `pantheon-api` and the TUI's resolution rules. Only what
+//! `compress_now` reads gets resolved (default model, compression/vision
+//! auxiliaries + keys); the other aux slots are inert for compression and
+//! handled by the TUI.
 
 use pantheon_api::capability::Policy;
 use pantheon_api::config::Config;
-use pantheon_api::config_schema::PolicyPreset;
 use pantheon_api::model::{
     AuxiliaryKind, AuxiliaryModel, DefaultModel, ModelPolicy, ReasoningLevel,
 };
@@ -223,38 +223,26 @@ pub(crate) fn secrets_broker(cfg: Option<&Config>) -> pantheon_secrets::SecretsB
     broker
 }
 
-/// maintenance-session policy, mirroring the TUI's `policy_for_config`:
-/// config preset, then `PANTHEON_POLICY`, then `PANTHEON_ALLOW_MEMORY`, then
-/// coder, with the `policy.toml` overrides layered on top. The dashboard
-/// can't depend on the TUI crate, so this lives here.
+/// maintenance-session policy, mirroring the TUI's `policy_for_config`: the
+/// tool groups `[tools]` selects, with the `policy.toml` overrides layered on
+/// top. The dashboard can't depend on the TUI crate, so this lives here.
 fn policy_for_config(cfg: Option<&Config>, data_dir: &Path) -> Policy {
-    let mut policy = preset_for_config(cfg);
+    let mut policy = base_policy_for_config(cfg);
     match pantheon_api::config_schema::PolicyFile::load(data_dir) {
         Ok(Some(file)) => {
             file.apply(&mut policy);
         }
         Ok(None) => {}
-        Err(e) => eprintln!("[pantheon] policy.toml unreadable, preset only: {e}"),
+        Err(e) => eprintln!("[pantheon] policy.toml unreadable, selection only: {e}"),
     }
     policy
 }
 
-fn preset_for_config(cfg: Option<&Config>) -> Policy {
-    if let Some(preset) = cfg.and_then(|c| c.policy) {
-        return preset.to_policy();
-    }
-    if let Ok(p) = std::env::var("PANTHEON_POLICY") {
-        if let Some(preset) = PolicyPreset::parse(&p) {
-            return preset.to_policy();
-        }
-    }
-    let allow_memory = std::env::var("PANTHEON_ALLOW_MEMORY")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
-    if allow_memory {
-        Policy::coder_with_memory()
-    } else {
-        Policy::coder()
+fn base_policy_for_config(cfg: Option<&Config>) -> Policy {
+    match cfg {
+        Some(cfg) => cfg.policy(),
+        // No readable config: the policy an absent `[tools]` gets.
+        None => Policy::baseline(),
     }
 }
 
@@ -264,9 +252,9 @@ fn preset_for_config(cfg: Option<&Config>) -> Policy {
 pub fn open_maintenance_session(data_dir: &Path) -> Result<Session, String> {
     let cfg = load_config(data_dir)?;
     let cfg_ref = cfg.as_ref();
-    // policy preset honored verbatim, same precedence as the TUI's
-    // `policy_for_config`. A Reader config must stay read-only here, not
-    // silently widen to coder.
+    // The tool selection honored verbatim, same precedence as the TUI's
+    // `policy_for_config`. A config with Terminal off must stay without a
+    // shell here too.
     let policy = policy_for_config(cfg_ref, data_dir);
     let model_policy = model_policy(cfg_ref);
     let secrets = secrets_broker(cfg_ref);

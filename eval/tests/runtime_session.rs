@@ -171,7 +171,7 @@ fn new_session_starts_at_depth_zero() {
 fn switch_test_session(tag: &str) -> Session {
     let dir = std::env::temp_dir().join(format!("pantheon-switch-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let policy = pantheon_api::capability::Policy::coder();
+    let policy = pantheon_api::capability::Policy::baseline();
     let model_policy = pantheon_api::model::ModelPolicy {
         reasoning_budget: Default::default(),
         reasoning: Default::default(),
@@ -198,7 +198,7 @@ fn drive_test_session(tag: &str) -> Session {
     let _ = std::fs::remove_dir_all(&dir);
     Session::new(
         dir,
-        Policy::coder(),
+        Policy::baseline(),
         drive_test_policy(),
         pantheon_secrets::SecretsBroker::from_system_env(),
     )

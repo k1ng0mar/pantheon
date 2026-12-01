@@ -1584,7 +1584,7 @@ pub mod computer {
     //! outward plugin treatment.
     //!
     //! Desktop control parks for human approval under the default policy:
-    //! `Capability::ComputerUse` is Approval in `Policy::coder()`, and the
+    //! `Capability::ComputerUse` is Approval in the baseline policy, and the
     //! driver's MCP server itself must be operator-approved before its tools
     //! register at all.
 

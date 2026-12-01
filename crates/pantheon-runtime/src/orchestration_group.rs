@@ -1067,11 +1067,12 @@ pub mod swarm {
     /// cannot claim a route it did not take. `model` is the routed
     /// profile's model pin when the profile sets one; absent means the
     /// session default, which is not invented into a model name here.
+    /// What the child may do is not reported per route: the capability
+    /// policy is built from the install's `[tools]` selection.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RouteReport {
         pub route: String,
         pub profile: String,
-        pub policy: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub model: Option<String>,
     }

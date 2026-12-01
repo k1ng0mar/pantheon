@@ -4,9 +4,9 @@ pub mod config {
     //! The field list is auto-discovered, not hand-written: the live
     //! `config.toml` is parsed and flattened into dotted-path fields with
     //! inferred types. Validation reuses the real schema primitives from
-    //! `pantheon_api::config_schema`: [`PolicyPreset`] for the `policy` enum
-    //! and [`SecretRef::validate`](pantheon_api::config_schema::SecretRef)
-    //! for `api_key` blocks (raw key values are rejected by design
+    //! `pantheon_api::config_schema`:
+    //! [`SecretRef::validate`](pantheon_api::config_schema::SecretRef) for
+    //! `api_key` blocks (raw key values are rejected by design
     //! `config.toml` stores env-var *names* only).
     //!
     //! Writes are atomic (temp file + rename) and two-phase: without
@@ -15,7 +15,7 @@ pub mod config {
 
     use crate::util::{atomic_write, parent_of};
     use crate::{bad_json, body_json, err_json, json_ok, App};
-    use pantheon_api::config_schema::{PolicyPreset, SecretRef};
+    use pantheon_api::config_schema::SecretRef;
     use pantheon_gateway::http::{Request, Response};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -549,17 +549,6 @@ pub mod config {
         path: &str,
         new: &Value,
     ) -> Result<(), String> {
-        // The policy enum comes from the real schema type, not a hand list.
-        // Any `policy` leaf - top-level or under a profile - must be a preset.
-        if path == "policy" || path.ends_with(".policy") {
-            let s = new
-                .as_str()
-                .ok_or_else(|| "policy must be a string".to_string())?;
-            PolicyPreset::parse(s).ok_or_else(|| {
-                format!("unknown policy '{s}'; expected reader, coder, coder_memory, or custom")
-            })?;
-            return Ok(());
-        }
         // Secret-bearing paths validate as a unit: the value must be a
         // well-formed {source, name} reference - a raw secret can never be
         // smuggled in as a plain string, and an unknown `source` is rejected
@@ -678,17 +667,11 @@ pub mod config {
         let fields: Vec<serde_json::Value> = flat
             .iter()
             .map(|(path, v)| {
-                let mut f = serde_json::json!({
+                let f = serde_json::json!({
                     "path": path,
                     "type": if is_secret_ref(path, v) { "secret_ref" } else { type_of(v) },
                     "value": serde_json::to_value(v).unwrap_or(serde_json::Value::Null),
                 });
-                if path == "policy" || path.ends_with(".policy") {
-                    f["enum"] = serde_json::json!(PolicyPreset::all()
-                        .iter()
-                        .map(|p| p.as_str())
-                        .collect::<Vec<_>>());
-                }
                 f
             })
             .collect();

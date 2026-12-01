@@ -448,7 +448,7 @@ pub mod nightly_cli {
             .map_err(|e| format!("opening ledger: {e}"))?;
         let backend = pantheon_memory::open_selected(data_dir)
             .map_err(|e| format!("opening memory backend: {e}"))?;
-        let mem_policy = Policy::coder_with_memory();
+        let mem_policy = Policy::baseline();
 
         // One runner for every replay strategy: tasks with their own exec
         // spec run on the built-in headless runner; the rest use the
@@ -1578,7 +1578,7 @@ pub mod nightly_repair {
             // read-only: a probe must not mutate, and a tool
             // that cannot run read-only fails closed - the ladder then
             // contains it instead of trusting it.
-            let policy = Policy::researcher_readonly();
+            let policy = Policy::read_only();
             let reg = self.probe_registry();
             reg.execute_gated(&policy, name, "{}")
                 .map(|_| ())
@@ -2676,7 +2676,7 @@ pub mod schedule_self_heal {
             input.job.provider.clone(),
             input.job.model.clone(),
         );
-        let policy = Policy::coder();
+        let policy = Policy::baseline();
         let secrets = config::chat_secrets(file_cfg.as_ref());
         let session =
             match Session::new(input.data_dir.to_path_buf(), policy, model_policy, secrets) {
@@ -3934,8 +3934,8 @@ pub mod schedule {
             sched.provider.clone(),
             sched.model.clone(),
         );
-        // Policy preset honored verbatim: a Reader config must stay
-        // read-only for scheduled runs, not silently widen to coder.
+        // Tool selection honored verbatim: a config with Terminal off must stay
+        // without a shell for scheduled runs, not silently widen.
         let policy = crate::config_schema::policy_for_config(&file_cfg);
         let secrets = config::chat_secrets(file_cfg.as_ref());
         // Honor the scheduled job's agent pin. An empty or default agent

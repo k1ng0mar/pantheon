@@ -743,7 +743,7 @@ pub mod memory {
         };
         let record = match write_via(
             backend.as_ref(),
-            &Policy::coder_with_memory(),
+            &Policy::baseline(),
             Proposal {
                 layer: LayerKind::Agent,
                 namespace: ns.clone(),
@@ -846,7 +846,7 @@ pub mod memory {
         }
         let record = match write_via(
             backend.as_ref(),
-            &Policy::coder_with_memory(),
+            &Policy::baseline(),
             Proposal {
                 layer: LayerKind::Agent,
                 namespace: ns.clone(),

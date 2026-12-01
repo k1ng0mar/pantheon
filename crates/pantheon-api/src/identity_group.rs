@@ -4,15 +4,19 @@ pub mod agent_profile {
     //! importing the cli crate for it.
     //!
     //! merge rules are per field, not "deep merge everything":
-    //!   soul/user/policy/model/display_name/swarm cap -> child overrides
+    //!   soul/user/model/display_name/swarm cap -> child overrides
     //!   agents_file -> layers, parent then child
     //!   memory_namespace -> never inherited. this is the one that matters:
     //!     two profiles on one namespace means one agent can read another's
     //!     memory.
     //!
     //! every resolved value carries where it came from (`Resolved<T>`), mostly
-    //! because "why is this agent on reader policy" is otherwise unanswerable
+    //! because "why does this agent use that model" is otherwise unanswerable
     //! without replaying the whole chain by hand.
+    //!
+    //! what an agent may *do* is not a profile field: the capability policy is
+    //! built from the tool groups the operator selected (`[tools]`), so every
+    //! agent in the install runs under the same selection.
     //!
     //! bad chains (cycle, missing parent, too deep, bad name) fail at load. no
     //! fallback to default, that would just hide a broken config.
@@ -110,9 +114,6 @@ pub mod agent_profile {
         /// never inherited, see module docs
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub memory_namespace: Option<String>,
-        /// reader | coder | coder_memory
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub policy: Option<String>,
         /// model pin. agents never choose their own model
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub model: Option<String>,
@@ -162,7 +163,6 @@ pub mod agent_profile {
         pub display_name: Resolved<String>,
         pub parent: Option<String>,
         pub memory_namespace: Resolved<String>,
-        pub policy: Resolved<String>,
         pub soul_file: Resolved<Option<String>>,
         pub user_file: Resolved<Option<String>>,
         /// parent first, then child, tagged with who contributed it
@@ -228,8 +228,6 @@ pub mod agent_profile {
         /// a profile named its parent's namespace. own variant on purpose, this
         /// is the one that leaks memory between agents.
         InheritedNamespace { profile: String, namespace: String },
-        /// unknown policy preset
-        UnknownPolicy { profile: String, policy: String },
     }
 
     impl std::fmt::Display for ProfileError {
@@ -263,10 +261,6 @@ pub mod agent_profile {
                     "agent profile {profile:?} cannot inherit memory namespace {namespace:?}; \
                      memory is never inherited between profiles"
                 ),
-                Self::UnknownPolicy { profile, policy } => write!(
-                    f,
-                    "agent profile {profile:?} policy {policy:?} is unknown (reader|coder|coder_memory)"
-                ),
             }
         }
     }
@@ -277,10 +271,6 @@ pub mod agent_profile {
     pub struct ProfileRegistry {
         profiles: HashMap<String, AgentProfile>,
     }
-
-    /// has to stay in sync with PolicyPreset::as_str in the cli. it's three
-    /// strings and there's a test on it.
-    pub const KNOWN_POLICIES: [&str; 3] = ["reader", "coder", "coder_memory"];
 
     impl ProfileRegistry {
         pub fn new() -> Self {
@@ -311,21 +301,6 @@ pub mod agent_profile {
             }
             // missing parents wait until resolve. profiles can be declared in
             // any table order.
-            self.validate_policy_names()?;
-            Ok(())
-        }
-
-        fn validate_policy_names(&self) -> Result<(), ProfileError> {
-            for (name, p) in &self.profiles {
-                if let Some(pol) = &p.policy {
-                    if !KNOWN_POLICIES.contains(&pol.as_str()) {
-                        return Err(ProfileError::UnknownPolicy {
-                            profile: name.clone(),
-                            policy: pol.clone(),
-                        });
-                    }
-                }
-            }
             Ok(())
         }
 
@@ -404,13 +379,8 @@ pub mod agent_profile {
             }
         }
 
-        /// `default_policy` is what the runtime falls back to when nothing in
-        /// the chain sets one. passed in so this crate stays out of policy.
-        pub fn resolve(
-            &self,
-            name: &str,
-            default_policy: &str,
-        ) -> Result<EffectiveProfile, ProfileError> {
+        /// Resolve one profile with its whole inheritance chain applied.
+        pub fn resolve(&self, name: &str) -> Result<EffectiveProfile, ProfileError> {
             if !AgentProfile::is_slug(name) {
                 return Err(ProfileError::InvalidName {
                     name: name.to_string(),
@@ -429,7 +399,6 @@ pub mod agent_profile {
             let mut display_name: Option<Resolved<String>> = None;
             let mut soul_file: Option<Resolved<Option<String>>> = None;
             let mut user_file: Option<Resolved<Option<String>>> = None;
-            let mut policy: Option<Resolved<String>> = None;
             let mut model: Option<Resolved<Option<String>>> = None;
             let mut provider: Option<Resolved<Option<String>>> = None;
             let mut swarm_max_subagents: Option<Resolved<Option<u32>>> = None;
@@ -470,9 +439,6 @@ pub mod agent_profile {
                 // same rule as soul_file
                 if decl.user_file.is_some() {
                     user_file = Some(mark_opt(&decl.user_file));
-                }
-                if let Some(p) = &decl.policy {
-                    policy = Some(mark_str(p));
                 }
                 if decl.model.is_some() {
                     model = Some(mark_opt(&decl.model));
@@ -521,20 +487,12 @@ pub mod agent_profile {
                 ),
             };
 
-            let policy = policy.unwrap_or_else(|| {
-                Resolved::runtime(
-                    "no profile or ancestor set a policy",
-                    default_policy.to_string(),
-                )
-            });
-
             Ok(EffectiveProfile {
                 name: name.to_string(),
                 agent_id: agent_id_for(name),
                 display_name: display_name.unwrap_or_else(|| Resolved::own(name, name.to_string())),
                 parent,
                 memory_namespace: namespace,
-                policy,
                 soul_file: soul_file
                     .unwrap_or_else(|| Resolved::runtime("no persona file declared", None)),
                 user_file: user_file
@@ -557,8 +515,8 @@ pub mod agent_profile {
 
         /// check the whole table. namespace clash is here and not in `resolve`
         /// because it's a property of the set, not of one profile.
-        pub fn validate_all(&self, default_policy: &str) -> Result<(), ProfileError> {
-            let problems = self.problems(default_policy);
+        pub fn validate_all(&self) -> Result<(), ProfileError> {
+            let problems = self.problems();
             match problems.into_iter().next() {
                 Some(first) => Err(first),
                 None => Ok(()),
@@ -567,26 +525,11 @@ pub mod agent_profile {
 
         /// all of them, not just the first. doctor needs the full list, else you
         /// fix one thing, rerun, fix the next, repeat. order is stable.
-        pub fn problems(&self, default_policy: &str) -> Vec<ProfileError> {
+        pub fn problems(&self) -> Vec<ProfileError> {
             let mut out = Vec::new();
             let mut by_ns: HashMap<String, String> = HashMap::new();
-            // policy name first. a typo there usually explains everything after
-            let mut policies: Vec<(&String, &String)> = self
-                .profiles
-                .iter()
-                .filter_map(|(n, p)| p.policy.as_ref().map(|pol| (n, pol)))
-                .collect();
-            policies.sort();
-            for (name, pol) in policies {
-                if !KNOWN_POLICIES.contains(&pol.as_str()) {
-                    out.push(ProfileError::UnknownPolicy {
-                        profile: name.clone(),
-                        policy: pol.clone(),
-                    });
-                }
-            }
             for name in self.names() {
-                match self.resolve(&name, default_policy) {
+                match self.resolve(&name) {
                     Err(e) => out.push(e),
                     Ok(eff) => {
                         let ns = eff.memory_namespace.value.clone();

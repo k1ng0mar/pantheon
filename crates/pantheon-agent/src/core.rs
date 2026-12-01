@@ -209,10 +209,10 @@ pub mod capability {
         }
 
         #[test]
-        fn coder_preset_gates_push_but_allows_read() {
-            // Pins two contract points of the shipped preset that the docs and
-            // the approval UI both rely on.
-            let policy = Policy::coder();
+        fn baseline_gates_push_but_allows_read() {
+            // Pins two contract points of the default tool selection that the
+            // docs and the approval UI both rely on.
+            let policy = Policy::baseline();
             assert_eq!(check(&policy, &Capability::FilesystemRead), Verdict::Allow);
             assert!(matches!(
                 check(&policy, &Capability::GitPush),

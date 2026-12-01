@@ -49,7 +49,7 @@ fn user_tier_hit() -> &'static str {
 fn http_backend_malformed_json_is_a_decode_error() {
     let (base, handle) = stub_server(200, "{ this is not json");
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let err = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap_err();
@@ -64,7 +64,7 @@ fn http_backend_malformed_json_is_a_decode_error() {
 fn http_backend_recall_wants_an_array_not_an_object() {
     let (base, handle) = stub_server(200, r#"{"wrong":"shape"}"#);
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let err = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap_err();
@@ -79,7 +79,7 @@ fn http_backend_recall_wants_an_array_not_an_object() {
 fn http_backend_plain_text_error_status_is_explicit() {
     let (base, handle) = stub_server(500, "internal error, sorry");
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let err = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap_err();
@@ -101,7 +101,7 @@ fn http_backend_oversized_body_is_capped() {
     let huge = "x".repeat(68 * 1024 * 1024);
     let (base, handle) = stub_server(200, huge);
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let err = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap_err();
@@ -115,7 +115,7 @@ fn http_backend_oversized_body_is_capped() {
 fn http_backend_empty_array_is_no_hits() {
     let (base, handle) = stub_server(200, "[]");
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let hits = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap();
@@ -194,7 +194,7 @@ fn http_backend_write_round_trips_with_the_proposal_on_the_wire() {
             recorded_at_ms: 1,
         },
     };
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let record = backend.write(&policy, proposal, 4096).unwrap();
     assert_eq!(
         record.provenance.trust,
@@ -211,7 +211,7 @@ fn http_backend_write_round_trips_with_the_proposal_on_the_wire() {
 fn recall_clamps_server_claimed_tiers_to_untrusted() {
     let (base, handle) = stub_server(200, user_tier_hit());
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let hits = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap();
@@ -231,7 +231,7 @@ fn recall_honors_configured_trust_ceiling() {
     let (base, handle) = stub_server(200, user_tier_hit());
     let backend = HttpBackend::new(base, None)
         .with_trust_ceiling(pantheon_api::provenance::TrustTier::Memory);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let hits = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap();
@@ -249,7 +249,7 @@ fn recall_honors_configured_trust_ceiling() {
 fn remote_error_code_is_sanitized_to_allowlist() {
     let (base, handle) = stub_server(500, r#"{"error":"EVIL\"><script>","cause":"boom"}"#);
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let err = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap_err();
@@ -264,7 +264,7 @@ fn remote_error_code_is_sanitized_to_allowlist() {
 fn remote_error_code_keeps_known_codes() {
     let (base, handle) = stub_server(500, r#"{"error":"MEM_NOT_FOUND","cause":"gone"}"#);
     let backend = HttpBackend::new(base, None);
-    let policy = pantheon_api::capability::Policy::coder_with_memory();
+    let policy = pantheon_api::capability::Policy::baseline();
     let err = backend
         .recall(&policy, &["nyx"], &[LayerKind::Agent], "q", 5)
         .unwrap_err();

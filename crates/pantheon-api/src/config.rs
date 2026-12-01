@@ -4,7 +4,7 @@
 //! the TUI, dashboard, etc all use.
 
 use crate::agent_profile::{EffectiveProfile, ProfileError, ProfileRegistry};
-use crate::config_schema::{PolicyPreset, SecretRef};
+use crate::config_schema::SecretRef;
 use crate::error::{Layer, PantheonError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -2164,10 +2164,10 @@ pub struct SecretsSection {
 
 /// an `[agents.<name>]` table: durable identity for one persistent agent.
 ///
-/// the durable half: name, persona source files, memory namespace and
-/// capability policy live in config. persona files are path references
-/// (repo-relative or absolute), never inlined, so secrets that drift into a
-/// SOUL.md stay out of config snapshots.
+/// the durable half: name, persona source files and memory namespace live in
+/// config; what the agent may do comes from the `[tools]` selection. persona
+/// files are path references (repo-relative or absolute), never inlined, so
+/// secrets that drift into a SOUL.md stay out of config snapshots.
 ///
 /// this re-exports the core type rather than defining a second one. the
 /// declaration, inheritance and namespace rules live in
@@ -2466,7 +2466,6 @@ pub struct Config {
     /// `[auth]`: credential rotation policy. absent = fill_first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthSection>,
-    pub policy: Option<PolicyPreset>,
     /// `permission_mode`: how much scrutiny an approval-gated tool call gets
     /// (`ask` / `smart` / `allow_all`). absent = `ask`, the conservative
     /// default: a run parks exactly where the deterministic policy says.
@@ -2631,7 +2630,6 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "stt",
     "tts",
     "voice",
-    "policy",
     "permission_mode",
     "memory",
     "server",
@@ -2878,17 +2876,24 @@ impl Config {
                 other => other,
             })?;
         }
-        reg.validate_all(self.default_policy_preset())?;
+        reg.validate_all()?;
         Ok(reg)
     }
 
-    /// policy preset an agent gets when neither it nor an ancestor names one.
-    /// global config wins, so a profile inherits the install's baseline
-    /// rather than a hardcoded runtime default.
-    fn default_policy_preset(&self) -> &'static str {
-        self.policy
-            .map(crate::config_schema::PolicyPreset::as_str)
-            .unwrap_or("coder")
+    /// The capability policy every session runs under: the tool groups `[tools]`
+    /// selects, in one constructor. The setup screen, the config editor and the
+    /// runtime all reach the gate through this, so what is selected and what is
+    /// permitted cannot disagree.
+    pub fn policy(&self) -> crate::capability::Policy {
+        let selected: Vec<ToolGroup> = match self.tools.as_ref() {
+            Some(section) => ToolGroup::all()
+                .into_iter()
+                .filter(|g| section.is_enabled(*g))
+                .collect(),
+            // Absent section = every group on, exactly like `ToolsSection`.
+            None => ToolGroup::all().to_vec(),
+        };
+        crate::capability::Policy::from_tool_selection(&selected)
     }
 
     /// resolve the agent profile this config selects.
@@ -2921,8 +2926,7 @@ impl Config {
             return Ok(None);
         }
         let reg = self.profile_registry()?;
-        reg.resolve(selected, self.default_policy_preset())
-            .map(Some)
+        reg.resolve(selected).map(Some)
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), PantheonError> {
@@ -4541,7 +4545,6 @@ mod fix_pass4_leaf1_tests {
             voice: Some(LiveVoiceSection::default()),
             limits: Some(LimitsSection::default()),
             auth: Some(AuthSection::default()),
-            policy: Some(PolicyPreset::default()),
             // non-None on purpose: the guard test serializes this literal and
             // compares its keys against KNOWN_CONFIG_KEYS, and a None
             // `permission_mode` is skipped on serialization, hiding the key

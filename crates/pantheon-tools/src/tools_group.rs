@@ -1828,7 +1828,7 @@ globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
 
         #[test]
         fn evaluates_and_returns_final_expression() {
-            let out = execute(&registry(), &Policy::coder(), r#"{"code":"1 + 2"}"#).unwrap();
+            let out = execute(&registry(), &Policy::baseline(), r#"{"code":"1 + 2"}"#).unwrap();
             assert_eq!(out, "3");
         }
 
@@ -1836,7 +1836,7 @@ globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
         fn calls_a_registered_tool_with_json_args() {
             let out = execute(
                 &registry(),
-                &Policy::coder(),
+                &Policy::baseline(),
                 r#"{"code":"tools.call('probe', {x: 7})"}"#,
             )
             .unwrap();
@@ -1847,7 +1847,7 @@ globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
         fn console_logs_are_returned() {
             let out = execute(
                 &registry(),
-                &Policy::coder(),
+                &Policy::baseline(),
                 r#"{"code":"console.log('hello', {a: 1}); 5"}"#,
             )
             .unwrap();
@@ -1869,7 +1869,7 @@ globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
             );
             let out = execute(
                 &reg,
-                &Policy::coder(),
+                &Policy::baseline(),
                 r#"{"code":"tools.call('needs_approval', {})"}"#,
             );
             assert!(out.is_err(), "{out:?}");
@@ -1880,7 +1880,7 @@ globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
         fn timeout_stops_an_infinite_loop() {
             let out = execute(
                 &registry(),
-                &Policy::coder(),
+                &Policy::baseline(),
                 r#"{"code":"while (true) {}","timeout_ms":100}"#,
             );
             assert!(out.is_err(), "{out:?}");
@@ -3973,7 +3973,7 @@ pub mod memory_tools {
                 &mut reg,
                 MemoryToolOptions {
                     store,
-                    policy: std::sync::Arc::new(Policy::coder_with_memory()),
+                    policy: std::sync::Arc::new(Policy::baseline()),
                     namespace: "test".to_string(),
                     max_bytes: 4096,
                     sink: std::sync::Arc::new(sink.clone()),

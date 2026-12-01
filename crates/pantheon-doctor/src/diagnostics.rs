@@ -388,10 +388,9 @@ pub mod checks {
             .map(|t| {
                 let id = &cfg.agents[*t];
                 format!(
-                    "{t} (name {:?}, namespace {:?}, policy {:?})",
+                    "{t} (name {:?}, namespace {:?})",
                     id.name(t),
                     id.namespace(t),
-                    id.policy.as_deref().unwrap_or("default"),
                 )
             })
             .collect::<Vec<_>>()

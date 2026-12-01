@@ -255,7 +255,7 @@ fn dashboard_config_validation_failure_and_preview_flow() {
     let (port, token, dir) = boot();
     std::fs::write(
         dir.path().join("config.toml"),
-        "[profile.default]\npolicy = \"open\"\n",
+        "[tools]\nterminal = false\n",
     )
     .expect("seed config");
     let a = auth(&token);
@@ -267,17 +267,17 @@ fn dashboard_config_validation_failure_and_preview_flow() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|f| f["path"] == "profile.default.policy"));
+        .any(|f| f["path"] == "tools.terminal"));
 
-    // Invalid policy preset is rejected with 400 on confirm.
+    // A value of the wrong type is rejected with 400 on confirm.
     let r = raw_request(
         port,
         "PUT",
         "/api/config",
         &a,
-        Some(r#"{"changes":{"profile.default.policy":"bogus-preset"},"confirm":true}"#),
+        Some(r#"{"changes":{"tools.terminal":"maybe"},"confirm":true}"#),
     );
-    assert_eq!(r.status, 400, "invalid preset must be rejected: {}", r.body);
+    assert_eq!(r.status, 400, "wrong type must be rejected: {}", r.body);
 
     // Preview (no confirm) shows the changed names without applying or validating.
     let r = raw_request(
@@ -285,7 +285,7 @@ fn dashboard_config_validation_failure_and_preview_flow() {
         "PUT",
         "/api/config",
         &a,
-        Some(r#"{"changes":{"profile.default.policy":"coder_memory"},"confirm":false}"#),
+        Some(r#"{"changes":{"tools.terminal":true},"confirm":false}"#),
     );
     assert_eq!(r.status, 200);
     let v = json(&r.body);
@@ -293,7 +293,7 @@ fn dashboard_config_validation_failure_and_preview_flow() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|c| c == "profile.default.policy"));
+        .any(|c| c == "tools.terminal"));
 
     // Confirm applies.
     let r = raw_request(
@@ -301,11 +301,11 @@ fn dashboard_config_validation_failure_and_preview_flow() {
         "PUT",
         "/api/config",
         &a,
-        Some(r#"{"changes":{"profile.default.policy":"coder_memory"},"confirm":true}"#),
+        Some(r#"{"changes":{"tools.terminal":true},"confirm":true}"#),
     );
     assert_eq!(r.status, 200);
     let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("read config");
-    assert!(text.contains("coder_memory"), "applied value persisted");
+    assert!(text.contains("terminal = true"), "applied value persisted");
 }
 
 #[test]

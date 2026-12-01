@@ -926,25 +926,18 @@ fn approval_call_id(scope: &str) -> &str {
     scope.split(':').next().unwrap_or(scope)
 }
 
-/// Map a resolved profile's policy preset name to the `Policy` a child
-/// session enforces. Mirrors the CLI's `PolicyPreset::to_policy`; the
-/// runtime cannot depend on the TUI crate, so the three known preset names
-/// (validated at profile declaration) live here next to the spawner that
-/// needs them. Unknown names fail closed rather than falling back to the
-/// parent's policy.
+/// The policy a session enforces, built from the tool groups the operator
+/// selected in `[tools]`.
 ///
-/// Public so headless spawn paths (e.g. `pantheon swarm`) can build a
-/// per-profile child session without going through delegation.
-pub fn policy_for_preset(preset: &str) -> Result<Policy, PantheonError> {
-    match preset {
-        "reader" => Ok(Policy::researcher_readonly()),
-        "coder" => Ok(Policy::coder()),
-        "coder_memory" => Ok(Policy::coder_with_memory()),
-        other => Err(aerr(
-            "UNKNOWN_POLICY_PRESET",
-            format!("agent profile resolved to unknown policy preset {other:?}"),
-        )),
-    }
+/// One constructor for every session, including a delegated child: what is
+/// selected and what is permitted come from the same place, so a child cannot
+/// run under different rules than the session that spawned it.
+pub fn policy_for_tools(tools: &ToolEnablement) -> Policy {
+    let selected: Vec<pantheon_api::config::ToolGroup> = pantheon_api::config::ToolGroup::all()
+        .into_iter()
+        .filter(|g| tools.is_enabled(*g))
+        .collect();
+    Policy::from_tool_selection(&selected)
 }
 
 /// Assemble the child session's system prompt: the minimum a delegated
@@ -1124,13 +1117,11 @@ fn build_delegate_session(
     policy: DelegatePolicy,
 ) -> Result<Session, PantheonError> {
     let child = agent.for_profile(ctx.profile)?;
-    // The child runs under its OWN profile's policy preset,
-    // never the parent's: a reader child of a coder parent
-    // must not inherit coder privileges. `for_profile`
-    // resolves the effective preset (inheritance included),
-    // and the preset names are validated at declaration, so
-    // an unknown name here fails closed.
-    let child_policy = policy_for_preset(child.policy_preset())?;
+    // The child runs under the same tool selection as the session that
+    // spawned it: the operator's answer to "what may this install use" is not
+    // per-agent state, and a child that re-derived its own selection could
+    // silently grant what the parent had switched off.
+    let child_policy = policy_for_tools(ctx.parent_tools);
     let child_run_id = crate::new_run_id();
     child.bind_run(&child_run_id)?;
     // The child rebuilds its own secrets broker from the
@@ -1196,15 +1187,13 @@ fn build_delegate_session(
     // Tool enablement travels with the delegation: the Tools screen is
     // the user's answer to "what may this agent use", and a child that
     // silently re-enabled a group the user turned off would make the
-    // toggle a lie. (The child's *policy preset* stays its own - a
-    // reader child of a coder parent must not inherit coder privileges;
-    // enablement is which tools exist, policy is what they may do.)
+    // toggle a lie. The child's policy is built from the same selection,
+    // so what exists and what is permitted cannot disagree.
     child_session.set_tool_enablement(ctx.parent_tools.clone());
     // The parent's resolved MCP config travels too: without it the
     // child gets a fresh empty manager and 0 MCP tools even when the
     // parent has approved servers and the Plugins group on. Approval
-    // still gates every connect (same store, same data dir) and the
-    // child's own policy preset is untouched.
+    // still gates every connect (same store, same data dir).
     child_session.set_mcp_config(ctx.parent_mcp.clone());
     // The agent mode travels with the delegation: a child spawned while
     // the parent is in Plan mode plans too - otherwise the Tab toggle
@@ -1213,8 +1202,8 @@ fn build_delegate_session(
     // The permission mode travels with the delegation for the same
     // reason the agent mode does: a child spawned under `Ask` must not
     // silently run under `AllowAll` because the parent session happened
-    // to hold that setting. The child's own policy preset still governs
-    // what is permitted at all.
+    // to hold that setting. The child's own policy still governs what is
+    // permitted at all.
     child_session.set_permission_mode(ctx.parent_permission_mode);
     // Self-contained spawn prompt: the child gets its persona, its
     // instruction files, and the result-envelope contract verbatim,
@@ -2148,7 +2137,7 @@ fn run_delegate_child(
 /// The routed entry point: `route` is the already-resolved route
 /// name from [`resolve_delegate_target`], or `None` for a direct
 /// call. The report is built from the child session itself after
-/// spawn (its resolved profile, policy preset, and model pin), so a
+/// spawn (its resolved profile and model pin), so a
 /// child cannot claim a route it did not take.
 fn run_delegate_child_routed(
     driver: &DelegateDriver,
@@ -2241,16 +2230,14 @@ fn run_delegate_child_routed(
         child_session.set_budget_max_tokens(Some(tokens));
     }
     // The report reads the child that was actually built, not the
-    // route table: policy is the child's resolved preset, and the
-    // model is the profile's pin when it sets one (absent = the
-    // session default, never invented into a name).
+    // route table: the model is the profile's pin when it sets one
+    // (absent = the session default, never invented into a name).
     let route_report = route.and_then(|name| {
         child_session
             .agent()
             .map(|child_agent| crate::swarm::RouteReport {
                 route: name.to_string(),
                 profile: child_agent.profile().name.clone(),
-                policy: child_agent.policy_preset().to_string(),
                 model: child_agent.profile().model.value.clone(),
             })
     });
@@ -2301,8 +2288,8 @@ fn run_delegate_child_routed(
     // so the error carries the same line instead of only the profile.
     if let (Some(e), Some(report)) = (result.as_mut().err(), &route_report) {
         e.cause.push_str(&format!(
-            "\n[delegation route: {} -> {} (policy: {})]",
-            report.route, report.profile, report.policy
+            "\n[delegation route: {} -> {}]",
+            report.route, report.profile
         ));
     }
     let failed_detail = result
@@ -3105,10 +3092,9 @@ impl Session {
             fallbacks: pantheon_api::config_resolve::resolve_fallback_chain(cfg.as_ref()),
             auxiliaries: Vec::new(),
         };
-        let policy = if std::env::var("PANTHEON_ALLOW_MEMORY").as_deref() == Ok("1") {
-            Policy::coder_with_memory()
-        } else {
-            Policy::coder()
+        let policy = match cfg.as_ref() {
+            Some(file_cfg) => file_cfg.policy(),
+            None => Policy::baseline(),
         };
         let secrets = pantheon_secrets::SecretsBroker::from_system_env();
         Self::new(data_dir, policy, model_policy, secrets)
@@ -3471,7 +3457,7 @@ impl Session {
         prev
     }
 
-    /// Replace the whole policy (preset switch). Takes effect next turn.
+    /// Replace the whole policy. Takes effect next turn.
     pub fn set_policy(&self, policy: Policy) {
         if let Ok(mut slot) = self.policy.lock() {
             *slot = policy;
@@ -5035,7 +5021,7 @@ Extracted:
     /// `Ask` reproduces the historical behavior exactly (park on every
     /// approval-gated capability). `AllowAll` clears those parks.
     /// `Smart` clears one only when the judge says `Allow`. A `Deny` from
-    /// the policy is absolute in every mode, so a read-only preset stays
+    /// the policy is absolute in every mode, so a read-only policy stays
     /// read-only even under `AllowAll`.
     fn gate_with_mode(
         &self,
@@ -5211,14 +5197,15 @@ Extracted:
         // FilesystemWrite. Registered under the same group gate; off =
         // none of the tools appear.
         // Durable scheduling: the agent can inspect and propose jobs. Reads
-        // need `schedule`; mutations need `schedule.write` (coder preset:
-        // approval), so a standing job is proposed, not quietly created.
+        // need `schedule`; mutations need `schedule.write` (baseline
+        // policy: approval), so a standing job is proposed, not quietly
+        // created.
         pantheon_tools::schedule_tool::register(
             &mut reg,
             self.supervisor.state_dir().to_path_buf(),
         );
         // Media generation: one image per call, saved under `<data_dir>/images`.
-        // `media.generate` is approval in the coder preset, so the prompt is
+        // `media.generate` is approval in the baseline policy, so the prompt is
         // shown before the provider is billed. Temporary chats skip it: the
         // image tool writes its output and its ledger bookkeeping into the
         // install directory, which is exactly the durable residue this mode
@@ -9514,7 +9501,7 @@ mod session_grant_tests {
     /// that capability: GitPush still asks every time.
     #[test]
     fn approving_shell_network_once_grants_it_for_the_session() {
-        let (s, _d) = session(Policy::coder());
+        let (s, _d) = session(Policy::baseline());
         let net = Capability::Other("shell.network".into());
         assert!(!s.session_granted(&net));
         s.remember_session_grants(&[
@@ -9528,10 +9515,10 @@ mod session_grant_tests {
     }
 
     /// A capability the policy denies is never recorded, so a session
-    /// grant cannot widen a read-only preset.
+    /// grant cannot widen a read-only policy.
     #[test]
     fn denied_capability_is_never_session_granted() {
-        let (s, _d) = session(Policy::researcher_readonly());
+        let (s, _d) = session(Policy::read_only());
         let net = Capability::Other("shell.network".into());
         s.remember_session_grants(std::slice::from_ref(&net));
         assert!(!s.session_granted(&net));
@@ -9548,7 +9535,7 @@ mod ask_user_pregate_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = Session::new(
             dir.path().to_path_buf(),
-            Policy::coder(),
+            Policy::baseline(),
             ModelPolicy {
                 reasoning_budget: None,
                 reasoning: ReasoningLevel::default(),
@@ -9729,7 +9716,7 @@ mod delegate_tool_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = Session::new(
             dir.path().to_path_buf(),
-            Policy::coder(),
+            Policy::baseline(),
             ModelPolicy {
                 reasoning_budget: None,
                 reasoning: ReasoningLevel::default(),
@@ -10389,19 +10376,19 @@ mod delegate_tool_tests {
         assert_eq!(
             reg.capability_of("delegate"),
             Some(Capability::AgentSpawn),
-            "coder agent gets the delegate tool"
+            "the baseline grants the delegate tool"
         );
-        // Reader policy: the gate denies the tool.
-        session.set_policy(Policy::researcher_readonly());
+        // Read-only posture: the gate denies the tool.
+        session.set_policy(Policy::read_only());
         let mut reg2 = ToolRegistry::new();
         let _cleanup2 = session.register_turn_tools(&mut reg2, "run-gate", &poison, &healthy);
         assert_eq!(
             reg2.capability_of("delegate"),
             None,
-            "reader agent has no delegate tool"
+            "a read-only policy has no delegate tool"
         );
         // Delegation group off: no tool either way.
-        session.set_policy(Policy::coder());
+        session.set_policy(Policy::baseline());
         session
             .tools_enablement
             .lock()
@@ -11041,7 +11028,7 @@ mod delegate_tool_tests {
         // fail-closed, and the message tells the model the supported
         // alternatives (approval card / allowed tool).
         let (session, _dir) = test_session();
-        // Gate shell: the coder preset allows it, we need Approval.
+        // Gate shell: the baseline allows it, we need Approval.
         session.set_policy(
             session
                 .policy_snapshot_caps()
@@ -12757,7 +12744,7 @@ mod consecutive_failure_warning_tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let session = Session::new(
                 dir.path().to_path_buf(),
-                Policy::coder(),
+                Policy::baseline(),
                 ModelPolicy {
                     reasoning_budget: None,
                     reasoning: ReasoningLevel::default(),
@@ -12783,7 +12770,7 @@ mod consecutive_failure_warning_tests {
         ) -> AgentLoop<'a> {
             AgentLoop {
                 run_id: "test-run".into(),
-                policy: Policy::coder(),
+                policy: Policy::baseline(),
                 budget: Budget {
                     warn_consecutive_tool_failures: warn_at,
                     ..Budget::default()
@@ -13053,7 +13040,7 @@ mod tool_registration_diagnostics_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = Session::new(
             dir.path().to_path_buf(),
-            Policy::coder(),
+            Policy::baseline(),
             ModelPolicy {
                 reasoning_budget: None,
                 reasoning: ReasoningLevel::default(),
@@ -13320,7 +13307,7 @@ mod goal_criteria_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = Session::new(
             dir.path().to_path_buf(),
-            Policy::coder(),
+            Policy::baseline(),
             ModelPolicy {
                 reasoning_budget: None,
                 reasoning: ReasoningLevel::default(),
@@ -13422,7 +13409,7 @@ mod depth_directive_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = Session::new(
             dir.path().to_path_buf(),
-            Policy::coder(),
+            Policy::baseline(),
             ModelPolicy {
                 reasoning_budget: None,
                 reasoning: ReasoningLevel::Medium,
@@ -13512,7 +13499,7 @@ mod temporary_session_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = Session::new_temporary(
             dir.path().to_path_buf(),
-            Policy::coder(),
+            Policy::baseline(),
             model_policy(),
             SecretsBroker::from_system_env(),
         )
@@ -13528,7 +13515,7 @@ mod temporary_session_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = Session::new_temporary(
             dir.path().to_path_buf(),
-            Policy::coder(),
+            Policy::baseline(),
             model_policy(),
             SecretsBroker::from_system_env(),
         )

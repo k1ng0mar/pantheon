@@ -252,7 +252,7 @@ fn fake_session(data_dir: &Path, port: u16, policy: Policy) -> Session {
 /// Coder policy with ShellExecute parked for approval, so a harmless
 /// `echo` call exercises the gate without touching git or the network.
 fn approval_policy() -> Policy {
-    Policy::coder().approval(Capability::ShellExecute)
+    Policy::baseline().approval(Capability::ShellExecute)
 }
 
 fn answered(outcome: &LoopOutcome) -> String {
@@ -322,7 +322,7 @@ fn pct_encode(s: &str) -> String {
 fn smoke_fake_provider_full_chat_turn() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = start_server(text_provider("smoke answer"));
-    let session = fake_session(dir.path(), server.port, Policy::coder());
+    let session = fake_session(dir.path(), server.port, Policy::baseline());
     let run = pantheon_runtime::new_run_id();
     let outcome = session.chat(&run, "hello smoke").expect("chat turn");
     assert_eq!(answered(&outcome), "smoke answer");
@@ -968,7 +968,7 @@ fn smoke_fake_provider_resume_continues_not_restarts() {
             sse_text("second part")
         }
     }));
-    let session = fake_session(dir.path(), server.port, Policy::coder());
+    let session = fake_session(dir.path(), server.port, Policy::baseline());
     let run = pantheon_runtime::new_run_id();
     let first = session.chat(&run, "first message").expect("first turn");
     assert_eq!(answered(&first), "first part");

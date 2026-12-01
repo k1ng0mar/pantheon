@@ -13,12 +13,12 @@ fn writer_policy() -> pantheon_api::capability::Policy {
     // MemoryConfirm is allowed explicitly here so the success-path tests
     // exercise the promotion itself; the default-policy regression test
     // below covers the approval gate.
-    pantheon_api::capability::Policy::coder()
+    pantheon_api::capability::Policy::baseline()
         .allow(C::MemoryWrite)
         .allow(C::MemoryConfirm)
 }
 fn read_policy() -> pantheon_api::capability::Policy {
-    pantheon_api::capability::Policy::coder()
+    pantheon_api::capability::Policy::baseline()
 }
 fn fresh(name: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -311,7 +311,7 @@ fn recall_flags_untrusted_records() {
 #[test]
 fn confirm_is_approval_gated_under_default_policy() {
     use pantheon_api::capability::{Capability as C, Decision, Policy};
-    let policy = Policy::coder_with_memory();
+    let policy = Policy::baseline();
     assert_eq!(
         policy.check(&C::MemoryConfirm),
         Decision::Approval,
@@ -334,7 +334,7 @@ fn confirm_is_approval_gated_under_default_policy() {
     // The gated entry point denies: Approval is not Allow.
     let err = reg
         .execute_gated(
-            &Policy::coder_with_memory(),
+            &Policy::baseline(),
             "memory_confirm",
             r#"{"key":"poison"}"#,
         )
@@ -355,7 +355,7 @@ fn confirm_is_approval_gated_under_default_policy() {
 
     // An explicit human grant (what the approval flow produces) lets
     // the same call through.
-    let granted = Policy::coder_with_memory().allow(C::MemoryConfirm);
+    let granted = Policy::baseline().allow(C::MemoryConfirm);
     let out = reg
         .execute_gated(&granted, "memory_confirm", r#"{"key":"poison"}"#)
         .unwrap();
@@ -368,7 +368,7 @@ fn confirm_is_approval_gated_under_default_policy() {
 #[test]
 fn confirm_is_denied_when_capability_is_denied() {
     use pantheon_api::capability::{Capability as C, Policy};
-    let policy = Policy::coder_with_memory().deny(C::MemoryConfirm);
+    let policy = Policy::baseline().deny(C::MemoryConfirm);
     let (opts, _) = opts_with(policy);
     let reg = build_registry(opts);
     reg.execute(

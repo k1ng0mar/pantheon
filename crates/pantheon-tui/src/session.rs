@@ -1224,34 +1224,32 @@ pub fn arg_completion_candidates(command: &str, provider: Option<&str>) -> Vec<S
 }
 
 /// One row of the `/permissions` panel: a capability plus the decision it
-/// currently resolves to, and whether that decision came from a rule the
-/// user set or from the preset baseline.
+/// currently resolves to, and whether that decision differs from the policy
+/// the panel opened on (a rule the user owns, not the `[tools]` selection's).
 #[derive(Debug, Clone)]
 pub struct PermissionRow {
     pub capability: Capability,
     /// `None` = no rule anywhere for this capability, so it falls to the
-    /// policy default (deny). Distinguishing this from an explicit deny is
-    /// what lets `Esc`-free reset ("r") clear a rule back to inherited.
+    /// policy default (deny). The `[tools]` selection writes a rule for
+    /// every fixed capability, so a fixed row normally carries one.
     pub decision: Option<Decision>,
-    /// true = this row is one of `policy.toml`'s own rules
+    /// true = the decision differs from the one this capability had when the
+    /// panel opened
     pub overridden: bool,
 }
 
-/// `/permissions` panel. Tabbed like Claude Code's: the rule list, the
-/// preset picker, and a read-only summary of the deny-only hard blocks.
+/// `/permissions` panel: the capability rule list plus a read-only summary
+/// of the deny-only hard blocks.
 ///
 /// The panel edits the *live session* policy as you go (space cycles a
 /// decision) and writes `policy.toml` on save, so the change survives the
 /// session; nothing is written until `s` is pressed.
 #[derive(Debug)]
 pub struct PermissionsPanel {
-    pub tab: PermissionsTab,
     /// filter text over capability tokens/labels
     pub input: String,
     /// into the *filtered* rule list
     pub sel: usize,
-    /// into the preset list (the Presets tab)
-    pub preset_sel: usize,
     /// edits made this open, as they will be written. `None` = no changes.
     pub draft: Option<Policy>,
     /// the policy the panel opened on, for the "N changed" count and for
@@ -1259,35 +1257,11 @@ pub struct PermissionsPanel {
     pub baseline: Policy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionsTab {
-    Rules,
-    Presets,
-}
-
-impl PermissionsTab {
-    fn next(self) -> Self {
-        match self {
-            Self::Rules => Self::Presets,
-            Self::Presets => Self::Rules,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Rules => "Rules",
-            Self::Presets => "Presets",
-        }
-    }
-}
-
 impl PermissionsPanel {
     pub fn new(policy: Policy) -> Self {
         Self {
-            tab: PermissionsTab::Rules,
             input: String::new(),
             sel: 0,
-            preset_sel: 0,
             draft: None,
             baseline: policy,
         }
@@ -1326,13 +1300,18 @@ impl PermissionsPanel {
         Some((cap, next))
     }
 
-    /// Drop the selected row's rule, returning it to inherited.
-    pub fn clear_selected(&mut self) -> Option<Capability> {
+    /// Reset the selected row to the decision the panel opened on. The
+    /// `[tools]` selection already writes a rule per fixed capability, so
+    /// dropping the rule would fall back to the policy's own default (deny)
+    /// rather than to what the selection gave: the reset pins the opening
+    /// decision instead.
+    pub fn clear_selected(&mut self) -> Option<(Capability, Decision)> {
         let rows = self.rows();
         let row = rows.get(self.sel)?;
         let cap = row.capability.clone();
-        self.edit().rules_remove(&cap);
-        Some(cap)
+        let decision = self.baseline.decision_for(&cap).unwrap_or(Decision::Deny);
+        self.edit().rules_insert(cap.clone(), decision);
+        Some((cap, decision))
     }
 
     /// Every capability the panel lists: the union of the fixed set and
@@ -1356,7 +1335,10 @@ impl PermissionsPanel {
             })
             .map(|cap| {
                 let decision = working.decision_for(&cap);
-                let overridden = decision.is_some();
+                // A rule the user owns is one that differs from the policy
+                // the panel opened on; the `[tools]` selection's own rules
+                // are the baseline, not an override.
+                let overridden = decision.is_some() && decision != self.baseline.decision_for(&cap);
                 PermissionRow {
                     capability: cap,
                     decision,
@@ -2055,11 +2037,6 @@ pub struct TuiState {
     /// allowed call parks, is judged, or runs. mirrored alongside the plan
     /// toggle so they can't drift; cycled with the permission-mode key.
     pub permission_mode: PermissionMode,
-    /// the `config.toml` policy preset this session resolved from. `None` =
-    /// no preset key, so the coder default applied. The `/permissions`
-    /// Presets tab shows which entry carries the dot; saving a preset
-    /// updates this.
-    pub permission_preset: Option<pantheon_api::config_schema::PolicyPreset>,
     /// every run parked on an approval, by run id. active session renders the
     /// card; others get the amber tab dot.
     pub approvals: std::collections::HashMap<String, ApprovalInfo>,
@@ -2244,7 +2221,6 @@ impl Default for TuiState {
             activity_status: String::new(),
             plan_mode: false,
             permission_mode: PermissionMode::default(),
-            permission_preset: None,
             approvals: std::collections::HashMap::new(),
             clarifies: std::collections::HashMap::new(),
             pending_clarify: None,
@@ -2794,7 +2770,6 @@ impl TuiState {
             activity_status: String::new(),
             plan_mode: false,
             permission_mode: PermissionMode::default(),
-            permission_preset: None,
             approvals: std::collections::HashMap::new(),
             clarifies: std::collections::HashMap::new(),
             pending_clarify: None,
@@ -6893,10 +6868,8 @@ fn render_models(f: &mut Frame, area: Rect, state: &TuiState) {
     f.render_widget(card, area);
 }
 
-/// `/permissions`: tabbed capability-rule editor. The Rules tab is the
-/// working surface; the Presets tab switches the baseline the rules layer
-/// on. Everything is keyboard-driven and the whole panel is one
-/// double-bordered card, matching `/model`.
+/// `/permissions`: capability-rule editor. Everything is keyboard-driven and
+/// the whole panel is one double-bordered card, matching `/model`.
 fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
     let th = &state.theme;
     let w = area.width.clamp(52, 96).min(area.width);
@@ -6912,145 +6885,100 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
         return;
     };
 
-    let mut lines = vec![tab_bar_line(panel, th), Line::from("")];
+    let mut lines = vec![Line::from("")];
 
-    match panel.tab {
-        PermissionsTab::Rules => {
-            lines.push(Line::from(vec![
-                Span::styled("  Filter  ", Style::default().fg(th.dim)),
-                Span::styled(panel.input.clone(), Style::default().fg(th.body)),
-                Span::styled("\u{258f}", Style::default().fg(th.primary)),
-            ]));
-            lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("  Filter  ", Style::default().fg(th.dim)),
+        Span::styled(panel.input.clone(), Style::default().fg(th.body)),
+        Span::styled("\u{258f}", Style::default().fg(th.primary)),
+    ]));
+    lines.push(Line::from(""));
 
-            let rows = panel.rows();
-            if rows.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  (no capability matches that filter)",
-                    Style::default().fg(th.failure),
-                )));
-            }
-            // Window around the selection: a filter can shrink the list
-            // under the card height, and the tail must stay reachable.
-            // Interior = h - 2 borders; the fixed lines still to come after
-            // the rows are blank + hint + blank + footer.
-            let interior = h.saturating_sub(2) as usize;
-            let list_h = interior.saturating_sub(lines.len() + 4).max(1);
-            let start = if rows.len() <= list_h || list_h == 0 {
-                0
-            } else {
-                panel
-                    .sel
-                    .saturating_sub(list_h / 2)
-                    .min(rows.len() - list_h)
-            };
-            for (i, row) in rows.iter().enumerate().skip(start).take(list_h) {
-                let selected = i == panel.sel;
-                let (label, style) = match row.decision {
-                    Some(Decision::Allow) => ("allow", Style::default().fg(th.success)),
-                    Some(Decision::Approval) => ("ask", Style::default().fg(th.warning)),
-                    Some(Decision::Deny) => ("deny", Style::default().fg(th.failure)),
-                    Some(Decision::Forbidden) => ("locked", Style::default().fg(th.failure)),
-                    None => ("-", Style::default().fg(th.dim)),
-                };
-                let base = if selected {
-                    Style::default()
-                        .fg(th.body)
-                        .bg(th.tab_active_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(th.body)
-                };
-                let cursor = if selected { "\u{25b8}" } else { " " };
-                // A rule the user set reads brighter than an inherited one,
-                // so "what did I change" is answerable at a glance.
-                let name_style = if selected {
-                    base
-                } else if row.overridden {
-                    Style::default().fg(th.body)
-                } else {
-                    Style::default().fg(th.dim)
-                };
-                let name: String = row
-                    .capability
-                    .token()
-                    .chars()
-                    .take(inner.saturating_sub(24))
-                    .collect();
-                let gap = inner.saturating_sub(4 + 2 + name.chars().count() + 6);
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {cursor} "), base),
-                    Span::styled(format!("{name}{}", " ".repeat(gap)), name_style),
-                    Span::styled(
-                        format!("{label:>6}"),
-                        if selected {
-                            style.bg(th.tab_active_bg)
-                        } else {
-                            style
-                        },
-                    ),
-                    Span::styled(" ", base),
-                ]));
-            }
-            lines.push(Line::from(""));
-            // One line explaining the row under the cursor: "ask" and "deny"
-            // should not need a manual.
-            let hint = match rows.get(panel.sel) {
-                Some(row) => {
-                    let d = row
-                        .decision
-                        .unwrap_or_else(|| panel.working().check(&row.capability));
-                    format!("{}: {}", row.capability.token(), d.describe())
-                }
-                None => "no row selected".to_string(),
-            };
-            lines.push(Line::from(Span::styled(
-                format!("  {hint}"),
-                Style::default().fg(th.dim),
-            )));
-        }
-        PermissionsTab::Presets => {
-            lines.push(Line::from(Span::styled(
-                "  Baseline: the preset the rules layer on top of.",
-                Style::default().fg(th.dim),
-            )));
-            lines.push(Line::from(""));
-            let current = state.permission_preset;
-            for (i, preset) in pantheon_api::config_schema::PolicyPreset::all()
-                .iter()
-                .enumerate()
-            {
-                let selected = i == panel.preset_sel;
-                let is_current = Some(*preset) == current;
-                let base = if selected {
-                    Style::default()
-                        .fg(th.body)
-                        .bg(th.tab_active_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(th.body)
-                };
-                let marker = if is_current { "\u{25cf}" } else { " " };
-                let marker_style = if is_current {
-                    Style::default()
-                        .fg(th.emphasis)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    base
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {marker} "), marker_style),
-                    Span::styled(format!("{:<14}", preset.as_str()), base),
-                    Span::styled(preset.describe(), Style::default().fg(th.dim)),
-                ]));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  Enter applies the preset to this session",
-                Style::default().fg(th.dim),
-            )));
-        }
+    let rows = panel.rows();
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no capability matches that filter)",
+            Style::default().fg(th.failure),
+        )));
     }
+    // Window around the selection: a filter can shrink the list
+    // under the card height, and the tail must stay reachable.
+    // Interior = h - 2 borders; the fixed lines still to come after
+    // the rows are blank + hint + blank + footer.
+    let interior = h.saturating_sub(2) as usize;
+    let list_h = interior.saturating_sub(lines.len() + 4).max(1);
+    let start = if rows.len() <= list_h || list_h == 0 {
+        0
+    } else {
+        panel
+            .sel
+            .saturating_sub(list_h / 2)
+            .min(rows.len() - list_h)
+    };
+    for (i, row) in rows.iter().enumerate().skip(start).take(list_h) {
+        let selected = i == panel.sel;
+        let (label, style) = match row.decision {
+            Some(Decision::Allow) => ("allow", Style::default().fg(th.success)),
+            Some(Decision::Approval) => ("ask", Style::default().fg(th.warning)),
+            Some(Decision::Deny) => ("deny", Style::default().fg(th.failure)),
+            Some(Decision::Forbidden) => ("locked", Style::default().fg(th.failure)),
+            None => ("-", Style::default().fg(th.dim)),
+        };
+        let base = if selected {
+            Style::default()
+                .fg(th.body)
+                .bg(th.tab_active_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.body)
+        };
+        let cursor = if selected { "\u{25b8}" } else { " " };
+        // A rule the user set reads brighter than an inherited one,
+        // so "what did I change" is answerable at a glance.
+        let name_style = if selected {
+            base
+        } else if row.overridden {
+            Style::default().fg(th.body)
+        } else {
+            Style::default().fg(th.dim)
+        };
+        let name: String = row
+            .capability
+            .token()
+            .chars()
+            .take(inner.saturating_sub(24))
+            .collect();
+        let gap = inner.saturating_sub(4 + 2 + name.chars().count() + 6);
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {cursor} "), base),
+            Span::styled(format!("{name}{}", " ".repeat(gap)), name_style),
+            Span::styled(
+                format!("{label:>6}"),
+                if selected {
+                    style.bg(th.tab_active_bg)
+                } else {
+                    style
+                },
+            ),
+            Span::styled(" ", base),
+        ]));
+    }
+    lines.push(Line::from(""));
+    // One line explaining the row under the cursor: "ask" and "deny"
+    // should not need a manual.
+    let hint = match rows.get(panel.sel) {
+        Some(row) => {
+            let d = row
+                .decision
+                .unwrap_or_else(|| panel.working().check(&row.capability));
+            format!("{}: {}", row.capability.token(), d.describe())
+        }
+        None => "no row selected".to_string(),
+    };
+    lines.push(Line::from(Span::styled(
+        format!("  {hint}"),
+        Style::default().fg(th.dim),
+    )));
 
     let changed = panel.change_count();
     lines.push(Line::from(""));
@@ -7073,25 +7001,6 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
             )),
     );
     f.render_widget(card, area);
-}
-
-/// the tab strip at the top of the permissions panel
-fn tab_bar_line(panel: &PermissionsPanel, th: &crate::session::theme::Theme) -> Line<'static> {
-    let mut spans = vec![Span::styled("  ", Style::default())];
-    for tab in [PermissionsTab::Rules, PermissionsTab::Presets] {
-        let active = tab == panel.tab;
-        let style = if active {
-            Style::default()
-                .fg(th.primary)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-        } else {
-            Style::default().fg(th.dim)
-        };
-        spans.push(Span::styled(format!(" {} ", tab.as_str()), style));
-        spans.push(Span::styled("  ", Style::default()));
-    }
-    spans.push(Span::styled("  Tab switches", Style::default().fg(th.dim)));
-    Line::from(spans)
 }
 
 /// Turn-timeline rail: a right-side panel listing one row per user turn
@@ -12739,40 +12648,21 @@ fn tui_loop(
                     if let Some(panel) = state.permissions.as_mut() {
                         match key.code {
                             KeyCode::Esc => close = true,
-                            KeyCode::Tab => panel.tab = panel.tab.next(),
-                            KeyCode::Up => match panel.tab {
-                                PermissionsTab::Rules => panel.move_sel(-1),
-                                PermissionsTab::Presets => {
-                                    panel.preset_sel = panel.preset_sel.saturating_sub(1)
-                                }
-                            },
-                            KeyCode::Down => match panel.tab {
-                                PermissionsTab::Rules => panel.move_sel(1),
-                                PermissionsTab::Presets => {
-                                    let last =
-                                        pantheon_api::config_schema::PolicyPreset::all().len() - 1;
-                                    panel.preset_sel = (panel.preset_sel + 1).min(last);
-                                }
-                            },
+                            KeyCode::Up => panel.move_sel(-1),
+                            KeyCode::Down => panel.move_sel(1),
                             KeyCode::Char(' ')
                                 if !key
                                     .modifiers
                                     .contains(crossterm::event::KeyModifiers::CONTROL) =>
                             {
-                                if panel.tab == PermissionsTab::Rules {
-                                    action = PermissionsKeyAction::Cycle(panel.cycle_selected());
-                                } else {
-                                    action = PermissionsKeyAction::ApplyPreset(panel.preset_sel);
-                                }
+                                action = PermissionsKeyAction::Cycle(panel.cycle_selected());
                             }
                             KeyCode::Char('r')
                                 if !key
                                     .modifiers
                                     .contains(crossterm::event::KeyModifiers::CONTROL) =>
                             {
-                                if panel.tab == PermissionsTab::Rules {
-                                    action = PermissionsKeyAction::Clear(panel.clear_selected());
-                                }
+                                action = PermissionsKeyAction::Clear(panel.clear_selected());
                             }
                             KeyCode::Char('s')
                                 if !key
@@ -12786,20 +12676,11 @@ fn tui_loop(
                                     .modifiers
                                     .contains(crossterm::event::KeyModifiers::CONTROL) =>
                             {
-                                // No typing on the Presets tab: a stray
-                                // keystroke there would be invisible.
-                                if panel.tab == PermissionsTab::Rules {
-                                    panel.input.push(c);
-                                }
+                                panel.input.push(c);
                             }
                             KeyCode::Backspace => {
-                                if panel.tab == PermissionsTab::Rules {
-                                    panel.input.pop();
-                                    panel.move_sel(0);
-                                }
-                            }
-                            KeyCode::Enter if panel.tab == PermissionsTab::Presets => {
-                                action = PermissionsKeyAction::ApplyPreset(panel.preset_sel);
+                                panel.input.pop();
+                                panel.move_sel(0);
                             }
                             _ => {}
                         }
@@ -12813,20 +12694,13 @@ fn tui_loop(
                                 decision.as_str()
                             ));
                         }
-                        PermissionsKeyAction::Clear(Some(cap)) => {
-                            session.clear_policy_decision(&cap);
+                        PermissionsKeyAction::Clear(Some((cap, decision))) => {
+                            session.set_policy_decision(cap.clone(), decision);
                             state.add_status(format!(
-                                "{} rule cleared; back to the preset decision",
-                                cap.token()
+                                "{} reset to {} (the tool selection's decision)",
+                                cap.token(),
+                                decision.as_str()
                             ));
-                        }
-                        PermissionsKeyAction::ApplyPreset(idx) => {
-                            if let Some(preset) = pantheon_api::config_schema::PolicyPreset::all()
-                                .get(idx)
-                                .copied()
-                            {
-                                save_policy_preset(state, &session, preset);
-                            }
                         }
                         PermissionsKeyAction::Save => {
                             save_policy_file(state, &session);
@@ -14284,8 +14158,7 @@ fn agent_for(
     registry: pantheon_agent::agent_profile::ProfileRegistry,
     name: &str,
 ) -> Result<pantheon_runtime::AgentRuntime, String> {
-    let preset = cfg.policy.map(|p| p.as_str()).unwrap_or("coder");
-    let effective = registry.resolve(name, preset).map_err(|e| e.to_string())?;
+    let effective = registry.resolve(name).map_err(|e| e.to_string())?;
     let caps = swarm_caps_for(cfg, &effective);
     pantheon_runtime::AgentRuntime::with_caps(
         session.supervisor.clone(),
@@ -14434,9 +14307,7 @@ enum PermissionsKeyAction {
     /// space on a rule row
     Cycle(Option<(Capability, Decision)>),
     /// `r` on a rule row
-    Clear(Option<Capability>),
-    /// Enter/space on the Presets tab
-    ApplyPreset(usize),
+    Clear(Option<(Capability, Decision)>),
     /// `s`
     Save,
 }
@@ -14461,54 +14332,6 @@ fn save_policy_file(state: &mut TuiState, session: &Arc<Session>) {
         }
         Err(e) => state.add_status(format!("permissions not saved: {e}")),
     }
-}
-
-/// Apply a preset to the live session and record it in `config.toml`, so the
-/// next session starts from the same baseline. `policy.toml`'s rules are
-/// reapplied on top, which is why they survive a preset switch.
-fn save_policy_preset(
-    state: &mut TuiState,
-    session: &Arc<Session>,
-    preset: pantheon_api::config_schema::PolicyPreset,
-) {
-    let rules = pantheon_api::config_schema::PolicyFile::load(&crate::terminal::data_dir())
-        .ok()
-        .flatten();
-    let mut policy = preset.to_policy();
-    let mut problems = Vec::new();
-    if let Some(file) = rules {
-        problems = file.apply(&mut policy);
-    }
-    session.set_policy(policy.clone());
-    for problem in problems {
-        state.add_status(problem);
-    }
-    match persist_policy_preset(&crate::terminal::data_dir(), preset) {
-        Ok(()) => {
-            state.permission_preset = Some(preset);
-            if let Some(panel) = state.permissions.as_mut() {
-                panel.baseline = policy.clone();
-                panel.draft = None;
-            }
-            state.announce(format!(
-                "Applied the {} policy preset and saved it to config.toml",
-                preset.as_str()
-            ));
-        }
-        Err(e) => state.add_status(format!(
-            "policy preset → {} for this session; save failed: {e}",
-            preset.as_str()
-        )),
-    }
-}
-
-fn persist_policy_preset(
-    dd: &std::path::Path,
-    preset: pantheon_api::config_schema::PolicyPreset,
-) -> Result<(), String> {
-    let mut cfg = crate::config::Config::load_for_save(dd).map_err(|e| e.cause.clone())?;
-    cfg.policy = Some(preset);
-    cfg.save(dd).map_err(|e| e.cause.clone())
 }
 
 fn persist_model_choice(dd: &std::path::Path, provider: &str, model: &str) -> Result<(), String> {
@@ -16516,8 +16339,16 @@ fn handle_slash_inner(
                 state.add_status(format!("data dir: {}", dd.display()));
                 state.add_status(format!("model: {provider}/{model} (live)"));
                 state.add_status(format!(
-                    "policy: {}",
-                    cfg.policy.map(|p| p.as_str()).unwrap_or("coder")
+                    "tools: {} of {} groups on",
+                    pantheon_api::config::ToolGroup::all()
+                        .iter()
+                        .filter(|g| cfg
+                            .tools
+                            .as_ref()
+                            .map(|t| t.is_enabled(**g))
+                            .unwrap_or(true))
+                        .count(),
+                    pantheon_api::config::ToolGroup::all().len()
                 ));
                 // `[memory]` in config.toml is authoritative: on load
                 // it wins over memory-backend.toml and is synced back
@@ -17071,9 +16902,6 @@ fn handle_slash_inner(
         // Bare `/permissions` opens the panel; a trailing token is accepted
         // and ignored so a half-typed argument doesn't silently do nothing.
         let policy = session.policy_snapshot_caps();
-        state.permission_preset =
-            crate::config::Config::load_or_report(&crate::terminal::data_dir())
-                .and_then(|c| c.policy);
         state.permissions = Some(PermissionsPanel::new(policy));
         return;
     }
@@ -17396,14 +17224,14 @@ pub fn learn_lesson(
 }
 
 /// Status line for a failed memory write. Memory writes are policy-gated
-/// by design (the default `coder` preset leaves them off, `coder_memory`
-/// enables them), so a bare `MEM_NO_CAPABILITY` code tells the user
-/// nothing about the fix - lead with the one-line remediation instead of
-/// burying it past the visible width.
+/// by design (the Memory tool group has to be on, and `policy.toml` can deny
+/// them), so a bare `MEM_NO_CAPABILITY` code tells the user nothing about
+/// the fix - lead with the one-line remediation instead of burying it past the
+/// visible width.
 fn memory_write_status(prefix: &str, e: &pantheon_api::error::PantheonError) -> String {
     if e.to_string().contains("MEM_NO_CAPABILITY") {
         return format!(
-            "{prefix}: memory writes are gated by the agent policy - set policy = \"coder_memory\" to enable them"
+            "{prefix}: memory writes are gated by the agent policy - turn the Memory tool group on"
         );
     }
     format!("{prefix}: {e}")
@@ -19596,7 +19424,7 @@ mod slash_dispatch_tests {
             std::env::temp_dir().join(format!("pantheon-sweep-tui-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
-        let policy = pantheon_api::capability::Policy::coder_with_memory();
+        let policy = pantheon_api::capability::Policy::baseline();
         let model_policy = pantheon_api::model::ModelPolicy {
             default: pantheon_api::model::DefaultModel {
                 provider: "test".into(),
@@ -20410,7 +20238,7 @@ mod permissions_panel_tests {
     use super::*;
 
     fn panel() -> PermissionsPanel {
-        PermissionsPanel::new(Policy::coder())
+        PermissionsPanel::new(Policy::baseline())
     }
 
     #[test]
@@ -20428,7 +20256,7 @@ mod permissions_panel_tests {
 
     #[test]
     fn rows_include_open_ended_rules_from_the_policy() {
-        let mut policy = Policy::coder();
+        let mut policy = Policy::baseline();
         policy.rules_insert(Capability::Other("cloudflare.write".into()), Decision::Deny);
         let p = PermissionsPanel::new(policy);
         assert!(
@@ -20442,7 +20270,7 @@ mod permissions_panel_tests {
     #[test]
     fn cycle_walks_allow_approval_deny_and_pins_the_rule() {
         let mut p = panel();
-        // filesystem.read is Allow in the coder preset.
+        // filesystem.read is Allow under the default tool selection.
         let idx = p
             .rows()
             .iter()
@@ -20462,16 +20290,18 @@ mod permissions_panel_tests {
     }
 
     #[test]
-    fn deny_on_unruled_capability_stays_visible_as_overridden() {
-        // memory.write is denied by default (no rule) in the coder preset.
+    fn cycling_pins_an_explicit_rule_over_the_selection_default() {
+        // Every fixed capability carries a rule from the `[tools]`
+        // selection, so the panel shows the decision it resolves to and a
+        // cycle writes a rule the user owns.
         let mut p = panel();
         let idx = p
             .rows()
             .iter()
-            .position(|r| r.capability == Capability::MemoryWrite)
+            .position(|r| r.capability == Capability::MemoryConfirm)
             .expect("row");
         p.sel = idx;
-        assert_eq!(p.rows()[idx].decision, None, "starts unordered");
+        assert_eq!(p.rows()[idx].decision, Some(Decision::Approval));
         // Allow, then Approval, then Deny: the third press must leave a
         // rule behind, not collapse back to "no rule".
         p.cycle_selected();
@@ -20483,7 +20313,7 @@ mod permissions_panel_tests {
     }
 
     #[test]
-    fn clear_returns_the_capability_to_inherited() {
+    fn clear_returns_the_capability_to_the_selection_decision() {
         let mut p = panel();
         let idx = p
             .rows()
@@ -20494,9 +20324,12 @@ mod permissions_panel_tests {
         p.cycle_selected();
         assert!(p.rows()[idx].overridden);
         let cleared = p.clear_selected();
-        assert_eq!(cleared, Some(Capability::FilesystemWrite));
+        assert_eq!(
+            cleared,
+            Some((Capability::FilesystemWrite, Decision::Allow))
+        );
         let row = &p.rows()[idx];
-        assert_eq!(row.decision, None);
+        assert_eq!(row.decision, Some(Decision::Allow));
         assert!(!row.overridden);
     }
 
@@ -20557,7 +20390,7 @@ mod permissions_dispatch_tests {
         let session = Arc::new(
             Session::new(
                 dir,
-                pantheon_api::capability::Policy::coder(),
+                pantheon_api::capability::Policy::baseline(),
                 model_policy,
                 secrets,
             )
@@ -20575,7 +20408,6 @@ mod permissions_dispatch_tests {
         handle_slash(&mut s, &sess, "/permissions", &tx);
         assert!(s.permissions.is_some(), "/permissions must open the panel");
         let panel = s.permissions.as_ref().unwrap();
-        assert_eq!(panel.tab, PermissionsTab::Rules);
         assert!(!panel.rows().is_empty());
     }
 
@@ -20745,7 +20577,7 @@ mod import_dispatch_tests {
         };
         let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
         Arc::new(
-            Session::new(dir.to_path_buf(), Policy::coder(), model_policy, secrets)
+            Session::new(dir.to_path_buf(), Policy::baseline(), model_policy, secrets)
                 .expect("session"),
         )
     }
@@ -20963,7 +20795,7 @@ mod goal_criteria_dispatch_tests {
         };
         let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
         let session =
-            Arc::new(Session::new(dir, Policy::coder(), model_policy, secrets).expect("session"));
+            Arc::new(Session::new(dir, Policy::baseline(), model_policy, secrets).expect("session"));
         let (tx, _rx) = std::sync::mpsc::channel();
         let state = TuiState::new("goal-test".to_string(), "test/test".to_string(), 0);
         (state, session, tx)
@@ -21322,7 +21154,7 @@ mod depth_directive_dispatch_tests {
         };
         let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
         Arc::new(
-            Session::new(dir.to_path_buf(), Policy::coder(), model_policy, secrets)
+            Session::new(dir.to_path_buf(), Policy::baseline(), model_policy, secrets)
                 .expect("session"),
         )
     }

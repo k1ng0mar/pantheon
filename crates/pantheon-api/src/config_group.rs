@@ -249,8 +249,7 @@ pub mod config_schema {
     //!
     //! the full `config.toml` document lives in `pantheon-tui::config`; this
     //! module holds the schema pieces other crates validate against:
-    //! [`SecretRef`] (env-sourced API keys - raw values rejected by design)
-    //! and [`PolicyPreset`] (the execution-policy enum).
+    //! [`SecretRef`] (env-sourced API keys - raw values rejected by design).
     //!
     //! here rather than in `pantheon-tui` so the dashboard and other
     //! control-plane crates can validate config edits without depending on
@@ -306,76 +305,6 @@ pub mod config_schema {
         }
     }
 
-    /// execution policy preset. maps to `Policy` at load time.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    #[derive(Default)]
-    pub enum PolicyPreset {
-        /// read-only: filesystem + memory read, nothing executes.
-        Reader,
-        /// default coding policy: shell and edits allowed, memory gated.
-        #[default]
-        Coder,
-        /// coder plus memory tools enabled.
-        CoderMemory,
-        /// no base preset: the capability rules in `policy.toml` are the
-        /// whole policy, and anything unlisted falls to the default deny.
-        /// Written by the `/permissions` panel when a rule is edited; every
-        /// other preset is a fixed baseline that edits layer on top of.
-        Custom,
-    }
-
-    impl PolicyPreset {
-        /// canonical config spelling. round-trips with `parse`, so a preset
-        /// read from config prints back in the form the user wrote.
-        pub fn as_str(self) -> &'static str {
-            match self {
-                Self::Reader => "reader",
-                Self::Coder => "coder",
-                Self::CoderMemory => "coder_memory",
-                Self::Custom => "custom",
-            }
-        }
-
-        pub fn parse(s: &str) -> Option<Self> {
-            match s {
-                "reader" => Some(Self::Reader),
-                "coder" => Some(Self::Coder),
-                "coder_memory" => Some(Self::CoderMemory),
-                "custom" => Some(Self::Custom),
-                _ => None,
-            }
-        }
-
-        /// every preset's spelling, in the order a picker should list them
-        /// (least to most permissive, custom last since it is not a baseline).
-        pub fn all() -> [Self; 4] {
-            [Self::Reader, Self::Coder, Self::CoderMemory, Self::Custom]
-        }
-
-        /// one-line description, for `/permissions` and `pantheon config`.
-        pub fn describe(self) -> &'static str {
-            match self {
-                Self::Reader => "read-only: filesystem and memory read, nothing executes",
-                Self::Coder => "shell and edits allowed, risky actions park for approval",
-                Self::CoderMemory => "coder plus memory tools",
-                Self::Custom => "no baseline: only the rules in policy.toml apply",
-            }
-        }
-
-        /// the policy this preset names. every entry point resolves through
-        /// here, so `policy = "reader"` gives a reader policy, not shell and
-        /// file writes.
-        pub fn to_policy(self) -> crate::capability::Policy {
-            match self {
-                Self::Reader => crate::capability::Policy::researcher_readonly(),
-                Self::Coder => crate::capability::Policy::coder(),
-                Self::CoderMemory => crate::capability::Policy::coder_with_memory(),
-                Self::Custom => crate::capability::Policy::default(),
-            }
-        }
-    }
-
     /// One capability rule as written in `policy.toml`. `capability` is a
     /// policy token ([`crate::capability::Capability::token`]); `decision` is
     /// `allow`, `deny`, or `approval`.
@@ -386,11 +315,12 @@ pub mod config_schema {
     }
 
     /// `<data_dir>/policy.toml`: per-capability overrides layered on the
-    /// preset from `config.toml`. This is the file the `/permissions` panel
-    /// writes; `config.toml` keeps only the preset name, so a preset switch
-    /// stays a one-word edit and the rules stay a readable list.
+    /// policy the selected tool groups build. This is the file the
+    /// `/permissions` panel writes; `config.toml` keeps only the `[tools]`
+    /// selection, so a rule stays a readable list and the selection stays a
+    /// set of group flags.
     ///
-    /// Missing = no overrides (the preset is the whole policy). A malformed
+    /// Missing = no overrides (the selection is the whole policy). A malformed
     /// file is reported and treated as empty rather than silently widening
     /// the policy: the fallback direction is always "fewer permissions".
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1544,7 +1474,7 @@ pub mod ident {
 #[cfg(test)]
 mod policy_file_tests {
     use crate::capability::{Capability, Decision, Policy};
-    use crate::config_schema::{PolicyFile, PolicyPreset};
+    use crate::config_schema::PolicyFile;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1563,13 +1493,13 @@ mod policy_file_tests {
     #[test]
     fn save_then_load_round_trips_every_rule() {
         let dir = scratch_dir("roundtrip");
-        let mut policy = Policy::coder();
+        let mut policy = Policy::baseline();
         policy.set_decision(Capability::MemoryWrite, Decision::Allow);
         policy.set_decision(Capability::ShellExecute, Decision::Deny);
         PolicyFile::from_policy(&policy).save(&dir).unwrap();
 
         let file = PolicyFile::load(&dir).unwrap().expect("file written");
-        let mut restored = Policy::coder();
+        let mut restored = Policy::baseline();
         let skipped = file.apply(&mut restored);
         assert!(skipped.is_empty(), "no rule should be skipped: {skipped:?}");
         assert_eq!(restored.check(&Capability::MemoryWrite), Decision::Allow);
@@ -1596,7 +1526,7 @@ mod policy_file_tests {
     }
 
     #[test]
-    fn malformed_file_is_an_error_so_the_caller_falls_back_to_the_preset() {
+    fn malformed_file_is_an_error_so_the_caller_keeps_the_selection() {
         let dir = scratch_dir("malformed");
         std::fs::write(PolicyFile::path(&dir), "not toml {{{").unwrap();
         assert!(PolicyFile::load(&dir).is_err());
@@ -1625,23 +1555,4 @@ decision = "allow"
         assert_eq!(policy.check(&Capability::ShellExecute), Decision::Deny);
     }
 
-    #[test]
-    fn custom_preset_starts_from_deny_everything() {
-        let policy = PolicyPreset::Custom.to_policy();
-        for cap in Capability::all_fixed() {
-            assert_eq!(
-                policy.check(&cap),
-                Decision::Deny,
-                "custom preset must not inherit {}",
-                cap.token()
-            );
-        }
-    }
-
-    #[test]
-    fn preset_spellings_round_trip() {
-        for preset in PolicyPreset::all() {
-            assert_eq!(PolicyPreset::parse(preset.as_str()), Some(preset));
-        }
-    }
 }

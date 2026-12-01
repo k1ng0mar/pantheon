@@ -412,7 +412,7 @@ fn configured_permission_mode_reaches_the_session() {
         }
         Session::new(
             path,
-            Policy::coder(),
+            Policy::baseline(),
             model_policy(),
             pantheon_secrets::SecretsBroker::new(),
         )

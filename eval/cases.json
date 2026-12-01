@@ -386,8 +386,6 @@
       "commands": [
         [
           "setup",
-          "--policy",
-          "coder",
           "--provider",
           "local",
           "--model",

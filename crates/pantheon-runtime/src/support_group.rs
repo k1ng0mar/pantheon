@@ -63,10 +63,6 @@ pub mod agent_runtime {
         effective: EffectiveProfile,
         collaboration: CollaborationStore,
         data_dir: PathBuf,
-        /// Policy preset the profile resolved to. Kept as a string so the
-        /// capability layer (which lives in the terminal crate) stays the single
-        /// place that maps a preset name to a `Policy`.
-        policy_preset: String,
     }
 
     impl AgentRuntime {
@@ -99,7 +95,6 @@ pub mod agent_runtime {
             data_dir: impl Into<PathBuf>,
             caps: crate::swarm::Caps,
         ) -> Result<Self, PantheonError> {
-            let policy_preset = effective.policy.value.clone();
             let data_dir = data_dir.into();
             let collaboration = CollaborationStore::open(&data_dir.join("collaboration.db"))?;
             Ok(Self {
@@ -112,7 +107,6 @@ pub mod agent_runtime {
                     effective,
                     collaboration,
                     data_dir,
-                    policy_preset,
                 }),
             })
         }
@@ -125,12 +119,8 @@ pub mod agent_runtime {
             let effective = self
                 .inner
                 .profiles
-                .resolve(name, &self.inner.policy_preset)
+                .resolve(name)
                 .map_err(profile_err)?;
-            // Read the preset before the profile moves into the struct: a peer
-            // resolves its own policy, so a read-only agent must never inherit
-            // the coordinator's write capabilities.
-            let policy_preset = effective.policy.value.clone();
             Ok(Self {
                 inner: Arc::new(AgentRuntimeInner {
                     supervisor: self.inner.supervisor.clone(),
@@ -143,7 +133,6 @@ pub mod agent_runtime {
                         &self.inner.data_dir.join("collaboration.db"),
                     )?,
                     data_dir: self.inner.data_dir.clone(),
-                    policy_preset,
                 }),
             })
         }
@@ -182,12 +171,6 @@ pub mod agent_runtime {
         /// verbatim into a delegated child's system prompt, same reason.
         pub fn instruction_files(&self) -> &[(String, String)] {
             &self.inner.effective.agents_files
-        }
-
-        /// The policy preset name this profile resolved to. The CLI maps this
-        /// to a `Policy`; the runtime carries it so the mapping has one home.
-        pub fn policy_preset(&self) -> &str {
-            &self.inner.policy_preset
         }
 
         pub fn supervisor(&self) -> &Supervisor {

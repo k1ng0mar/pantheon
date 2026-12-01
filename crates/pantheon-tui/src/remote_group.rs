@@ -500,10 +500,10 @@ pub mod swarm {
         }
     }
 
-    /// Drive one real headless turn for a swarm agent: fresh `Session` with the
-    /// profile's policy preset, the agent attached for identity, `Build` mode
-    /// (a CLI spawn has no parent session to inherit from), then `chat_turn`.
-    /// Mirrors `run_delivered_task`'s session construction.
+    /// Drive one real headless turn for a swarm agent: fresh `Session` under
+    /// the install's tool selection, the agent attached for identity, `Build`
+    /// mode (a CLI spawn has no parent session to inherit from), then
+    /// `chat_turn`. Mirrors `run_delivered_task`'s session construction.
     ///
     /// `workspace` is the agent's private checkout when `--worktree` was
     /// requested, otherwise the process cwd. Setting it before the turn
@@ -518,8 +518,7 @@ pub mod swarm {
     ) -> Result<String, String> {
         let file_cfg = crate::config::Config::load_or_report(data_dir);
         let model_policy = crate::config::build_model_policy(file_cfg.as_ref(), None, None);
-        let policy = pantheon_runtime::session::policy_for_preset(&profile.policy.value)
-            .map_err(|e| e.to_string())?;
+        let policy = crate::config_schema::policy_for_config(&file_cfg);
         let secrets = crate::config::chat_secrets(file_cfg.as_ref());
         let session = pantheon_runtime::session::Session::new(
             data_dir.to_path_buf(),
@@ -1691,23 +1690,20 @@ pub mod swarm_remote {
     // /agent new <name> / /agents create <name> - profile creation
     // ---------------------------------------------------------------------------
 
-    /// Parsed `/agent new` invocation: the name plus the three creation flags.
+    /// Parsed `/agent new` invocation: the name plus the two creation flags.
     #[derive(Debug, PartialEq)]
     struct NewArgs {
         name: String,
         display_name: Option<String>,
         inherits: Option<String>,
-        policy: Option<String>,
     }
 
     fn parse_new(rest: &str) -> Result<NewArgs, String> {
-        const USAGE: &str =
-            "usage: /agent new <name> [--display-name NAME] [--inherits PARENT] [--policy POLICY]";
+        const USAGE: &str = "usage: /agent new <name> [--display-name NAME] [--inherits PARENT]";
         let mut toks = rest.split_whitespace().peekable();
         let name = toks.next().ok_or(USAGE)?.to_string();
         let mut display_name: Option<String> = None;
         let mut inherits: Option<String> = None;
-        let mut policy: Option<String> = None;
         while let Some(t) = toks.next() {
             let flag = t
                 .strip_prefix("--")
@@ -1723,7 +1719,6 @@ pub mod swarm_remote {
             match key {
                 "display-name" => display_name = Some(val),
                 "inherits" => inherits = Some(val),
-                "policy" => policy = Some(val),
                 _ => return Err(format!("unknown flag --{key} ({USAGE})")),
             }
         }
@@ -1731,15 +1726,14 @@ pub mod swarm_remote {
             name,
             display_name,
             inherits,
-            policy,
         })
     }
 
     /// Create `[agents.<name>]` and persist it through the TUI's normal
     /// config write path (`Config::load` → mutate → `Config::save`), the same
     /// mechanism `/model` uses. The new table is validated through
-    /// `profile_registry()` before anything is written: an unknown parent,
-    /// bad policy, or malformed slug aborts with the registry's error.
+    /// `profile_registry()` before anything is written: an unknown parent or
+    /// malformed slug aborts with the registry's error.
     pub fn do_agent_new(state: &mut TuiState, rest: &str) {
         let args = match parse_new(rest) {
             Ok(a) => a,
@@ -1760,12 +1754,11 @@ pub mod swarm_remote {
         let profile = pantheon_api::agent_profile::AgentProfile {
             display_name: args.display_name,
             inherits: args.inherits,
-            policy: args.policy,
             ..Default::default()
         };
         cfg.agents.insert(args.name.clone(), profile);
-        // Validate the whole table set (name slug, policy spelling,
-        // inheritance) before writing anything.
+        // Validate the whole table set (name slug, inheritance) before
+        // writing anything.
         if let Err(e) = cfg.profile_registry() {
             cfg.agents.remove(&args.name);
             state.add_status(format!("/agent new: {e}"));

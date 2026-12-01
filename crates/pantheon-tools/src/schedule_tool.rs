@@ -7,7 +7,7 @@
 //!
 //! * reading (`list`) needs `schedule`;
 //! * mutating (`create` / `remove` / `pause` / `resume`) additionally needs
-//!   `schedule.write`, which the coder preset marks **approval**. A model may
+//!   `schedule.write`, which the baseline policy marks **approval**. A model may
 //!   propose a standing job; a human accepts it, the same way a `git push` is
 //!   proposed rather than performed.
 //!

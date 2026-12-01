@@ -945,7 +945,7 @@ pub mod capability {
         /// inventory entry). Split from [`Capability::NetworkOutbound`] because
         /// that default lets any unclassified third-party tool - including one
         /// that deletes, writes, or sends - ride an allowed capability under the
-        /// coder policy, leaving server approval as the only gate. Default
+        /// coder baseline, leaving server approval as the only gate. Default
         /// policies mark this Approval, so the run parks
         /// for a human before an unclassified tool runs. Operators classify a
         /// server or tool once via `McpCapabilityOverrides` to allow it.
@@ -1248,10 +1248,10 @@ pub mod capability {
         /// Every fixed capability starts on `Approval`: a fresh install asks
         /// before anything acts. Selecting a group promotes only its normal
         /// operations to `Allow`. Dangerous operations in a selected group
-        /// stay `Approval` (file delete, git push, browser acts, media
-        /// generation, schedule writes), and harness boundaries are
-        /// `Forbidden` regardless of selection. Memory is off unless its own
-        /// group is selected.
+        /// stay `Approval` (file delete, shell going online, git push, browser
+        /// acts, media generation, schedule writes), and harness boundaries are
+        /// `Forbidden` regardless of selection. A group that is not selected
+        /// never permits its operation: it parks for a human instead.
         pub fn from_tool_selection(selected: &[crate::config::ToolGroup]) -> Self {
             use crate::config::ToolGroup;
             let mut policy = Self::default();
@@ -1299,7 +1299,10 @@ pub mod capability {
                         allow(&mut policy, Capability::FilesystemRead);
                         allow(&mut policy, Capability::FilesystemWrite);
                     }
-                    ToolGroup::Memory => allow(&mut policy, Capability::MemoryRead),
+                    ToolGroup::Memory => {
+                        allow(&mut policy, Capability::MemoryRead);
+                        allow(&mut policy, Capability::MemoryWrite);
+                    }
                     ToolGroup::Skills => allow(&mut policy, Capability::FilesystemRead),
                     ToolGroup::Tasks => {
                         allow(
@@ -1310,6 +1313,7 @@ pub mod capability {
                     ToolGroup::Delegation => {
                         allow(&mut policy, Capability::AgentSpawn);
                         allow(&mut policy, Capability::AgentMessage);
+                        allow(&mut policy, Capability::Other(VERDICT_TOOL_NAME.into()));
                     }
                     ToolGroup::AskUser => {}
                     ToolGroup::Vault => {}
@@ -1323,77 +1327,31 @@ pub mod capability {
                     ToolGroup::CodeIntel => allow(&mut policy, Capability::GitRead),
                 }
             }
+            // These ride an already-selected capability rather than a group of
+            // their own: discovering a deferred tool has no side effect (the
+            // tool it names is gated when called), and listing scheduled jobs
+            // only reads. `schedule.write` stays an approval above.
+            policy
+                .rules
+                .insert(Capability::Other("load_tools".into()), Decision::Allow);
+            policy
+                .rules
+                .insert(Capability::Other("schedule".into()), Decision::Allow);
             policy
         }
 
-        /// Coder preset: read/write/exec/git, push needs approval. Browser and
-        /// outbound network are allowed (web access is a core assistant
-        /// capability); autonomous low-confidence browser acts, filling saved
-        /// login credentials, desktop control through the CUA driver,
-        /// executing/tracing binaries under analysis, and enabling bundled
-        /// plugins need approval.
-        /// The `todo` planning tool is allowed: it only mutates the run's own
-        /// in-memory task list, persisted to the ledger as a transcript event.
-        pub fn coder() -> Self {
-            Self::default()
-                .allow(Capability::FilesystemRead)
-                .allow(Capability::FilesystemWrite)
-                .allow(Capability::ShellExecute)
-                .allow(Capability::GitRead)
-                .allow(Capability::GitWrite)
-                .approval(Capability::GitPush)
-                .allow(Capability::NetworkOutbound)
-                // Shell commands run offline; going online asks once and
-                // the grant lasts for the session (audit SEC-01, D1).
-                .approval(Capability::Other("shell.network".into()))
-                .allow(Capability::Browser)
-                .approval(Capability::BrowserAct)
-                .approval(Capability::BrowserFillLogin)
-                .approval(Capability::ComputerUse)
-                .approval(Capability::BinaryTrace)
-                .approval(Capability::PluginEnable)
-                .approval(Capability::McpEnable)
-                // Generation spends money and writes a publishable asset: the
-                // prompt and size are shown before it is billed.
-                .approval(Capability::MediaGenerate)
-                // The agent may inspect scheduled jobs; creating, pausing or
-                // removing one is a standing commitment and parks for a human.
-                .allow(Capability::Other("schedule".into()))
-                .approval(Capability::Other("schedule.write".into()))
-                // Deferred-tool discovery. Loading a schema has no side
-                // effect: the tool it names is still gated by its own
-                // capability when called.
-                .allow(Capability::Other("load_tools".into()))
-                // Unclassified MCP tools park: a NetworkOutbound default lets an
-                // unknown third-party tool (delete/write/send) run on an allowed
-                // capability with only server approval as the gate.
-                .approval(Capability::McpUnclassified)
-                // Cloudflare CLI: reads ride ShellExecute; anything that
-                // creates/modifies infra or can destroy it (DNS, WAF, access
-                // policy, tokens) parks for a human. Classification lives in
-                // pantheon-exec::cloudflare; the tokens are strings so the
-                // classifier can evolve without a Capability variant per verb.
-                .approval(Capability::Other("cloudflare.write".into()))
-                .approval(Capability::Other("cloudflare.destroy".into()))
-                .allow(Capability::MemoryRead)
-                .allow(Capability::AgentSpawn)
-                .allow(Capability::AgentMessage)
-                .allow(Capability::Other(crate::todo::TODO_TOOL_NAME.into()))
-                .allow(Capability::Other(VERDICT_TOOL_NAME.into()))
+        /// The policy a config with no `[tools]` section runs: every group
+        /// on. Built through [`Self::from_tool_selection`], so there is one
+        /// constructor for "what the selection permits" and no second
+        /// vocabulary (no named preset) that could drift from it.
+        pub fn baseline() -> Self {
+            Self::from_tool_selection(&crate::config::ToolGroup::all())
         }
 
-        /// Coder preset plus the memory write capability. Confirming
-        /// (promoting a record's trust tier) is a separate capability and
-        /// needs human approval: the model may propose, but only a user
-        /// vouches a record into the trusted tier.
-        pub fn coder_with_memory() -> Self {
-            Self::coder()
-                .allow(Capability::MemoryWrite)
-                .approval(Capability::MemoryConfirm)
-        }
-
-        /// Read-only researcher preset.
-        pub fn researcher_readonly() -> Self {
+        /// Read-only posture for a probe or a scan: one call may inspect,
+        /// nothing may mutate. Not a selectable policy - a probe that cannot
+        /// run read-only fails closed instead.
+        pub fn read_only() -> Self {
             Self::default()
                 .allow(Capability::FilesystemRead)
                 .allow(Capability::MemoryRead)
@@ -1451,8 +1409,8 @@ pub mod capability {
         use super::*;
 
         #[test]
-        fn generation_parks_for_approval_in_the_coder_preset() {
-            let p = Policy::coder();
+        fn generation_parks_for_approval_in_the_baseline() {
+            let p = Policy::baseline();
             assert_eq!(
                 p.decision_for(&Capability::MediaGenerate),
                 Some(Decision::Approval),
@@ -1461,11 +1419,11 @@ pub mod capability {
         }
 
         #[test]
-        fn generation_is_not_granted_by_the_read_only_preset() {
-            let p = Policy::researcher_readonly();
+        fn generation_is_not_granted_by_the_read_only_posture() {
+            let p = Policy::read_only();
             assert!(
                 !p.granted().contains(&Capability::MediaGenerate),
-                "a read-only researcher must not be able to bill an image"
+                "a read-only probe must not be able to bill an image"
             );
         }
 
@@ -1494,24 +1452,16 @@ pub mod capability {
         }
 
         #[test]
-        fn coder_policy_parks_binary_trace() {
-            // Tracing tools must park for human approval under the default
-            // coder policy, following the ComputerUse precedent.
+        fn baseline_parks_binary_trace() {
+            // Tracing tools must park for human approval under the baseline
+            // policy, following the ComputerUse precedent.
             assert_eq!(
-                Policy::coder().check(&Capability::BinaryTrace),
+                Policy::baseline().check(&Capability::BinaryTrace),
                 Decision::Approval
             );
-            assert!(Policy::coder()
+            assert!(Policy::baseline()
                 .approval_caps()
                 .contains(&Capability::BinaryTrace));
-        }
-
-        #[test]
-        fn coder_with_memory_inherits_parking() {
-            assert_eq!(
-                Policy::coder_with_memory().check(&Capability::BinaryTrace),
-                Decision::Approval
-            );
         }
 
         #[test]
@@ -1528,7 +1478,7 @@ pub mod capability {
             // REA static tools project as FilesystemRead: read-only, no new
             // privilege beyond the agent's own file reads.
             assert_eq!(
-                Policy::coder().check(&Capability::FilesystemRead),
+                Policy::baseline().check(&Capability::FilesystemRead),
                 Decision::Allow
             );
         }
@@ -1572,10 +1522,10 @@ pub mod capability {
         }
 
         #[test]
-        fn coder_reads_schedules_and_approves_writes() {
+        fn baseline_reads_schedules_and_approves_writes() {
             // The agent may inspect scheduled jobs; creating or removing one
             // is a standing commitment and parks for a human.
-            let p = Policy::coder();
+            let p = Policy::baseline();
             assert_eq!(
                 p.check(&Capability::Other("schedule".into())),
                 Decision::Allow
@@ -1590,19 +1540,19 @@ pub mod capability {
                 Decision::Allow
             );
             assert_eq!(
-                Policy::researcher_readonly().check(&Capability::Other("load_tools".into())),
+                Policy::read_only().check(&Capability::Other("load_tools".into())),
                 Decision::Allow
             );
         }
 
         #[test]
-        fn coder_policy_allows_agent_message() {
-            // Messaging a peer is a coordination capability, and the coder
-            // preset grants it (as it already grants AgentSpawn for
-            // delegation). The runtime still requires an attached profile and
-            // the Delegation tool group before registering the tools.
+        fn baseline_allows_agent_message() {
+            // Messaging a peer is a coordination capability, and the baseline
+            // grants it (as it already grants AgentSpawn for delegation). The
+            // runtime still requires an attached profile and the Delegation tool
+            // group before registering the tools.
             assert_eq!(
-                Policy::coder().check(&Capability::AgentMessage),
+                Policy::baseline().check(&Capability::AgentMessage),
                 Decision::Allow
             );
         }
@@ -1638,7 +1588,7 @@ pub mod permission_mode {
     //!   parking.
     //! - [`PermissionMode::AllowAll`]: auto-approve every `Approval`-marked
     //!   capability. `Deny` is still `Deny` - this mode cannot grant what the
-    //!   policy refuses, so a read-only preset stays read-only.
+    //!   policy refuses, so a read-only policy stays read-only.
     //!
     //! The escalation ladder is the safety property: policy is the floor, the
     //! judge may move up from it, and no mode moves below it. AllowAll is the
@@ -1699,7 +1649,7 @@ pub mod permission_mode {
         /// `policy_decision` is what the deterministic host policy said. This
         /// function may only relax an `Approval` into `Allow` (that is what the
         /// modes are for) and may never touch a `Deny`: no mode can grant a
-        /// capability the policy refuses, so a read-only preset stays read-only
+        /// capability the policy refuses, so a read-only policy stays read-only
         /// in every mode.
         ///
         /// `judge_verdict` is the auxiliary judge's opinion, already produced

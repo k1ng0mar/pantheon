@@ -67,7 +67,7 @@ fn cancel_after_completion_is_rejected() {
 fn test_session(tag: &str) -> (Session, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("pantheon-cancel-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let policy = pantheon_api::capability::Policy::coder();
+    let policy = pantheon_api::capability::Policy::baseline();
     let model_policy = pantheon_api::model::ModelPolicy {
         reasoning_budget: Default::default(),
         reasoning: Default::default(),

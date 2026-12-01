@@ -47,7 +47,7 @@ fn coder_policy_can_search_and_edit() {
     let dir = tempfile::tempdir().expect("tempdir");
     seed(dir.path());
     let reg = registry(dir.path());
-    let policy = Policy::coder();
+    let policy = Policy::baseline();
 
     let hits = reg
         .execute_gated(&policy, "grep", r#"{"pattern": "helper"}"#)
@@ -80,7 +80,7 @@ fn reader_policy_cannot_edit() {
     let dir = tempfile::tempdir().expect("tempdir");
     seed(dir.path());
     let reg = registry(dir.path());
-    let policy = Policy::researcher_readonly();
+    let policy = Policy::read_only();
 
     reg.execute_gated(&policy, "grep", r#"{"pattern": "helper"}"#)
         .expect("reader may search");
@@ -113,7 +113,7 @@ fn coding_tools_are_confined() {
     let outside = tempfile::tempdir().expect("tempdir");
     std::fs::write(outside.path().join("secret.txt"), "helper secret\n").expect("write");
     let reg = registry(dir.path());
-    let policy = Policy::coder();
+    let policy = Policy::baseline();
     let escape = outside.path().to_string_lossy().into_owned();
 
     for (tool, args) in [
@@ -156,7 +156,7 @@ fn range_read_is_addressable() {
 
     let out = reg
         .execute_gated(
-            &Policy::coder(),
+            &Policy::baseline(),
             "read_file",
             r#"{"path": "n.txt", "start_line": 3, "end_line": 5}"#,
         )
@@ -178,7 +178,7 @@ fn ambiguous_edit_is_refused_without_side_effects() {
 
     let err = reg
         .execute_gated(
-            &Policy::coder(),
+            &Policy::baseline(),
             "edit_file",
             r#"{"path": "a.txt", "old_string": " = 1", "new_string": " = 2"}"#,
         )
@@ -190,7 +190,7 @@ fn ambiguous_edit_is_refused_without_side_effects() {
     );
 
     reg.execute_gated(
-        &Policy::coder(),
+        &Policy::baseline(),
         "edit_file",
         r#"{"path": "a.txt", "old_string": " = 1", "new_string": " = 2", "replace_all": true}"#,
     )

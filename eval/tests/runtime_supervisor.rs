@@ -406,7 +406,7 @@ fn chat_on_parked_run_is_refused() {
     // Use an unreachable endpoint to prove the refusal happens pre-flight.
     let session = crate::session::Session::new(
         dir,
-        pantheon_api::capability::Policy::coder(),
+        pantheon_api::capability::Policy::baseline(),
         pantheon_api::model::ModelPolicy {
             reasoning_budget: Default::default(),
             reasoning: Default::default(),

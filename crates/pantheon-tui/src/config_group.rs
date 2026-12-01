@@ -1345,7 +1345,7 @@ pub mod config {
             };
             let session = pantheon_runtime::session::Session::new(
                 dir.clone(),
-                pantheon_api::capability::Policy::coder(),
+                pantheon_api::capability::Policy::baseline(),
                 build_model_policy(Some(&cfg), None, None),
                 chat_secrets(None),
             )
@@ -1369,25 +1369,23 @@ pub mod config {
 pub mod config_schema {
     //! Pantheon config schema (`config.toml` in the data dir).
     //!
-    //! The schema primitives ([`PolicyPreset`], and [`SecretRef`](pantheon_api::config_schema::SecretRef))
+    //! The schema primitives ([`SecretRef`](pantheon_api::config_schema::SecretRef))
     //! live in `pantheon_api::config_schema` so non-TUI crates (dashboard,
-    //! doctor) can validate against them. This module re-exports the preset
-    //! and keeps the TUI-local resolver that needs [`crate::config::Config`].
+    //! doctor) can validate against them. This module keeps the TUI-local
+    //! resolver that needs [`crate::config::Config`].
 
-    pub use pantheon_api::config_schema::PolicyPreset;
-
-    /// Resolve the policy for a session: the preset from `config.toml` (or
-    /// the env/default), then the per-capability rules in `policy.toml`
-    /// layered on top. This is the one place both parts combine, so every
-    /// session entry point sees the same policy.
+    /// Resolve the policy for a session: the tool groups `[tools]` selects,
+    /// then the per-capability rules in `policy.toml` layered on top. This is
+    /// the one place both parts combine, so every session entry point sees the
+    /// same policy.
     ///
-    /// A malformed `policy.toml` yields the bare preset: the file can only
+    /// A malformed `policy.toml` yields the bare selection: the file can only
     /// ever add rules, so failing to read it leaves the install no more
     /// permissive than a fresh one.
     pub fn policy_for_config(
         file_cfg: &Option<crate::config::Config>,
     ) -> pantheon_api::capability::Policy {
-        let mut policy = preset_for_config(file_cfg);
+        let mut policy = base_policy_for_config(file_cfg);
         match pantheon_api::config_schema::PolicyFile::load(&crate::terminal::data_dir()) {
             Ok(Some(file)) => {
                 for problem in file.apply(&mut policy) {
@@ -1395,36 +1393,19 @@ pub mod config_schema {
                 }
             }
             Ok(None) => {}
-            Err(e) => eprintln!("[pantheon] policy.toml unreadable, preset only: {e}"),
+            Err(e) => eprintln!("[pantheon] policy.toml unreadable, selection only: {e}"),
         }
         policy
     }
 
-    /// The preset half of [`policy_for_config`], without `policy.toml`.
-    fn preset_for_config(
+    /// The tool-selection half of [`policy_for_config`], without `policy.toml`.
+    fn base_policy_for_config(
         file_cfg: &Option<crate::config::Config>,
     ) -> pantheon_api::capability::Policy {
-        if let Some(preset) = file_cfg.as_ref().and_then(|c| c.policy) {
-            return preset.to_policy();
-        }
-        if let Ok(p) = std::env::var("PANTHEON_POLICY") {
-            if let Some(preset) = PolicyPreset::parse(&p) {
-                return preset.to_policy();
-            }
-            // Warn on an unknown value instead of falling through to the coder
-            // default, where a typo (`PANTHEON_POLICY=coder_memroy`) would look like
-            // it worked.
-            eprintln!(
-                "[pantheon] unknown PANTHEON_POLICY value '{p}' (expected reader, coder, coder_memory, or custom); falling back to the coder default"
-            );
-        }
-        let allow_memory = std::env::var("PANTHEON_ALLOW_MEMORY")
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false);
-        if allow_memory {
-            pantheon_api::capability::Policy::coder_with_memory()
-        } else {
-            pantheon_api::capability::Policy::coder()
+        match file_cfg.as_ref() {
+            Some(cfg) => cfg.policy(),
+            // No readable config: the same policy an absent `[tools]` gets.
+            None => pantheon_api::capability::Policy::baseline(),
         }
     }
 }
@@ -6048,8 +6029,9 @@ pub mod gateway {
         use crate::config::build_model_policy;
         let file_cfg = config::Config::load_or_report(data_dir);
         let model_policy = build_model_policy(file_cfg.as_ref(), None, None);
-        // Policy preset honored verbatim: a Reader config must stay
-        // read-only on resume, not silently widen to coder.
+        // The tool selection honored verbatim: a config with Terminal off must
+        // stay without a shell on resume, and `policy.toml` only layers rules
+        // on top.
         let policy = crate::config_schema::policy_for_config(&file_cfg);
         let secrets = config::chat_secrets(file_cfg.as_ref());
         let session = pantheon_runtime::session::Session::new(
@@ -6104,8 +6086,7 @@ pub mod gateway {
     /// A's conversation (and answer it from the wrong agent).
     struct RuntimeSink {
         data_dir: PathBuf,
-        /// Config-default policy. A channel with an agent may narrow it to
-        /// the agent's resolved preset (see [`RuntimeSink::policy_for`]).
+        /// Config-default policy, from the `[tools]` selection.
         policy: Policy,
         threads: Mutex<HashMap<String, String>>,
         /// One outbound queue per surface ("telegram"/"discord"). Each surface's
@@ -6172,33 +6153,10 @@ pub mod gateway {
             self
         }
 
-        /// The policy for one channel's turn. `PANTHEON_GATEWAY_POLICY` wins
-        /// when set (the historical override); otherwise the channel agent's
-        /// resolved preset; otherwise the config default. Anonymous channels
-        /// get exactly today's behavior.
-        fn policy_for(&self, channel: &str) -> Policy {
-            // Every known spelling, historical ("researcher") and preset ("reader",
-            // "coder_memory"). Anything else is a typo and falls through to the
-            // channel default.
-            if let Ok(v) = std::env::var("PANTHEON_GATEWAY_POLICY") {
-                match v.as_str() {
-                    "researcher" | "reader" => return Policy::researcher_readonly(),
-                    "coder" => return Policy::coder(),
-                    "coder_memory" => return Policy::coder_with_memory(),
-                    other => {
-                        eprintln!(
-                            "[pantheon] unknown PANTHEON_GATEWAY_POLICY value '{other}' (expected researcher, reader, coder, or coder_memory); falling back to the channel default"
-                        );
-                    }
-                }
-            }
-            if let Some(preset) = self
-                .agents
-                .get(channel)
-                .and_then(|a| crate::config_schema::PolicyPreset::parse(a.policy_preset()))
-            {
-                return preset.to_policy();
-            }
+        /// The policy for one channel's turn: the install's tool selection.
+        /// Every channel shares it, because what may be done is not
+        /// per-channel state; the channel's own agent still answers.
+        fn policy_for(&self) -> Policy {
             self.policy.clone()
         }
     }
@@ -6318,7 +6276,7 @@ pub mod gateway {
                 return;
             }
             let agent = self.agents.get(gateway).cloned();
-            let session = match open_session(&self.data_dir, self.policy_for(gateway)) {
+            let session = match open_session(&self.data_dir, self.policy_for()) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("gateway: session open failed: {e}");
@@ -6819,8 +6777,8 @@ pub mod gateway {
         // winning when both are set.
         let (discord_token, telegram_token, allow) =
             pantheon_gateway::read_channel_tokens(&data_dir);
-        // The gateway runs the policy the config names, not
-        // PANTHEON_GATEWAY_POLICY alone, so a `policy = "reader"` config applies on
+        // The gateway runs the tool selection from config.toml, the same one
+        // the TUI and the dashboard use, so a group switched off applies on
         // Discord and Telegram too.
         let gw_cfg = crate::config::Config::load_or_report(&data_dir);
         // One poller per channel: in explicit mode several channels can share a
@@ -6858,9 +6816,8 @@ pub mod gateway {
             eprintln!("gateway: voice {}({})", spec.name, pipes.describe());
             voices.insert(spec.name.clone(), pipes);
         }
-        // The config-default policy. PANTHEON_GATEWAY_POLICY still wins when
-        // set (see RuntimeSink::policy_for); a channel with an agent otherwise
-        // runs its agent's resolved preset.
+        // The config-default policy, resolved once from the `[tools]`
+        // selection and shared by every channel.
         let policy = crate::config_schema::policy_for_config(&gw_cfg);
         // One agent runtime per channel: each channel is served by its own
         // profile, so a message on bot A is answered by profile A with A's
@@ -7580,7 +7537,7 @@ pub mod gateway {
             std::fs::create_dir_all(&dir).unwrap();
             let queue = Arc::new(Mutex::new(Vec::new()));
             let queues = HashMap::from([("telegram".to_string(), queue.clone())]);
-            let sink = RuntimeSink::new(dir.clone(), Policy::coder(), queues, allow);
+            let sink = RuntimeSink::new(dir.clone(), Policy::baseline(), queues, allow);
             (sink, queue, dir)
         }
 
@@ -7715,9 +7672,9 @@ pub mod mcp {
     /// the sessions use. Configured, not connected: no servers are launched.
     ///
     /// Operator-direct exception: this manager installs no capability policy
-    /// (`policy = None`), unlike a session manager.
-    /// A session's policy is its agent preset's, and there is no preset
-    /// for a bare CLI verb; a CLI operator invoking `pantheon mcp ...`
+    /// (`policy = None`), unlike a session manager. A session's policy comes
+    /// from the `[tools]` selection and there is none for a bare CLI verb; a
+    /// CLI operator invoking `pantheon mcp ...`
     /// directly is the consenting party, and approval still gates every
     /// connect. Do not "fix" this by inventing a CLI policy.
     pub(crate) fn manager_for(dd: &Path) -> McpManager {

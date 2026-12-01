@@ -4503,7 +4503,7 @@ pub mod manager {
                 Capability::McpUnclassified
             );
             assert_eq!(
-                pantheon_api::capability::Policy::coder().check(&Capability::McpUnclassified),
+                pantheon_api::capability::Policy::baseline().check(&Capability::McpUnclassified),
                 pantheon_api::capability::Decision::Approval
             );
         }

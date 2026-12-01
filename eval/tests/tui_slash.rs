@@ -53,7 +53,7 @@ fn test_runtime_session(dir: &std::path::Path) -> pantheon_runtime::session::Ses
     let secrets = pantheon_secrets::SecretsBroker::new();
     pantheon_runtime::session::Session::new(
         dir.to_path_buf(),
-        Policy::coder(),
+        Policy::baseline(),
         model_policy,
         secrets,
     )
@@ -208,7 +208,7 @@ fn mcp_reload_with_no_declarations_is_not_an_error() {
 // ---------------------------------------------------------- /tools reload ---
 
 fn tools_test_session(dir: &std::path::Path) -> pantheon_runtime::session::Session {
-    let policy = Policy::coder();
+    let policy = Policy::baseline();
     let model_policy = pantheon_api::model::ModelPolicy {
         default: pantheon_api::model::DefaultModel {
             provider: "test".into(),
@@ -318,7 +318,7 @@ fn learn_proposal_marks_lessons_and_stays_in_agent_memory() {
 #[test]
 fn learn_persists_and_is_recallable() {
     let store = MemoryStore::open_in_memory().unwrap();
-    let policy = Policy::coder().allow(Capability::MemoryWrite);
+    let policy = Policy::baseline().allow(Capability::MemoryWrite);
     let proposal = lesson_proposal(
         "agent:nyx",
         "when editing Rust, run cargo fmt before finishing",

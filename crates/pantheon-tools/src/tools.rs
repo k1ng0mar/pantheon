@@ -272,7 +272,7 @@ impl ToolRegistry {
                 Decision::Approval => {
                     return Err(tool_err("TOOL_DENIED", Layer::Execution, false, format!(
                             "tool '{name}' needs capability {cap:?}, which requires operator approval; \
-                             run it through a session where an operator can approve this call, or widen the policy preset"
+                             run it through a session where an operator can approve this call, or change the tool selection"
                         ), "check tool name and arguments"))
                 }
                 Decision::Deny | Decision::Forbidden => {
@@ -412,7 +412,7 @@ mod call_context_tests {
             |_| Ok("ran".to_string()),
         );
         let approval = reg
-            .execute_gated(&Policy::coder(), "trace", "")
+            .execute_gated(&Policy::baseline(), "trace", "")
             .expect_err("coder policy parks binary trace");
         assert_eq!(approval.code, "TOOL_DENIED");
         assert!(

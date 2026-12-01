@@ -178,7 +178,7 @@ fn tool_allowed_filters_by_capability() {
     // default policy denies everything.
     let policy = pantheon_api::capability::Policy::default();
     assert!(!tool_allowed(plugin, "safe_read", &policy));
-    let coder = pantheon_api::capability::Policy::coder();
+    let coder = pantheon_api::capability::Policy::baseline();
     assert!(tool_allowed(plugin, "safe_read", &coder));
 }
 

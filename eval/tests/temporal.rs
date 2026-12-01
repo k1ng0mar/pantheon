@@ -284,7 +284,7 @@ fn session_seam_computes_the_hint_from_replayed_entries() {
     let dir = tempfile::tempdir().unwrap();
     let session = Session::new(
         dir.path().to_path_buf(),
-        Policy::coder(),
+        Policy::baseline(),
         ModelPolicy {
             reasoning_budget: None,
             reasoning: ReasoningLevel::default(),

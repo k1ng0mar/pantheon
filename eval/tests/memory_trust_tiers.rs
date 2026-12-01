@@ -13,7 +13,7 @@ use pantheon_memory::markdown::import_agent;
 use pantheon_memory::{validate, LayerKind, MemoryStore, Proposal, Provenance, WriteRefusal};
 
 fn writer_policy() -> Policy {
-    Policy::coder().allow(Capability::MemoryWrite)
+    Policy::baseline().allow(Capability::MemoryWrite)
 }
 
 fn proposal(key: &str, value: &str) -> Proposal {

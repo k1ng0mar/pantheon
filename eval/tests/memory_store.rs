@@ -19,10 +19,10 @@ fn prov(origin: &str) -> Provenance {
 }
 
 /// `coder()` grants `MemoryRead` but deliberately not `MemoryWrite`
-/// (see core capability presets); tests that must reach the store (or
+/// (see the `[tools]` selection); tests that must reach the store (or
 /// the validation gates) grant it explicitly.
 fn writer_policy() -> Policy {
-    Policy::coder().allow(Capability::MemoryWrite)
+    Policy::baseline().allow(Capability::MemoryWrite)
 }
 
 fn proposal(layer: LayerKind, ns: &str, k: &str, v: &str, origin: &str) -> Proposal {
@@ -46,7 +46,7 @@ fn proposal(layer: LayerKind, ns: &str, k: &str, v: &str, origin: &str) -> Propo
 #[test]
 fn recall_does_not_cross_agent_namespaces() {
     let store = MemoryStore::open_in_memory().unwrap();
-    // `coder()` grants memory.read but not memory.write, so the fixture
+    // the Memory tool group grants memory.read and memory.write, so the fixture
     // needs the writer policy; the point under test is the read scope.
     let policy = writer_policy();
     for (ns, city) in [("agent:nyx", "Kano"), ("agent:zeus", "Lagos")] {
@@ -201,7 +201,7 @@ fn recall_also_honours_the_layer_filter() {
 #[test]
 fn write_without_capability_is_refused() {
     let store = MemoryStore::open_in_memory().unwrap();
-    let policy = Policy::researcher_readonly();
+    let policy = Policy::read_only();
     let p = proposal(LayerKind::Agent, "nyx", "city", "Kano", "user");
     let err = propose_write(&store, &policy, p, 4096).unwrap_err();
     assert_eq!(err.code, "MEM_NO_CAPABILITY");
@@ -433,7 +433,7 @@ fn a_same_tier_write_still_updates_the_value() {
 fn promote_and_get_are_layer_scoped() {
     use pantheon_api::provenance::TrustTier;
     let store = MemoryStore::open_in_memory().unwrap();
-    let policy = Policy::coder()
+    let policy = Policy::baseline()
         .allow(Capability::MemoryWrite)
         .allow(Capability::MemoryConfirm);
     for layer in [LayerKind::Agent, LayerKind::Project] {
@@ -476,7 +476,7 @@ fn promote_and_get_are_layer_scoped() {
 #[test]
 fn confirm_write_denies_without_memory_confirm() {
     let store = MemoryStore::open_in_memory().unwrap();
-    let policy = Policy::coder()
+    let policy = Policy::baseline()
         .allow(Capability::MemoryWrite)
         .deny(Capability::MemoryConfirm);
     propose_write(

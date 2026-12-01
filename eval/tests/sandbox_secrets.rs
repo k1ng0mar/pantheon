@@ -137,14 +137,14 @@ fn network_is_an_explicit_approval_gated_request() {
     assert!(shell_network_requested(
         &serde_json::json!({"command": "cargo fetch", "network": true})
     ));
-    let coder = Policy::coder();
+    let coder = Policy::baseline();
     assert_eq!(
         coder.check(&Capability::Other(SHELL_NETWORK_CAP.into())),
         Decision::Approval,
         "the coder policy asks before a shell command goes online"
     );
     assert_eq!(
-        Policy::researcher_readonly().check(&Capability::Other(SHELL_NETWORK_CAP.into())),
+        Policy::read_only().check(&Capability::Other(SHELL_NETWORK_CAP.into())),
         Decision::Deny
     );
 }

@@ -695,7 +695,7 @@ fn run_pass_contains_always_erroring_tool() {
     let ledger = Ledger::open(&dir.path().join("ledger.db")).unwrap();
     seed_failing_tool_runs(&ledger);
     let backend = pantheon_memory::open_selected(dir.path()).unwrap();
-    let policy = Policy::coder_with_memory();
+    let policy = Policy::baseline();
     let model_policy = ModelPolicy {
         default: DefaultModel {
             provider: "p".into(),

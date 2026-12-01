@@ -9,7 +9,7 @@ use pantheon_memory::{LayerKind, MemoryStore, Proposal};
 #[test]
 fn untrusted_record_survives_markdown_round_trip() {
     let store = MemoryStore::open_in_memory().unwrap();
-    let policy = pantheon_api::capability::Policy::coder()
+    let policy = pantheon_api::capability::Policy::baseline()
         .allow(pantheon_api::capability::Capability::MemoryWrite);
     // Store one untrusted record (as the model would).
     let p = Proposal {
@@ -57,7 +57,7 @@ fn untrusted_record_survives_markdown_round_trip() {
 fn import_proposals_go_through_policy_gate() {
     // Use a fresh in-memory store and a policy that grants MemoryWrite.
     let store = MemoryStore::open_in_memory().unwrap();
-    let policy = pantheon_api::capability::Policy::coder()
+    let policy = pantheon_api::capability::Policy::baseline()
         .allow(pantheon_api::capability::Capability::MemoryWrite);
     let tmp = std::env::temp_dir().join(format!(
         "pantheon-mem-md-{}-{}",
@@ -81,7 +81,7 @@ fn import_proposals_go_through_policy_gate() {
 fn import_refuses_without_write_capability() {
     let store = MemoryStore::open_in_memory().unwrap();
     // Default `coder()` does NOT grant MemoryWrite.
-    let policy = pantheon_api::capability::Policy::coder();
+    let policy = pantheon_api::capability::Policy::baseline();
     let tmp = std::env::temp_dir().join(format!(
         "pantheon-mem-md-{}-{}",
         std::process::id(),
@@ -98,7 +98,7 @@ fn import_refuses_without_write_capability() {
 
 fn writer_policy() -> pantheon_api::capability::Policy {
     use pantheon_api::capability::Capability as C;
-    pantheon_api::capability::Policy::coder().allow(C::MemoryWrite)
+    pantheon_api::capability::Policy::baseline().allow(C::MemoryWrite)
 }
 
 fn fresh_md(name: &str) -> std::path::PathBuf {

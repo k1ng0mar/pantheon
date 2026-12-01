@@ -33,7 +33,7 @@ fn session_in(dir: &std::path::Path) -> pantheon_runtime::session::Session {
     };
     pantheon_runtime::session::Session::new(
         dir.to_path_buf(),
-        Policy::coder(),
+        Policy::baseline(),
         model_policy,
         pantheon_secrets::SecretsBroker::new(),
     )

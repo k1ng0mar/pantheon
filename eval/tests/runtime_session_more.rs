@@ -28,7 +28,7 @@ fn sess(tag: &str) -> (Session, std::path::PathBuf) {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let policy = pantheon_api::capability::Policy::coder();
+    let policy = pantheon_api::capability::Policy::baseline();
     let model_policy = pantheon_api::model::ModelPolicy {
         reasoning_budget: Default::default(),
         reasoning: Default::default(),
@@ -283,20 +283,33 @@ fn reasoning_defaults_off_and_switches_live() {
     assert_eq!(s.reasoning(), ReasoningLevel::Off);
 }
 
-/// A reader child of a coder parent must not inherit coder privileges,
-/// and unknown presets fail closed rather than falling back to the
-/// parent's policy.
+/// The policy follows the `[tools]` selection: a group that is off never
+/// permits its operation, dangerous operations park for a human, and a harness
+/// boundary stays forbidden whatever is selected.
 #[test]
-fn child_policy_comes_from_the_child_preset() {
-    use pantheon_api::capability::{Capability, Decision};
-    let reader = policy_for_preset("reader").unwrap();
-    assert_eq!(reader.check(&Capability::FilesystemRead), Decision::Allow);
-    assert_eq!(reader.check(&Capability::ShellExecute), Decision::Deny);
-    let coder = policy_for_preset("coder").unwrap();
-    assert_eq!(coder.check(&Capability::ShellExecute), Decision::Allow);
-    let coder_mem = policy_for_preset("coder_memory").unwrap();
-    assert_eq!(coder_mem.check(&Capability::MemoryWrite), Decision::Allow);
-    assert!(policy_for_preset("superuser").is_err());
+fn policy_follows_the_tool_selection() {
+    use pantheon_api::capability::{Capability, Decision, Policy};
+    use pantheon_api::config::ToolGroup;
+
+    // Web search only: outbound network is on, shell and file writes are not.
+    let search = Policy::from_tool_selection(&[ToolGroup::WebSearch]);
+    assert_eq!(search.check(&Capability::NetworkOutbound), Decision::Allow);
+    assert_eq!(search.check(&Capability::ShellExecute), Decision::Approval);
+    assert_eq!(search.check(&Capability::FilesystemWrite), Decision::Approval);
+
+    // Files on: read and write are allowed, deleting still parks.
+    let files = Policy::from_tool_selection(&[ToolGroup::Files]);
+    assert_eq!(files.check(&Capability::FilesystemWrite), Decision::Allow);
+    assert_eq!(
+        files.check(&Capability::Other("filesystem.delete".into())),
+        Decision::Approval
+    );
+
+    // A harness boundary is forbidden whatever the selection says.
+    assert_eq!(
+        files.check(&Capability::Other("policy.write".into())),
+        Decision::Forbidden
+    );
 }
 
 /// The runtime must not write to the caller's stdout.

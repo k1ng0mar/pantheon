@@ -114,7 +114,7 @@ fn enable_plugin_tool_is_approval_gated() {
         Some(Capability::PluginEnable)
     );
     assert_eq!(
-        Policy::coder().check(&Capability::PluginEnable),
+        Policy::baseline().check(&Capability::PluginEnable),
         pantheon_api::capability::Decision::Approval
     );
 }

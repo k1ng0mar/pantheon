@@ -281,9 +281,8 @@ fn run_delivered_task(
     }
     let model_policy =
         crate::config::build_routed_model_policy(file_cfg.as_ref(), None, None, Some("chat"));
-    // Policy preset honored verbatim: a Reader config must stay read-only here,
-    // not silently widen to coder (a CoderMemory-only boolean does exactly that on
-    // this path).
+    // Tool selection honored verbatim: a config with Terminal off must stay
+    // without a shell here, not silently widen on this path.
     let policy = crate::config_schema::policy_for_config(&file_cfg);
     let secrets = crate::config::chat_secrets(file_cfg.as_ref());
     let session =
@@ -327,11 +326,10 @@ fn run_delivered_task(
                         std::process::exit(1);
                     }
                 };
-                // Resolve against the config-level default preset, exactly
-                // as the CLI swarm path does, so a `--agent` child inherits
-                // the same policy shape as a `pantheon swarm` role.
-                let effective =
-                    match reg.resolve(name, cfg.policy.map(|p| p.as_str()).unwrap_or("coder")) {
+                // Resolve the profile on its own identity fields. What the
+                // agent may do comes from the config's `[tools]` selection,
+                // which every session shares.
+                let effective = match reg.resolve(name) {
                         Ok(e) => e,
                         Err(e) => {
                             eprintln!("resolve --agent {name:?}: {e}");
@@ -1246,7 +1244,7 @@ pub fn run() {
                     let path = args.get(3).map(PathBuf::from).unwrap_or_else(memory_file);
                     let n = markdown::import_agent(
                         &store,
-                        &Policy::coder_with_memory(),
+                        &Policy::baseline(),
                         &namespace,
                         &path,
                     )
@@ -1268,7 +1266,7 @@ pub fn run() {
                     let path = args.get(3).map(PathBuf::from).unwrap_or_else(memory_file);
                     let last_hash_path = path.with_extension("md.sync-hash");
                     let last_hash = std::fs::read_to_string(&last_hash_path).ok();
-                    let policy = pantheon_api::capability::Policy::coder_with_memory();
+                    let policy = pantheon_api::capability::Policy::baseline();
                     if markdown::detect_conflict(&store, &namespace, &path, last_hash.as_deref())
                         .unwrap_or(None)
                         .is_some()
@@ -1320,7 +1318,7 @@ pub fn run() {
                     let namespaces: Vec<&str> = namespaces.iter().map(String::as_str).collect();
                     let hits = pantheon_memory::recall_via(
                         backend.as_ref(),
-                        &Policy::coder(),
+                        &Policy::baseline(),
                         &namespaces,
                         &[
                             LayerKind::TaskSession,
@@ -1381,7 +1379,7 @@ pub fn run() {
                     // and typing this command IS the user vouching.
                     let record = pantheon_memory::confirm_via(
                         backend.as_ref(),
-                        &Policy::coder_with_memory(),
+                        &Policy::baseline(),
                         pantheon_memory::LayerKind::Agent,
                         &namespace,
                         &key,
@@ -1405,7 +1403,7 @@ pub fn run() {
                     });
                     let record = pantheon_memory::write_via(
                         backend.as_ref(),
-                        &Policy::coder_with_memory(),
+                        &Policy::baseline(),
                         Proposal {
                             layer: LayerKind::Agent,
                             namespace,

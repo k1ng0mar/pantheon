@@ -4291,8 +4291,8 @@ pub mod agui {
         use crate::config::build_model_policy;
         let file_cfg = config::Config::load_or_report(&data_dir());
         let model_policy = build_model_policy(file_cfg.as_ref(), None, None);
-        // Policy preset honored verbatim: a Reader config must stay
-        // read-only on resume, not silently widen to coder.
+        // Tool selection honored verbatim: a config with Terminal off must
+        // stay without a shell on resume, not silently widen.
         let policy = crate::config_schema::policy_for_config(&file_cfg);
         let secrets = config::chat_secrets(file_cfg.as_ref());
         let session = match pantheon_runtime::session::Session::new(

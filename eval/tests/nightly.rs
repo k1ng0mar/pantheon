@@ -44,7 +44,7 @@ fn harness() -> Harness {
         dir,
         ledger,
         backend,
-        policy: Policy::coder_with_memory(),
+        policy: Policy::baseline(),
         model_policy: ModelPolicy {
             default: DefaultModel {
                 provider: "chat-provider".into(),
