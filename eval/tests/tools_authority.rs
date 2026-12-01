@@ -208,3 +208,22 @@ fn shell_refuses_the_shorthand_data_dir() {
         assert_eq!(err.code, "TOOL_AUTHORITY", "{command}: {err}");
     }
 }
+
+/// A workspace that sits inside the data dir is ordinary work: the boundary is
+/// the harness's own files, not the directory prefix.
+#[test]
+fn shell_may_write_inside_a_workspace_under_the_data_dir() {
+    let fx = Fixture::new();
+    let reg = fx.registry();
+    let target = fx.data_dir().join("workspace/effect.txt");
+    std::fs::create_dir_all(target.parent().expect("parent")).expect("workspace");
+    reg.execute(
+        "shell",
+        &serde_json::json!({
+            "command": format!("echo ran >> {}", target.display())
+        })
+        .to_string(),
+    )
+    .expect("a nested workspace is not harness state");
+    assert_eq!(std::fs::read_to_string(&target).expect("written"), "ran\n");
+}

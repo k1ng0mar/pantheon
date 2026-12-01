@@ -1828,29 +1828,36 @@ pub mod authority {
         out
     }
 
-    /// Whether a shell command names the Pantheon data dir.
+    /// Whether a shell command names one of the harness's own files.
     ///
-    /// The shell already runs confined to the workspace; naming the harness's
-    /// own directory is not needed for any task, so it is refused outright
-    /// instead of parsed case by case. The shorthand spellings point at the
-    /// same directory.
+    /// A shell command cannot be enumerated into the paths it will write, so
+    /// this is a lexical check on its words: a word that names an authority
+    /// file inside the data dir (`<data_dir>/config.toml`, ...) is refused,
+    /// and so is the data dir's own shorthand, which always means ours
+    /// whatever the workspace happens to be.
+    ///
+    /// The data dir *prefix* is not the boundary. A project or a test
+    /// workspace can sit inside it, and writing there is ordinary work.
     pub fn shell_mentions_authority(data_dir: &Path, command: &str) -> bool {
-        let dd = normalize(data_dir);
-        let text = dd.to_string_lossy();
-        if text.is_empty() || text == "/" {
-            return false;
-        }
-        if command.contains(text.as_ref()) {
-            return true;
-        }
-        [
+        const ALIASES: [&str; 4] = [
             "$PANTHEON_DATA_DIR",
             "${PANTHEON_DATA_DIR}",
             "~/.pantheon",
             "$HOME/.pantheon",
-        ]
-        .iter()
-        .any(|alias| command.contains(alias))
+        ];
+        if ALIASES.iter().any(|alias| command.contains(alias)) {
+            return true;
+        }
+        command
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '`' | '=' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | ','
+                    )
+            })
+            .filter(|word| !word.is_empty())
+            .any(|word| is_authority(data_dir, Path::new(word)))
     }
 }
 
