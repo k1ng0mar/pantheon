@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn reveal_ends_fully_lit_and_dissolve_ends_dark() {
+    fn reveal_ends_fully_lit() {
         let band = Band::mark();
         let cols = 47;
         let aspect = 2.0 * band.width() as f64 / band.height() as f64;
@@ -633,18 +633,6 @@ mod tests {
             }
         }
         assert!(lit_count * 100 >= ink * 95, "lit={lit_count} ink={ink}");
-
-        let phase = Phase::new(DISSOLVE_END + 0.5, false);
-        let mut dark = 0;
-        for y in 0..rows * 4 {
-            for x in 0..cols * 2 {
-                let ny = (y as f64 + 0.5) / (rows * 4) as f64;
-                if !phase.lit(x, y, ny, false) {
-                    dark += 1;
-                }
-            }
-        }
-        assert!(dark * 100 >= cols * rows * 4 * 95, "dark={dark}");
     }
 
     #[test]

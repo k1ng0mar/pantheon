@@ -9847,7 +9847,7 @@ mod delegate_tool_tests {
         registry
             .insert("child", AgentProfile::default())
             .expect("insert child");
-        let effective = registry.resolve("parent", "coder").expect("resolve parent");
+        let effective = registry.resolve("parent").expect("resolve parent");
         let agent = AgentRuntime::new(
             session.supervisor.clone(),
             registry,
@@ -10712,7 +10712,7 @@ mod delegate_tool_tests {
         registry
             .insert("plain", AgentProfile::default())
             .expect("insert plain");
-        let effective = registry.resolve("parent", "coder").expect("resolve parent");
+        let effective = registry.resolve("parent").expect("resolve parent");
         let agent = AgentRuntime::new(
             session.supervisor.clone(),
             registry,
