@@ -511,8 +511,8 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "experts", id, "use", "") => experts::use_expert(app, id, req),
         // Approvals
         ("GET", "approvals", "", "", "") => approvals::list(app),
-        ("POST", "approvals", id, "grant", "") => approvals::decide(app, id, true),
-        ("POST", "approvals", id, "deny", "") => approvals::decide(app, id, false),
+        ("POST", "approvals", id, "grant", "") => approvals::decide(app, id, true, req),
+        ("POST", "approvals", id, "deny", "") => approvals::decide(app, id, false, req),
         // Schedule
         ("GET", "schedule", "jobs", "", "") => schedule::list_jobs(app),
         ("POST", "schedule", "jobs", "", "") => schedule::create_job(app, req),

@@ -7,7 +7,7 @@ pub mod approvals {
 
     use crate::{conflict, err_json, json_ok, spawn_pantheon, App};
     use pantheon_api::logging::redact;
-    use pantheon_gateway::http::Response;
+    use pantheon_gateway::http::{Request, Response};
     use pantheon_runtime::Supervisor;
     use pantheon_storage::Ledger;
 
@@ -68,7 +68,11 @@ pub mod approvals {
     /// optional TUI resume callback (same path as the CLI's out-of-band
     /// grant). The ledger flips the run back to `running` on the last
     /// resolved approval by itself.
-    pub fn decide(app: &App, scope: &str, granted: bool) -> Response {
+    ///
+    /// `choice` in the grant body is `once` (default) or `always`; `always`
+    /// also records the tool and its exact argument bytes, so the same call
+    /// need not ask again in a later session.
+    pub fn decide(app: &App, scope: &str, granted: bool, req: &Request) -> Response {
         let ledger = match Ledger::open(&app.data_dir.join("ledger.db")) {
             Ok(l) => l,
             Err(e) => return err_json(500, "LEDGER", &format!("open ledger: {e}")),
@@ -98,6 +102,17 @@ pub mod approvals {
             Some(id) => id,
             None => return err_json(404, "NOT_FOUND", "no pending approval with that id"),
         };
+        // How far this answer reaches. The body is optional: an older client
+        // that sends nothing gets `once`, exactly the previous behavior.
+        use pantheon_api::approval::{InvocationApprovals, InvocationChoice};
+        let choice = serde_json::from_str::<serde_json::Value>(&req.body)
+            .ok()
+            .and_then(|v| {
+                v.get("choice")
+                    .and_then(|c| c.as_str())
+                    .and_then(InvocationChoice::parse)
+            })
+            .unwrap_or_default();
         let result = if granted {
             supervisor.grant(&run_id, scope)
         } else {
@@ -114,6 +129,18 @@ pub mod approvals {
                 );
             }
             return err_json(500, "DECISION", &format!("record decision: {e}"));
+        }
+        // "Always" outlives this call: the same tool with the same argument
+        // bytes does not ask again. The scope is `call_id:tool:args`.
+        if granted && choice == InvocationChoice::Always {
+            let mut parts = scope.splitn(3, ':');
+            parts.next();
+            let tool = parts.next().unwrap_or("");
+            let args = parts.next().unwrap_or("");
+            let mut store = InvocationApprovals::load(&app.data_dir);
+            if let Err(e) = store.grant(tool, args) {
+                return err_json(500, "APPROVAL", &format!("record the always answer: {e}"));
+            }
         }
         if let Some(cb) = &app.on_approval {
             cb(&run_id, granted);

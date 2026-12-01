@@ -144,7 +144,7 @@ fn a_project_file_with_the_same_name_is_ordinary() {
 
 #[test]
 fn a_batch_apply_is_refused_for_a_harness_file() {
-    use pantheon_tools::builtins::{register_safewrite_with, SafewriteOptions};
+    use pantheon_tools::safewrite_tools::{register_safewrite_with, SafewriteOptions};
 
     let fx = Fixture::new();
     let mut reg = ToolRegistry::new();
