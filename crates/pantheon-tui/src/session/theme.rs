@@ -8,7 +8,7 @@
 //! exceptions: modal widget chrome in `render.rs` (pickers/overlays, not the
 //! conversation view) and the splash wordmark gradient, which is computed by
 //! interpolation, not picked from a palette.
-//! three built-ins ship; `/theme [name]` switches live and persists the choice
+//! five built-ins ship; `/theme [name]` switches live and persists the choice
 //! in `[tui]` config.
 
 use ratatui::style::Color;
@@ -134,6 +134,50 @@ impl Theme {
         }
     }
 
+    /// warm neutral: sand on sepia, moss for success
+    pub fn sepia() -> Self {
+        Self {
+            name: "sepia",
+            primary: Color::Rgb(0xD8, 0xB3, 0x6A),
+            success: Color::Rgb(0x9D, 0xBA, 0x7A),
+            warning: Color::Rgb(0xE0, 0xB4, 0x5C),
+            failure: Color::Rgb(0xE0, 0x88, 0x70),
+            dim: Color::Rgb(0x9A, 0x8F, 0x7D),
+            tab_active: Color::White,
+            tab_idle: Color::Rgb(0x8A, 0x7F, 0x6E),
+            tab_active_bg: Color::Rgb(0x2A, 0x23, 0x1A),
+            heading: Color::Rgb(0xF4, 0xEC, 0xDC),
+            code: Color::Rgb(0xD9, 0xCE, 0xB4),
+            emphasis: Color::Rgb(0xC9, 0x9A, 0x5B),
+            body: Color::Rgb(0xEA, 0xE2, 0xD2),
+            input_accent: Color::Rgb(0xD8, 0xB3, 0x6A),
+            bg: Color::Rgb(0x14, 0x11, 0x0D),
+            panel: Color::Rgb(0x1E, 0x19, 0x13),
+        }
+    }
+
+    /// cool neutral: ice blue on slate
+    pub fn slate() -> Self {
+        Self {
+            name: "slate",
+            primary: Color::Rgb(0x8F, 0xB6, 0xD9),
+            success: Color::Rgb(0xA8, 0xC5, 0xB2),
+            warning: Color::Rgb(0xD9, 0xB3, 0x6C),
+            failure: Color::Rgb(0xE0, 0x8E, 0x8E),
+            dim: Color::Rgb(0x8E, 0x9A, 0xA8),
+            tab_active: Color::White,
+            tab_idle: Color::Rgb(0x6E, 0x7A, 0x88),
+            tab_active_bg: Color::Rgb(0x1E, 0x26, 0x30),
+            heading: Color::Rgb(0xEF, 0xF4, 0xFA),
+            code: Color::Rgb(0xC7, 0xD5, 0xE3),
+            emphasis: Color::Rgb(0x7F, 0xA8, 0xC9),
+            body: Color::Rgb(0xE2, 0xE8, 0xEF),
+            input_accent: Color::Rgb(0x8F, 0xB6, 0xD9),
+            bg: Color::Rgb(0x0E, 0x12, 0x18),
+            panel: Color::Rgb(0x15, 0x1B, 0x23),
+        }
+    }
+
     /// monochrome palette for `NO_COLOR`: semantic roles remain distinct by
     /// weight/style at the renderer, but no ANSI colour is emitted.
     pub fn no_color() -> Self {
@@ -168,13 +212,15 @@ impl Theme {
             "pantheon" => Some(Self::pantheon()),
             "dark" => Some(Self::dark()),
             "light" => Some(Self::light()),
+            "sepia" => Some(Self::sepia()),
+            "slate" => Some(Self::slate()),
             _ => None,
         }
     }
 
     /// registry names, in display order
-    pub fn all_names() -> [&'static str; 3] {
-        ["pantheon", "dark", "light"]
+    pub fn all_names() -> [&'static str; 5] {
+        ["pantheon", "dark", "light", "sepia", "slate"]
     }
 }
 
@@ -236,7 +282,7 @@ mod tests {
 
     #[test]
     fn the_active_tab_is_white_on_a_raised_surface() {
-        for theme in [Theme::pantheon(), Theme::dark()] {
+        for theme in [Theme::pantheon(), Theme::dark(), Theme::sepia(), Theme::slate()] {
             assert_eq!(
                 theme.tab_active,
                 Color::White,
@@ -258,7 +304,7 @@ mod tests {
 
     #[test]
     fn body_and_dim_stay_readable_on_the_background() {
-        for theme in [Theme::pantheon(), Theme::dark()] {
+        for theme in [Theme::pantheon(), Theme::dark(), Theme::sepia(), Theme::slate()] {
             let body = contrast(theme.body, theme.bg).expect("rgb body");
             let dim = contrast(theme.dim, theme.bg).expect("rgb dim");
             assert!(
@@ -270,6 +316,18 @@ mod tests {
                 dim >= 3.0,
                 "{}: dim contrast {dim:.2} below 3:1 for secondary text",
                 theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_registered_name_parses_back_to_its_theme() {
+        for name in Theme::all_names() {
+            let theme = Theme::from_name(name).expect("registered theme");
+            assert_eq!(theme.name, *name);
+            assert_eq!(
+                Theme::from_name(&name.to_uppercase()).unwrap().primary,
+                theme.primary
             );
         }
     }

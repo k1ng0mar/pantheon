@@ -1785,7 +1785,7 @@ pub mod commands {
             },
             CommandMeta {
                 name: "theme",
-                desc: "switch theme (pantheon, dark, light)",
+                desc: "switch theme (pantheon, dark, light, sepia, slate)",
                 category: "system",
             },
             CommandMeta {

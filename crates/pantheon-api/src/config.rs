@@ -241,7 +241,7 @@ pub const WEBSEARCH_PROVIDERS: &[&str] = &[
 /// `[tui] theme` names the TUI can render, mirroring
 /// `pantheon-tui`'s `Theme::from_name`. same duplication caveat as
 /// [`STT_BACKENDS`].
-pub const TUI_THEMES: &[&str] = &["pantheon", "dark", "light"];
+pub const TUI_THEMES: &[&str] = &["pantheon", "dark", "light", "sepia", "slate"];
 
 /// `[stt]` / `[tts]`: speech service selection. provider-plane services (a
 /// local binary or an HTTP endpoint), not model-policy entries - same shape as
@@ -4442,7 +4442,7 @@ mod fix_pass4_leaf1_tests {
             problems.iter().any(|p| p.contains("tui.theme")),
             "unknown theme must be flagged: {problems:?}"
         );
-        for theme in ["pantheon", "dark", "light", "Dark"] {
+        for theme in ["pantheon", "dark", "light", "sepia", "slate", "Dark"] {
             cfg.tui = Some(TuiSection {
                 theme: Some(theme.to_string()),
                 ..Default::default()

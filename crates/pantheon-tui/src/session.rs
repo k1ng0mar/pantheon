@@ -6198,6 +6198,11 @@ fn palette_lines(name: &str, desc: &str, name_w: usize, desc_w: usize) -> Vec<(S
         .collect()
 }
 
+/// At most six commands are drawn at once. A command with a wrapped
+/// description is several rows, so six is a screenful without covering the
+/// transcript behind it.
+const PALETTE_MAX_COMMANDS: usize = 6;
+
 /// First block of a window `rows` tall that still contains `sel`.
 ///
 /// A block can be several lines tall, so the window starts as early as the
@@ -6221,10 +6226,12 @@ fn window_start(sizes: &[usize], sel: usize, rows: usize) -> usize {
     start
 }
 
-/// The `/` command palette: a centered popup listing one row per command, the
-/// description wrapped under the shared name column, the whole block of the
-/// selected command highlighted and always inside the window. The title names
-/// the group and the keys; with nothing to suggest it does not draw at all.
+/// The `/` command palette: a centered popup listing at most six commands,
+/// the description wrapped under the shared name column, the whole block of
+/// the selected command highlighted and always inside the window. The popup
+/// shrinks to what it draws instead of covering half the screen; the title
+/// names the group and the keys. With nothing to suggest it does not draw at
+/// all.
 fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
     let Some(p) = state.palette.as_ref() else {
         return;
@@ -6256,17 +6263,33 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         .map(|(name, desc)| palette_lines(name, desc, name_w, desc_w))
         .collect();
     let sizes: Vec<usize> = blocks.iter().map(Vec::len).collect();
-    // Height: the typed line, the blank under it, the rows and the border, up
-    // to half the screen so the transcript stays visible behind the popup.
-    let half = (area.height / 2).max(6);
-    let height = half.min(area.height);
-    let body_rows = usize::from(height.saturating_sub(4));
-    let start = window_start(&sizes, p.sel, body_rows);
+    // Height from the rows actually drawn: the typed line, the blank under
+    // it, the command blocks and the border. Capped at half the screen so
+    // the transcript stays visible behind the popup.
+    let cap = ((area.height / 2).max(8)).min(area.height);
+    let body_cap = usize::from(cap.saturating_sub(4));
+    // window_start fills upward from the selection to use the row budget;
+    // the command cap means it must start no earlier than five blocks back.
+    let start =
+        window_start(&sizes, p.sel, body_cap).max(p.sel.saturating_sub(PALETTE_MAX_COMMANDS - 1));
+    let mut shown: Vec<usize> = Vec::new();
+    let mut used = 0usize;
+    for i in start..blocks.len().min(start + PALETTE_MAX_COMMANDS) {
+        let size = sizes[i];
+        // Keep the first block even when it alone fills the window: the
+        // selection must never disappear from the palette.
+        if !shown.is_empty() && used + size > body_cap {
+            break;
+        }
+        used += size;
+        shown.push(i);
+    }
+    let height = (used as u16 + 4).min(cap);
     let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 3;
     let popup = Rect::new(x, y, popup_w, height);
     f.render_widget(Clear, popup);
-    let mut lines: Vec<Line> = Vec::with_capacity(body_rows + 2);
+    let mut lines: Vec<Line> = Vec::with_capacity(used + 2);
     lines.push(Line::from(vec![
         Span::styled(
             "/",
@@ -6276,8 +6299,8 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         Span::styled("▌", Style::default().fg(th.primary)),
     ]));
     lines.push(Line::from(""));
-    let mut drawn = 0usize;
-    'rows: for (i, block) in blocks.iter().enumerate().skip(start) {
+    for i in shown {
+        let block = &blocks[i];
         // The whole block of the selected command is reversed, so a wrapped
         // description cannot read as a second row.
         let row_style = if i == p.sel {
@@ -6296,10 +6319,6 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.dim)
         };
         for (head, tail) in block {
-            if drawn >= body_rows {
-                break 'rows;
-            }
-            drawn += 1;
             lines.push(Line::from(vec![
                 Span::styled(head.clone(), head_style),
                 Span::styled(tail.clone(), tail_style),
@@ -20196,10 +20215,39 @@ mod palette_tests {
         }
     }
 
-    #[test]
-    fn the_selected_command_is_drawn_past_the_first_rows() {
+    /// Drawn palette rows for a state: the terminal text and the cells the
+    /// popup actually occupies. Shared by the scroll and sizing tests.
+    fn drawn_palette(state: &TuiState, w: u16, h: u16) -> (Vec<String>, ratatui::layout::Rect) {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render_palette(f, f.area(), state)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let boxes: Vec<_> = (0..buf.area.width)
+            .flat_map(|x| (0..buf.area.height).map(move |y| (x, y)))
+            .filter(|&(x, y)| buf[(x, y)].symbol() == "╭")
+            .collect();
+        let boxed = boxes.first().map(|&(x, y)| {
+            let bottom = (y..buf.area.height)
+                .find(|&yy| buf[(x, yy)].symbol() == "╰")
+                .unwrap_or(y);
+            let right = (x..buf.area.width)
+                .find(|&xx| buf[(xx, y)].symbol() == "╮")
+                .unwrap_or(x);
+            ratatui::layout::Rect::new(x, y, right - x + 1, bottom - y + 1)
+        });
+        let lines: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        (lines, boxed.expect("palette box"))
+    }
+
+    #[test]
+    fn the_selected_command_is_drawn_past_the_first_rows() {
         let mut state = TuiState::new("test-session".into(), "test/test".into(), 0);
         let rows = palette("").filtered();
         assert!(rows.len() > 30, "need a long list: {}", rows.len());
@@ -20208,22 +20256,17 @@ mod palette_tests {
             sel: 30,
             skills: Vec::new(),
         });
-        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
-        term.draw(|f| render_palette(f, f.area(), &state)).unwrap();
-        let buf = term.backend().buffer().clone();
-        let lines: Vec<String> = (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect();
+        let (lines, popup) = drawn_palette(&state, 100, 40);
+        assert!(popup.height < 20, "popup covered half the screen: {popup:?}");
         let selected = rows[30].0.clone();
         let y = lines
             .iter()
             .position(|l| l.contains(selected.as_str()))
             .unwrap_or_else(|| panic!("the selected row is not drawn:\n{}", lines.join("\n")));
         // the whole block of the selection is reversed, not only its name
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        term.draw(|f| render_palette(f, f.area(), &state)).unwrap();
+        let buf = term.backend().buffer().clone();
         let reversed = (0..buf.area.width)
             .filter(|x| buf[(*x, y as u16)].modifier.contains(Modifier::REVERSED))
             .count();
@@ -20231,6 +20274,57 @@ mod palette_tests {
             reversed > selected.len(),
             "the selected block must be reversed: {selected}"
         );
+    }
+
+    #[test]
+    fn the_palette_shows_six_commands_at_most_and_shrinks_to_fit() {
+        let mut state = TuiState::new("test-session".into(), "test/test".into(), 0);
+        let all = palette("").filtered();
+        state.palette = Some(PaletteState {
+            input: String::new(),
+            sel: 0,
+            skills: Vec::new(),
+        });
+        let (lines, popup) = drawn_palette(&state, 100, 40);
+        let names = all
+            .iter()
+            .filter(|(name, _)| lines.iter().any(|l| l.contains(name.as_str())))
+            .count();
+        assert!(
+            names <= PALETTE_MAX_COMMANDS,
+            "more than six commands drawn: {names}:\n{}",
+            lines.join("\n")
+        );
+        assert!(
+            names >= 4,
+            "expected four to six commands, got {names}:\n{}",
+            lines.join("\n")
+        );
+        assert!(popup.height < 20, "popup too tall: {popup:?}");
+        // A filter that narrows to two rows draws a short popup, not a
+        // half-screen box with a big empty body.
+        state.palette.as_mut().unwrap().input = "agents".to_string();
+        let (_, narrow) = drawn_palette(&state, 100, 40);
+        assert!(narrow.height < popup.height, "{narrow:?} after {popup:?}");
+    }
+
+    #[test]
+    fn a_short_terminal_keeps_the_selected_block_in_view() {
+        let mut state = TuiState::new("test-session".into(), "test/test".into(), 0);
+        let rows = palette("").filtered();
+        state.palette = Some(PaletteState {
+            input: String::new(),
+            sel: rows.len() - 1,
+            skills: Vec::new(),
+        });
+        let (lines, popup) = drawn_palette(&state, 60, 24);
+        let selected = rows.last().unwrap().0.clone();
+        assert!(
+            lines.iter().any(|l| l.contains(selected.as_str())),
+            "last command missing on a 24-row terminal:\n{}",
+            lines.join("\n")
+        );
+        assert!(popup.height <= 12, "popup too tall: {popup:?}");
     }
 
     #[test]

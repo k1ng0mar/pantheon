@@ -12,20 +12,28 @@ fn builtin_themes_parse_case_insensitively() {
     assert_eq!(Theme::from_name(" Light ").unwrap().name, "light");
     assert!(Theme::from_name("solarized").is_none());
     assert!(Theme::from_name("").is_none());
-    assert_eq!(Theme::all_names(), ["pantheon", "dark", "light"]);
+    assert_eq!(
+        Theme::all_names(),
+        ["pantheon", "dark", "light", "sepia", "slate"]
+    );
     assert_eq!(DEFAULT_THEME, "pantheon");
+    assert_eq!(Theme::from_name("SEPIA").unwrap().name, "sepia");
+    assert_eq!(Theme::from_name(" Slate ").unwrap().name, "slate");
 }
 
 #[test]
 fn themes_are_visually_distinct() {
-    // Switching must be observable: the three palettes differ.
+    // Switching must be observable: the palettes differ.
     let primaries: Vec<_> = Theme::all_names()
         .iter()
         .map(|n| Theme::from_name(n).unwrap().primary)
         .collect();
-    assert_eq!(primaries.len(), 3);
-    assert_ne!(primaries[0], primaries[1]);
-    assert_ne!(primaries[0], primaries[2]);
+    assert_eq!(primaries.len(), 5);
+    for (i, a) in primaries.iter().enumerate() {
+        for b in primaries.iter().skip(i + 1) {
+            assert_ne!(a, b, "two themes share a primary: {primaries:?}");
+        }
+    }
     // The default theme preserves today's look (post-redesign palette:
     // violet primary over the readable grey dim, which clears 3:1 on the
     // near-black background; the idle tab keeps the darker tint).
@@ -56,6 +64,11 @@ fn theme_choice_persists_across_loads() {
 
     save_theme(dir.path(), "light").unwrap();
     assert_eq!(load_theme_name(dir.path()), "light");
+
+    save_theme(dir.path(), "sepia").unwrap();
+    assert_eq!(load_theme_name(dir.path()), "sepia");
+    save_theme(dir.path(), "slate").unwrap();
+    assert_eq!(load_theme_name(dir.path()), "slate");
 
     // An unknown persisted name falls back to the default rather than
     // breaking startup over cosmetics.

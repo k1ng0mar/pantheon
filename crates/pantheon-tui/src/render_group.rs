@@ -2613,8 +2613,11 @@ pub mod transcript {
     use crate::diffview::DiffLine;
     use crate::session::theme::Theme;
 
-    /// How many output lines a collapsed shell card keeps visible.
+    /// How many output lines a collapsed tool card keeps visible. Six args
+    /// used to fit and no output was shown for non-shell tools; three output
+    /// lines plus an expander reads as a card instead of a wall.
     pub const SHELL_VISIBLE_LINES: usize = 8;
+    pub const TOOL_VISIBLE_LINES: usize = 3;
 
     /// `4.0s`, `0.4s` duration suffix.
     pub fn fmt_duration(d: Duration) -> String {
@@ -2831,16 +2834,12 @@ pub mod transcript {
     /// One unified tool card for shell and non-shell tools (base design).
     ///
     /// Header first, so the existing click-to-toggle on a block's first
-    /// line keeps working: `● Running: <name> · 0.4s`, `✓ <name>`,
-    /// `× <name>`, `■ <name>`. Body lines carry a dim left border
-    /// (`│ `) instead of a full rectangle: transcript lines are
-    /// width-agnostic, so a full-width top/bottom border cannot be drawn
-    /// here: the Frame-rendered composer gets the full border, the
-    /// transcript card gets the left border. Shell cards show `$ command`
-    /// + output (last [`SHELL_VISIBLE_LINES`] when collapsed); non-shell
-    ///   cards show args (capped at 6 when collapsed) + error detail.
-    ///   `ShellView`/`ToolView` stay for their own tests; the live
-    ///   transcript path in `session.rs::render_block` renders through here.
+    /// line keeps working. A quiet body: the target line, then a folded
+    /// tail of the output ([`TOOL_VISIBLE_LINES`] when collapsed), then the
+    /// error. Every tool - shell or not - shows its output and its errors,
+    /// and a hidden count names the click target. `ShellView`/`ToolView`
+    /// stay for their own tests; the live transcript path in
+    /// `session.rs::render_block` renders through here.
     #[derive(Debug, Clone)]
     pub struct ToolCard {
         pub display_name: String,
@@ -2897,33 +2896,52 @@ pub mod transcript {
                     Span::styled(text, style),
                 ]));
             };
-            if let Some(cmd) = &self.command {
-                body(format!("$ {cmd}"), Style::default().fg(th.body));
-                let shown: &[String] = if self.expanded {
-                    &self.output
-                } else {
-                    let hidden = self.output.len().saturating_sub(SHELL_VISIBLE_LINES);
-                    if hidden > 0 {
-                        body(
-                            format!("({hidden} earlier lines)"),
-                            Style::default().fg(th.dim),
-                        );
-                        &self.output[hidden..]
-                    } else {
-                        &self.output
-                    }
-                };
-                for line in shown {
-                    body(line.clone(), Style::default().fg(th.dim));
-                }
+            // The target: the shell command, or the first arg of any other
+            // tool. It is what the call is about, so it stays visible.
+            let target = match &self.command {
+                Some(cmd) => Some(format!("$ {cmd}")),
+                None => self.args.first().cloned(),
+            };
+            if let Some(target) = target {
+                body(target, Style::default().fg(th.body));
+            }
+            // Every tool folds the same way: collapsed keeps the tail of the
+            // output, expanded shows all of it. Errors are never hidden
+            // behind the fold for the first line, whatever the state.
+            let shown = if self.expanded {
+                &self.output[..]
             } else {
-                let limit = if self.expanded { usize::MAX } else { 6 };
-                for arg in self.args.iter().take(limit) {
+                let hidden = self.output.len().saturating_sub(TOOL_VISIBLE_LINES);
+                &self.output[hidden..]
+            };
+            let mut folded = if self.expanded {
+                // An expanded card keeps every arg as well as all the output.
+                for arg in self.args.iter().skip(usize::from(target.is_some())) {
                     body(arg.clone(), Style::default().fg(th.dim));
                 }
-                for line in self.error.iter().take(10) {
-                    body(format!("✕ {line}"), Style::default().fg(th.failure));
+                0
+            } else {
+                self.output.len().saturating_sub(shown.len())
+                    + self.args.len().saturating_sub(usize::from(target.is_some()))
+            };
+            for line in shown {
+                body(line.clone(), Style::default().fg(th.dim));
+            }
+            if let Some(first) = self.error.first() {
+                body(format!("✕ {first}"), Style::default().fg(th.failure));
+                if self.expanded {
+                    for line in self.error.iter().skip(1) {
+                        body(format!("  {line}"), Style::default().fg(th.failure));
+                    }
+                } else {
+                    folded += self.error.len().saturating_sub(1);
                 }
+            }
+            if folded > 0 {
+                body(
+                    format!("({folded} more lines · click to expand)"),
+                    Style::default().fg(th.primary),
+                );
             }
             out
         }
@@ -2999,57 +3017,108 @@ pub mod transcript {
         }
 
         #[test]
-        fn tool_card_shell_running_shows_command_and_output() {
-            let v = ToolCard {
-                display_name: "find_files".to_string(),
-                status: ToolStatus::Running,
-                duration: None,
-                tokens: None,
-                expanded: false,
-                command: Some("find ~/Downloads -type f".to_string()),
-                args: vec![],
-                output: vec!["1.4G /home/ubuntu/Downloads/x.iso".to_string()],
-                error: vec![],
-            };
-            let t = text(&v.lines(&theme()));
-            assert!(t.contains("● Running: find_files"), "got: {t}");
-            assert!(t.contains("$ find ~/Downloads -type f"), "got: {t}");
-            assert!(t.contains("1.4G"), "got: {t}");
+        fn every_tool_card_status_pins_its_glyph_and_colour() {
+            let th = theme();
+            for (status, glyph, colour) in [
+                (ToolStatus::Queued, "◐", th.dim),
+                (ToolStatus::Running, "●", th.success),
+                (ToolStatus::Succeeded, "✓", th.success),
+                (ToolStatus::Failed, "×", th.failure),
+                (ToolStatus::Interrupted, "■", th.dim),
+            ] {
+                let v = ToolCard {
+                    display_name: "read".to_string(),
+                    status,
+                    duration: None,
+                    tokens: None,
+                    expanded: false,
+                    command: None,
+                    args: vec![],
+                    output: vec![],
+                    error: vec![],
+                };
+                let lines = v.lines(&th);
+                assert_eq!(lines[0].spans[0].content.as_ref(), format!("{glyph} "));
+                assert_eq!(lines[0].spans[0].style.fg, Some(colour), "{status:?}");
+            }
         }
 
         #[test]
-        fn tool_card_queued_reads_differently_from_running() {
-            let v = ToolCard {
-                display_name: "read".to_string(),
-                status: ToolStatus::Queued,
+        fn tool_card_folds_the_output_tail_and_expands_in_full() {
+            let th = theme();
+            let mut v = ToolCard {
+                display_name: "find_files".to_string(),
+                status: ToolStatus::Succeeded,
                 duration: None,
                 tokens: None,
                 expanded: false,
-                command: None,
+                command: Some("find .".to_string()),
+                args: vec![],
+                output: (1..=7).map(|i| format!("line {i}")).collect(),
+                error: vec![],
+            };
+            let lines = v.lines(&th);
+            let body = text(&lines);
+            assert!(body.contains("line 5"), "got: {body}");
+            assert!(body.contains("line 7"), "got: {body}");
+            assert!(!body.contains("line 4"), "got: {body}");
+            assert!(
+                body.contains("(3 more lines · click to expand)"),
+                "got: {body}"
+            );
+            let hint = lines
+                .iter()
+                .flat_map(|l| &l.spans)
+                .find(|s| s.content.contains("click to expand"))
+                .expect("expander");
+            assert_eq!(hint.style.fg, Some(th.primary));
+            v.expanded = true;
+            let full = text(&v.lines(&th));
+            assert!(full.contains("line 1") && full.contains("line 7"), "{full}");
+            assert!(!full.contains("click to expand"), "{full}");
+        }
+
+        #[test]
+        fn tool_card_shows_a_shell_error_and_a_non_shell_target() {
+            let th = theme();
+            let shell = ToolCard {
+                display_name: "shell".to_string(),
+                status: ToolStatus::Failed,
+                duration: None,
+                tokens: None,
+                expanded: false,
+                command: Some("cargo test".to_string()),
                 args: vec![],
                 output: vec![],
-                error: vec![],
+                error: vec!["exit 101".to_string()],
             };
-            let t = text(&v.lines(&theme()));
-            assert!(t.contains("◐ Queued: read"), "got: {t}");
-        }
-
-        #[test]
-        fn tool_card_nonshell_failed_shows_error() {
+            let lines = shell.lines(&th);
+            let err = lines
+                .iter()
+                .flat_map(|l| &l.spans)
+                .find(|s| s.content.contains("exit 101"))
+                .expect("shell error must not disappear");
+            assert!(err.content.contains("✕ "), "{err:?}");
+            assert_eq!(err.style.fg, Some(th.failure));
             let v = ToolCard {
                 display_name: "write".to_string(),
                 status: ToolStatus::Failed,
                 duration: None,
                 tokens: None,
-                expanded: true,
+                expanded: false,
                 command: None,
-                args: vec!["path: a.txt".to_string()],
+                args: vec![
+                    "path: a.txt".to_string(),
+                    "content: ...".to_string(),
+                    "mode: overwrite".to_string(),
+                ],
                 output: vec![],
                 error: vec!["permission denied".to_string()],
             };
-            let t = text(&v.lines(&theme()));
-            assert!(t.contains("× write"), "got: {t}");
-            assert!(t.contains("permission denied"), "got: {t}");
+            let body = text(&v.lines(&th));
+            assert!(body.contains("path: a.txt"), "got: {body}");
+            assert!(!body.contains("content: ..."), "args must fold: {body}");
+            assert!(body.contains("(2 more lines · click to expand)"), "{body}");
         }
 
         #[test]

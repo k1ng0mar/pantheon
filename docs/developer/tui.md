@@ -237,9 +237,17 @@ The interaction surface is one model, not per-feature handlers.
   and a row still matches on every form sharing its name, so typing `clear`
   reaches `/goal`. The name sits in one shared column (capped at 14) and the
   description wraps under it with `wrap_words`, measured in display cells, so a
-  long description is read rather than cut. The selected command's whole block
-  is reversed and the window follows the selection, so the list never hides the
-  highlighted row.
+  long description is read rather than cut. At most six commands are drawn
+  at once (`PALETTE_MAX_COMMANDS`): the popup shrinks to the rows it draws
+  rather than taking half the screen, and the window follows the selection, so
+  the highlighted block is always visible and reversed.
+- Tool cards share one fold rule (`transcript::ToolCard`): the target line
+  (`$ command` or the first arg), then the tail of the output (three lines
+  when collapsed), then the error. Hidden lines collapse into one
+  `(N more lines · click to expand)` hint in the primary colour; the first
+  error line always shows in the failure colour, for shell calls too. Header
+  glyphs and click-to-toggle are unchanged. Five themes ship: `pantheon`,
+  `dark`, `light`, `sepia` (warm) and `slate` (cool).
 - Pasted paths are files in `session/files.rs`: `scan` turns the draft's tokens
   into `ComposerFile`s (cached by the draft text, because measuring an image
   reads the file), `chip_line` draws one width-clipped row above the box, and
