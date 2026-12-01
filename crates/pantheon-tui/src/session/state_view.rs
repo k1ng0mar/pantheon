@@ -308,7 +308,10 @@ mod tests {
         let drawn = text(&state);
         assert!(drawn.contains("Awaiting approval · shell"), "{drawn}");
         assert!(drawn.contains("cargo test"), "target missing: {drawn}");
-        assert!(drawn.contains("[a] approve"), "{drawn}");
+        assert!(drawn.contains("[y] once"), "{drawn}");
+        assert!(drawn.contains("[s] session"), "{drawn}");
+        assert!(drawn.contains("[a] always"), "{drawn}");
+        assert!(drawn.contains("[d] deny"), "{drawn}");
         assert!(drawn.contains("[t] trust"), "{drawn}");
         assert!(drawn.contains("[esc] cancel"), "{drawn}");
         assert_eq!(height(&state), 4, "headline, detail, detail, hints");

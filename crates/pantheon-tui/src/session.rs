@@ -6314,6 +6314,7 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         .unwrap_or("commands");
     let body = Paragraph::new(lines).block(
         Block::bordered()
+            .border_type(BorderType::Rounded)
             .title(format!(
                 " {group} ({}/{} · Enter run · Esc dismiss) ",
                 (p.sel + 1).min(items.len()),
@@ -19976,7 +19977,7 @@ mod palette_tests {
 
     #[test]
     fn tab_leaves_a_space_only_for_commands_that_take_arguments() {
-        for name in ["/goal", "/theme", "/vim", "/plugin", "/swarm", "/model"] {
+        for name in ["/goal", "/theme", "/vim", "/plugins", "/swarm", "/model"] {
             assert!(takes_args(name), "{name} takes arguments");
         }
         for name in ["/clear", "/exit", "/todos", "/checkpoints", "/stats"] {
@@ -20306,7 +20307,11 @@ mod permissions_panel_tests {
             .find(|r| r.capability == Capability::FilesystemRead)
             .expect("row");
         assert_eq!(row.decision, Some(Decision::Allow));
-        assert!(row.overridden, "cycling must write a real rule");
+        // Back on the inherited decision: the presses wrote a rule each time
+        // (there is a draft), but nothing differs from what the panel opened
+        // on, so the row is not an override.
+        assert!(p.draft.is_some(), "cycling must write a real rule");
+        assert!(!row.overridden, "an inherited decision is not an override");
     }
 
     #[test]
@@ -20322,14 +20327,19 @@ mod permissions_panel_tests {
             .expect("row");
         p.sel = idx;
         assert_eq!(p.rows()[idx].decision, Some(Decision::Approval));
-        // Allow, then Approval, then Deny: the third press must leave a
-        // rule behind, not collapse back to "no rule".
+        // Deny, then Allow, then back to the ask it inherited: the keypress
+        // always writes a rule, and the row only counts as an override while
+        // it differs from the decision the panel opened on.
         p.cycle_selected();
+        assert_eq!(p.rows()[idx].decision, Some(Decision::Deny));
+        assert!(p.rows()[idx].overridden);
         p.cycle_selected();
-        p.cycle_selected();
-        let row = &p.rows()[idx];
-        assert_eq!(row.decision, Some(Decision::Deny));
-        assert!(row.overridden);
+        assert_eq!(p.rows()[idx].decision, Some(Decision::Allow));
+        assert!(p.rows()[idx].overridden);
+        let (cap, decision) = p.cycle_selected().expect("third cycle");
+        assert_eq!(cap, Capability::MemoryConfirm);
+        assert_eq!(decision, Decision::Approval);
+        assert!(!p.rows()[idx].overridden, "back on the inherited ask");
     }
 
     #[test]
@@ -20449,8 +20459,8 @@ mod permissions_dispatch_tests {
         };
         sess.set_policy_decision(cap.clone(), decision);
         assert_eq!(
-            sess.policy_snapshot_caps().check(&Capability::MemoryWrite),
-            Decision::Allow,
+            sess.policy_snapshot_caps().check(&cap),
+            decision,
             "the panel edit must be what the gate reads"
         );
     }

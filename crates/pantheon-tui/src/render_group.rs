@@ -3064,7 +3064,7 @@ pub mod transcript {
             assert!(body.contains("line 7"), "got: {body}");
             assert!(!body.contains("line 4"), "got: {body}");
             assert!(
-                body.contains("(3 more lines · click to expand)"),
+                body.contains("(4 more lines · click to expand)"),
                 "got: {body}"
             );
             let hint = lines
