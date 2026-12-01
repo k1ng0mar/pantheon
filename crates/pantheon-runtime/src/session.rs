@@ -10040,9 +10040,12 @@ mod delegate_tool_tests {
             result.contains("\"profile\":\"parent\""),
             "result reports profile: {result}"
         );
+        // A route names a profile, not a permission preset: what that profile
+        // may do is the install's `[tools]` selection, so there is no
+        // per-route policy left to report.
         assert!(
-            result.contains("\"policy\":\"coder\""),
-            "result reports policy: {result}"
+            !result.contains("\"policy\""),
+            "a route carries no policy of its own: {result}"
         );
     }
 
