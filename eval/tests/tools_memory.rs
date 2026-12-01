@@ -18,7 +18,10 @@ fn writer_policy() -> pantheon_api::capability::Policy {
         .allow(C::MemoryConfirm)
 }
 fn read_policy() -> pantheon_api::capability::Policy {
-    pantheon_api::capability::Policy::baseline()
+    // Read-only: reads and discovery, never a memory write. The
+    // default-policy test below covers the approval gate; this covers a
+    // policy that cannot write at all.
+    pantheon_api::capability::Policy::read_only()
 }
 fn fresh(name: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
