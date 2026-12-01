@@ -46,7 +46,7 @@ fn agent_and_peer(session: &Session, dir: &std::path::Path) -> (AgentRuntime, Ag
     registry
         .insert("child", AgentProfile::default())
         .expect("insert child");
-    let effective = registry.resolve("parent", "coder").expect("resolve parent");
+    let effective = registry.resolve("parent").expect("resolve parent");
     let agent = AgentRuntime::new(
         session.supervisor.clone(),
         registry,

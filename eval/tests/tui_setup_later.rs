@@ -6,7 +6,7 @@
 
 use pantheon_api::capability::{Capability, Decision};
 use pantheon_api::config::{Config, ToolGroup};
-use pantheon_tui::entry::{config_state, is_configured, resolve_state, ConfigState, Entry};
+use pantheon_tui::entry::{config_state, is_configured, ConfigState, Entry};
 use pantheon_tui::setup_wizard;
 
 fn scratch_dir(tag: &str) -> tempfile::TempDir {
@@ -59,7 +59,7 @@ fn a_deferred_config_opens_a_session_instead_of_returning_to_setup() {
         "a deferred install can open a session"
     );
     assert_eq!(
-        resolve_state(config_state(dir.path()), None),
+        Entry::resolve_state(config_state(dir.path()), None),
         Entry::Session { resume: None }
     );
 }
@@ -70,7 +70,7 @@ fn a_missing_config_still_opens_setup() {
     assert_eq!(config_state(dir.path()), ConfigState::Missing);
     assert!(!is_configured(dir.path()));
     assert_eq!(
-        resolve_state(config_state(dir.path()), None),
+        Entry::resolve_state(config_state(dir.path()), None),
         Entry::Setup { resume: None }
     );
 }
