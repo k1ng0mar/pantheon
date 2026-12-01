@@ -88,7 +88,7 @@ pub mod vim;
 /// is stripped when selected.
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show this list"),
-    ("/model [provider] [model]", "Pick a provider, then one of its models"),
+    ("/model", "Pick a provider, then one of its models"),
     ("/reasoning [LVL]", "Set how much the model thinks"),
     (
         "/reasoning budget <tokens|off>",
@@ -424,6 +424,10 @@ fn takes_args(name: &str) -> bool {
         let head = form.split_whitespace().next().unwrap_or(*form);
         head == bare && form.len() > bare.len()
     }) || VERB_COMMANDS.iter().any(|(cmd, _)| *cmd == bare)
+        // Tab's trailing space is what the argument popup needs, so a command
+        // `arg_completion_query` completes has one even without a usage form
+        // in `COMMANDS` (`/model` opens a picker and also takes the pair).
+        || COMPLETION_COMMANDS.contains(&bare)
 }
 
 /// Whether the typed text is exactly a usage form from `COMMANDS`.
@@ -864,6 +868,13 @@ impl InlineSelect {
     }
 }
 
+/// Commands whose arguments `Tab` completes, so the composer keeps the space
+/// that opens their popup. `takes_args` and `arg_completion_query` read the
+/// same list: a command Tab offers arguments for is a command that takes
+/// them, whichever table it came from.
+const COMPLETION_COMMANDS: [&str; 6] =
+    ["/model", "/theme", "/skills", "/agent", "/resume", "/restore"];
+
 /// Commands whose first argument is one of a fixed set of verbs. Completion
 /// covers that first token only: later arguments are names, ids or free text
 /// (`/project set work`, `/design bind brand`), which no table here can guess.
@@ -925,13 +936,10 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
 /// completed. A bare command (no trailing space) is not a context - Tab then
 /// keeps its existing meaning.
 pub fn arg_completion_query(text: &str) -> Option<(&'static str, Option<String>, String)> {
-    const COMMANDS: [&str; 6] = [
-        "/model", "/theme", "/skills", "/agent", "/resume", "/restore",
-    ];
     if text.contains('\n') {
         return None;
     }
-    for cmd in COMMANDS {
+    for cmd in COMPLETION_COMMANDS {
         let rest = match text.strip_prefix(cmd).and_then(|r| r.strip_prefix(' ')) {
             Some(r) => r,
             None => continue,
