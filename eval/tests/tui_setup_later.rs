@@ -46,11 +46,14 @@ fn setup_later_writes_a_session_ready_config_with_nothing_allowed() {
             cap.token()
         );
     }
-    let mut granted: Vec<String> = policy.granted().iter().map(|c| c.token()).collect();
-    granted.sort();
+    let mut granted: Vec<Capability> = policy.granted().into_iter().collect();
+    granted.sort_by_key(|c| c.token());
     assert_eq!(
         granted,
-        vec!["load_tools".to_string(), "schedule".to_string()],
+        vec![
+            Capability::Other("load_tools".to_string()),
+            Capability::Other("schedule".to_string())
+        ],
         "no capability with a side effect may be granted"
     );
 }

@@ -27,6 +27,8 @@ Two things are required, no exceptions: your chat app tokens (put them in `<data
 
 Replies go out with `pantheon run --say ... --deliver telegram|discord`. Outgoing messages are saved first, so they get delivered even if the gateway was down when they were queued.
 
+When an action needs your approval, the message carries three buttons. Grant allows that one call. Always allows it, and the same tool call with the same arguments from then on, without asking again. Deny refuses it, and the assistant works around the refusal.
+
 ### Multiple bots, multiple agents
 
 One gateway can run several bots on the same platform, each served by a different agent. Declare a `[gateway.channels.<name>]` entry per bot with its `platform`, its token, and its `profile`:
