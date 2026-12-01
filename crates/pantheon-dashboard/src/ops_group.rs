@@ -105,7 +105,7 @@ pub mod approvals {
         // How far this answer reaches. The body is optional: an older client
         // that sends nothing gets `once`, exactly the previous behavior.
         use pantheon_api::approval::{InvocationApprovals, InvocationChoice};
-        let choice = serde_json::from_str::<serde_json::Value>(&req.body)
+        let choice = serde_json::from_slice::<serde_json::Value>(&req.body)
             .ok()
             .and_then(|v| {
                 v.get("choice")
