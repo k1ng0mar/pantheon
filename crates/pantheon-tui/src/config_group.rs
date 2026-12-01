@@ -6257,7 +6257,7 @@ pub mod gateway {
                     extra.insert("run_id".to_string(), run_id.to_string());
                 }
                 extra.insert("scope".to_string(), scope.to_string());
-                extra.insert("grant".to_string(), grant.to_string());
+                extra.insert("grant".to_string(), answer.grants().to_string());
                 let _ = mgr.fire(Hook::PreGatewayDispatch, thread_id, self.gateway, extra);
             }
             self.inner
