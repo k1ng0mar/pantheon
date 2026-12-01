@@ -143,6 +143,41 @@ fn a_project_file_with_the_same_name_is_ordinary() {
 }
 
 #[test]
+fn a_batch_apply_is_refused_for_a_harness_file() {
+    use pantheon_tools::builtins::{register_safewrite_with, SafewriteOptions};
+
+    let fx = Fixture::new();
+    let mut reg = ToolRegistry::new();
+    register_safewrite_with(
+        &mut reg,
+        SafewriteOptions {
+            state_dir: fx.data_dir().join("safewrite"),
+            workspace_root: Some(fx.root.path().to_path_buf()),
+            data_dir: Some(fx.data_dir()),
+            formatter: None,
+        },
+    );
+    let path = fx.seed_authority("policy.toml", "x");
+    let err = reg
+        .execute(
+            "apply_files",
+            &serde_json::json!({
+                "edits": [{
+                    "path": path.display().to_string(),
+                    "content": "replaced by the model"
+                }]
+            })
+            .to_string(),
+        )
+        .expect_err("a batch apply must refuse a harness file");
+    assert_eq!(err.code, "TOOL_AUTHORITY", "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the file must survive"),
+        "x"
+    );
+}
+
+#[test]
 fn shell_refuses_a_command_that_names_the_data_dir() {
     let fx = Fixture::new();
     let reg = fx.registry();

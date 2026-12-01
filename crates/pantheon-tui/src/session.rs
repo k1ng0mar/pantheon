@@ -6253,8 +6253,9 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         window_start(&sizes, p.sel, body_cap).max(p.sel.saturating_sub(PALETTE_MAX_COMMANDS - 1));
     let mut shown: Vec<usize> = Vec::new();
     let mut used = 0usize;
-    for i in start..blocks.len().min(start + PALETTE_MAX_COMMANDS) {
-        let size = sizes[i];
+    let end = blocks.len().min(start + PALETTE_MAX_COMMANDS);
+    for (i, size) in sizes.iter().enumerate().take(end).skip(start) {
+        let size = *size;
         // Keep the first block even when it alone fills the window: the
         // selection must never disappear from the palette.
         if !shown.is_empty() && used + size > body_cap {

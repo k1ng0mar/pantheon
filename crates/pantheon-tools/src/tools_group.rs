@@ -5327,6 +5327,34 @@ pub mod safewrite_tools {
         serde_json::to_string_pretty(&v).map_err(|e| serr("SAFE_WRITE_JSON", e.to_string()))
     }
 
+    /// Refuse any authority path in a batch. Relative paths resolve against
+    /// the workspace root, which is what `SafeWriter` will write.
+    fn refuse_paths(
+        data_dir: Option<&Path>,
+        root: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(), PantheonError> {
+        for path in paths {
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                root.join(path)
+            };
+            crate::tools::refuse_authority(data_dir, &resolved)?;
+        }
+        Ok(())
+    }
+
+    /// [`refuse_paths`] over an edit batch.
+    fn refuse_edits(
+        data_dir: Option<&Path>,
+        root: &Path,
+        edits: &[FileEdit],
+    ) -> Result<(), PantheonError> {
+        let paths: Vec<PathBuf> = edits.iter().map(|e| e.path.clone()).collect();
+        refuse_paths(data_dir, root, &paths)
+    }
+
     fn parse_edit_list(v: &serde_json::Value) -> Result<Vec<FileEdit>, PantheonError> {
         let arr = v.get("edits").and_then(|x| x.as_array()).ok_or_else(|| {
             crate::tools::tool_err(
@@ -5394,6 +5422,9 @@ pub mod safewrite_tools {
         /// directory is captured at registration time. Every target path is
         /// confined (deny globs, then containment) before any read or write.
         pub workspace_root: Option<PathBuf>,
+        /// The harness data dir, for the authority-path refusal. `None` = no
+        /// authority check (a standalone embedder with no harness state).
+        pub data_dir: Option<PathBuf>,
         /// Opt-in post-apply formatter. `None` = byte-for-byte untouched.
         pub formatter: Option<Arc<crate::tools_group::format::Formatter>>,
     }
@@ -5408,6 +5439,7 @@ pub mod safewrite_tools {
             SafewriteOptions {
                 state_dir: default_state_dir,
                 workspace_root: None,
+                data_dir: None,
                 formatter: None,
             },
         );
@@ -5419,6 +5451,7 @@ pub mod safewrite_tools {
     pub fn register_safewrite_with(reg: &mut ToolRegistry, opts: SafewriteOptions) {
         let dir: Arc<PathBuf> = Arc::new(opts.state_dir);
         let formatter = opts.formatter;
+        let data_dir: Arc<Option<PathBuf>> = Arc::new(opts.data_dir);
         let root: Arc<PathBuf> = Arc::new(
             opts.workspace_root
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
@@ -5436,6 +5469,7 @@ pub mod safewrite_tools {
         };
         let d0 = dir.clone();
         let r0 = root.clone();
+        let ad0 = Arc::clone(&data_dir);
         reg.register(
         mk(
             "preview_file",
@@ -5452,12 +5486,14 @@ pub mod safewrite_tools {
                 .ok_or_else(|| crate::tools::tool_err("TOOL_BAD_ARGS", Layer::Execution, false, "missing 'content'".into(), "check tool arguments"))?;
             let _ = &d0;
             let cpath = confine(Path::new(&path), &r0)?;
+            crate::tools::refuse_authority(ad0.as_deref(), &cpath)?;
             let pv = preview_edit(&cpath, content.as_bytes())?;
             serde_json::to_string_pretty(&pv).map_err(|e| serr("SAFE_WRITE_JSON", e.to_string()))
         },
     );
         let d1 = dir.clone();
         let r1 = root.clone();
+        let ad1 = Arc::clone(&data_dir);
         reg.register(
             mk(
                 "stage_files",
@@ -5470,13 +5506,16 @@ pub mod safewrite_tools {
                 let v = parse_args(args)?;
                 let sd = state_dir_from(&v).unwrap_or_else(|_| (*d1).clone());
                 let w = writer(sd, &r1)?;
-                let batch = w.stage_edits(parse_edit_list(&v)?)?;
+                let edits = parse_edit_list(&v)?;
+                refuse_edits(ad1.as_deref(), &r1, &edits)?;
+                let batch = w.stage_edits(edits)?;
                 serde_json::to_string_pretty(&batch)
                     .map_err(|e| serr("SAFE_WRITE_JSON", e.to_string()))
             },
         );
         let d2 = dir.clone();
         let r2 = root.clone();
+        let ad2 = Arc::clone(&data_dir);
         let f2 = formatter.clone();
         reg.register(mk("apply_files", "Validate + checkpoint + atomically apply edits. Fails on stale expected_hash.",
         serde_json::json!({"edits":{"type":"array"},"ledger_seq":{"type":"integer"},"state_dir":{"type":"string"}}), vec!["edits"]),
@@ -5485,7 +5524,9 @@ pub mod safewrite_tools {
             let sd = state_dir_from(&v).unwrap_or_else(|_| (*d2).clone());
             let w = writer(sd, &r2)?;
             let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-            let r = w.apply_edits(parse_edit_list(&v)?, seq)?;
+            let edits = parse_edit_list(&v)?;
+            refuse_edits(ad2.as_deref(), &r2, &edits)?;
+            let r = w.apply_edits(edits, seq)?;
             let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
             json_out_with_format(&r, f2.as_deref(), &paths)
         });
@@ -5506,6 +5547,7 @@ pub mod safewrite_tools {
         });
         let d4 = dir.clone();
         let r4 = root.clone();
+        let ad4 = Arc::clone(&data_dir);
         reg.register(mk("checkpoint_files", "Snapshot pre-images for paths, anchored to a ledger seq.",
         serde_json::json!({"paths":{"type":"array"},"ledger_seq":{"type":"integer"},"state_dir":{"type":"string"}}), vec!["paths"]),
         Capability::FilesystemWrite, move |args| {
@@ -5514,6 +5556,7 @@ pub mod safewrite_tools {
             let w = writer(sd, &r4)?;
             let paths: Vec<PathBuf> = v.get("paths").and_then(|x| x.as_array()).map(|a| a.iter()
                 .filter_map(|x| x.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
+            refuse_paths(ad4.as_deref(), &r4, &paths)?;
             let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
             let cp = w.checkpoint(&paths, seq)?;
             json_out(&cp)

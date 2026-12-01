@@ -473,6 +473,8 @@ pub(crate) fn usage() -> String {
     s.push_str("  interface shows a permission card (y/n). A run parked on approval can\n");
     s.push_str("  also be answered out of band:\n");
     s.push_str("    pantheon run --taskID <id> --grant <scope>   allow one exact call\n");
+    s.push_str("    pantheon run --taskID <id> --grant <scope> --grant-choice always\n");
+    s.push_str("                                                and that exact call from now on\n");
     s.push_str("    pantheon run --taskID <id> --deny  <scope>   refuse it\n");
     s.push_str("\nLegacy top-level spellings (mcp, worktree, runs, ...) still work.\n");
     s
@@ -1023,6 +1025,9 @@ struct RunArgs {
     verdict_tool: bool,
     grant_scope: Option<String>,
     deny_scope: Option<String>,
+    /// How far an out-of-band `--grant` reaches. `session` is answered in the
+    /// app (the card owns a live session); here it is `once` or `always`.
+    grant_choice: Option<pantheon_api::approval::InvocationChoice>,
     deliver: Option<String>,
     agent_profile: Option<String>,
     /// Resume a parked run with an empty turn (no --say needed).
@@ -1056,6 +1061,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         verdict_tool: false,
         grant_scope: None,
         deny_scope: None,
+        grant_choice: None,
         deliver: None,
         agent_profile: None,
         resume: false,
@@ -1085,6 +1091,14 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--taskID" | "--id" => out.id = take_value(&mut i),
             "--deliver" => out.deliver = take_value(&mut i),
             "--grant" => out.grant_scope = take_value(&mut i),
+            "--grant-choice" => {
+                let v = take_value(&mut i)
+                    .ok_or_else(|| "--grant-choice needs once or always".to_string())?;
+                match pantheon_api::approval::InvocationChoice::parse(&v) {
+                    Some(c) => out.grant_choice = Some(c),
+                    None => return Err(format!("--grant-choice: unknown choice {v:?} (once|always)")),
+                }
+            }
             "--deny" => out.deny_scope = take_value(&mut i),
             "--say" => out.say = take_value(&mut i),
             "--synthetic" => out.synthetic = true,
@@ -1658,7 +1672,7 @@ timeout_ms = 5000
                     "                      [--mode plan|build] [--output-format text|json|plain]"
                 );
                 println!("       pantheon run --taskID <id> --resume [--mode plan|build]");
-                println!("       pantheon run --taskID <id> --grant <scope> | --deny <scope> [--no-resume]");
+                println!("       pantheon run --taskID <id> --grant <scope> [--grant-choice once|always] | --deny <scope> [--no-resume]");
                 println!();
                 println!("--say TEXT runs a real model turn and prints the answer. That is the");
                 println!("default: no flag is needed to get a real answer.");
@@ -1696,6 +1710,9 @@ timeout_ms = 5000
             // stays short and the approval surface stays one place.
             let grant_scope = parsed.grant_scope;
             let deny_scope = parsed.deny_scope;
+            // How far an out-of-band grant reaches: once (the default) or
+            // always. A session answer belongs to the app's card.
+            let grant_choice = parsed.grant_choice;
             // Where the run's output goes. `session` is the default and means
             // an ordinary in-process turn; the channel names hand the turn to
             // the gateway so the reply lands where the user is.
@@ -1730,6 +1747,13 @@ timeout_ms = 5000
                 });
                 let is_grant = grant_scope.is_some();
                 let scope = grant_scope.or(deny_scope).unwrap_or_default();
+                let choice = grant_choice.unwrap_or_default();
+                if is_grant && choice == pantheon_api::approval::InvocationChoice::Session {
+                    eprintln!(
+                        "run: a session approval is answered in the app, where the session is; --grant-choice takes once or always"
+                    );
+                    std::process::exit(2);
+                }
                 {
                     let sup = Supervisor::open(data_dir()).unwrap_or_else(|e| {
                         eprintln!("open runtime: {e}");
@@ -1741,6 +1765,22 @@ timeout_ms = 5000
                         sup.deny(&run_id, &scope)
                     };
                     if let Err(e) = res {
+                        eprintln!("approval: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                // "Always" outlives this call: record the tool and its exact
+                // argument bytes, the same key the app's card writes. The
+                // scope is `call_id:tool:args`.
+                if is_grant && choice == pantheon_api::approval::InvocationChoice::Always {
+                    let mut parts = scope.splitn(3, ':');
+                    parts.next();
+                    let tool = parts.next().unwrap_or("");
+                    let args = parts.next().unwrap_or("");
+                    let dd = data_dir();
+                    let mut store =
+                        pantheon_api::approval::InvocationApprovals::load(dd.as_path());
+                    if let Err(e) = store.grant(tool, args) {
                         eprintln!("approval: {e}");
                         std::process::exit(1);
                     }
@@ -2450,6 +2490,34 @@ mod run_args_tests {
         assert_eq!(p.id.as_deref(), Some("r"));
         assert!(p.verdict_tool && p.no_resume);
         assert_eq!(p.grant_scope.as_deref(), Some("s"));
+
+        // How far an out-of-band grant reaches: once by default, always when
+        // asked. An unknown word is an error, never a broader choice.
+        assert_eq!(p.grant_choice, None);
+        let p = parse_run_args(&argv(&[
+            "run",
+            "--taskID",
+            "r",
+            "--grant",
+            "s",
+            "--grant-choice",
+            "always",
+        ]))
+        .expect("parses");
+        assert_eq!(
+            p.grant_choice,
+            Some(pantheon_api::approval::InvocationChoice::Always)
+        );
+        assert!(parse_run_args(&argv(&[
+            "run",
+            "--taskID",
+            "r",
+            "--grant",
+            "s",
+            "--grant-choice",
+            "sometimes",
+        ]))
+        .is_err());
     }
 
     #[test]

@@ -5285,6 +5285,7 @@ Extracted:
                 SafewriteOptions {
                     state_dir: safewrite_dir,
                     workspace_root: Some(workspace_root),
+                    data_dir: Some(self.supervisor.data_dir().to_path_buf()),
                     formatter,
                 },
             );

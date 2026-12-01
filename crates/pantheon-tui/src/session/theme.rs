@@ -334,7 +334,7 @@ mod tests {
     fn every_registered_name_parses_back_to_its_theme() {
         for name in Theme::all_names() {
             let theme = Theme::from_name(name).expect("registered theme");
-            assert_eq!(theme.name, *name);
+            assert_eq!(theme.name, name.as_str());
             assert_eq!(
                 Theme::from_name(&name.to_uppercase()).unwrap().primary,
                 theme.primary
