@@ -14,6 +14,7 @@ pub use config_group::dotenv;
 pub use config_group::error;
 pub use config_group::ident;
 pub use guard_group::approval;
+pub use guard_group::authority;
 pub use guard_group::capability;
 pub use guard_group::permission_mode;
 pub use identity_group::agent_profile;

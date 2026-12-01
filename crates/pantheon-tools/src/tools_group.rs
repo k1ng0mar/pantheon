@@ -169,6 +169,7 @@ pub mod builtins {
             let shell_child_hook = opts.shell_child_hook.clone();
             let shell_env_hook = opts.shell_env_hook.clone();
             let shell_workspace = workspace.clone();
+            let shell_data_dir = opts.data_dir.clone();
             reg.register_with(
         ToolSchema {
             name: "shell".into(),
@@ -195,6 +196,23 @@ pub mod builtins {
             let v = parse_args(args)?;
             let command = crate::tools::arg_str(&v, "command")?;
             pantheon_exec::danger::gate(&command)?;
+            // The harness's own state is refused before any spawn: the shell
+            // already runs confined to the workspace, and naming the data dir
+            // is not needed for any task.
+            if let Some(dd) = shell_data_dir.as_deref() {
+                if pantheon_api::authority::shell_mentions_authority(dd, &command) {
+                    return Err(crate::tools::tool_err(
+                        "TOOL_AUTHORITY",
+                        Layer::Execution,
+                        false,
+                        format!(
+                            "the command names Pantheon's own data directory ({}); tools may not reach it",
+                            dd.display()
+                        ),
+                        "change configuration through the operator's setup instead",
+                    ));
+                }
+            }
             run_shell_with_env(
                 args,
                 shell_child_hook.as_ref(),
@@ -241,6 +259,7 @@ pub mod builtins {
             }
         }
         let r0 = workspace.clone();
+        let ad0 = opts.data_dir.clone();
         if opts.enable_files {
             reg.register(
                 ToolSchema {
@@ -268,6 +287,9 @@ pub mod builtins {
                     let v = parse_args(args)?;
                     let path = crate::tools::arg_str(&v, "path")?;
                     let cpath = confine(Path::new(&path), &r0.path())?;
+                    // The harness's own files are refused before anything
+                    // reads them, whatever the tool selection says.
+                    crate::tools::refuse_authority(ad0.as_deref(), &cpath)?;
                     let raw = std::fs::read_to_string(&cpath).map_err(|e| {
                         crate::tools::tool_err(
                             "TOOL_FS",
@@ -329,6 +351,7 @@ pub mod builtins {
             );
         }
         let r1 = workspace.clone();
+        let ad1 = opts.data_dir.clone();
         let formatter = opts.formatter.clone();
         if opts.enable_files {
             reg.register(
@@ -351,6 +374,9 @@ pub mod builtins {
             let path = crate::tools::arg_str(&v, "path")?;
             // confine before either write path (safe or unsafe fallback).
             let cpath = confine(Path::new(&path), &r1.path())?;
+            // The harness's own files are refused before either write: the
+            // config that gates the model may not be written by it.
+            crate::tools::refuse_authority(ad1.as_deref(), &cpath)?;
             let content = crate::tools::arg_str(&v, "content")?;
             let expected = v
                 .get("expected_hash")
@@ -402,6 +428,7 @@ pub mod builtins {
     );
         }
         let r2 = workspace.clone();
+        let ad2 = opts.data_dir.clone();
         if opts.enable_files {
             reg.register(
                 ToolSchema {
@@ -420,6 +447,7 @@ pub mod builtins {
                     let v = parse_args(args)?;
                     let path = crate::tools::arg_str(&v, "path")?;
                     let cpath = confine(Path::new(&path), &r2.path())?;
+                    crate::tools::refuse_authority(ad2.as_deref(), &cpath)?;
                     let mut names: Vec<String> = std::fs::read_dir(&cpath)
                         .map_err(|e| {
                             crate::tools::tool_err(
@@ -520,6 +548,7 @@ pub mod builtins {
         // optionally replaces all, and writes through the same SafeWriter path
         // as `write_file`.
         let e0 = workspace.clone();
+        let ad3 = opts.data_dir.clone();
         let e_sd = opts.safewrite_state_dir.clone();
         let e_fmt = opts.formatter.clone();
         if opts.enable_files {
@@ -553,6 +582,7 @@ pub mod builtins {
                     let replace_all = v.get("replace_all").and_then(|x| x.as_bool()).unwrap_or(false);
                     let expected = v.get("expected_hash").and_then(|x| x.as_str()).map(|s| s.to_string());
                     let cpath = confine(Path::new(&path), &e0.path())?;
+                    crate::tools::refuse_authority(ad3.as_deref(), &cpath)?;
                     let original = std::fs::read_to_string(&cpath).map_err(|e| {
                         crate::tools::tool_err("TOOL_FS", Layer::Execution, false, format!("read {}: {e}", cpath.display()), "check tool arguments")
                     })?;

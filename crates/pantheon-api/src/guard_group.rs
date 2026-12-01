@@ -1758,6 +1758,102 @@ pub mod capability {
     }
 }
 
+pub mod authority {
+    //! The harness's own files. No tool may read or write them, whatever the
+    //! tool selection says: a config, policy or approval store the agent can
+    //! edit is a permission system it can grant itself.
+    //!
+    //! The comparison is lexical, not canonical: these files may not exist yet,
+    //! and resolving a symlink would answer for a different path than the tool
+    //! will open. The caller passes the path it already confined, so `..`
+    //! escapes are settled before this check.
+
+    use std::path::{Component, Path, PathBuf};
+
+    /// The capability token that names this authority file, or `None` when the
+    /// path is ordinary project data.
+    pub fn capability_for(data_dir: &Path, path: &Path) -> Option<&'static str> {
+        let data_dir = normalize(data_dir);
+        let path = normalize(path);
+        let rel = path.strip_prefix(&data_dir).ok()?;
+        let name = rel.file_name()?.to_str()?;
+        // Only the data dir's own files are ours. A project file that happens
+        // to be called `config.toml` belongs to the project.
+        let top = rel.components().count() == 1;
+        match (top, name) {
+            (true, "config.toml") => Some("config.write"),
+            (true, "policy.toml") => Some("policy.write"),
+            (true, "memory-backend.toml") => Some("config.write"),
+            (true, "invocation-approvals.json") => Some("approval.write"),
+            (true, ".env") => Some("secrets.raw"),
+            (true, _) if is_ledger(name) => Some("ledger.write"),
+            (true, _) if is_secret(name) => Some("secrets.raw"),
+            // Plugin directories hold code that runs as the operator, and the
+            // approval that lets it run lives beside it.
+            (false, _) if rel.starts_with("plugins") || rel.starts_with("extensions") => {
+                Some("filesystem.authority")
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `path` is the harness's own state. Tools refuse it outright:
+    /// the capability is `Forbidden`, so this must not route through a
+    /// `Policy` that a rule could widen.
+    pub fn is_authority(data_dir: &Path, path: &Path) -> bool {
+        capability_for(data_dir, path).is_some()
+    }
+
+    fn is_ledger(name: &str) -> bool {
+        name == "ledger.db" || name.starts_with("ledger.db-")
+    }
+
+    fn is_secret(name: &str) -> bool {
+        name.starts_with("secrets") || name.starts_with("credentials")
+    }
+
+    /// Fold `.` and `..` components so two spellings of one path compare
+    /// equal. Pure and lexical: it never touches the filesystem.
+    fn normalize(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    /// Whether a shell command names the Pantheon data dir.
+    ///
+    /// The shell already runs confined to the workspace; naming the harness's
+    /// own directory is not needed for any task, so it is refused outright
+    /// instead of parsed case by case. The shorthand spellings point at the
+    /// same directory.
+    pub fn shell_mentions_authority(data_dir: &Path, command: &str) -> bool {
+        let dd = normalize(data_dir);
+        let text = dd.to_string_lossy();
+        if text.is_empty() || text == "/" {
+            return false;
+        }
+        if command.contains(text.as_ref()) {
+            return true;
+        }
+        [
+            "$PANTHEON_DATA_DIR",
+            "${PANTHEON_DATA_DIR}",
+            "~/.pantheon",
+            "$HOME/.pantheon",
+        ]
+        .iter()
+        .any(|alias| command.contains(alias))
+    }
+}
+
 pub mod permission_mode {
     //! Permission modes: how much a tool call is trusted before it runs.
     //!

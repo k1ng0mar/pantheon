@@ -20,6 +20,32 @@ pub(crate) fn tool_err(
     PantheonError::new(code, layer, retryable, cause, remediation, "")
 }
 
+/// Refuse a path naming Pantheon's own state, whatever the tool selection
+/// says: the model may not edit the config, policy, approvals, ledger or
+/// secrets that gate it. `data_dir` is the harness's data dir; `None` means
+/// the caller has none, and then nothing is refused.
+pub fn refuse_authority(
+    data_dir: Option<&std::path::Path>,
+    path: &std::path::Path,
+) -> Result<(), PantheonError> {
+    let Some(data_dir) = data_dir else {
+        return Ok(());
+    };
+    match pantheon_api::authority::capability_for(data_dir, path) {
+        Some(cap) => Err(tool_err(
+            "TOOL_AUTHORITY",
+            Layer::Execution,
+            false,
+            format!(
+                "{} is Pantheon's own state ({cap}); no tool may read or write it",
+                path.display()
+            ),
+            "ask the operator to change it",
+        )),
+        None => Ok(()),
+    }
+}
+
 /// One registered tool: schema + capability + executor.
 pub struct Tool {
     pub schema: ToolSchema,
