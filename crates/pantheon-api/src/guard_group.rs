@@ -1243,6 +1243,78 @@ pub mod capability {
                 }
         }
 
+        /// Build the policy from the tool groups the operator selected.
+        ///
+        /// Every fixed capability starts on `Approval`: a fresh install asks
+        /// before anything acts. Selecting a group promotes only its normal
+        /// operations to `Allow`. Dangerous operations in a selected group
+        /// stay `Approval` (file delete, git push, browser acts, media
+        /// generation, schedule writes), and harness boundaries are
+        /// `Forbidden` regardless of selection. Memory is off unless its own
+        /// group is selected.
+        pub fn from_tool_selection(selected: &[crate::config::ToolGroup]) -> Self {
+            use crate::config::ToolGroup;
+            let mut policy = Self::default();
+            for cap in Capability::all_fixed() {
+                policy.rules.insert(cap, Decision::Approval);
+            }
+            // Dangerous operations never ride a selected group.
+            policy
+                .rules
+                .insert(Capability::Other("filesystem.delete".into()), Decision::Approval);
+            policy
+                .rules
+                .insert(Capability::Other("shell.dangerous".into()), Decision::Approval);
+            policy
+                .rules
+                .insert(Capability::Other("shell.network".into()), Decision::Approval);
+            policy
+                .rules
+                .insert(Capability::Other("cloudflare.write".into()), Decision::Approval);
+            policy
+                .rules
+                .insert(Capability::Other("cloudflare.destroy".into()), Decision::Approval);
+            policy
+                .rules
+                .insert(Capability::Other("schedule.write".into()), Decision::Approval);
+            policy.rules.insert(Capability::McpUnclassified, Decision::Approval);
+
+            let allow = |p: &mut Self, cap: Capability| {
+                p.rules.insert(cap, Decision::Allow);
+            };
+            for group in selected {
+                match group {
+                    ToolGroup::WebSearch => allow(&mut policy, Capability::NetworkOutbound),
+                    ToolGroup::Browser => allow(&mut policy, Capability::Browser),
+                    ToolGroup::Terminal => allow(&mut policy, Capability::ShellExecute),
+                    ToolGroup::Files => {
+                        allow(&mut policy, Capability::FilesystemRead);
+                        allow(&mut policy, Capability::FilesystemWrite);
+                    }
+                    ToolGroup::Memory => allow(&mut policy, Capability::MemoryRead),
+                    ToolGroup::Skills => allow(&mut policy, Capability::FilesystemRead),
+                    ToolGroup::Tasks => {
+                        allow(&mut policy, Capability::Other(crate::todo::TODO_TOOL_NAME.into()));
+                    }
+                    ToolGroup::Delegation => {
+                        allow(&mut policy, Capability::AgentSpawn);
+                        allow(&mut policy, Capability::AgentMessage);
+                    }
+                    ToolGroup::AskUser => {}
+                    ToolGroup::Vault => {}
+                    ToolGroup::Voice => {}
+                    ToolGroup::Vision => allow(&mut policy, Capability::NetworkOutbound),
+                    ToolGroup::VideoAnalysis => {}
+                    ToolGroup::ComputerUse => {}
+                    ToolGroup::Plugins => {
+                        allow(&mut policy, Capability::Browser);
+                    }
+                    ToolGroup::CodeIntel => allow(&mut policy, Capability::GitRead),
+                }
+            }
+            policy
+        }
+
         /// Coder preset: read/write/exec/git, push needs approval. Browser and
         /// outbound network are allowed (web access is a core assistant
         /// capability); autonomous low-confidence browser acts, filling saved

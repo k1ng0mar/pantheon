@@ -2902,6 +2902,7 @@ pub mod transcript {
                 Some(cmd) => Some(format!("$ {cmd}")),
                 None => self.args.first().cloned(),
             };
+            let has_target = target.is_some();
             if let Some(target) = target {
                 body(target, Style::default().fg(th.body));
             }
@@ -2916,13 +2917,13 @@ pub mod transcript {
             };
             let mut folded = if self.expanded {
                 // An expanded card keeps every arg as well as all the output.
-                for arg in self.args.iter().skip(usize::from(target.is_some())) {
+                for arg in self.args.iter().skip(usize::from(has_target)) {
                     body(arg.clone(), Style::default().fg(th.dim));
                 }
                 0
             } else {
                 self.output.len().saturating_sub(shown.len())
-                    + self.args.len().saturating_sub(usize::from(target.is_some()))
+                    + self.args.len().saturating_sub(usize::from(has_target))
             };
             for line in shown {
                 body(line.clone(), Style::default().fg(th.dim));

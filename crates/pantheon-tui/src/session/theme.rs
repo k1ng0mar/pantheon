@@ -282,7 +282,12 @@ mod tests {
 
     #[test]
     fn the_active_tab_is_white_on_a_raised_surface() {
-        for theme in [Theme::pantheon(), Theme::dark(), Theme::sepia(), Theme::slate()] {
+        for theme in [
+            Theme::pantheon(),
+            Theme::dark(),
+            Theme::sepia(),
+            Theme::slate(),
+        ] {
             assert_eq!(
                 theme.tab_active,
                 Color::White,
@@ -304,7 +309,12 @@ mod tests {
 
     #[test]
     fn body_and_dim_stay_readable_on_the_background() {
-        for theme in [Theme::pantheon(), Theme::dark(), Theme::sepia(), Theme::slate()] {
+        for theme in [
+            Theme::pantheon(),
+            Theme::dark(),
+            Theme::sepia(),
+            Theme::slate(),
+        ] {
             let body = contrast(theme.body, theme.bg).expect("rgb body");
             let dim = contrast(theme.dim, theme.bg).expect("rgb dim");
             assert!(

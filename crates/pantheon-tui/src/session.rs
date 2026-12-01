@@ -1316,6 +1316,10 @@ impl PermissionsPanel {
         let current = row
             .decision
             .unwrap_or_else(|| self.working().check(&row.capability));
+        // Locked harness boundaries cannot be cycled into another decision.
+        if current == Decision::Forbidden {
+            return None;
+        }
         let next = current.next();
         let cap = row.capability.clone();
         self.edit().rules_insert(cap.clone(), next);
@@ -6946,6 +6950,9 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
                     Some(Decision::Allow) => ("allow", Style::default().fg(th.success)),
                     Some(Decision::Approval) => ("ask", Style::default().fg(th.warning)),
                     Some(Decision::Deny) => ("deny", Style::default().fg(th.failure)),
+                    Some(Decision::Forbidden) => {
+                        ("locked", Style::default().fg(th.failure))
+                    }
                     None => ("-", Style::default().fg(th.dim)),
                 };
                 let base = if selected {
@@ -20257,7 +20264,10 @@ mod palette_tests {
             skills: Vec::new(),
         });
         let (lines, popup) = drawn_palette(&state, 100, 40);
-        assert!(popup.height < 20, "popup covered half the screen: {popup:?}");
+        assert!(
+            popup.height < 20,
+            "popup covered half the screen: {popup:?}"
+        );
         let selected = rows[30].0.clone();
         let y = lines
             .iter()
