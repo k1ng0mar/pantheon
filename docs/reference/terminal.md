@@ -34,10 +34,15 @@ pantheon run --say "fix the test" --output-format text|json|plain
 pantheon run --say - < prompt.txt --output-format json      # stdin, never argv
 pantheon run --say "add a test" --print > notes.md          # answer only
 pantheon run --taskID <id> --resume                         # continue a run
-pantheon run --taskID <id> --grant <scope> [--no-resume]
+pantheon run --taskID <id> --grant <scope> [--grant-choice once|always] [--no-resume]
 pantheon run --taskID <id> --deny  <scope> [--no-resume]
 pantheon run --taskID <id> --say "text" [--synthetic|--tool NAME|--fail CODE]
 ```
+
+`--grant-choice` says how far an out-of-band grant reaches. `once` (the
+default) pins it to that one call. `always` also remembers the tool and its exact
+arguments, so the same call stops asking in later sessions. `session` is the
+app's: it needs a live session to belong to, so the flag refuses it.
 
 `--say` runs a real model turn and prints the answer. `session` is the default
 delivery target; `--deliver telegram|discord` sends it to the gateway outbox

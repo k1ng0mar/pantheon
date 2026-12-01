@@ -32,14 +32,17 @@ Open a specific conversation from the shell: `pantheon --resume [id]`.
 
 ## Saying yes or no
 
-When Pantheon wants to do something that matters, like deleting files or pushing code, the conversation pauses and shows a permission card: `y` allows it, `n` refuses. Permission covers that one action only, never a blank check.
+When Pantheon wants to do something that matters, like deleting files or pushing code, the conversation pauses and shows a permission card: `y` allows it, `n` refuses. How far the answer reaches is the card's second question: `s` allows that exact call for the rest of the session, `a` from now on. Every option is bound to the one call the card showed - the tool and its exact arguments - so no other call rides it.
 
 Away from the terminal? Answer from anywhere:
 
 ```sh
-pantheon run --taskID <id> --grant <scope>   # allow it, and the work continues
-pantheon run --taskID <id> --deny  <scope>   # refuse it; the refusal is written into the conversation
+pantheon run --taskID <id> --grant <scope>                        # allow it, and the work continues
+pantheon run --taskID <id> --grant <scope> --grant-choice always   # and that exact call from now on
+pantheon run --taskID <id> --deny  <scope>                        # refuse it; the refusal is written into the conversation
 ```
+
+`session` is the app's alone: it needs a live session to belong to, so the flag refuses it. The dashboard's approval queue answers all three.
 
 Saying no does not kill the conversation. The model sees "denied by operator" and works around it.
 
