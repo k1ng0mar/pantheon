@@ -196,12 +196,14 @@ pantheon
 <h2 id="temporary-chats" class="text-xl font-bold tracking-tight mt-10 mb-3">Temporary chats</h2>
 <p class="my-3 leading-relaxed"><code>pantheon --temporary [prompt]</code> starts a chat whose ledger, search index and memory exist only in that process. <code>/temp</code> switches an open session the same way. When the process ends, the conversation is gone: there is no transcript to resume and no summary claiming one was saved. Temporary chats still read your config, skills and provider setup; they just never write a session to disk. Tools whose output is durable install state, such as image generation, are left out of a temporary chat.</p>
 <h2 id="saying-yes-or-no" class="text-xl font-bold tracking-tight mt-10 mb-3">Saying yes or no</h2>
-<p class="my-3 leading-relaxed">When Pantheon wants to do something that matters, like deleting files or pushing code, the conversation pauses and shows a permission card: <code>y</code> allows it, <code>n</code> refuses. Permission covers that one action only, never a blank check.</p>
+<p class="my-3 leading-relaxed">When Pantheon wants to do something that matters, like deleting files or pushing code, the conversation pauses and shows a permission card: <code>y</code> allows it, <code>n</code> refuses. How far the answer reaches is the card&#x27;s second question: <code>s</code> allows that exact call for the rest of the session, <code>a</code> from now on. Every option is bound to the one call the card showed - the tool and its exact arguments - so no other call rides it.</p>
 <p class="my-3 leading-relaxed">Away from the terminal? Answer from anywhere:</p>
 <pre><code>
-pantheon run --taskID &lt;id&gt; --grant &lt;scope&gt;   # allow it, and the work continues
-pantheon run --taskID &lt;id&gt; --deny  &lt;scope&gt;   # refuse it; the refusal is written into the conversation
+pantheon run --taskID &lt;id&gt; --grant &lt;scope&gt;                        # allow it, and the work continues
+pantheon run --taskID &lt;id&gt; --grant &lt;scope&gt; --grant-choice always   # and that exact call from now on
+pantheon run --taskID &lt;id&gt; --deny  &lt;scope&gt;                        # refuse it; the refusal is written into the conversation
 </code></pre>
+<p class="my-3 leading-relaxed"><code>session</code> is the app&#x27;s alone: it needs a live session to belong to, so the flag refuses it. The dashboard&#x27;s approval queue answers all three.</p>
 <p class="my-3 leading-relaxed">Saying no does not kill the conversation. The model sees &quot;denied by operator&quot; and works around it.</p>
 <h2 id="tasks-without-the-app" class="text-xl font-bold tracking-tight mt-10 mb-3">Tasks without the app</h2>
 <pre><code>

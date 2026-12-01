@@ -202,10 +202,14 @@ pantheon run --say &quot;fix the test&quot; --output-format text|json|plain
 pantheon run --say - &lt; prompt.txt --output-format json      # stdin, never argv
 pantheon run --say &quot;add a test&quot; --print &gt; notes.md          # answer only
 pantheon run --taskID &lt;id&gt; --resume                         # continue a run
-pantheon run --taskID &lt;id&gt; --grant &lt;scope&gt; [--no-resume]
+pantheon run --taskID &lt;id&gt; --grant &lt;scope&gt; [--grant-choice once|always] [--no-resume]
 pantheon run --taskID &lt;id&gt; --deny  &lt;scope&gt; [--no-resume]
 pantheon run --taskID &lt;id&gt; --say &quot;text&quot; [--synthetic|--tool NAME|--fail CODE]
 </code></pre>
+<p class="my-3 leading-relaxed"><code>--grant-choice</code> says how far an out-of-band grant reaches. <code>once</code> (the</p>
+<p class="my-3 leading-relaxed">default) pins it to that one call. <code>always</code> also remembers the tool and its exact</p>
+<p class="my-3 leading-relaxed">arguments, so the same call stops asking in later sessions. <code>session</code> is the</p>
+<p class="my-3 leading-relaxed">app&#x27;s: it needs a live session to belong to, so the flag refuses it.</p>
 <p class="my-3 leading-relaxed"><code>--say</code> runs a real model turn and prints the answer. <code>session</code> is the default</p>
 <p class="my-3 leading-relaxed">delivery target; <code>--deliver telegram|discord</code> sends it to the gateway outbox</p>
 <p class="my-3 leading-relaxed">instead. Output shapes: <code>text</code> (answer then run id, default), <code>plain</code> (answer</p>
