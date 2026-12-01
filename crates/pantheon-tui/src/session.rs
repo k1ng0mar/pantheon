@@ -18506,8 +18506,6 @@ mod picker_render_tests {
 
 #[cfg(test)]
 mod block_at_line_tests {
-    use super::*;
-
     #[test]
     fn block_at_line_resolves_headers_and_bodies() {
         let starts = vec![0, 5, 12];
