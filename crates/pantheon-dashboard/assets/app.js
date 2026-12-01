@@ -476,6 +476,7 @@ renderers.overview = async function () {
       "<span class='agent-sub'>" + esc(a.run_id.slice(0, 12)) + "</span></span></span></td>" +
       "<td class='mono' style='max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(a.args) + "</td>" +
       "<td><span class='btn-row'><button class='btn small' data-grant='" + esc(a.id) + "'>Grant</button>" +
+      "<button class='btn small' data-always='" + esc(a.id) + "'>Always</button>" +
       "<button class='btn small danger' data-deny='" + esc(a.id) + "'>Deny</button></span></td></tr>"
     ).join("");
     $("#ov-approvals").innerHTML = approvals
@@ -1205,20 +1206,28 @@ function renderUiNode(node, ctx) {
 
 
 function wireApprovalButtons(root) {
-  $$("[data-grant], [data-deny]", root).forEach((b) => {
+  $$("[data-grant], [data-deny], [data-always]", root).forEach((b) => {
     b.onclick = async () => {
-      const id = b.dataset.grant || b.dataset.deny;
-      const granted = !!b.dataset.grant;
+      // "Always" grants this exact call too, and then the same tool with the
+      // same arguments stops asking - in this run and in later ones. Any other
+      // arguments still ask, so the confirm says what is being remembered.
+      const always = !!b.dataset.always;
+      const id = b.dataset.grant || b.dataset.deny || b.dataset.always;
+      const granted = always || !!b.dataset.grant;
       const ok = await confirmDialog({
-        title: (granted ? "Grant" : "Deny") + " approval?",
-        body: '<p class="m-sub mono">' + esc(id) + "</p>",
-        confirmLabel: granted ? "Grant" : "Deny",
+        title: (always ? "Always grant" : granted ? "Grant" : "Deny") + " approval?",
+        body: '<p class="m-sub mono">' + esc(id) + "</p>" +
+          (always
+            ? "<p>This call is granted, and the same tool call with the same arguments stops asking from now on. A different call with different arguments still asks.</p>"
+            : ""),
+        confirmLabel: always ? "Always grant" : granted ? "Grant" : "Deny",
         danger: !granted,
       });
       if (!ok) return;
       try {
-        await api("POST", "/api/approvals/" + encodeURIComponent(id) + (granted ? "/grant" : "/deny"));
-        toast(granted ? "Granted" : "Denied", "ok");
+        await api("POST", "/api/approvals/" + encodeURIComponent(id) + (granted ? "/grant" : "/deny"),
+          always ? { choice: "always" } : undefined);
+        toast(always ? "Granted, always" : granted ? "Granted" : "Denied", "ok");
         renderers[state.route]();
         refreshStatus();
       } catch (e) { toast("Decision failed: " + e.message, "err"); }
@@ -1246,6 +1255,7 @@ renderers.approvals = async function () {
         "<td class='mono'>" + esc(a.tool) + "</td><td class='mono'>" + esc(a.call_id) + "</td>" +
         "<td class='mono' style='max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(a.args) + "</td>" +
         "<td><span class='btn-row'><button class='btn small' data-grant='" + esc(a.id) + "'>Grant</button>" +
+        "<button class='btn small' data-always='" + esc(a.id) + "'>Always</button>" +
         "<button class='btn small danger' data-deny='" + esc(a.id) + "'>Deny</button></span></td></tr>"
       ).join("") + "</tbody></table></div></div>");
     wireApprovalButtons();
