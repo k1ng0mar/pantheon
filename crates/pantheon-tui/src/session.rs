@@ -1177,7 +1177,10 @@ pub fn do_queue(state: &mut TuiState, arg: &str) {
     match pantheon_api::config::QueueMode::parse(arg) {
         Some(mode) => {
             state.queue_mode = mode;
-            state.announce(format!("Set the queue mode to {} (this session)", mode.as_str()));
+            state.announce(format!(
+                "Set the queue mode to {} (this session)",
+                mode.as_str()
+            ));
         }
         None => state.add_status("usage: /queue steer|followup|collect|interrupt".to_string()),
     }
@@ -6238,8 +6241,8 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
     // 44 cells is the narrow end of readable, 88 the wide end.
     let popup_w = area.width.saturating_sub(8).clamp(44, 88).min(area.width);
     let text_w = popup_w.saturating_sub(2) as usize; // inside the border
-    // One name column for the whole list, capped so a long name cannot push
-    // every description off the row.
+                                                     // One name column for the whole list, capped so a long name cannot push
+                                                     // every description off the row.
     let name_w = items
         .iter()
         .map(|(name, _)| name.chars().map(crate::markdown::char_width).sum::<usize>())
@@ -20078,7 +20081,11 @@ mod palette_tests {
     fn a_usage_form_suggests_its_command_once() {
         // `/goal clear` is the `/goal` row: one command, arguments on Tab.
         let hit = palette("goal clear").filtered();
-        assert_eq!(hit.first().map(|(n, _)| n.as_str()), Some("/goal"), "{hit:?}");
+        assert_eq!(
+            hit.first().map(|(n, _)| n.as_str()),
+            Some("/goal"),
+            "{hit:?}"
+        );
         assert_eq!(
             hit.iter().filter(|(n, _)| n == "/goal").count(),
             1,
@@ -20172,7 +20179,10 @@ mod palette_tests {
         assert!(block.len() > 2, "must wrap: {block:?}");
         // the name is drawn once, and every later line keeps the indent
         assert_eq!(
-            block.iter().filter(|(head, _)| head.contains("/queue")).count(),
+            block
+                .iter()
+                .filter(|(head, _)| head.contains("/queue"))
+                .count(),
             1,
             "{block:?}"
         );
@@ -20215,11 +20225,7 @@ mod palette_tests {
             .unwrap_or_else(|| panic!("the selected row is not drawn:\n{}", lines.join("\n")));
         // the whole block of the selection is reversed, not only its name
         let reversed = (0..buf.area.width)
-            .filter(|x| {
-                buf[(*x, y as u16)]
-                    .modifier
-                    .contains(Modifier::REVERSED)
-            })
+            .filter(|x| buf[(*x, y as u16)].modifier.contains(Modifier::REVERSED))
             .count();
         assert!(
             reversed > selected.len(),

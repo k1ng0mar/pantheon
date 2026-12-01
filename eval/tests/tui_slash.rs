@@ -374,7 +374,9 @@ fn queue_and_theme_announce_what_changed() {
     let (_, lines) = state.cmd_capture.take().expect("the capture is closed");
     assert_eq!(
         lines,
-        vec![format!("{mark} Set the queue mode to collect (this session)")],
+        vec![format!(
+            "{mark} Set the queue mode to collect (this session)"
+        )],
         "{lines:?}"
     );
 
