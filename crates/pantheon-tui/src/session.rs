@@ -6950,9 +6950,7 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
                     Some(Decision::Allow) => ("allow", Style::default().fg(th.success)),
                     Some(Decision::Approval) => ("ask", Style::default().fg(th.warning)),
                     Some(Decision::Deny) => ("deny", Style::default().fg(th.failure)),
-                    Some(Decision::Forbidden) => {
-                        ("locked", Style::default().fg(th.failure))
-                    }
+                    Some(Decision::Forbidden) => ("locked", Style::default().fg(th.failure)),
                     None => ("-", Style::default().fg(th.dim)),
                 };
                 let base = if selected {

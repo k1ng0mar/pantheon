@@ -1259,25 +1259,33 @@ pub mod capability {
                 policy.rules.insert(cap, Decision::Approval);
             }
             // Dangerous operations never ride a selected group.
+            policy.rules.insert(
+                Capability::Other("filesystem.delete".into()),
+                Decision::Approval,
+            );
+            policy.rules.insert(
+                Capability::Other("shell.dangerous".into()),
+                Decision::Approval,
+            );
+            policy.rules.insert(
+                Capability::Other("shell.network".into()),
+                Decision::Approval,
+            );
+            policy.rules.insert(
+                Capability::Other("cloudflare.write".into()),
+                Decision::Approval,
+            );
+            policy.rules.insert(
+                Capability::Other("cloudflare.destroy".into()),
+                Decision::Approval,
+            );
+            policy.rules.insert(
+                Capability::Other("schedule.write".into()),
+                Decision::Approval,
+            );
             policy
                 .rules
-                .insert(Capability::Other("filesystem.delete".into()), Decision::Approval);
-            policy
-                .rules
-                .insert(Capability::Other("shell.dangerous".into()), Decision::Approval);
-            policy
-                .rules
-                .insert(Capability::Other("shell.network".into()), Decision::Approval);
-            policy
-                .rules
-                .insert(Capability::Other("cloudflare.write".into()), Decision::Approval);
-            policy
-                .rules
-                .insert(Capability::Other("cloudflare.destroy".into()), Decision::Approval);
-            policy
-                .rules
-                .insert(Capability::Other("schedule.write".into()), Decision::Approval);
-            policy.rules.insert(Capability::McpUnclassified, Decision::Approval);
+                .insert(Capability::McpUnclassified, Decision::Approval);
 
             let allow = |p: &mut Self, cap: Capability| {
                 p.rules.insert(cap, Decision::Allow);
@@ -1294,7 +1302,10 @@ pub mod capability {
                     ToolGroup::Memory => allow(&mut policy, Capability::MemoryRead),
                     ToolGroup::Skills => allow(&mut policy, Capability::FilesystemRead),
                     ToolGroup::Tasks => {
-                        allow(&mut policy, Capability::Other(crate::todo::TODO_TOOL_NAME.into()));
+                        allow(
+                            &mut policy,
+                            Capability::Other(crate::todo::TODO_TOOL_NAME.into()),
+                        );
                     }
                     ToolGroup::Delegation => {
                         allow(&mut policy, Capability::AgentSpawn);

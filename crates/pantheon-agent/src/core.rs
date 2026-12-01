@@ -1137,7 +1137,9 @@ pub mod tool {
                     )),
                     Verdict::Forbidden { capability } => Err(aerr(
                         "CAP_FORBIDDEN",
-                        format!("capability {capability:?} is a harness boundary and cannot be granted"),
+                        format!(
+                            "capability {capability:?} is a harness boundary and cannot be granted"
+                        ),
                     )),
                     Verdict::Allow => Ok(GateOutcome::Allow),
                 }
