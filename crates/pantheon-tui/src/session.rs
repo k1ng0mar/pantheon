@@ -337,8 +337,8 @@ fn command_group(name: &str) -> &'static str {
         | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project" | "/worktree"
         | "/status" | "/stats" => "Conversation",
         "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
-        "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp"
-        | "/agent" | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
+        "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp" | "/agent"
+        | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
         "/skills" | "/plugins" | "/plugin" | "/tools" | "/design" | "/voice" | "/gateway"
         | "/send" | "/schedule" | "/<skill>" => "Extensions",
         "/doctor" | "/settings" | "/learn" | "/remember" | "/recurrences" | "/nightly"
