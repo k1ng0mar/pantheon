@@ -142,6 +142,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/temp", "Restart without saving this conversation"),
     ("/rewind", "Roll back the last turn"),
     ("/undo", "Undo the last reply"),
+    ("/edit <turn-id> <text>", "Rewind that turn and resubmit it edited"),
+    ("/continue [text]", "Continue from where the last reply stopped"),
     ("/checkpoint [NAME]", "Save a checkpoint of this turn"),
     ("/checkpoints", "Show saved checkpoints"),
     ("/restore NAME", "Return to a saved checkpoint"),
@@ -185,12 +187,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/design [bind NAME|verify|list]",
-        "Show, bind, or check a design system",
+        "Show, bind or check a design system; shoot, matrix and doctor run its tooling",
     ),
     ("/todos", "Show this session's to-dos"),
     ("/compress", "Shorten this conversation now"),
+    ("/clear-context", "Drop the context and keep the run"),
     ("/export [md|json]", "Save this conversation to a file"),
     ("/yank [N]", "Copy the last answer to the clipboard"),
+    ("/pin <message-id>", "Pin a message for quick access"),
     ("/steer <text>", "Redirect the running turn"),
     ("/runs [N]", "Show recent runs"),
     ("/resume [ID]", "Reopen a run by id"),
@@ -208,15 +212,15 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/agent [name]", "Show the current agent or switch to one"),
     ("/agent new <name>", "Create an agent profile"),
     (
-        "/agent soul [TEXT]",
+        "/agent soul [set TEXT]",
         "Show or change the agent's soul notes",
     ),
     (
-        "/agent user [TEXT]",
+        "/agent user [set TEXT]",
         "Show or change the agent's user notes",
     ),
     (
-        "/agent agents [TEXT]",
+        "/agent agents [set TEXT]",
         "Show or change the agent's instructions",
     ),
     ("/agents", "Show agent profiles"),
@@ -234,6 +238,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Connect or disconnect an app",
     ),
     ("/env", "Show secret names and status"),
+    (
+        "/secrets",
+        "Masked secret entry, or list, rotate and delete stored secrets",
+    ),
     ("/voice", "Show speech backends"),
     ("/clear", "Clear the visible transcript"),
     (
@@ -324,6 +332,9 @@ const HELP_GROUPS: &[&str] = &[
 fn command_group(name: &str) -> &'static str {
     let bare = name.split_whitespace().next().unwrap_or(name);
     match bare {
+        // Session edits: the turn's history and the next reply.
+        "/pin" | "/edit" | "/continue" | "/clear-context" => "Conversation",
+        "/secrets" => "Access and safety",
         "/help" | "/exit" | "/new" | "/temp" | "/sessions" | "/resume" | "/runs" | "/title"
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
         | "/export" | "/yank" | "/queue" | "/steer" | "/vim" | "/undo" | "/rewind"
@@ -16171,6 +16182,13 @@ fn handle_slash_inner(
         crate::checkpoint::cmd_restore(state, session, cmd);
         return;
     }
+    // `/collab` was retired in favour of `/swarm`; the deprecation note is
+    // still the honest answer to someone typing it, and it is a silent alias
+    // (never in /help or the palette).
+    if cmd == "/collab" || cmd.starts_with("/collab ") {
+        crate::swarm_remote::do_collab(state);
+        return;
+    }
     if cmd == "/swarm" || cmd.starts_with("/swarm ") {
         // Remote swarm controls (`/swarm new`, `/swarm <id>`, `/swarm
         // retry`); `/swarm tree` keeps the old read-only delegation
@@ -17046,7 +17064,10 @@ fn handle_slash_inner(
             "/tools" => Some("usage: /tools [reload]".into()),
             "/approvals" | "/schedule" | "/checkpoints" | "/todos" | "/inbox" | "/voice"
             | "/doctor" | "/stats" | "/settings" | "/gateway" | "/sessions" | "/new"
-            | "/compress" | "/clear" | "/reset" => Some(format!("{word} takes no arguments")),
+            | "/compress" | "/clear" | "/reset" | "/temp" | "/migrate" | "/agents" => {
+                Some(format!("{word} takes no arguments"))
+            }
+            "/secrets" => Some("usage: /secrets [list|rotate <name>|delete <name>]".into()),
             _ => None,
         };
         if let Some(usage) = usage {
@@ -17074,6 +17095,21 @@ fn handle_slash_inner(
             {
                 return;
             }
+        }
+    }
+    // A name /help advertises but the chain above never reached is a
+    // dispatcher bug, not a typo: answering "unknown command (try /help)"
+    // would point at the list that promises it.
+    {
+        let word = cmd.split_whitespace().next().unwrap_or(cmd);
+        if COMMANDS
+            .iter()
+            .any(|(name, _)| name.split_whitespace().next() == Some(word))
+        {
+            state.add_status(format!(
+                "{word}: listed in /help but not dispatched - this is a bug in the slash dispatcher"
+            ));
+            return;
         }
     }
     state.add_status(format!("unknown command: {cmd} (try /help)"));
@@ -19585,6 +19621,97 @@ mod slash_dispatch_tests {
                 "{cmd}: {lines:?}"
             );
         }
+    }
+
+    /// The two tables that describe one command surface must name the same
+    /// commands: `COMMANDS` drives /help and the palette, and
+    /// `crate::commands::registry` drives completion and the
+    /// built-in-vs-skill check. Drift either way is a command the operator
+    /// cannot find, or a suggestion that goes nowhere.
+    #[test]
+    fn the_help_catalog_and_the_command_registry_name_the_same_commands() {
+        let mut catalog: Vec<&str> = COMMANDS
+            .iter()
+            .filter_map(|(name, _)| {
+                let bare = name
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                // `/<skill>` is the dynamic skill form, not one command.
+                if bare.is_empty() || bare.starts_with('<') {
+                    None
+                } else {
+                    Some(bare)
+                }
+            })
+            .collect();
+        catalog.sort_unstable();
+        catalog.dedup();
+        let registered: Vec<&str> = crate::commands::registry().keys().copied().collect();
+        assert_eq!(
+            catalog, registered,
+            "/help and the command registry must list the same commands"
+        );
+    }
+
+    /// `/pin`, `/edit`, `/continue`, `/clear-context` and `/secrets` used to
+    /// answer when typed while appearing in neither table: /help never listed
+    /// them, completion never suggested them, and the built-in check did not
+    /// know them. Each one answers, is catalogued, and is built-in now.
+    #[test]
+    fn dispatch_only_commands_answer_and_are_catalogued() {
+        for (cmd, want) in [
+            ("/pin", "usage: /pin <message-id>"),
+            ("/edit", "usage: /edit <turn-id>"),
+        ] {
+            let (mut s, sess, tx) = fixture(&format!("dispatch-only-{}", cmd.trim_start_matches('/')));
+            let lines = run(&mut s, &sess, &tx, cmd);
+            assert!(
+                lines.iter().any(|l| l.contains(want)),
+                "{cmd}: expected {want:?} in {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|l| l.contains("unknown command")),
+                "{cmd}: {lines:?}"
+            );
+        }
+        for name in ["/pin", "/edit", "/continue", "/clear-context", "/secrets"] {
+            assert!(
+                COMMANDS
+                    .iter()
+                    .any(|(entry, _)| entry.split_whitespace().next() == Some(name)),
+                "{name} must be in the /help catalog"
+            );
+            assert!(
+                crate::commands::is_builtin(name.trim_start_matches('/')),
+                "{name} must be a built-in so an installed skill cannot shadow it"
+            );
+        }
+    }
+
+    /// The session-editing commands answer honestly on a fresh session:
+    /// nothing to clear, nothing to continue, and the masked entry opens.
+    #[test]
+    fn clear_context_continue_and_secrets_answer_on_a_fresh_session() {
+        let (mut s, sess, tx) = fixture("fresh-commands");
+        let lines = run(&mut s, &sess, &tx, "/clear-context");
+        assert!(!lines.is_empty(), "the command must answer");
+        assert!(
+            !lines.iter().any(|l| l.contains("unknown command")),
+            "{lines:?}"
+        );
+        s.ready = false;
+        let lines = run(&mut s, &sess, &tx, "/continue");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("wait for the turn to finish")),
+            "{lines:?}"
+        );
+        let lines = run(&mut s, &sess, &tx, "/secrets");
+        assert!(s.secrets_form.is_some(), "the masked entry form must open");
+        assert!(lines.iter().any(|l| l.contains("masked")), "{lines:?}");
     }
 
     #[test]

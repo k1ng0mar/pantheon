@@ -1522,8 +1522,18 @@ pub mod commands {
                 category: "session",
             },
             CommandMeta {
+                name: "temp",
+                desc: "restart in a temporary conversation that saves nothing",
+                category: "session",
+            },
+            CommandMeta {
                 name: "compress",
                 desc: "compress this conversation's context now",
+                category: "session",
+            },
+            CommandMeta {
+                name: "clear-context",
+                desc: "drop the context and keep the run",
                 category: "session",
             },
             CommandMeta {
@@ -1544,6 +1554,16 @@ pub mod commands {
             CommandMeta {
                 name: "undo",
                 desc: "undo the last response (same as /rewind)",
+                category: "session",
+            },
+            CommandMeta {
+                name: "edit",
+                desc: "rewind a turn and resubmit it edited",
+                category: "session",
+            },
+            CommandMeta {
+                name: "continue",
+                desc: "continue from where the last reply stopped",
                 category: "session",
             },
             CommandMeta {
@@ -1572,8 +1592,18 @@ pub mod commands {
                 category: "session",
             },
             CommandMeta {
+                name: "pin",
+                desc: "pin a message for quick access",
+                category: "session",
+            },
+            CommandMeta {
                 name: "steer",
                 desc: "redirect the running turn mid-flight (normal message when idle)",
+                category: "session",
+            },
+            CommandMeta {
+                name: "queue",
+                desc: "what a mid-turn message does (steer/followup/collect/interrupt)",
                 category: "session",
             },
             CommandMeta {
@@ -1664,6 +1694,11 @@ pub mod commands {
             CommandMeta {
                 name: "deny",
                 desc: "deny a pending approval by index",
+                category: "runtime",
+            },
+            CommandMeta {
+                name: "permissions",
+                desc: "show or change what the agent may do",
                 category: "runtime",
             },
             CommandMeta {
