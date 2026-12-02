@@ -24,9 +24,6 @@ use crate::{
 
 type Result<T> = std::result::Result<T, String>;
 
-/// The design folder inside the checkout.
-pub const DIR: &str = document_group::DIR;
-
 /// The four tools this host adds to a run, and the subsystem tool each one is.
 /// A name that is not in this table is not a design tool.
 const TOOLS: &[(&str, &str)] = &[
@@ -289,12 +286,17 @@ mod tests {
         .unwrap();
         assert_eq!(second["version"].as_i64(), Some(2));
         // The history is the store's, and it holds both versions.
-        let versions =
-            dispatch(&root.0, &data.0, "design_versions", &json!({"name": "home"})).unwrap();
+        let versions = dispatch(
+            &root.0,
+            &data.0,
+            "design_versions",
+            &json!({"name": "home"}),
+        )
+        .unwrap();
         assert_eq!(versions["versions"].as_array().unwrap().len(), 2);
         assert!(data.0.join("design.db").is_file());
         // The document is the file, and the host's list names it.
-        assert!(root.0.join(DIR).join("home.html").is_file());
+        assert!(root.0.join(document_group::DIR).join("home.html").is_file());
         let listed = tool(&root.0, &data.0, "pantheon_design_list", &json!({})).unwrap();
         assert_eq!(listed["artboards"][0]["name"].as_str(), Some("home.html"));
     }
@@ -357,7 +359,7 @@ mod tests {
         )
         .is_err());
         assert!(tool(&root.0, &data.0, "pantheon_design_nope", &json!({})).is_err());
-        assert!(!root.0.join(DIR).exists());
+        assert!(!root.0.join(document_group::DIR).exists());
     }
 
     #[test]
