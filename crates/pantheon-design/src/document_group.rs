@@ -390,7 +390,7 @@ pub fn width_of(html: &str) -> u32 {
     };
     let after = &tail[content + "content=".len()..];
     let digits: String = after
-        .trim_start_matches(|c| c == '"' || c == '\'')
+        .trim_start_matches(['"', '\''])
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
@@ -656,7 +656,7 @@ impl Knob {
                         .options
                         .iter()
                         .all(|o| !o.contains([';', '{', '}', '<', '>']) && o.len() <= 40)
-                    && self.options.iter().any(|o| *o == self.default)
+                    && self.options.contains(&self.default)
             }
             KnobKind::Range => self.max > self.min && self.default.parse::<f64>().is_ok(),
         }

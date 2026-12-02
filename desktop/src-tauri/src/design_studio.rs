@@ -36,12 +36,6 @@ fn call(options: &DesignOptions, tool: &str, args: Value) -> Result<Value> {
     serde_json::from_str(&text).map_err(|e| format!("{tool} answered with unreadable JSON: {e}"))
 }
 
-fn text(args: &Value, key: &str) -> Value {
-    match args.get(key).and_then(Value::as_str) {
-        Some(value) if !value.trim().is_empty() => json!(value.trim()),
-        _ => Value::Null,
-    }
-}
 /// Studios, artboards, the artifact types and the design system, in one read:
 /// everything the workspace's left column and type picker need.
 #[tauri::command]
@@ -375,22 +369,6 @@ pub async fn design_studio_resolve(
         call(&options, "design_resolve", args)
     })
     .await
-}
-
-/// The tool loop's own description of what this surface can do, so a run and
-/// the workspace cannot drift apart. Kept out of the handler list: it is the
-/// inventory, not a command the renderer calls.
-pub fn catalog() -> Vec<Value> {
-    design::tools()
-        .into_iter()
-        .map(|(schema, capability)| {
-            json!({
-                "name": schema.name,
-                "description": schema.description,
-                "capability": format!("{capability:?}"),
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
