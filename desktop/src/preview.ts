@@ -11,6 +11,7 @@ import { createPreviewTurnChanges } from './preview-turn-changes';
 import { invokeBots } from './preview-bots';
 import { invokeRemote } from './preview-remote';
 import { createPreviewDesign } from './preview-design';
+import { createPreviewStudio } from './preview-design';
 import { createPreviewSkills } from './preview-skills';
 import { recipesCommand } from './preview-recipes';
 const turnChanges = createPreviewTurnChanges();
@@ -233,6 +234,7 @@ const previewGithub = (() => {
 /** A pretend iOS Simulator: two devices and a drawn home screen that answers taps. */
 const previewVm = createPreviewVm();
 const previewDesign = createPreviewDesign();
+const previewStudio = createPreviewStudio();
 const previewSkills = createPreviewSkills();
 const previewCloud = createPreviewCloud();
 /** Each preview cloud preparation step takes this long; tests can watch the stages go by. */
@@ -1178,6 +1180,18 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'design_read': result = previewDesign.read(args.name); break;
     case 'design_comments': result = previewDesign.comments(); break;
     case 'design_save_comments': result = previewDesign.saveComments(args.comments); break;
+    case 'design_studio_overview': result = previewStudio.overview(); break;
+    case 'design_studio_artboard': result = previewStudio.artboard(args.name); break;
+    case 'design_studio_write': result = previewStudio.write(args.name, args.html); break;
+    case 'design_studio_knobs': result = previewStudio.knobs(args.values); break;
+    case 'design_studio_gate': result = previewStudio.gate(args.name); break;
+    case 'design_studio_critique': result = previewStudio.critique(); break;
+    case 'design_studio_restore': result = previewStudio.restore(args.name, args.version); break;
+    case 'design_studio_type': result = previewStudio.type(args.artifactType); break;
+    case 'design_studio_system': result = previewStudio.system(args.action); break;
+    case 'design_studio_export': result = previewStudio.export(args.format); break;
+    case 'design_studio_comments': result = previewStudio.comments(); break;
+    case 'design_studio_resolve': result = previewStudio.resolve(args.id); break;
     case 'skills_list': case 'skills_import_folder': case 'skills_import_github': case 'skills_activate':
     case 'skills_deactivate': case 'skills_matrix': case 'skills_scan': case 'skills_remove':
     case 'skills_catalogs': case 'skills_catalog_add': case 'skills_catalog_refresh': case 'skills_catalog_state': case 'skills_catalog_import': case 'skills_discover':

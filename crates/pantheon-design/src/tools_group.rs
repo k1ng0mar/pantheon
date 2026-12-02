@@ -276,6 +276,20 @@ pub fn tools() -> Vec<(ToolSchema, Capability)> {
             ),
             Capability::FilesystemRead,
         ),
+        (
+            spec(
+                "design_type",
+                "Declare what this studio is building. The artifact type decides which gate families judge the work, the frame a deck or a phone screen is measured at, and what the type picker shows. Omit `type` to read the current declaration.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "studio": {"type": "string", "description": "Studio folder; omit for the default studio."},
+                        "type": {"type": "string", "description": "Artifact type id or label, e.g. website, dashboard, slides, mobile-app."}
+                    }
+                }),
+            ),
+            Capability::FilesystemWrite,
+        ),
     ]
 }
 
@@ -689,6 +703,38 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
         "design_types" => Ok(serde_json::json!({
             "types": types_group::ARTIFACT_TYPES,
         })),
+        // The studio's own declaration of what it builds. Reading it back is
+        // free; writing it is the one thing that makes `design_gate` judge a
+        // deck as a deck rather than as a website.
+        "design_type" => {
+            let store = opts.store()?;
+            match arg(args, "type") {
+                Some(wanted) => {
+                    let found = types_group::resolve(&wanted).ok_or_else(|| {
+                        crate::DesignError::new(
+                            "DESIGN_BAD_ARGS",
+                            format!("{wanted} is not an artifact type"),
+                        )
+                        .with_remediation("run design_types for the ids")
+                    })?;
+                    store.upsert_studio(&opts.root_id(), &studio, found.id, "")?;
+                    Ok(serde_json::json!({
+                        "studio": studio,
+                        "type": found.id,
+                        "label": found.label,
+                        "contract": found.contract,
+                    }))
+                }
+                None => {
+                    let current = studio_type(&store, opts, &studio)?;
+                    Ok(serde_json::json!({
+                        "studio": studio,
+                        "type": current,
+                        "types": types_group::ARTIFACT_TYPES,
+                    }))
+                }
+            }
+        }
         other => Err(crate::DesignError::new(
             "DESIGN_UNKNOWN_TOOL",
             format!("{other} is not a design tool"),

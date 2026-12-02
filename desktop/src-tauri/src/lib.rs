@@ -14,6 +14,7 @@ mod connections;
 mod context_recovery;
 mod conversation_fork;
 mod design;
+mod design_studio;
 mod error_report;
 mod file_preview;
 mod github;
@@ -3970,6 +3971,18 @@ pub fn run() {
                 design::design_read,
                 design::design_comments,
                 design::design_save_comments,
+                design_studio::design_studio_overview,
+                design_studio::design_studio_artboard,
+                design_studio::design_studio_write,
+                design_studio::design_studio_knobs,
+                design_studio::design_studio_gate,
+                design_studio::design_studio_critique,
+                design_studio::design_studio_restore,
+                design_studio::design_studio_type,
+                design_studio::design_studio_system,
+                design_studio::design_studio_export,
+                design_studio::design_studio_comments,
+                design_studio::design_studio_resolve,
                 workspace_image,
                 resolve_workspace_files,
                 prepare_file_preview,

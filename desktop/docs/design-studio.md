@@ -1,0 +1,70 @@
+# Design Studio (desktop)
+
+A full-width workspace for a project's design artboards, alongside Conversation,
+Board and GitHub. It is a view of the Rust design subsystem, not a second
+editor: every command is one call into `pantheon_design::tools_group::dispatch`,
+the same dispatcher a run's `design_*` tools and the terminal's `/design` go
+through.
+
+## What the window does
+
+- **Studios and artboards** in the left column: a studio is a folder under
+  `.pantheon/design/`, and the default studio is the folder itself. The type
+  picker writes the studio's artifact type, which decides the gate profile.
+- **Canvas**: the artboard in a sandboxed iframe (`allow-same-origin`, no
+  scripts), at its declared width (`<meta name="artboard-width">`), with zoom and
+  pan. Clicking an element selects it and shows its CSS path, tag, text and box.
+- **Knobs**: the sliders the document declares (`dh-knobs`, else derived from
+  `:root`). Moving one previews the value in the frame and saves it per artboard
+  through `design_knobs`; the document is not touched, and the values are baked
+  into every export.
+- **Gate**: the mechanical findings with their severities, the waived rules, and
+  the repairs the gate can make without a model. A finding whose message names
+  an element offers **Show**, which selects that element.
+- **Critique**: the `[verify]` auxiliary model's review. With no critic
+  configured the panel shows the reason, never a pass.
+- **Comments**: the reader's comments on named elements, resolvable here; new
+  ones attach to the selected element.
+- **Versions**: every save is a version; **Restore** brings one back as a new
+  version, so nothing is rewritten in place.
+- **HTML**: the document as it is on disk, editable and saved through
+  `design_write` (one version per save).
+- **Export**: html, zip, handoff, DESIGN.md. PDF and PPTX need one rendered page
+  per screen, which this host cannot take yet, so they say so instead of writing
+  a file that only looks like the design.
+
+## Persistence
+
+Nothing is stored in the window. Artboards are HTML files in the checkout, so
+turn changes, diffs and worktree merges cover them; versions, gate runs and
+slider values live in `<data dir>/design.db`. The window re-reads the artboard
+(and its versions) after every write, restore and knob save, so what is on screen
+is what the subsystem holds.
+
+## Selections and findings
+
+A selection is a CSS path from `body` (`#id` when unique, else `:nth-of-type`),
+the same rule the design canvas uses. Findings are the gate's own sentences; a
+finding that leads with a selector is clickable, and the rest are text. That is
+deliberate: a made-up mapping from a sentence to an element would point at the
+wrong box.
+
+## Native side
+
+`src-tauri/src/design_studio.rs`: `design_studio_overview`, `_artboard`,
+`_write`, `_knobs`, `_gate`, `_critique`, `_restore`, `_type`, `_system`,
+`_export`, `_comments`, `_resolve`. Each takes `projectId`/`sessionId` and runs
+through `Store::workspace_root`, so a remote mirror is refused.
+
+`DesignOptions` here wires no renderer and no critic. The gate therefore reports
+`render-unverified` and a critique reports `DESIGN_NO_CRITIC`; both close by
+handing `DesignOptions` a `Renderer` (a browser, or the app's own webview) and a
+`Critic`, not by changing this module's shape.
+
+## Tests
+
+`cargo test --lib design_studio::` covers the dispatch path (a write is a
+version, a gate run names its gap, an unknown type is refused) without a window.
+The browser preview mocks these commands in `src/preview-design.ts`
+(`createPreviewStudio`); the view itself is `src/design-studio.ts` with
+`design-studio.css`.

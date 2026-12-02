@@ -68,13 +68,26 @@ mod tests {
     }
 
     #[test]
-    fn a_read_tool_needs_only_a_read_capability() {
+    fn writes_ride_the_write_capability_and_reads_the_read_one() {
+        // The design group grants exactly these two capabilities, so every
+        // tool has to name one of them, and the write tools are the ones that
+        // change the checkout or the store.
         for (schema, capability) in design::tools() {
-            if schema.name.ends_with("_write") || schema.name == "design_export" {
-                assert_eq!(capability, Capability::FilesystemWrite, "{}", schema.name);
+            let writes = matches!(
+                schema.name.as_str(),
+                "design_write"
+                    | "design_restore"
+                    | "design_resolve"
+                    | "design_system"
+                    | "design_export"
+                    | "design_type"
+            );
+            let expected = if writes {
+                Capability::FilesystemWrite
             } else {
-                assert_eq!(capability, Capability::FilesystemRead, "{}", schema.name);
-            }
+                Capability::FilesystemRead
+            };
+            assert_eq!(capability, expected, "{}", schema.name);
         }
     }
 }

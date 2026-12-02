@@ -1,0 +1,180 @@
+/* The Design Studio view. Full width, like the board and the GitHub view. */
+
+.workspace.design-view .conversation-pane { display: none; }
+.workspace.design-view .work-area { padding: 0; }
+
+#design-studio {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg, #14120f);
+  color: var(--text, #f2ede4);
+}
+
+.ds-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border, rgb(255 255 255 / 8%));
+  flex: 0 0 auto;
+}
+
+.ds-field { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted, #a49b8c); }
+.ds-field select {
+  font: inherit;
+  color: inherit;
+  background: var(--panel, rgb(255 255 255 / 4%));
+  border: 1px solid var(--border, rgb(255 255 255 / 10%));
+  border-radius: 6px;
+  padding: 3px 6px;
+}
+.ds-spacer { flex: 1 1 auto; }
+.ds-zoom { min-width: 52px; font-variant-numeric: tabular-nums; }
+
+.ds-body {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 340px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.ds-list {
+  overflow: auto;
+  padding: 8px;
+  border-right: 1px solid var(--border, rgb(255 255 255 / 8%));
+}
+.ds-group { margin: 12px 4px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted, #a49b8c); }
+.ds-board {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ds-board:hover { background: var(--hover, rgb(255 255 255 / 6%)); }
+.ds-board.selected { background: var(--accent-tint, rgb(255 196 0 / 14%)); }
+
+.ds-stage { display: flex; min-width: 0; min-height: 0; }
+.ds-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  background:
+    repeating-conic-gradient(rgb(255 255 255 / 3%) 0% 25%, transparent 0% 50%) 50% / 24px 24px,
+    var(--bg, #14120f);
+  cursor: grab;
+}
+.ds-world { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+.ds-sheet {
+  position: relative;
+  background: #fff;
+  box-shadow: 0 18px 48px rgb(0 0 0 / 45%);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.ds-sheet iframe { display: block; width: 100%; border: 0; background: #fff; height: 520px; }
+.ds-pick {
+  position: absolute;
+  border: 1px solid var(--accent, #ffc400);
+  box-shadow: 0 0 0 9999px rgb(0 0 0 / 6%) inset;
+  pointer-events: none;
+}
+.ds-empty {
+  position: absolute;
+  inset: 24px;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  color: var(--muted, #a49b8c);
+  font-size: 13px;
+  text-align: center;
+}
+
+.ds-side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-left: 1px solid var(--border, rgb(255 255 255 / 8%));
+  overflow: hidden;
+}
+.ds-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 6px; border-bottom: 1px solid var(--border, rgb(255 255 255 / 8%)); }
+.ds-tabs button {
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--muted, #a49b8c);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ds-tabs button.selected { background: var(--panel, rgb(255 255 255 / 8%)); color: var(--text, #f2ede4); }
+.ds-panel { padding: 12px; overflow: auto; flex: 1 1 auto; min-height: 0; font-size: 13px; }
+
+.ds-kv { display: grid; grid-template-columns: 76px 1fr; gap: 4px 8px; margin: 0 0 12px; }
+.ds-kv dt { color: var(--muted, #a49b8c); font-size: 12px; }
+.ds-kv dd { margin: 0; overflow-wrap: anywhere; }
+.ds-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.ds-hint { color: var(--muted, #a49b8c); font-size: 12px; line-height: 1.5; }
+.ds-ok { color: var(--ok, #4ec9a5); font-size: 12px; }
+.ds-gap { color: var(--warn, #e0b95c); font-size: 12px; line-height: 1.5; }
+
+.ds-verdict {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  margin-bottom: 8px;
+}
+.ds-verdict small { font-weight: 400; color: var(--muted, #a49b8c); }
+.ds-verdict.pass { color: var(--ok, #4ec9a5); }
+.ds-verdict.fail { color: var(--danger, #ef6b6b); }
+
+.ds-findings { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.ds-finding { display: grid; grid-template-columns: 44px 1fr auto; gap: 8px; align-items: start; padding: 6px 8px; border-radius: 6px; background: var(--panel, rgb(255 255 255 / 4%)); }
+.ds-finding p { margin: 2px 0 0; font-size: 12px; line-height: 1.45; }
+.ds-sev { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted, #a49b8c); }
+.ds-finding.must .ds-sev { color: var(--danger, #ef6b6b); }
+.ds-finding.should .ds-sev { color: var(--warn, #e0b95c); }
+
+.ds-critique { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border, rgb(255 255 255 / 8%)); }
+.ds-critique ul { margin: 6px 0; padding-left: 16px; }
+.ds-critique small { color: var(--muted, #a49b8c); }
+
+.ds-knobs { display: flex; flex-direction: column; gap: 10px; }
+.ds-knob { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.ds-knob span { display: flex; justify-content: space-between; gap: 8px; }
+.ds-knob small { color: var(--muted, #a49b8c); font-variant-numeric: tabular-nums; }
+
+.ds-comments, .ds-versions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ds-comments li, .ds-versions li { display: flex; align-items: start; gap: 8px; padding: 6px 8px; border-radius: 6px; background: var(--panel, rgb(255 255 255 / 4%)); }
+.ds-comments p { margin: 0 0 2px; }
+.ds-comments small, .ds-versions small { color: var(--muted, #a49b8c); font-size: 11px; }
+.ds-comments li.resolved { opacity: 0.55; }
+.ds-versions li span { font-variant-numeric: tabular-nums; color: var(--muted, #a49b8c); min-width: 24px; }
+.ds-versions li small { flex: 1 1 auto; }
+
+.ds-link { border: 0; background: transparent; color: var(--accent, #ffc400); font: inherit; font-size: 12px; cursor: pointer; padding: 0 2px; }
+.ds-document {
+  width: 100%;
+  min-height: 260px;
+  font: 12px/1.5 ui-monospace, "Cascadia Code", monospace;
+  color: inherit;
+  background: var(--panel, rgb(255 255 255 / 4%));
+  border: 1px solid var(--border, rgb(255 255 255 / 10%));
+  border-radius: 6px;
+  padding: 8px;
+  resize: vertical;
+}
