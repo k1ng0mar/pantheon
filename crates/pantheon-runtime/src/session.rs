@@ -2822,6 +2822,8 @@ pub struct ToolCounts {
     /// CodeIntel group is off). LSP is 3 tools, git-undo is 4 tools
     /// when the group is on.
     pub code_intel: usize,
+    /// Design Studio tools (artboards, the gate, versions, export).
+    pub design: usize,
 }
 
 impl ToolCounts {
@@ -2838,6 +2840,7 @@ impl ToolCounts {
             + self.mcp
             + self.computer
             + self.code_intel
+            + self.design
     }
 }
 
@@ -5310,6 +5313,7 @@ Extracted:
                 crate::design_host::options(&workspace_root, &data_dir, render, critic),
             );
         }
+        let n_design = reg.names().len();
         // SafeWriter is the safe file-writing path: it belongs to Files.
         if tools.files {
             register_safewrite_with(
@@ -5364,7 +5368,7 @@ Extracted:
         // direct registry call returns a structured host-mediated error.
         pantheon_tools::code_mode::register_code_mode_stub(&mut reg);
 
-        let n_builtin = reg.names().len();
+        let n_builtin = reg.names().len() - n_design;
         if tools.code_intel {
             let undo_state = self.supervisor.state_dir().join("git_undo");
             pantheon_tools::gitundo_tools::register_gitundo(&mut reg, undo_state);
@@ -5873,6 +5877,7 @@ Extracted:
             mcp: n_mcp,
             computer: n_computer,
             code_intel: n_codeintel,
+            design: n_design,
         };
         // Store this build's diagnostics for on-demand reads (`/status`).
         // A fresh build replaces the previous build's diagnostics, so a

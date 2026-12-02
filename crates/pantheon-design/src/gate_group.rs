@@ -409,9 +409,7 @@ fn colour_findings(_html: &str, css: &str, system: Option<&DesignSystem>) -> Vec
         let tokens = system.tokens();
         let mut drift = Vec::new();
         for (_, _, found) in hex_spans(css) {
-            if colour::nearest(found, &tokens, colour::SNAP).is_none()
-                && !drift.contains(&found)
-            {
+            if colour::nearest(found, &tokens, colour::SNAP).is_none() && !drift.contains(&found) {
                 drift.push(found);
             }
         }

@@ -1517,6 +1517,8 @@ pub mod tool_config {
         pub computer_use: bool,
         pub plugins: bool,
         pub code_intel: bool,
+        /// Design Studio: artboards, the design gate, versions and export.
+        pub design: bool,
     }
 
     impl Default for ToolEnablement {
@@ -1540,6 +1542,7 @@ pub mod tool_config {
                 computer_use: true,
                 plugins: true,
                 code_intel: true,
+                design: true,
             }
         }
     }
@@ -1565,6 +1568,7 @@ pub mod tool_config {
                 computer_use: false,
                 plugins: false,
                 code_intel: false,
+                design: false,
             }
         }
 
@@ -1588,6 +1592,7 @@ pub mod tool_config {
             e.computer_use = get(s.computer_use);
             e.plugins = get(s.plugins);
             e.code_intel = get(s.code_intel);
+            e.design = get(s.design);
             e
         }
 
@@ -1611,6 +1616,7 @@ pub mod tool_config {
                 G::ComputerUse => self.computer_use,
                 G::Plugins => self.plugins,
                 G::CodeIntel => self.code_intel,
+                G::Design => self.design,
             }
         }
     }

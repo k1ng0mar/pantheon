@@ -99,7 +99,9 @@ pub async fn design_studio_artboard(
             &options,
             "design_gate",
             match artifact_type.as_deref().filter(|t| !t.trim().is_empty()) {
-                Some(kind) => json!({"name": read["name"], "studio": args["studio"].clone(), "type": kind}),
+                Some(kind) => {
+                    json!({"name": read["name"], "studio": args["studio"].clone(), "type": kind})
+                }
                 None => json!({"name": read["name"], "studio": args["studio"].clone()}),
             },
         )?;
@@ -444,8 +446,12 @@ mod tests {
         let read = call(&options, "design_type", json!({"studio": "deck"})).unwrap();
         assert_eq!(read["type"], "slides");
         // An unknown type is refused with the ids to pick from.
-        let refused = call(&options, "design_type", json!({"type": "interpretive dance"}))
-            .unwrap_err();
+        let refused = call(
+            &options,
+            "design_type",
+            json!({"type": "interpretive dance"}),
+        )
+        .unwrap_err();
         assert!(refused.contains("DESIGN_BAD_ARGS"), "{refused}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -456,7 +462,12 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect();
-        for expected in ["design_write", "design_gate", "design_export", "design_type"] {
+        for expected in [
+            "design_write",
+            "design_gate",
+            "design_export",
+            "design_type",
+        ] {
             assert!(names.contains(&expected.to_string()), "{names:?}");
         }
     }
