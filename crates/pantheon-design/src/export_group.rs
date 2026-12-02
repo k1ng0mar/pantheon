@@ -1063,7 +1063,14 @@ mod page_export_tests {
         let bytes = std::fs::read(&out.path).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| {
+                archive
+                    .by_index(i)
+                    .expect("entry")
+                    .name()
+                    .expect("a part name")
+                    .to_string()
+            })
             .collect();
         for expected in [
             "[Content_Types].xml",

@@ -1280,6 +1280,7 @@ p {{ font-size: 18px; line-height: 1.6; }}
                     selector: "body > header > h1".to_string(),
                     ratio: 2.1,
                 }],
+                unmeasured: Vec::new(),
             }],
             unavailable: None,
         };

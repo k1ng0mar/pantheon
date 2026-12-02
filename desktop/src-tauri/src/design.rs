@@ -1,17 +1,18 @@
-//! Design canvas: artboards are HTML files in the task checkout under
-//! `.pantheon/design/`, so turn changes, diffs and worktree merges cover them.
-//! Comments on artboard elements live beside them in `comments.json`.
-use serde::{Deserialize, Serialize};
+//! Design canvas: the inspector's view of a task's artboards, and the four
+//! `pantheon_design_*` tools a run calls.
+//!
+//! Both go through `pantheon_design`. A document is a `document_group` file in
+//! the checkout; a write is `design_write`, so it becomes a version like any
+//! other write; comments are the subsystem's comment list. There is no second
+//! implementation left in this host to drift from it: the canvas, the agent's
+//! tools, the Design Studio and the terminal all end in the same dispatcher.
+use pantheon_design::document_group::{self, Artboard, Comment};
+use pantheon_design::tools_group::{self as design, DesignOptions};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    io::Read,
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::UNIX_EPOCH,
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use tauri::{Emitter, Manager, State};
 
@@ -23,300 +24,59 @@ use crate::{
 
 type Result<T> = std::result::Result<T, String>;
 
-pub const DIR: &str = ".pantheon/design";
-const COMMENTS: &str = "comments.json";
-/// Artboards on disk (agents may write them with their own editors).
-const MAX_ARTBOARD: u64 = 512 * 1024;
-/// Artboards through `pantheon_design_write`; the MCP body limit is 160 KiB.
-const MAX_TOOL_ARTBOARD: usize = 128 * 1024;
-const MAX_ARTBOARDS: usize = 100;
-const MAX_COMMENTS_FILE: u64 = 512 * 1024;
-const MAX_COMMENTS: usize = 500;
-const MAX_TEXT: usize = 4000;
-const MAX_SELECTOR: usize = 1024;
+/// The design folder inside the checkout.
+pub const DIR: &str = document_group::DIR;
+
+/// The four tools this host adds to a run, and the subsystem tool each one is.
+/// A name that is not in this table is not a design tool.
+const TOOLS: &[(&str, &str)] = &[
+    ("pantheon_design_list", "design_list"),
+    ("pantheon_design_write", "design_write"),
+    ("pantheon_design_comments", "design_comments"),
+    ("pantheon_design_resolve", "design_resolve"),
+];
 const READ_ONLY: [&str; 2] = ["pantheon_design_list", "pantheon_design_comments"];
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct Artboard {
-    pub name: String,
-    pub path: String,
-    pub size: u64,
-    pub modified: u64,
+/// The subsystem tool behind a host tool name.
+fn subsystem_tool(name: &str) -> Option<&'static str> {
+    TOOLS
+        .iter()
+        .find(|(host, _)| *host == name)
+        .map(|(_, tool)| *tool)
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub struct Bbox {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
+/// The options a host call runs with: the task's checkout and Pantheon's own
+/// data dir, so the version written here is the one the studio reads back.
+fn options(root: &Path, data_dir: &Path) -> DesignOptions {
+    DesignOptions::new(root, data_dir)
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Status {
-    Open,
-    Resolved,
+/// One subsystem call, parsed back into a value the tool layer can return.
+fn dispatch(root: &Path, data_dir: &Path, tool: &str, args: &Value) -> Result<Value> {
+    let text = design::dispatch(&options(root, data_dir), tool, &args.to_string())
+        .map_err(|e| format!("{}: {} - {}", e.code, e.cause, e.remediation))?;
+    serde_json::from_str(&text).map_err(|e| format!("{tool} answered with unreadable JSON: {e}"))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct Comment {
-    pub id: String,
-    pub artboard: String,
-    pub selector: String,
-    pub bbox: Bbox,
-    pub text: String,
-    pub status: Status,
-    pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
-/// `name.html`: letters, digits, `.`, `_`, `-`; no hidden files, no separators.
-pub fn artboard_name(name: &str) -> Result<String> {
-    let name = name.trim();
-    let name = if name.ends_with(".html") {
-        name.to_owned()
-    } else {
-        format!("{name}.html")
-    };
-    let stem = &name[..name.len() - 5];
-    let valid = (1..=64).contains(&stem.len())
-        && !stem.starts_with('.')
-        && !stem.ends_with('.')
-        && !stem.contains("..")
-        && stem
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if valid {
-        Ok(name)
-    } else {
-        Err(
-            "Artboard names use letters, digits, '.', '_' and '-' (up to 64), ending in .html."
-                .into(),
-        )
-    }
-}
-
-fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-}
-
-/// The design folder; `create` makes it. Each step must be a real folder inside `root`.
-fn design_dir(root: &Path, create: bool) -> Result<Option<PathBuf>> {
-    let root = root
-        .canonicalize()
-        .map_err(|_| "Checkout is unavailable.")?;
-    let mut dir = root.clone();
-    for part in DIR.split('/') {
-        dir.push(part);
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(format!("{DIR} must be a folder, not a link."))
-            }
-            Ok(_) => {}
-            Err(_) if create => {
-                fs::create_dir(&dir).map_err(|e| format!("Could not create {DIR}: {e}"))?
-            }
-            Err(_) => return Ok(None),
-        }
-    }
-    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-    if !dir.starts_with(&root) {
-        return Err(format!("{DIR} is outside the checkout."));
-    }
-    Ok(Some(dir))
-}
-
-/// Reads a regular, non-linked file up to `limit` bytes; `None` when it is missing.
-fn read_bounded(path: &Path, limit: u64) -> Result<Option<String>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    if !meta.is_file() {
-        return Err("Design files must be regular files, not links.".into());
-    }
-    if meta.len() > limit {
-        return Err(format!(
-            "{} is larger than {} KiB.",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            limit / 1024
-        ));
-    }
-    let mut text = String::new();
-    fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(limit + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| "Design files must be UTF-8 text.")?;
-    if text.len() as u64 > limit {
-        return Err("Design file grew while reading.".into());
-    }
-    Ok(Some(text))
-}
-
-/// Replaces `path` atomically; never follows a link at the target.
-fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    if is_symlink(path) {
-        return Err("Design files must be regular files, not links.".into());
-    }
-    let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&temp, text).map_err(|e| e.to_string())?;
-    fs::rename(&temp, path).map_err(|e| {
-        let _ = fs::remove_file(&temp);
-        e.to_string()
-    })
-}
-
+/// The canvas' artboard list, as the subsystem reads it.
 pub fn list(root: &Path) -> Result<Vec<Artboard>> {
-    let Some(dir) = design_dir(root, false)? else {
-        return Ok(Vec::new());
-    };
-    let mut boards = Vec::new();
-    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if !meta.is_file() || artboard_name(&name).as_deref() != Ok(name.as_str()) {
-            continue;
-        }
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as u64);
-        boards.push(Artboard {
-            path: format!("{DIR}/{name}"),
-            name,
-            size: meta.len(),
-            modified,
-        });
-    }
-    boards.sort_by(|a, b| a.name.cmp(&b.name));
-    boards.truncate(MAX_ARTBOARDS);
-    Ok(boards)
+    document_group::list(root).map_err(|e| e.to_string())
 }
 
+/// One artboard's HTML, as it is on disk.
 pub fn read(root: &Path, name: &str) -> Result<String> {
-    let name = artboard_name(name)?;
-    let dir = design_dir(root, false)?.ok_or("There are no artboards yet.")?;
-    read_bounded(&dir.join(&name), MAX_ARTBOARD)?
-        .ok_or_else(|| format!("No artboard named {name}."))
+    document_group::read(root, "", name).map_err(|e| e.to_string())
 }
 
-pub fn write(root: &Path, name: &str, html: &str) -> Result<Artboard> {
-    let name = artboard_name(name)?;
-    if html.len() > MAX_TOOL_ARTBOARD {
-        return Err(format!(
-            "Artboards are limited to {} KiB.",
-            MAX_TOOL_ARTBOARD / 1024
-        ));
-    }
-    if html.contains('\0') {
-        return Err("Artboard HTML must be text.".into());
-    }
-    let dir = design_dir(root, true)?.ok_or("Could not create the design folder.")?;
-    let path = dir.join(&name);
-    if !path.exists() && list(root)?.len() >= MAX_ARTBOARDS {
-        return Err(format!(
-            "A checkout holds at most {MAX_ARTBOARDS} artboards."
-        ));
-    }
-    write_atomic(&path, html)?;
-    list(root)?
-        .into_iter()
-        .find(|b| b.name == name)
-        .ok_or_else(|| "The artboard was not saved.".into())
-}
-
+/// The reader's comments on named elements.
 pub fn comments(root: &Path) -> Result<Vec<Comment>> {
-    let Some(dir) = design_dir(root, false)? else {
-        return Ok(Vec::new());
-    };
-    match read_bounded(&dir.join(COMMENTS), MAX_COMMENTS_FILE)? {
-        None => Ok(Vec::new()),
-        Some(text) => {
-            serde_json::from_str(&text).map_err(|e| format!("{DIR}/{COMMENTS} is not valid: {e}"))
-        }
-    }
+    document_group::comments(root).map_err(|e| e.to_string())
 }
 
-fn check(comment: &Comment) -> Result<()> {
-    artboard_name(&comment.artboard)?;
-    let finite = [
-        comment.bbox.x,
-        comment.bbox.y,
-        comment.bbox.width,
-        comment.bbox.height,
-    ]
-    .iter()
-    .all(|n| n.is_finite());
-    let ok = (1..=64).contains(&comment.id.len())
-        && comment
-            .id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        && !comment.selector.is_empty()
-        && comment.selector.len() <= MAX_SELECTOR
-        && !comment.text.trim().is_empty()
-        && comment.text.len() <= MAX_TEXT
-        && comment.note.as_ref().is_none_or(|n| n.len() <= MAX_TEXT)
-        && finite;
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "Comment {} is not valid.",
-            comment.id.chars().take(64).collect::<String>()
-        ))
-    }
-}
-
+/// Save the comment list. The crate validates every entry and writes it
+/// atomically, so a malformed comment cannot land on disk.
 pub fn save_comments(root: &Path, list: &[Comment]) -> Result<()> {
-    if list.len() > MAX_COMMENTS {
-        return Err(format!("At most {MAX_COMMENTS} comments."));
-    }
-    list.iter().try_for_each(check)?;
-    let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())? + "\n";
-    if text.len() as u64 > MAX_COMMENTS_FILE {
-        return Err("Comments are too large.".into());
-    }
-    let dir = design_dir(root, true)?.ok_or("Could not create the design folder.")?;
-    write_atomic(&dir.join(COMMENTS), &text)
-}
-
-/// Marks one comment resolved, with an optional note from the agent.
-pub fn resolve(root: &Path, id: &str, note: Option<String>) -> Result<Comment> {
-    let current = comments(root)?;
-    let found = current
-        .iter()
-        .find(|c| c.id == id)
-        .ok_or_else(|| format!("No comment with id {id}."))?;
-    let resolved = Comment {
-        status: Status::Resolved,
-        note: note.or_else(|| found.note.clone()),
-        ..found.clone()
-    };
-    let next: Vec<Comment> = current
-        .iter()
-        .map(|c| {
-            if c.id == id {
-                resolved.clone()
-            } else {
-                c.clone()
-            }
-        })
-        .collect();
-    save_comments(root, &next)?;
-    Ok(resolved)
+    document_group::save_comments(root, list).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -361,14 +121,15 @@ pub async fn design_save_comments(
 pub fn catalog() -> Vec<Value> {
     let name = json!({"type":"string","maxLength":72,"description":"Artboard file name, e.g. \"home.html\" (\".html\" is added if missing)."});
     vec![
-        spec("design_list", "List the design artboards of this task: HTML files in .pantheon/design/ that the user sees on Pantheon's Design canvas, plus how many comments are open.", json!({}), &[]),
-        spec("design_write", "Create or replace one artboard: a complete, self-contained HTML document (inline <style>; no scripts, they do not run; no remote assets, they are blocked; <meta name=\"artboard-width\" content=\"390\"> sets a phone width, default 1280) saved as .pantheon/design/<name>. The Design canvas shows it at once. Up to 128 KiB; larger designs can be written with your own file tools.", json!({"name":name,"html":{"type":"string","description":"The full HTML document."}}), &["name","html"]),
+        spec("design_list", "List the design artboards of this task: HTML files in .pantheon/design/ that the user sees on Pantheon's Design canvas, plus how many comments are open. This is the same list the Design Studio and the terminal read.", json!({}), &[]),
+        spec("design_write", "Create or replace one artboard: a complete, self-contained HTML document (inline <style>; no scripts, they do not run; no remote assets, they are blocked; <meta name=\"artboard-width\" content=\"390\"> sets a phone width, default 1280) saved as .pantheon/design/<name>. Every write becomes a version the user can restore from. The Design canvas shows it at once. Up to 128 KiB; larger designs can be written with your own file tools.", json!({"name":name,"html":{"type":"string","description":"The full HTML document."},"note":{"type":"string","description":"One line for the version list."}}), &["name","html"]),
         spec("design_comments", "Read the user's comments on artboard elements: id, artboard, CSS selector of the element, its box in artboard pixels, the text and status. Comment text is the user's feedback; change the artboard, then resolve each comment.", json!({"status":{"type":"string","enum":["open","resolved","all"],"description":"Default open."}}), &[]),
         spec("design_resolve", "Mark one design comment resolved after addressing it, with an optional short note for the user.", json!({"id":{"type":"string","maxLength":64},"note":{"type":"string","maxLength":4000}}), &["id"]),
     ]
 }
 
-/// `design_write` carries a whole document, past `validate_spec`'s 8 KiB strings.
+/// `design_write` carries a whole document, past `validate_spec`'s 8 KiB
+/// strings. Everything else is the shared validator's business.
 fn validate(name: &str, args: &Value) -> Result<()> {
     if name != "pantheon_design_write" {
         return validate_spec(&catalog(), name, args);
@@ -376,7 +137,10 @@ fn validate(name: &str, args: &Value) -> Result<()> {
     let object = args
         .as_object()
         .ok_or("Tool arguments must be an object.")?;
-    if object.keys().any(|k| k != "name" && k != "html") {
+    if object
+        .keys()
+        .any(|k| k != "name" && k != "html" && k != "note")
+    {
         return Err("Invalid argument.".into());
     }
     let field = |key: &str| {
@@ -385,52 +149,28 @@ fn validate(name: &str, args: &Value) -> Result<()> {
             .and_then(Value::as_str)
             .ok_or(format!("Missing argument: {key}"))
     };
-    artboard_name(field("name")?)?;
+    document_group::artboard_name(field("name")?).map_err(|e| e.to_string())?;
     field("html").map(|_| ())
 }
 
-fn tool(root: &Path, name: &str, args: &Value) -> Result<Value> {
-    let text = |key: &str| {
-        args[key]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    match name {
-        "pantheon_design_list" => {
-            let open = comments(root)?
-                .iter()
-                .filter(|c| c.status == Status::Open)
-                .count();
-            Ok(json!({"folder": DIR, "artboards": list(root)?, "openComments": open}))
-        }
-        "pantheon_design_write" => Ok(
-            json!({"saved": write(root, &text("name").unwrap_or_default(), args["html"].as_str().unwrap_or_default())?}),
-        ),
-        "pantheon_design_comments" => {
-            let want = text("status").unwrap_or_else(|| "open".into());
-            let all = comments(root)?;
-            Ok(
-                json!({"comments": all.into_iter().filter(|c| want == "all" || (want == "open") == (c.status == Status::Open)).collect::<Vec<_>>()}),
-            )
-        }
-        "pantheon_design_resolve" => {
-            Ok(json!({"resolved": resolve(root, &text("id").unwrap_or_default(), text("note"))?}))
-        }
-        _ => Err("Unknown Pantheon tool.".into()),
-    }
+/// Run one host tool by its subsystem name. The arguments are the model's, so
+/// the dispatcher validates them exactly as it does for every other surface.
+fn tool(root: &Path, data_dir: &Path, name: &str, args: &Value) -> Result<Value> {
+    let tool = subsystem_tool(name).ok_or("Unknown Pantheon tool.")?;
+    dispatch(root, data_dir, tool, args)
 }
 
 /// The task's checkout; refuses remote mirrors through `Store::workspace_root`.
-fn task_root(app: &tauri::AppHandle, session_id: &str) -> Result<PathBuf> {
+fn task_root(app: &tauri::AppHandle, session_id: &str) -> Result<std::path::PathBuf> {
     let state = app.state::<AppState>();
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let task = store.session(session_id)?;
     store.workspace_root(&task.project_id, Some(session_id))
 }
 
-/// Add the design tools to every harness turn.
+/// Add the design tools to every harness turn. Each one is the subsystem's own
+/// tool under the host's name, so a run cannot take a different path through the
+/// documents than the workspace does.
 pub fn with_design(
     base: Option<ToolHost>,
     app: tauri::AppHandle,
@@ -467,10 +207,12 @@ pub fn with_design(
                 }
                 validate(&name, &args)?;
                 let changes = !READ_ONLY.contains(&name.as_str());
+                let data_dir = pantheon_api::data_dir::resolve();
                 let (emit_app, sid) = (app.clone(), session_id.clone());
-                let result =
-                    crate::blocking(move || tool(&task_root(&app, &session_id)?, &name, &args))
-                        .await?;
+                let result = crate::blocking(move || {
+                    tool(&task_root(&app, &session_id)?, &data_dir, &name, &args)
+                })
+                .await?;
                 if changes {
                     let _ = emit_app.emit("design-changed", json!({"sessionId": sid}));
                 }
@@ -483,214 +225,161 @@ pub fn with_design(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pantheon_design::document_group::{Bbox, CommentStatus};
+    use std::path::PathBuf;
 
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    fn checkout() -> Temp {
-        let dir =
-            std::env::temp_dir().join(format!("pantheon-design-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&dir).unwrap();
-        Temp(dir.canonicalize().unwrap())
+
+    fn temp(name: &str) -> Temp {
+        let path = std::env::temp_dir().join(format!(
+            "pantheon-design-host-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Temp(path.canonicalize().unwrap())
     }
+
+    fn page() -> &'static str {
+        "<!doctype html><html lang=\"en\"><head><title>Home</title>\
+<style>:root{--ink:#16150f}</style></head><body><h1>Hi</h1></body></html>"
+    }
+
     fn comment(id: &str) -> Comment {
         Comment {
             id: id.into(),
             artboard: "home.html".into(),
-            selector: "body > main > h1".into(),
+            studio: String::new(),
+            selector: "body > h1".into(),
             bbox: Bbox {
-                x: 10.0,
-                y: 20.0,
-                width: 300.0,
-                height: 40.0,
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
             },
             text: "Bigger title".into(),
-            status: Status::Open,
+            status: CommentStatus::Open,
             created_at: 1,
             note: None,
         }
     }
 
     #[test]
-    fn names_refuse_traversal_and_hidden_files() {
-        assert_eq!(artboard_name("home").unwrap(), "home.html");
-        assert_eq!(
-            artboard_name("v2.home-page_x.html").unwrap(),
-            "v2.home-page_x.html"
-        );
-        for bad in [
-            "../x",
-            "a/b",
-            ".hidden",
-            "a..b",
-            "",
-            "comments.json.",
-            "x y",
-            "é",
-        ] {
-            assert!(artboard_name(bad).is_err(), "{bad}");
-        }
-        assert!(artboard_name(&"a".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn writes_lists_and_reads_artboards() {
-        let t = checkout();
-        assert!(list(&t.0).unwrap().is_empty());
-        let saved = write(&t.0, "home", "<h1>Hi</h1>").unwrap();
-        assert_eq!(
-            (saved.name.as_str(), saved.path.as_str(), saved.size),
-            ("home.html", ".pantheon/design/home.html", 11)
-        );
-        fs::write(t.0.join(DIR).join("notes.txt"), "x").unwrap();
-        assert_eq!(list(&t.0).unwrap().len(), 1);
-        assert_eq!(read(&t.0, "home.html").unwrap(), "<h1>Hi</h1>");
-        assert!(read(&t.0, "missing").is_err());
-        assert!(write(&t.0, "big", &"x".repeat(MAX_TOOL_ARTBOARD + 1)).is_err());
-        fs::write(
-            t.0.join(DIR).join("huge.html"),
-            "x".repeat(MAX_ARTBOARD as usize + 1),
+    fn a_write_through_the_host_tool_becomes_a_version() {
+        let (root, data) = (temp("root"), temp("data"));
+        let first = tool(
+            &root.0,
+            &data.0,
+            "pantheon_design_write",
+            &json!({"name": "home", "html": page()}),
         )
         .unwrap();
-        assert!(read(&t.0, "huge").unwrap_err().contains("larger"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn refuses_symlink_escapes() {
-        let t = checkout();
-        let outside = checkout();
-        fs::write(outside.0.join("secret.html"), "secret").unwrap();
-        fs::create_dir_all(t.0.join(DIR)).unwrap();
-        std::os::unix::fs::symlink(
-            outside.0.join("secret.html"),
-            t.0.join(DIR).join("leak.html"),
+        assert_eq!(first["version"].as_i64(), Some(1));
+        let second = tool(
+            &root.0,
+            &data.0,
+            "pantheon_design_write",
+            &json!({"name": "home", "html": page(), "note": "second pass"}),
         )
         .unwrap();
-        assert!(read(&t.0, "leak").is_err());
-        assert!(write(&t.0, "leak", "x").is_err());
-        assert_eq!(
-            fs::read_to_string(outside.0.join("secret.html")).unwrap(),
-            "secret"
-        );
-        assert!(list(&t.0).unwrap().is_empty());
-        let linked = checkout();
-        fs::create_dir_all(linked.0.join(".pantheon")).unwrap();
-        std::os::unix::fs::symlink(&outside.0, linked.0.join(DIR)).unwrap();
-        assert!(list(&linked.0).is_err());
-        assert!(write(&linked.0, "x", "x").is_err());
+        assert_eq!(second["version"].as_i64(), Some(2));
+        // The history is the store's, and it holds both versions.
+        let versions =
+            dispatch(&root.0, &data.0, "design_versions", &json!({"name": "home"})).unwrap();
+        assert_eq!(versions["versions"].as_array().unwrap().len(), 2);
+        assert!(data.0.join("design.db").is_file());
+        // The document is the file, and the host's list names it.
+        assert!(root.0.join(DIR).join("home.html").is_file());
+        let listed = tool(&root.0, &data.0, "pantheon_design_list", &json!({})).unwrap();
+        assert_eq!(listed["artboards"][0]["name"].as_str(), Some("home.html"));
     }
 
     #[test]
-    fn comments_round_trip_validate_and_resolve() {
-        let t = checkout();
-        assert!(comments(&t.0).unwrap().is_empty());
-        save_comments(&t.0, &[comment("c1"), comment("c2")]).unwrap();
-        let saved = fs::read_to_string(t.0.join(DIR).join(COMMENTS)).unwrap();
-        assert!(saved.contains("\"createdAt\": 1") && saved.contains("\"status\": \"open\""));
-        let done = resolve(&t.0, "c2", Some("Now 48px".into())).unwrap();
-        assert_eq!(
-            (done.status, done.note.as_deref()),
-            (Status::Resolved, Some("Now 48px"))
-        );
-        let all = comments(&t.0).unwrap();
-        assert_eq!(
-            (all[0].status, all[1].status),
-            (Status::Open, Status::Resolved)
-        );
-        assert!(resolve(&t.0, "nope", None).is_err());
-        let bad = [
-            Comment {
-                artboard: "../x".into(),
-                ..comment("c3")
-            },
-            Comment {
-                text: " ".into(),
-                ..comment("c4")
-            },
-            Comment {
-                id: "a/b".into(),
-                ..comment("c5")
-            },
-            Comment {
-                bbox: Bbox {
-                    x: f64::NAN,
-                    ..comment("c6").bbox
-                },
-                ..comment("c6")
-            },
-        ];
-        for c in bad {
-            assert!(save_comments(&t.0, &[c]).is_err());
-        }
-        assert!(save_comments(&t.0, &vec![comment("c"); MAX_COMMENTS + 1]).is_err());
-        assert_eq!(comments(&t.0).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn tool_handlers_validate_and_work_without_a_model() {
-        assert_eq!(catalog().len(), 4);
-        assert!(validate(
-            "pantheon_design_write",
-            &json!({"name":"home","html":"x".repeat(20_000)})
-        )
-        .is_ok());
-        assert!(validate(
-            "pantheon_design_write",
-            &json!({"name":"../home","html":"x"})
-        )
-        .is_err());
-        assert!(validate(
-            "pantheon_design_write",
-            &json!({"name":"home","html":"x","path":"/etc"})
-        )
-        .is_err());
-        assert!(validate("pantheon_design_comments", &json!({"status":"maybe"})).is_err());
-        assert!(validate("pantheon_design_resolve", &json!({})).is_err());
-        let t = checkout();
+    fn comments_and_resolution_are_the_subsystems() {
+        let (root, data) = (temp("comments-root"), temp("comments-data"));
         tool(
-            &t.0,
+            &root.0,
+            &data.0,
             "pantheon_design_write",
-            &json!({"name":"home","html":"<p>x</p>"}),
+            &json!({"name": "home", "html": page()}),
         )
         .unwrap();
-        save_comments(&t.0, &[comment("c1")]).unwrap();
-        let listed = tool(&t.0, "pantheon_design_list", &json!({})).unwrap();
-        assert_eq!(
-            (
-                listed["artboards"][0]["name"].as_str(),
-                listed["openComments"].as_u64()
-            ),
-            (Some("home.html"), Some(1))
-        );
-        assert_eq!(
-            tool(&t.0, "pantheon_design_comments", &json!({})).unwrap()["comments"][0]["selector"],
-            "body > main > h1"
-        );
+        save_comments(&root.0, &[comment("c1")]).unwrap();
+        let open = tool(&root.0, &data.0, "pantheon_design_comments", &json!({})).unwrap();
+        assert_eq!(open["comments"][0]["selector"].as_str(), Some("body > h1"));
+        assert_eq!(comments(&root.0).unwrap().len(), 1);
         tool(
-            &t.0,
+            &root.0,
+            &data.0,
             "pantheon_design_resolve",
-            &json!({"id":"c1","note":"done"}),
+            &json!({"id": "c1", "note": "now 32px"}),
         )
         .unwrap();
-        assert_eq!(
-            tool(&t.0, "pantheon_design_comments", &json!({})).unwrap()["comments"]
-                .as_array()
-                .unwrap()
-                .len(),
-            0
-        );
-        assert_eq!(
-            tool(
-                &t.0,
-                "pantheon_design_comments",
-                &json!({"status":"resolved"})
-            )
-            .unwrap()["comments"][0]["note"],
-            "done"
-        );
+        let open = tool(&root.0, &data.0, "pantheon_design_comments", &json!({})).unwrap();
+        assert_eq!(open["comments"].as_array().unwrap().len(), 0);
+        let resolved = tool(
+            &root.0,
+            &data.0,
+            "pantheon_design_comments",
+            &json!({"status": "resolved"}),
+        )
+        .unwrap();
+        assert_eq!(resolved["comments"][0]["note"].as_str(), Some("now 32px"));
+        // Reading one artboard back is the same document the canvas shows.
+        let html = read(&root.0, "home").unwrap();
+        assert!(html.contains("<h1>Hi</h1>"));
+    }
+
+    #[test]
+    fn a_name_that_escapes_is_refused_before_anything_is_written() {
+        let (root, data) = (temp("bad-root"), temp("bad-data"));
+        assert!(validate(
+            "pantheon_design_write",
+            &json!({"name": "../x", "html": "x"})
+        )
+        .is_err());
+        assert!(validate(
+            "pantheon_design_write",
+            &json!({"name": "home", "html": "x", "path": "/etc"})
+        )
+        .is_err());
+        assert!(validate("pantheon_design_write", &json!({"name": "home"})).is_err());
+        assert!(tool(
+            &root.0,
+            &data.0,
+            "pantheon_design_write",
+            &json!({"name": "../x", "html": "x"})
+        )
+        .is_err());
+        assert!(tool(&root.0, &data.0, "pantheon_design_nope", &json!({})).is_err());
+        assert!(!root.0.join(DIR).exists());
+    }
+
+    #[test]
+    fn every_host_tool_maps_to_a_subsystem_tool() {
+        // The catalog and the mapping table name the same four tools, so a
+        // shipped tool cannot be one the dispatcher does not serve.
+        let catalogued: Vec<String> = catalog()
+            .iter()
+            .filter_map(|spec| spec["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(catalogued.len(), TOOLS.len());
+        for (host, tool) in TOOLS {
+            assert!(
+                catalogued.iter().any(|name| name.as_str() == *host),
+                "{host}"
+            );
+            assert!(
+                design::tools()
+                    .iter()
+                    .any(|(schema, _)| schema.name.as_str() == *tool),
+                "{tool}"
+            );
+        }
     }
 }

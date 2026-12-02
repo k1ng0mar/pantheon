@@ -791,7 +791,7 @@ mod tests {
         }
         let root = root.canonicalize().unwrap();
         let data = data.canonicalize().unwrap();
-        let opts = DesignOptions::new(root.clone(), data);
+        let opts = DesignOptions::new(root.clone(), data.clone());
         (Temp(root), Temp(data), opts)
     }
 
