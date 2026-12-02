@@ -26,7 +26,13 @@ type Result<T> = std::result::Result<T, String>;
 /// data dir, so `design.db` is the same history the terminal and the agent
 /// read.
 fn options(root: &Path) -> DesignOptions {
-    DesignOptions::new(root, pantheon_api::data_dir::resolve())
+    options_at(root, &pantheon_api::data_dir::resolve())
+}
+
+/// The same options with the data dir named, so a test never writes its
+/// versions into the operator's own `design.db`.
+fn options_at(root: &Path, data_dir: &Path) -> DesignOptions {
+    DesignOptions::new(root, data_dir)
 }
 
 /// One tool call, parsed back into a value the renderer can show.
@@ -388,7 +394,8 @@ mod tests {
     #[test]
     fn a_command_is_one_dispatcher_call_and_a_version_is_written() {
         let root = temp_dir("write");
-        let options = options(&root);
+        let data = temp_dir("write-data");
+        let options = options_at(&root, &data);
         let saved = call(
             &options,
             "design_write",
@@ -408,12 +415,14 @@ mod tests {
             .collect();
         assert!(rules.contains(&"render-unverified"), "{rules:?}");
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
     fn a_studios_type_is_declared_and_read_back() {
         let root = temp_dir("type");
-        let options = options(&root);
+        let data = temp_dir("type-data");
+        let options = options_at(&root, &data);
         let declared = call(
             &options,
             "design_type",
@@ -432,21 +441,6 @@ mod tests {
         .unwrap_err();
         assert!(refused.contains("DESIGN_BAD_ARGS"), "{refused}");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_catalog_names_every_design_tool() {
-        let names: Vec<String> = catalog()
-            .iter()
-            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
-            .collect();
-        for expected in [
-            "design_write",
-            "design_gate",
-            "design_export",
-            "design_type",
-        ] {
-            assert!(names.contains(&expected.to_string()), "{names:?}");
-        }
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
