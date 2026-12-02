@@ -3,6 +3,7 @@
 pub use pantheon_agent as agent;
 pub use pantheon_agent::capability;
 pub use pantheon_api as api;
+pub use pantheon_design as design;
 pub use pantheon_exec as exec;
 pub use pantheon_exec::sandbox;
 pub use pantheon_extensions as extensions;

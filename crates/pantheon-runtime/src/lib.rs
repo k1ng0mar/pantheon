@@ -21,6 +21,10 @@ pub mod session;
 
 pub mod capacity;
 mod control_group;
+/// The host side of Design Studio: the browser renderer and the `[verify]`
+/// critic the `design_*` tools run against, each wired only when the
+/// operator granted it.
+pub mod design_host;
 mod orchestration_group;
 pub mod prompt;
 mod support_group;

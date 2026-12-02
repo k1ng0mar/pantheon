@@ -12,6 +12,10 @@ authors.workspace = true
 # pantheon-exec as `pantheon_exec::sandbox`.
 [dependencies]
 pantheon-api = { path = "../pantheon-api" }
+# Design Studio tools: the schemas and the work live there, this crate owns
+# the registry they are registered on. Depends only on pantheon-api, so the
+# direction stays tools -> design -> api.
+pantheon-design = { path = "../pantheon-design" }
 pantheon-exec = { path = "../pantheon-exec" }
 pantheon-extensions = { path = "../pantheon-extensions" }
 pantheon-memory = { path = "../pantheon-memory" }

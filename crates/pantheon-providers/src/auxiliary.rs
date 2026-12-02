@@ -2300,3 +2300,93 @@ pub mod planner {
         }
     }
 }
+
+
+pub mod one_shot {
+    //! One single-shot text call through an aux slot, with no prompt of its
+    //! own.
+    //!
+    //! The typed clients in this file each own a question. This is the seam
+    //! for a host that owns its own question and needs only the transport:
+    //! the design critic sends a rubric and wants the reply verbatim, and
+    //! parses it itself. Nothing here interprets the answer.
+
+    use crate::http::{aux_complete, aux_request, aux_transport, resolve_aux_wire, ChatTransport};
+    use pantheon_agent::TurnOutcome;
+    use pantheon_api::error::{Layer, PantheonError};
+    use pantheon_api::model::{AuxiliaryKind, DefaultModel, ModelPolicy};
+    use pantheon_secrets::SecretValue;
+
+    /// A bounded call: the caller has already decided what to ask.
+    pub struct OneShotClient {
+        pub target: DefaultModel,
+        pub transport: Box<dyn ChatTransport>,
+        pub api_key: Option<SecretValue>,
+        pub max_tokens: u32,
+    }
+
+    impl OneShotClient {
+        /// `None` when the slot is unconfigured: an absent aux model is off -
+        /// a documented exception, not an error - and the caller reports the
+        /// gap in its own words.
+        pub fn from_policy(
+            policy: &ModelPolicy,
+            kind: AuxiliaryKind,
+            api_key: Option<SecretValue>,
+            max_tokens: u32,
+        ) -> Option<Self> {
+            let aux = policy.auxiliary(&kind)?;
+            Some(Self {
+                target: DefaultModel {
+                    provider: aux.provider.clone(),
+                    model: aux.model.clone(),
+                    key_env: None,
+                },
+                transport: aux_transport(aux.timeout_secs.max(1)),
+                api_key,
+                max_tokens: max_tokens.clamp(64, 8192),
+            })
+        }
+
+        /// Test seam: replay a canned response through any transport.
+        pub fn with_transport(mut self, transport: Box<dyn ChatTransport>) -> Self {
+            self.transport = transport;
+            self
+        }
+
+        /// The reply text, unparsed: the caller owns the shape it expects and
+        /// decides what an unreadable answer means.
+        pub fn complete(&self, prompt: &str) -> Result<String, PantheonError> {
+            let configured = self.api_key.as_ref().map(|key| key.expose()).unwrap_or("");
+            let wire = resolve_aux_wire(&self.target.provider, configured, self.max_tokens)?;
+            let request = aux_request(&wire, &self.target.model, prompt.to_string());
+            let turn =
+                aux_complete(self.transport.as_ref(), &wire, request).map_err(|e| {
+                    serr(
+                        "AUX_HTTP",
+                        format!("aux model call failed: {}", e.cause),
+                        e.retryable,
+                    )
+                })?;
+            match turn.outcome {
+                TurnOutcome::Text { text, .. } => Ok(text),
+                _ => Err(serr(
+                    "AUX_NOT_TEXT",
+                    "aux model returned a non-text turn".to_string(),
+                    false,
+                )),
+            }
+        }
+    }
+
+    fn serr(code: &str, cause: String, retryable: bool) -> PantheonError {
+        PantheonError::new(
+            code,
+            Layer::Provider,
+            retryable,
+            cause,
+            "check the aux slot's endpoint and model",
+            "",
+        )
+    }
+}

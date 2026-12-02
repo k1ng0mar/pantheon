@@ -1,0 +1,165 @@
+//! The host side of `pantheon_design::Renderer`: a real browser measures an
+//! artboard, and takes the picture a PDF or PPTX embeds.
+//!
+//! The design crate owns the gate and the export formats and never drives a
+//! browser. This module is the only place that does, so a host with no
+//! Chrome reports `unavailable` and the gate says `render-unverified`. It is
+//! deliberately not part of the `design` tool group: a `design_*` call never
+//! launches a browser on its own, and the runtime wires this only when the
+//! operator granted `Browser`.
+//!
+//! Only files under the roots handed in at construction are rendered: the
+//! gate's own copy, the project, and the data dir. Rendering a page is not a
+//! way to read an arbitrary local file into a process the agent drives.
+
+use crate::browser::cdp::CdpDriver;
+use pantheon_design::{
+    CaptureRequest, DesignError, PageImage, RenderReport, RenderRequest, Renderer, WidthReport,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// A headless Chrome the design surface owns, separate from the agent's
+/// `browser_*` session so a render never disturbs a run's page.
+pub struct ChromeRenderer {
+    driver: CdpDriver,
+    /// canonical folders a page may be rendered from.
+    roots: Vec<PathBuf>,
+    session: String,
+    /// one render at a time: one page, one viewport, measured in order.
+    gate: Mutex<()>,
+}
+
+impl ChromeRenderer {
+    /// `chrome` is the executable to launch, or `None` for Chromium's own
+    /// discovery. `roots` are the only folders a document may come from.
+    pub fn new(chrome: Option<PathBuf>, roots: Vec<PathBuf>) -> Self {
+        Self {
+            driver: CdpDriver::launch_lazy(chrome, true, "design-render").with_op_timeout(120),
+            roots: roots
+                .into_iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .collect(),
+            session: "design".to_string(),
+            gate: Mutex::new(()),
+        }
+    }
+
+    /// The path to render, or the reason this host will not open it.
+    fn open(&self, file: &Path) -> Result<String, DesignError> {
+        let canonical = file.canonicalize().map_err(|e| {
+            DesignError::new(
+                "DESIGN_RENDER_REFUSED",
+                format!("{}: {e}", file.display()),
+            )
+        })?;
+        if !canonical.is_file() {
+            return Err(DesignError::new(
+                "DESIGN_RENDER_REFUSED",
+                format!("{} is not a file", canonical.display()),
+            ));
+        }
+        if !self.roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err(DesignError::new(
+                "DESIGN_RENDER_REFUSED",
+                format!(
+                    "{} is outside the folders this renderer may open",
+                    canonical.display()
+                ),
+            )
+            .with_remediation("write the artboard into the project and render that"));
+        }
+        Ok(canonical.display().to_string())
+    }
+
+    fn execute(&self, argv: &[String]) -> Result<serde_json::Value, DesignError> {
+        self.driver
+            .execute(argv, &self.session)
+            .map_err(|e| DesignError::new("DESIGN_RENDER", format!("the browser said: {e:?}")))
+    }
+}
+
+impl Drop for ChromeRenderer {
+    fn drop(&mut self) {
+        self.driver.close_session(&self.session);
+    }
+}
+
+impl Renderer for ChromeRenderer {
+    fn render(&self, req: &RenderRequest) -> Result<RenderReport, DesignError> {
+        let file = self.open(&req.file)?;
+        let _one_at_a_time = self.gate.lock();
+        let mut widths = Vec::new();
+        for width in &req.widths {
+            let argv = vec![
+                "render".to_string(),
+                "--file".to_string(),
+                file.clone(),
+                "--width".to_string(),
+                width.to_string(),
+            ];
+            let value = match self.execute(&argv) {
+                Ok(value) => value,
+                // A browser that could not be reached is a gap in the
+                // measurement, not a defect in the page.
+                Err(e) => return Ok(RenderReport::unavailable(e.cause)),
+            };
+            let report: WidthReport = serde_json::from_value(value).map_err(|e| {
+                DesignError::new(
+                    "DESIGN_RENDER_BAD_OUTPUT",
+                    format!("the renderer returned an unexpected report: {e}"),
+                )
+            })?;
+            widths.push(report);
+        }
+        Ok(RenderReport {
+            widths,
+            unavailable: None,
+        })
+    }
+
+    fn capture(&self, req: &CaptureRequest) -> Result<PageImage, DesignError> {
+        let file = self.open(&req.file)?;
+        let _one_at_a_time = self.gate.lock();
+        let output = std::env::temp_dir().join(format!(
+            "pantheon-design-page-{}-{}-{}.jpg",
+            std::process::id(),
+            req.width,
+            pantheon_design::digest(&file)
+        ));
+        let argv = vec![
+            "capture".to_string(),
+            "--file".to_string(),
+            file,
+            "--width".to_string(),
+            req.width.to_string(),
+            "--output".to_string(),
+            output.display().to_string(),
+        ];
+        let value = self.execute(&argv)?;
+        let jpeg = std::fs::read(&output).map_err(|e| {
+            DesignError::new(
+                "DESIGN_NO_CAPTURE",
+                format!("the browser wrote no picture to {}: {e}", output.display()),
+            )
+        })?;
+        let _ = std::fs::remove_file(&output);
+        if jpeg.is_empty() {
+            return Err(DesignError::new(
+                "DESIGN_NO_CAPTURE",
+                "the browser returned an empty picture",
+            ));
+        }
+        Ok(PageImage {
+            width: value
+                .get("width")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(req.width as u64) as u32,
+            height: value
+                .get("height")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(req.height as u64) as u32,
+            jpeg,
+        })
+    }
+}

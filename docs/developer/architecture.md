@@ -44,6 +44,28 @@ The security backbone: fine-grained capabilities (`filesystem.read`, `shell.exec
 
 Tools run inside sandbox boundaries chosen by the policy (process isolation up to containers and strict namespace jails - there is no VM backend). A boundary that cannot start fails closed: the tool reports `SANDBOX_UNAVAILABLE` instead of running unconfined. File writes go through atomic apply with checkpoints and rollback.
 
+## Design Studio
+
+Artboards are HTML files in the checkout under `.pantheon/design/`, flat or in a
+studio folder, so turn changes, diffs and worktree merges cover them like any
+other file. Everything around them is `pantheon-design`: artifact types and their
+build contracts, design systems and their measured contrast, the model-free gate
+and its repairs, versions, and export.
+
+The gate has two halves. The static half reads HTML and CSS and needs nothing
+else; the rendered half reads what a browser measured at real widths. The crate
+never drives that browser itself - a host implements `Renderer` - so a machine
+with no browser reports `render-unverified` as a finding instead of a silent
+pass. The critic works the same way: the crate owns the rubric and the answer's
+shape, the host makes the auxiliary model call.
+
+The document and its history have different lifetimes. The file belongs to the
+checkout; versions, gate runs and slider values belong to the surface, in
+`design.db`. One tool group, `[tools] design`, is the permission story: reading
+and writing artboards need the filesystem capabilities the group grants, while a
+rendered gate (`Browser`) and a network system import (`NetworkOutbound`) stay
+separate policy decisions the tool refuses without.
+
 ## Memory and storage
 
 Five memory layers (global → agent → project → task → ephemeral) behind one write path: suggest → permission → label the source → validate → store. Storage is SQLite by default: the event record, durable operation state, and a search index for sessions, all in one file.
@@ -86,6 +108,7 @@ Terminal app, terminal commands, web (`serve`), and chat gateways (Discord, Tele
 | `pantheon-exec` | Process/file execution engine, skills, plugins, supervision, sandbox levels + enforcement |
 | `pantheon-tools` | Callable tools + registry (builtins, memory/vault/session-search/skill tools) |
 | `pantheon-web` | Browser automation + web search |
+| `pantheon-design` | Design Studio: artboards, design systems, the model-free gate and its repairs, versions, export. The renderer and the critic are host-implemented seams |
 | `pantheon-memory` | Layers, write path, backends |
 | `pantheon-secrets` | Vaults, broker |
 | `pantheon-providers` | Adapters, catalog, backup chain |

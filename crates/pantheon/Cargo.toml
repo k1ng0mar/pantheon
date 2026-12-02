@@ -12,6 +12,7 @@ authors.workspace = true
 [dependencies]
 pantheon-agent = { path = "../pantheon-agent" }
 pantheon-api = { path = "../pantheon-api" }
+pantheon-design = { path = "../pantheon-design" }
 pantheon-exec = { path = "../pantheon-exec" }
 pantheon-extensions = { path = "../pantheon-extensions" }
 pantheon-gateway = { path = "../pantheon-gateway" }

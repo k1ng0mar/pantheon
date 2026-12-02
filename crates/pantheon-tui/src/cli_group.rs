@@ -1818,7 +1818,7 @@ pub mod commands {
             },
             CommandMeta {
                 name: "design",
-                desc: "design systems: show the bound system, bind one, or verify artifacts",
+                desc: "the design studio: artboards, the gate, versions, sliders and export",
                 category: "system",
             },
             CommandMeta {

@@ -31,6 +31,9 @@ pantheon-providers = { path = "../pantheon-providers" }
 # picker (`pantheon-web` has no TUI-facing API beyond the registry).
 pantheon-web = { path = "../pantheon-web" }
 pantheon-storage = { path = "../pantheon-storage" }
+# Design Studio: `/design` calls the same dispatcher the agent's `design_*`
+# tools go through, so the terminal and the agent share one implementation.
+pantheon-design = { path = "../pantheon-design" }
 # Unified nightly self-improvement (one ledger scan → proposals,
 # eval-gating, replay validation, approvals, audit). Replaces the old
 # pantheon-reflect + pantheon-consolidate split.

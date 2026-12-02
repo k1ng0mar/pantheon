@@ -20,6 +20,7 @@ pantheon = { path = "../crates/pantheon" }
 pantheon-storage = { path = "../crates/pantheon-storage" }
 pantheon-runtime = { path = "../crates/pantheon-runtime" }
 pantheon-api = { path = "../crates/pantheon-api" }
+pantheon-design = { path = "../crates/pantheon-design" }
 pantheon-agent = { path = "../crates/pantheon-agent" }
 pantheon-exec = { path = "../crates/pantheon-exec" }
 pantheon-tools = { path = "../crates/pantheon-tools" }

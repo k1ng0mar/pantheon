@@ -5278,6 +5278,38 @@ Extracted:
                 pty_manager: Some(pty_manager),
             },
         );
+        // Design Studio: artboards, the model-free gate, versions and
+        // export. The documents are HTML files in the checkout, so turn
+        // changes and worktree merges cover them; the history, gate runs
+        // and slider values live in `<data_dir>/design.db`.
+        //
+        // Two things the crate deliberately does not own are wired here, and
+        // only when the operator granted them: the rendered pass needs a
+        // browser (the Browser group), and the critic is the `[verify]` aux
+        // slot. Without either, the gate says `render-unverified` and the
+        // critique says why it did not run - a gap, never a pass.
+        if self.tools_on(pantheon_api::config::ToolGroup::Design) {
+            let data_dir = self.supervisor.data_dir().to_path_buf();
+            let render = if self.tools_on(pantheon_api::config::ToolGroup::Browser) {
+                // Chromium's own discovery finds the browser; an operator
+                // with an unusual install names it in [browser].
+                Some(None)
+            } else {
+                None
+            };
+            let critic = {
+                use pantheon_api::model::AuxiliaryKind;
+                let policy = self.policy_snapshot();
+                let key = policy
+                    .auxiliary(&AuxiliaryKind::Verify)
+                    .map(|aux| self.resolve_aux_key(&aux.provider));
+                crate::design_host::critic(&policy, key.flatten())
+            };
+            pantheon_tools::design_tools::register(
+                &mut reg,
+                crate::design_host::options(&workspace_root, &data_dir, render, critic),
+            );
+        }
         // SafeWriter is the safe file-writing path: it belongs to Files.
         if tools.files {
             register_safewrite_with(

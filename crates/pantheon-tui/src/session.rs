@@ -184,8 +184,8 @@ const COMMANDS: &[(&str, &str)] = &[
         "Review what memory would change",
     ),
     (
-        "/design [bind NAME|verify|list]",
-        "Show, bind or check a design system; shoot, matrix and doctor run its tooling",
+        "/design [read|write|gate|critic|knobs|versions|system|export]",
+        "The Design Studio: artboards, the gate, the critic, versions, sliders and export",
     ),
     ("/todos", "Show this session's to-dos"),
     ("/compress", "Shorten this conversation now"),
@@ -915,7 +915,13 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
     ("/reflect", &["on", "off", "status"]),
     ("/consolidate", &["status", "--dry-run"]),
     ("/export", &["md", "json"]),
-    ("/design", &["bind", "verify", "list"]),
+    (
+        "/design",
+        &[
+            "list", "types", "read", "write", "gate", "critic", "knobs", "versions", "restore",
+            "system", "export",
+        ],
+    ),
     // The harnesses `/import` can read. Kept as the completion table the
     // two-stage picker and `/import <harness>` both accept; a source the
     // picker lists but this line misses would be unreachable by typing.
@@ -10904,348 +10910,414 @@ fn maybe_auto_reflect(state: &mut TuiState, tx: &std::sync::mpsc::Sender<TuiEven
 }
 
 /// `/bg` lists background tasks; `/bg <id>` shows one task's output.
-/// `/design` - show the bound design system, list available Drafthouse packages,
-/// bind one, or run the verify pass.
 ///
-/// Design systems live under `~/.hermes/design-systems/` (`pantheon` is Pantheon's
-/// own). Verify shells to the Drafthouse lint/verify tools when they're on PATH.
-/// Bare `/design` shows the binding plus available packages.
+/// `/design` - the Design Studio from the terminal.
+///
+/// Every verb is one call into `pantheon_design::tools_group::dispatch`, the
+/// same dispatcher the agent's `design_*` tools go through, so the terminal,
+/// the agent and the desktop can never disagree about what an artboard, a
+/// version or a gate verdict is. Rendering is wired only when the operator
+/// granted the Browser group: without it the gate reports `render-unverified`,
+/// which is a finding, and never a pass.
+///
+///   /design                     the artboards of this project
+///   /design types               the artifact types and their build contracts
+///   /design read <artboard>     the document as it is on disk
+///   /design write <artboard> <file.html>   save a document you already have
+///   /design gate <artboard>     the model-free checks and the repairs
+///   /design critic <artboard>   the design director's review
+///   /design knobs <artboard> [var=value ...]   the sliders and their values
+///   /design versions <artboard> version history
+///   /design restore <artboard> <v>   bring one version back
+///   /design system [list|show|bind] [name]   the design system
+///   /design export <format> [artboard]       html, zip, handoff, pdf, pptx
 fn do_design(state: &mut TuiState, cmd: &str) {
     let arg = cmd.strip_prefix("/design").map(str::trim).unwrap_or("");
-    // Discover the design-systems root: project-local first, then the
-    // Hermes home install. Neither is required to list what is available.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let roots: Vec<std::path::PathBuf> = std::iter::once(
-        home.as_ref()
-            .map(|h| h.join(".hermes/design-systems"))
-            .unwrap_or_default(),
-    )
-    .filter(|p| p.is_dir())
-    .collect();
-
-    let list_packages = |roots: &[std::path::PathBuf]| -> Vec<String> {
-        let mut names = Vec::new();
-        for r in roots {
-            if let Ok(entries) = std::fs::read_dir(r) {
-                for e in entries.flatten() {
-                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                        && (e.path().join("DESIGN.md").exists()
-                            || e.path().join("tokens.css").exists())
-                    {
-                        names.push(e.file_name().to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-        names.sort();
-        names.dedup();
-        names
+    let (verb, rest) = match arg.split_once(char::is_whitespace) {
+        Some((verb, rest)) => (verb, rest.trim()),
+        None => (arg, ""),
     };
-
-    match arg {
-        "" => {
-            // Show the active binding and what is available.
-            let pkgs = list_packages(&roots);
-            let active = resolve_active_design(&roots, &pkgs);
-            if let Some(a) = &active {
-                state.add_status(format!(
-                    "design system bound: {a} ({})",
-                    roots
-                        .iter()
-                        .find(|r| r.join(a).exists())
-                        .map(|r| r.join(a).display().to_string())
-                        .unwrap_or_default()
-                ));
+    let (first, second) = match rest.split_once(char::is_whitespace) {
+        Some((first, second)) => (first.trim(), second.trim()),
+        None => (rest, ""),
+    };
+    let options = design_options();
+    let lines = match verb {
+        "" | "list" => design_call(&options, "design_list", serde_json::json!({})),
+        "types" => design_call(&options, "design_types", serde_json::json!({})),
+        "read" | "show" => design_named(&options, "design_read", first),
+        "gate" | "verify" => design_named(&options, "design_gate", first),
+        "critic" | "critique" => design_named(&options, "design_critique", first),
+        "versions" => design_named(&options, "design_versions", first),
+        "knobs" => design_knobs(&options, first, second),
+        "write" => {
+            if first.is_empty() || second.is_empty() {
+                vec!["usage: /design write <artboard> <file.html>".to_string()]
             } else {
-                state.add_status("no design system bound yet".into());
-            }
-            if pkgs.is_empty() {
-                state.add_status("no design-system packages found".into());
-            } else {
-                state.add_status(format!("available: {}", pkgs.join(", ")));
-            }
-            state.add_status(
-                "usage: /design bind <name> | /design verify <file> | /design list".into(),
-            );
-        }
-        "list" => {
-            let pkgs = list_packages(&roots);
-            if pkgs.is_empty() {
-                state.add_status("no design-system packages found".into());
-            } else {
-                for p in &pkgs {
-                    state.add_status(format!("  {p}"));
-                }
-                state.add_status(format!("{} packages", pkgs.len()));
-            }
-        }
-        _ => {
-            let action = arg.split_whitespace().next().unwrap_or("");
-            match action {
-                "bind" => {
-                    let name = arg.strip_prefix("bind").map(str::trim).unwrap_or("");
-                    if name.is_empty() {
-                        state.add_status("usage: /design bind <name>".into());
-                    } else if let Some(pkg) = roots.iter().find(|r| {
-                        r.join(name).join("DESIGN.md").exists()
-                            || r.join(name).join("tokens.css").exists()
-                    }) {
-                        bind_design_system(state, pkg.join(name).as_path(), name);
-                    } else {
-                        state.add_status(format!(
-                            "no design system named '{name}' found; try /design list"
-                        ));
-                    }
-                }
-                "verify" => {
-                    let file = arg.strip_prefix("verify").map(str::trim).unwrap_or("");
-                    if file.is_empty() {
-                        state.add_status(
-                            "usage: /design verify <file> (run the Drafthouse lint/verify pass)"
-                                .into(),
-                        );
-                    } else {
-                        run_design_verify(state, file);
-                    }
-                }
-                "shoot" => {
-                    let file = arg.strip_prefix("shoot").map(str::trim).unwrap_or("");
-                    if file.is_empty() {
-                        state.add_status("usage: /design shoot <file> (render + slop scan)".into());
-                    } else {
-                        run_web_designer_script(state, "shoot", file);
-                    }
-                }
-                "matrix" => {
-                    let file = arg.strip_prefix("matrix").map(str::trim).unwrap_or("");
-                    if file.is_empty() {
-                        state.add_status(
-                            "usage: /design matrix <file> (cross-platform check)".into(),
-                        );
-                    } else {
-                        run_web_designer_script(state, "matrix", file);
-                    }
-                }
-                "doctor" => {
-                    run_web_designer_doctor(state);
-                }
-                _ => {
-                    state.add_status(format!(
-                        "unknown /design action '{action}'; try: /design, /design list, /design bind <name>, /design verify <file>"
-                    ));
+                match std::fs::read_to_string(second) {
+                    Ok(html) => design_call(
+                        &options,
+                        "design_write",
+                        serde_json::json!({"name": first, "html": html}),
+                    ),
+                    Err(e) => vec![format!("cannot read {second}: {e}")],
                 }
             }
         }
+        "restore" => match second.parse::<i64>() {
+            Ok(v) => design_call(
+                &options,
+                "design_restore",
+                serde_json::json!({"name": first, "v": v}),
+            ),
+            Err(_) => vec!["usage: /design restore <artboard> <version>".to_string()],
+        },
+        "system" => {
+            let action = if first.is_empty() { "list" } else { first };
+            let mut args = serde_json::json!({"action": action});
+            if !second.is_empty() {
+                args["name"] = serde_json::Value::String(second.to_string());
+            }
+            design_call(&options, "design_system", args)
+        }
+        "export" => {
+            let format = if first.is_empty() { "html" } else { first };
+            let mut args = serde_json::json!({"format": format});
+            if !second.is_empty() {
+                args["name"] = serde_json::Value::String(second.to_string());
+            }
+            design_call(&options, "design_export", args)
+        }
+        other => vec![format!(
+            "unknown /design action '{other}'; try /design, read, write, gate, critic, knobs, versions, restore, system, export"
+        )],
+    };
+    for line in lines {
+        state.add_status(line);
     }
 }
 
-/// Bind a design system into the active project: copy its `tokens.css` and
-/// `DESIGN.md` into `.pantheon/` so the build (and the Drafthouse verify
-/// step) can find them. Reports the outcome, never claims success it did
-/// not perform.
-fn bind_design_system(state: &mut TuiState, pkg: &std::path::Path, name: &str) {
+/// The options `/design` runs with: this project, this data dir, and a
+/// renderer only when the operator granted the Browser group.
+///
+/// The critic is the `[verify]` auxiliary model, which the terminal does not
+/// resolve on its own, so a `/design critic` here reports why no review ran
+/// rather than inventing one.
+fn design_options() -> pantheon_design::tools_group::DesignOptions {
     let project = crate::skills::project_root();
-    let dest = project.join(".pantheon");
-    if let Err(e) = std::fs::create_dir_all(&dest) {
-        state.add_status(format!("could not create {dest:?}: {e}"));
-        return;
-    }
-    let mut copied = Vec::new();
-    for fname in ["tokens.css", "DESIGN.md", "manifest.json"] {
-        let src = pkg.join(fname);
-        if src.exists() {
-            match std::fs::copy(&src, dest.join(fname)) {
-                Ok(_) => copied.push(fname.to_string()),
-                Err(e) => state.add_status(format!("copy {fname} failed: {e}")),
-            }
-        }
-    }
-    if copied.is_empty() {
-        state.add_status(format!(
-            "design system '{name}' has no tokens.css or DESIGN.md; nothing bound"
-        ));
-    } else {
-        state.add_status(format!(
-            "bound design system '{name}' into {dest:?} ({})",
-            copied.join(", ")
-        ));
-    }
-}
-
-/// Run the Drafthouse lint/verify pass on a file. Shells to the
-/// `drafthouse` CLI when it is on PATH; otherwise reports that it is not
-/// installed, which is the honest state on most boxes.
-fn run_design_verify(state: &mut TuiState, file: &str) {
-    use std::process::Command;
-    // Find the drafthouse CLI: PATH first, then the Hermes home bin.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let candidates: Vec<std::path::PathBuf> = vec![
-        std::path::PathBuf::from("drafthouse"),
-        home.as_ref()
-            .map(|h| h.join(".hermes/bin/drafthouse"))
-            .unwrap_or_default(),
-    ];
-    let bin = candidates.iter().find(|p| {
-        if p.as_os_str() == "drafthouse" {
-            true // resolved via PATH
-        } else {
-            p.is_file()
-        }
-    });
-    let bin = match bin {
-        Some(b) => b.clone(),
-        None => {
-            state.add_status(
-                "drafthouse CLI not found on PATH; install it to run /design verify".into(),
-            );
-            return;
-        }
-    };
-    let out = Command::new(&bin).args(["lint", file]).output();
-    match out {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            if o.status.success() {
-                state.add_status(format!("design lint clean for {file}"));
-                if !stdout.trim().is_empty() {
-                    state.add_status(stdout.trim().to_string());
-                }
-            } else {
-                state.add_status(format!(
-                    "design lint found issues in {file} (exit {})",
-                    o.status.code().unwrap_or(-1)
-                ));
-                if !stdout.trim().is_empty() {
-                    state.add_status(stdout.trim().to_string());
-                }
-                if !stderr.trim().is_empty() {
-                    state.add_status(stderr.trim().to_string());
-                }
-            }
-        }
-        Err(e) => {
-            state.add_status(format!("drafthouse lint failed to run: {e}"));
-        }
-    }
-}
-
-/// Find the seeded web-designer scripts directory. Bundled skills are
-/// materialized into `<data_dir>/skills/<name>/` on first use, so the
-/// scripts live under `skills/web-designer/scripts/`. Returns None when
-/// the skill has not been seeded yet (the caller reports that).
-fn web_designer_scripts_dir() -> Option<std::path::PathBuf> {
     let data_dir = crate::terminal::data_dir();
-    let candidate = data_dir.join("skills/web-designer/scripts");
-    if candidate.is_dir() {
-        Some(candidate)
-    } else {
-        None
+    let browser = pantheon_api::config::Config::load(&data_dir)
+        .ok()
+        .and_then(|config| config.tools)
+        .map(|tools| tools.is_enabled(pantheon_api::config::ToolGroup::Browser))
+        .unwrap_or(false);
+    pantheon_runtime::design_host::options(&project, &data_dir, browser.then_some(None), None)
+}
+
+/// One `design_*` call, summarised for the transcript.
+fn design_call(
+    options: &pantheon_design::tools_group::DesignOptions,
+    tool: &str,
+    args: serde_json::Value,
+) -> Vec<String> {
+    match pantheon_design::tools_group::dispatch(options, tool, &args.to_string()) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) => design_lines(tool, &value),
+            Err(_) => vec![text],
+        },
+        Err(e) => vec![format!("{}: {} - {}", tool, e.code, e.cause)],
     }
 }
 
-/// Run a web-designer script (shoot, matrix, filmstrip, record, fallback,
-/// history) against a target file. The scripts are Node ESM modules that
-/// use playwright-core; they are invoked with `node <script>.mjs <target>`.
-fn run_web_designer_script(state: &mut TuiState, script: &str, target: &str) {
-    use std::process::Command;
-    let scripts_dir = match web_designer_scripts_dir() {
-        Some(d) => d,
-        None => {
-            state.add_status("web-designer skill not seeded yet; run /design doctor first".into());
-            return;
-        }
-    };
-    let script_path = scripts_dir.join(format!("{script}.mjs"));
-    if !script_path.is_file() {
-        state.add_status(format!("script {script}.mjs not found in {scripts_dir:?}"));
-        return;
+/// A call that needs one artboard name.
+fn design_named(
+    options: &pantheon_design::tools_group::DesignOptions,
+    tool: &str,
+    name: &str,
+) -> Vec<String> {
+    if name.is_empty() {
+        return vec![format!(
+            "usage: /design {} <artboard>",
+            tool.trim_start_matches("design_")
+        )];
     }
-    let out = Command::new("node").arg(&script_path).arg(target).output();
-    match out {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            if o.status.success() {
-                state.add_status(format!("{script} completed for {target}"));
-                if !stdout.trim().is_empty() {
-                    state.add_status(stdout.trim().to_string());
-                }
-            } else {
-                state.add_status(format!(
-                    "{script} failed for {target} (exit {})",
-                    o.status.code().unwrap_or(-1)
-                ));
-                if !stdout.trim().is_empty() {
-                    state.add_status(stdout.trim().to_string());
-                }
-                if !stderr.trim().is_empty() {
-                    state.add_status(stderr.trim().to_string());
-                }
+    design_call(options, tool, serde_json::json!({"name": name}))
+}
+
+/// The sliders of one artboard, with any `var=value` pairs applied. A value
+/// changes no document: it is saved and baked into every export.
+fn design_knobs(
+    options: &pantheon_design::tools_group::DesignOptions,
+    name: &str,
+    assignments: &str,
+) -> Vec<String> {
+    if name.is_empty() {
+        return vec!["usage: /design knobs <artboard> [--var=value ...]".to_string()];
+    }
+    let mut args = serde_json::json!({"name": name});
+    let mut values = serde_json::Map::new();
+    for token in assignments.split_whitespace() {
+        if let Some((key, value)) = token.split_once('=') {
+            if key.starts_with("--") {
+                values.insert(key.to_string(), serde_json::Value::String(value.to_string()));
             }
         }
-        Err(e) => {
-            state.add_status(format!("node failed to run {script}: {e}"));
-        }
     }
+    if !values.is_empty() {
+        args["values"] = serde_json::Value::Object(values);
+    }
+    design_call(options, "design_knobs", args)
 }
 
-/// Run the web-designer doctor: checks that the skill can render on this
-/// machine (Node version, playwright-core, Chromium) and fixes what it can.
-fn run_web_designer_doctor(state: &mut TuiState) {
-    use std::process::Command;
-    let scripts_dir = match web_designer_scripts_dir() {
-        Some(d) => d,
-        None => {
-            state.add_status(
-                "web-designer skill not seeded yet; restart Pantheon to seed it".into(),
-            );
-            return;
-        }
-    };
-    let doctor_path = scripts_dir.join("doctor.mjs");
-    if !doctor_path.is_file() {
-        state.add_status(format!("doctor.mjs not found in {scripts_dir:?}"));
-        return;
-    }
-    let out = Command::new("node").arg(&doctor_path).arg("--fix").output();
-    match out {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            if o.status.success() {
-                state.add_status("web-designer doctor: all checks passed".into());
-            } else {
-                state.add_status(format!(
-                    "web-designer doctor: issues found (exit {})",
-                    o.status.code().unwrap_or(-1)
+/// What one `design_*` result means on a terminal, in the order a designer
+/// reads it: the verdict and the findings before the bookkeeping.
+fn design_lines(tool: &str, value: &serde_json::Value) -> Vec<String> {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let mut out = Vec::new();
+    match tool {
+        "design_types" => {
+            for kind in value["types"].as_array().into_iter().flatten() {
+                out.push(format!(
+                    "{:<14} {} - {}",
+                    text(&kind["id"]),
+                    text(&kind["label"]),
+                    text(&kind["blurb"])
                 ));
             }
-            if !stdout.trim().is_empty() {
-                state.add_status(stdout.trim().to_string());
+        }
+        "design_list" => {
+            out.push(format!("folder {}", text(&value["folder"])));
+            let boards = value["artboards"].as_array().cloned().unwrap_or_default();
+            for board in &boards {
+                let studio = text(&board["studio"]);
+                let name = text(&board["name"]);
+                let shown = if studio.is_empty() {
+                    name
+                } else {
+                    format!("{studio}/{name}")
+                };
+                out.push(format!(
+                    "  {shown}  {} bytes",
+                    board["size"].as_u64().unwrap_or(0)
+                ));
             }
-            if !stderr.trim().is_empty() {
-                state.add_status(stderr.trim().to_string());
+            if boards.is_empty() {
+                out.push("  no artboards yet: ask the agent for a screen, or /design write".into());
+            }
+            let open = value["openComments"].as_u64().unwrap_or(0);
+            if open > 0 {
+                out.push(format!("{open} open comment(s)"));
+            }
+            let studios: Vec<String> = value["studios"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|studio| {
+                    let name = text(&studio["name"]);
+                    if name.is_empty() {
+                        "default".to_string()
+                    } else {
+                        name
+                    }
+                })
+                .collect();
+            if !studios.is_empty() {
+                out.push(format!("studios: {}", studios.join(", ")));
             }
         }
-        Err(e) => {
-            state.add_status(format!("node failed to run doctor: {e}"));
+        "design_read" => {
+            out.push(format!(
+                "{} at {}px, {} slide(s)",
+                text(&value["name"]),
+                value["width"].as_u64().unwrap_or(0),
+                value["slides"].as_u64().unwrap_or(0)
+            ));
+            for line in text(&value["html"]).lines().take(40) {
+                out.push(line.to_string());
+            }
         }
+        "design_gate" => {
+            out.push(format!(
+                "{}: {} ({})",
+                text(&value["name"]),
+                text(&value["verdict"]).to_uppercase(),
+                text(&value["profile"])
+            ));
+            let findings = value["findings"].as_array().cloned().unwrap_or_default();
+            for finding in &findings {
+                out.push(format!(
+                    "  {:<6} {:<18} {}",
+                    text(&finding["severity"]).to_uppercase(),
+                    text(&finding["rule"]),
+                    text(&finding["message"])
+                ));
+            }
+            if findings.is_empty() {
+                out.push("  no findings".into());
+            }
+            for repair in value["repairs"].as_array().into_iter().flatten() {
+                out.push(format!(
+                    "  repaired {}: {}",
+                    text(&repair["rule"]),
+                    text(&repair["message"])
+                ));
+            }
+            if let Some(reason) = value["rendered"]["unavailable"].as_str() {
+                out.push(format!("  rendered: not measured ({reason})"));
+            }
+            let waived: Vec<String> = value["waived"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(text)
+                .collect();
+            if !waived.is_empty() {
+                out.push(format!("  waived: {}", waived.join(", ")));
+            }
+        }
+        "design_critique" => {
+            let critique = &value["critique"];
+            out.push(format!(
+                "{} - {}",
+                text(&critique["verdict"]).to_uppercase(),
+                text(&critique["summary"])
+            ));
+            for issue in critique["issues"].as_array().into_iter().flatten() {
+                out.push(format!(
+                    "  {} {} -> {}",
+                    text(&issue["severity"]).to_uppercase(),
+                    text(&issue["issue"]),
+                    text(&issue["fix"])
+                ));
+            }
+            out.push(format!("  by {}", text(&critique["model"])));
+        }
+        "design_versions" => {
+            out.push(format!(
+                "{} ({})",
+                text(&value["name"]),
+                if text(&value["studio"]).is_empty() {
+                    "default studio".to_string()
+                } else {
+                    text(&value["studio"])
+                }
+            ));
+            let rows = value["versions"].as_array().cloned().unwrap_or_default();
+            for row in &rows {
+                out.push(format!(
+                    "  v{} {:<8} {}",
+                    row["v"].as_i64().unwrap_or(0),
+                    text(&row["kind"]),
+                    text(&row["note"])
+                ));
+            }
+            if rows.is_empty() {
+                out.push("  no versions".into());
+            }
+        }
+        "design_restore" | "design_write" => {
+            out.push(format!(
+                "saved {} (version {})",
+                text(&value["saved"]["path"]),
+                value["version"].as_i64().unwrap_or(0)
+            ));
+        }
+        "design_knobs" => {
+            out.push(format!(
+                "{} knobs ({})",
+                text(&value["name"]),
+                text(&value["source"])
+            ));
+            let values = &value["values"];
+            let knobs = value["knobs"].as_array().cloned().unwrap_or_default();
+            for knob in &knobs {
+                let name = text(&knob["var"]);
+                let default = text(&knob["default"]);
+                let now = values
+                    .get(name.as_str())
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&default)
+                    .to_string();
+                out.push(format!("  {:<18} {:<26} {now}", text(&knob["label"]), name));
+            }
+            if knobs.is_empty() {
+                out.push("  none: no dh-knobs, and no :root length anything reads".into());
+            }
+            for entry in value["audit"].as_array().into_iter().flatten() {
+                if let Some(pair) = entry.as_array() {
+                    let rule = pair.first().and_then(serde_json::Value::as_str).unwrap_or("-");
+                    let message = pair.get(1).and_then(serde_json::Value::as_str).unwrap_or("");
+                    out.push(format!("  {rule}: {message}"));
+                }
+            }
+        }
+        "design_system" => {
+            if let Some(bound) = value["name"].as_str() {
+                out.push(format!("bound: {bound}"));
+                let roles = value["roles"].as_object().cloned().unwrap_or_default();
+                for (role, value) in &roles {
+                    out.push(format!("  {:<8} {}", role, text(value)));
+                }
+                for line in value["contrast"].as_array().into_iter().flatten() {
+                    out.push(format!("  {}", text(line)));
+                }
+                for line in value["adjustments"].as_array().into_iter().flatten() {
+                    out.push(format!("  adjusted: {}", text(line)));
+                }
+            } else {
+                if let Some(bound) = value["bound"].as_str() {
+                    out.push(format!("bound: {bound}"));
+                } else {
+                    out.push("no design system bound yet".into());
+                }
+                let names = |key: &str| -> Vec<String> {
+                    value[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(text)
+                        .collect()
+                };
+                let builtin = names("builtin");
+                let library = names("library");
+                if !builtin.is_empty() {
+                    out.push(format!("built in: {}", builtin.join(", ")));
+                }
+                if !library.is_empty() {
+                    out.push(format!("library: {}", library.join(", ")));
+                }
+            }
+        }
+        "design_export" => {
+            let export = &value["export"];
+            out.push(format!(
+                "{} -> {} ({} bytes)",
+                text(&export["format"]),
+                text(&export["path"]),
+                export["bytes"].as_u64().unwrap_or(0)
+            ));
+            for note in export["notes"].as_array().into_iter().flatten() {
+                out.push(format!("  {}", text(note)));
+            }
+        }
+        "design_comments" => {
+            let comments = value["comments"].as_array().cloned().unwrap_or_default();
+            for comment in &comments {
+                out.push(format!(
+                    "[{}] {} {} - {}",
+                    text(&comment["id"]),
+                    text(&comment["artboard"]),
+                    text(&comment["selector"]),
+                    text(&comment["text"])
+                ));
+            }
+            if comments.is_empty() {
+                out.push("no comments".into());
+            }
+        }
+        _ => out.push(value.to_string()),
     }
-}
-
-/// The design system currently bound to this install: the first package
-/// that carries both a DESIGN.md and a tokens.css, if any. None when the
-/// install has no design-system packages at all.
-fn resolve_active_design(roots: &[std::path::PathBuf], pkgs: &[String]) -> Option<String> {
-    pkgs.iter()
-        .find(|name| {
-            roots.iter().any(|r| {
-                r.join(name.as_str()).join("DESIGN.md").exists()
-                    && r.join(name.as_str()).join("tokens.css").exists()
-            })
-        })
-        .cloned()
+    out
 }
 
 fn do_bg(state: &mut TuiState, cmd: &str) {
@@ -21343,7 +21415,7 @@ mod arg_complete_tests {
 
         // past the verb token there is nothing to complete
         assert_eq!(arg_completion_query("/project set work"), None);
-        assert_eq!(arg_completion_query("/design bind brand"), None);
+        assert_eq!(arg_completion_query("/design gate home"), None);
         // free-text commands are never captured
         assert_eq!(arg_completion_query("/goal fix the tests"), None);
         // near-misses keep their own meaning

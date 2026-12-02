@@ -30,7 +30,8 @@
 
 use super::backend::WAIT_CAP;
 use super::error::BrowserError;
-use chromiumoxide::cdp::browser_protocol::{accessibility, dom, page as cdp_page};
+use super::measure;
+use chromiumoxide::cdp::browser_protocol::{accessibility, dom, emulation, page as cdp_page};
 use chromiumoxide::cdp::js_protocol::runtime;
 use chromiumoxide::error::CdpError;
 use chromiumoxide::{Browser, BrowserConfig, Handler, Page};
@@ -482,6 +483,10 @@ impl CdpDriver {
                 let html = page.content().await.map_err(err)?;
                 Ok(serde_json::json!({"html": html}))
             }
+            // Design rendering: the two commands the design subsystem needs
+            // a real browser for. See `crate::render`.
+            "render" => self.render(page, argv).await,
+            "capture" => self.capture(page, argv).await,
             other => Err(self.unsupported(other)),
         }
     }
@@ -733,6 +738,150 @@ impl CdpDriver {
             argv: argv.to_vec(),
             detail: format!("JS result was not the expected shape: {e}"),
         })
+    }
+
+    /// `render --file <path> --width <w>`: pin the layout viewport to `w`,
+    /// load the document, and answer with what the browser laid out. This is
+    /// the design gate's only source of measured truth.
+    async fn render(
+        &self,
+        page: &Page,
+        argv: &[String],
+    ) -> Result<serde_json::Value, BrowserError> {
+        let file =
+            flag_value(argv, "--file").ok_or_else(|| self.unsupported("render (missing --file)"))?;
+        let width = self.pixel_flag(argv, "render", "--width")?;
+        self.viewport(page, argv, width, 900).await?;
+        self.load_file(page, argv, &file).await?;
+        self.eval_js(page, argv, &measure::measure_js(width)).await
+    }
+
+    /// `capture --file <path> --width <w> --output <jpg>`: the whole page as
+    /// one JPEG at the width asked for, which is the picture a PDF or PPTX
+    /// embeds. Measuring first is what makes "whole page" true.
+    async fn capture(
+        &self,
+        page: &Page,
+        argv: &[String],
+    ) -> Result<serde_json::Value, BrowserError> {
+        let file = flag_value(argv, "--file")
+            .ok_or_else(|| self.unsupported("capture (missing --file)"))?;
+        let output = flag_value(argv, "--output")
+            .ok_or_else(|| self.unsupported("capture (missing --output)"))?;
+        let width = self.pixel_flag(argv, "capture", "--width")?;
+        self.viewport(page, argv, width, 900).await?;
+        self.load_file(page, argv, &file).await?;
+        let measured: serde_json::Value =
+            self.eval_js(page, argv, &measure::measure_js(width)).await?;
+        let height = flag_value(argv, "--height")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|height| *height > 0)
+            .unwrap_or_else(|| {
+                measured
+                    .get("height")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(900) as u32
+            })
+            .clamp(200, 12_000);
+        self.viewport(page, argv, width, height).await?;
+        let params = cdp_page::CaptureScreenshotParams::builder()
+            .format(cdp_page::CaptureScreenshotFormat::Jpeg)
+            .quality(82)
+            .build();
+        let bytes = page
+            .screenshot(params)
+            .await
+            .map_err(|e| self.cdp_err(argv, e))?;
+        std::fs::write(&output, &bytes).map_err(|e| BrowserError::Failed {
+            argv: argv.to_vec(),
+            exit: None,
+            stderr: format!("failed writing the capture to {output}: {e}"),
+        })?;
+        Ok(serde_json::json!({
+            "width": width,
+            "height": height,
+            "path": output,
+            "bytes": bytes.len(),
+        }))
+    }
+
+    /// A pixel width argument: a whole number, and wide enough to be a page
+    /// rather than a thumbnail.
+    fn pixel_flag(
+        &self,
+        argv: &[String],
+        command: &str,
+        flag: &str,
+    ) -> Result<u32, BrowserError> {
+        let raw = flag_value(argv, flag)
+            .ok_or_else(|| self.unsupported(&format!("{command} (missing {flag})")))?;
+        raw.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pixels| *pixels >= 120)
+            .ok_or_else(|| BrowserError::Failed {
+                argv: argv.to_vec(),
+                exit: None,
+                stderr: format!("{flag} needs a width in pixels, got {raw:?}"),
+            })
+    }
+
+    /// Pin the layout viewport, so media queries and `100vw` see the width
+    /// the gate is judging rather than the browser's default window.
+    async fn viewport(
+        &self,
+        page: &Page,
+        argv: &[String],
+        width: u32,
+        height: u32,
+    ) -> Result<(), BrowserError> {
+        let params = emulation::SetDeviceMetricsOverrideParams::new(
+            width as i64,
+            height as i64,
+            1.0,
+            false,
+        );
+        page.execute(params)
+            .await
+            .map_err(|e| self.cdp_err(argv, e))?;
+        Ok(())
+    }
+
+    /// Load a local document and wait for it to finish parsing. A page that
+    /// never reports complete is measured as it stands: the gate's finding
+    /// about a half-built page is more useful than a timeout.
+    async fn load_file(
+        &self,
+        page: &Page,
+        argv: &[String],
+        file: &str,
+    ) -> Result<(), BrowserError> {
+        let params = cdp_page::NavigateParams::builder()
+            .url(file_url(file))
+            .build()
+            .map_err(|e| self.cdp_err(argv, e))?;
+        page.goto(params).await.map_err(|e| self.cdp_err(argv, e))?;
+        let deadline = tokio::time::Instant::now() + WAIT_CAP;
+        loop {
+            let ready: bool = self
+                .eval_js(page, argv, "document.readyState === 'complete'")
+                .await?;
+            if ready || tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// A local path as a `file:` URL. Windows paths get the extra slash the URL
+/// grammar wants; separators are normalised either way.
+fn file_url(path: &str) -> String {
+    let normalised = path.trim().replace('\\', "/");
+    if normalised.starts_with('/') {
+        format!("file://{normalised}")
+    } else {
+        format!("file:///{normalised}")
     }
 }
 

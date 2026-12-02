@@ -1374,11 +1374,15 @@ pub enum ToolGroup {
     ComputerUse,
     Plugins,
     CodeIntel,
+    /// Design Studio: artboards, the design gate, versions and export.
+    /// the documents are HTML files in the checkout; this group registers
+    /// the tools that write them and judge them.
+    Design,
 }
 
 impl ToolGroup {
     /// all groups, in Tools-screen order
-    pub fn all() -> [ToolGroup; 16] {
+    pub fn all() -> [ToolGroup; 17] {
         [
             ToolGroup::WebSearch,
             ToolGroup::Browser,
@@ -1396,6 +1400,7 @@ impl ToolGroup {
             ToolGroup::ComputerUse,
             ToolGroup::Plugins,
             ToolGroup::CodeIntel,
+            ToolGroup::Design,
         ]
     }
 
@@ -1418,6 +1423,7 @@ impl ToolGroup {
             ToolGroup::ComputerUse => "computer_use",
             ToolGroup::Plugins => "plugins",
             ToolGroup::CodeIntel => "code_intel",
+            ToolGroup::Design => "design",
         }
     }
 
@@ -1446,6 +1452,7 @@ impl ToolGroup {
             ToolGroup::ComputerUse => "Computer Use",
             ToolGroup::Plugins => "Plugins & MCP",
             ToolGroup::CodeIntel => "Code Intel (LSP + git-undo + worktrees + code graph)",
+            ToolGroup::Design => "Design Studio (artboards, gate, versions, export)",
         }
     }
 }
@@ -1514,6 +1521,10 @@ pub struct ToolsSection {
     /// worktrees, and the native code graph. off = none registered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_intel: Option<bool>,
+    /// design-studio group: artboards, the design gate, versions, design
+    /// systems and export. off = none of the `design_*` tools exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<bool>,
 }
 
 impl ToolsSection {
@@ -1536,6 +1547,7 @@ impl ToolsSection {
             ToolGroup::ComputerUse => self.computer_use,
             ToolGroup::Plugins => self.plugins,
             ToolGroup::CodeIntel => self.code_intel,
+            ToolGroup::Design => self.design,
         };
         flag.unwrap_or(true)
     }
@@ -1567,6 +1579,7 @@ impl ToolsSection {
                     ToolGroup::ComputerUse => &mut s.computer_use,
                     ToolGroup::Plugins => &mut s.plugins,
                     ToolGroup::CodeIntel => &mut s.code_intel,
+                    ToolGroup::Design => &mut s.design,
                 };
                 *flag = Some(false);
             }

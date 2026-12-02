@@ -50,6 +50,11 @@ members = [
   # in one crate (merged from pantheon-browser + pantheon-websearch).
   # Consumed only by pantheon-runtime.
   "crates/pantheon-web",
+  # Design Studio: artboards, design systems, the mechanical gate, the
+  # critic contract, versions and export. Documents stay HTML files in the
+  # checkout; everything around them is this crate. Depends on pantheon-api
+  # only, so the separately built desktop can link it too.
+  "crates/pantheon-design",
   # Behavioral/integration/eval test suite. Not shipped; runs with
   # `cargo test -p pantheon-eval`.
   "eval",

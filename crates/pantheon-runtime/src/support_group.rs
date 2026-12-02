@@ -1936,6 +1936,7 @@ pub mod tool_config {
                 pantheon_api::config::ToolGroup::ComputerUse,
                 pantheon_api::config::ToolGroup::Plugins,
                 pantheon_api::config::ToolGroup::CodeIntel,
+                pantheon_api::config::ToolGroup::Design,
             ] {
                 assert!(!enablement.is_enabled(group), "{group:?} must be off");
             }

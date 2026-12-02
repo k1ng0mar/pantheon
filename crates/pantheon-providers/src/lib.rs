@@ -75,6 +75,7 @@ pub use crate::auxiliary::distill::{DistillClient, DISTILL_TIMEOUT_SECS};
 pub use crate::auxiliary::extraction::ExtractionClient;
 pub use crate::auxiliary::judge::{parse_answer, prompt_for, JudgeClient};
 pub use crate::auxiliary::mcp_synthesis::McpSynthesisClient;
+pub use crate::auxiliary::one_shot::OneShotClient;
 pub use crate::auxiliary::planner::PlannerClient;
 pub use crate::auxiliary::rerank::RerankClient;
 pub use crate::auxiliary::search_synthesis::SearchSynthesisClient;

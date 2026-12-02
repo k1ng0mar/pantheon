@@ -1,0 +1,27 @@
+[package]
+name = "pantheon-design"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# Design Studio. The dependency list is deliberate: `pantheon-api` (the
+# protocol leaf) and data-format crates only. No browser, no provider, no
+# runtime - the renderer and the critic are traits this crate declares and
+# the host implements, so the gate is testable without either, and the
+# separately built desktop can link this crate.
+[dependencies]
+pantheon-api = { path = "../pantheon-api" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
+# PNG/PDF-free export path: the ZIP folder export and the PPTX writer are
+# both OOXML over `zip`, which the workspace already pins.
+zip.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

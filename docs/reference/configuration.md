@@ -132,7 +132,14 @@ terminal = true    # shell calls allowed
 files    = true    # file reads and writes allowed
 browser  = false   # browser tools are not registered at all
 memory   = false   # memory is read-only; writes stay on ask
+design   = true    # artboards, the design gate, versions and export
 ```
+
+The `design` group registers the `design_*` tools. It grants the two
+filesystem capabilities and nothing else: a rendered gate needs `browser` and a
+design-system import from a network source needs `network.outbound`, and those
+stay separate decisions. Without them the tool refuses and says what it needs
+instead of quietly skipping the check.
 
 - An absent `[tools]` section means every group enabled, which is what a fresh install gets.
 - Selecting a group promotes its normal operations to allow.

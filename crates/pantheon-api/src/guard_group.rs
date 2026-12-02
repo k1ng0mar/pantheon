@@ -1515,6 +1515,15 @@ pub mod capability {
                         allow(&mut policy, Capability::Browser);
                     }
                     ToolGroup::CodeIntel => allow(&mut policy, Capability::GitRead),
+                    // Design Studio writes artboards and exports inside the
+                    // project. The rendered gate needs a browser and the
+                    // system imports need network, and the group grants
+                    // neither: those stay separate policy decisions, and the
+                    // tool refuses with what it needs instead of skipping.
+                    ToolGroup::Design => {
+                        allow(&mut policy, Capability::FilesystemRead);
+                        allow(&mut policy, Capability::FilesystemWrite);
+                    }
                 }
             }
             // These ride an already-selected capability rather than a group of

@@ -25,6 +25,10 @@ pantheon-secrets = { path = "../pantheon-secrets" }
 # search (Tavily) as two tool surfaces in one crate. Registered in
 # build_tool_registry behind the session's [browser]/[websearch] config.
 pantheon-web = { path = "../pantheon-web" }
+# Design Studio: the artboard/gate/version/export core the `design_*` tools
+# run, plus the host side (a browser renderer and the [verify] critic) that
+# this crate injects. The core owns no browser and no model on its own.
+pantheon-design = { path = "../pantheon-design" }
 # The Runtime API's AG-UI path encodes generative-UI frames, SSE and
 # signing through the gateway's shared encoders (dispatcher move: api →
 # runtime, decision D4 in docs/decisions/0001).

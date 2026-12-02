@@ -3,4 +3,5 @@
 //! registered by `pantheon-runtime`, where their config and capability gates
 //! are applied.
 pub mod browser;
+pub mod render;
 pub mod websearch;

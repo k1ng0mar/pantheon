@@ -13,6 +13,7 @@ description = "Web access: browser automation (gsd-browser subprocess, trait sea
 # runtime's tool registration.
 [dependencies]
 pantheon-api = { path = "../pantheon-api" }
+pantheon-design = { path = "../pantheon-design" }
 pantheon-exec = { path = "../pantheon-exec" }
 pantheon-secrets = { path = "../pantheon-secrets" }
 pantheon-tools = { path = "../pantheon-tools" }

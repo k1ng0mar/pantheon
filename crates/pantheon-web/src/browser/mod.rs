@@ -14,6 +14,7 @@ pub mod cdp;
 pub mod error;
 pub mod fill;
 pub mod lifecycle;
+pub mod measure;
 pub mod native;
 pub mod playwright;
 pub mod proc;

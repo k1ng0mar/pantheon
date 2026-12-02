@@ -2704,6 +2704,7 @@ pub mod setup_wizard {
                 "plugin tools, MCP server integrations, and OAuth connector tools"
             }
             ToolGroup::CodeIntel => "LSP diagnostics + repo-level git undo (code-intel tool group)",
+            ToolGroup::Design => "artboards, the design gate, versions and export",
         }
     }
 
