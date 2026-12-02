@@ -56,10 +56,8 @@ mod tests {
     #[test]
     fn every_tool_registers_and_lists() {
         let mut reg = ToolRegistry::new();
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-design-register-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-design-register-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         register(&mut reg, DesignOptions::new(dir.clone(), dir.clone()));

@@ -11059,7 +11059,10 @@ fn design_knobs(
     for token in assignments.split_whitespace() {
         if let Some((key, value)) = token.split_once('=') {
             if key.starts_with("--") {
-                values.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+                values.insert(
+                    key.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                );
             }
         }
     }
@@ -11245,8 +11248,14 @@ fn design_lines(tool: &str, value: &serde_json::Value) -> Vec<String> {
             }
             for entry in value["audit"].as_array().into_iter().flatten() {
                 if let Some(pair) = entry.as_array() {
-                    let rule = pair.first().and_then(serde_json::Value::as_str).unwrap_or("-");
-                    let message = pair.get(1).and_then(serde_json::Value::as_str).unwrap_or("");
+                    let rule = pair
+                        .first()
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("-");
+                    let message = pair
+                        .get(1)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
                     out.push(format!("  {rule}: {message}"));
                 }
             }

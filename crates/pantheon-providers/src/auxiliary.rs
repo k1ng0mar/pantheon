@@ -2301,7 +2301,6 @@ pub mod planner {
     }
 }
 
-
 pub mod one_shot {
     //! One single-shot text call through an aux slot, with no prompt of its
     //! own.
@@ -2360,14 +2359,13 @@ pub mod one_shot {
             let configured = self.api_key.as_ref().map(|key| key.expose()).unwrap_or("");
             let wire = resolve_aux_wire(&self.target.provider, configured, self.max_tokens)?;
             let request = aux_request(&wire, &self.target.model, prompt.to_string());
-            let turn =
-                aux_complete(self.transport.as_ref(), &wire, request).map_err(|e| {
-                    serr(
-                        "AUX_HTTP",
-                        format!("aux model call failed: {}", e.cause),
-                        e.retryable,
-                    )
-                })?;
+            let turn = aux_complete(self.transport.as_ref(), &wire, request).map_err(|e| {
+                serr(
+                    "AUX_HTTP",
+                    format!("aux model call failed: {}", e.cause),
+                    e.retryable,
+                )
+            })?;
             match turn.outcome {
                 TurnOutcome::Text { text, .. } => Ok(text),
                 _ => Err(serr(

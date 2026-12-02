@@ -149,28 +149,63 @@ pub fn infer_from_brief(brief: &str) -> Option<&'static ArtifactType> {
     let signals: &[(&str, &[&str])] = &[
         (
             "website",
-            &["landing", "website", "site", "marketing", "homepage", "startup"],
+            &[
+                "landing",
+                "website",
+                "site",
+                "marketing",
+                "homepage",
+                "startup",
+            ],
         ),
         (
             "web-app",
             &["prototype", "workflow", "portal", "platform", "product ui"],
         ),
-        ("mobile-app", &["mobile", "phone", "ios", "android", "app screen"]),
+        (
+            "mobile-app",
+            &["mobile", "phone", "ios", "android", "app screen"],
+        ),
         (
             "dashboard",
-            &["dashboard", "admin", "metrics", "analytics", "monitor", "tracker"],
+            &[
+                "dashboard",
+                "admin",
+                "metrics",
+                "analytics",
+                "monitor",
+                "tracker",
+            ],
         ),
         (
             "design-system",
-            &["design system", "design tokens", "token sheet", "style guide", "ui kit"],
+            &[
+                "design system",
+                "design tokens",
+                "token sheet",
+                "style guide",
+                "ui kit",
+            ],
         ),
         (
             "wireframe",
             &["wireframe", "lo-fi", "low fidelity", "sketch", "skeleton"],
         ),
         ("slides", &["deck", "slide", "presentation", "pitch"]),
-        ("one-pager", &["one-pager", "one pager", "flyer", "proposal", "fact sheet"]),
-        ("social", &["social", "banner", "ad creative", "instagram", "email header"]),
+        (
+            "one-pager",
+            &["one-pager", "one pager", "flyer", "proposal", "fact sheet"],
+        ),
+        (
+            "social",
+            &[
+                "social",
+                "banner",
+                "ad creative",
+                "instagram",
+                "email header",
+            ],
+        ),
     ];
     let mut best: Option<(&'static str, usize)> = None;
     for (id, words) in signals {

@@ -147,17 +147,16 @@ fn index_html(title: &str, docs: &[ArtboardDoc]) -> String {
         ));
     }
     out.push_str("</div><iframe src=\"");
-    let first = docs.first().map(|doc| doc.name.as_str()).unwrap_or_default();
+    let first = docs
+        .first()
+        .map(|doc| doc.name.as_str())
+        .unwrap_or_default();
     out.push_str(&escape(&format!("{first}.html")));
     out.push_str("\"></iframe></body></html>\n");
     out
 }
 
-fn handoff_md(
-    title: &str,
-    docs: &[ArtboardDoc],
-    system: Option<&DesignSystem>,
-) -> String {
+fn handoff_md(title: &str, docs: &[ArtboardDoc], system: Option<&DesignSystem>) -> String {
     let mut out = format!("# {title}: handoff\n\n");
     out.push_str("## Screens\n\n");
     for doc in docs {
@@ -185,7 +184,11 @@ fn handoff_md(
             out.push_str(&format!(
                 "| {foreground} | {} | on {background} | {ratio:.2}:1 ({}) |\n",
                 colour::hex(fg),
-                if ratio >= target { "pass" } else { "below target" }
+                if ratio >= target {
+                    "pass"
+                } else {
+                    "below target"
+                }
             ));
         }
         if !system.adjustments.is_empty() {
@@ -234,11 +237,10 @@ pub fn export_with_pages(
     pages: &[PageImage],
 ) -> Result<ExportOutcome> {
     if docs.is_empty() {
-        return Err(DesignError::new(
-            "DESIGN_NO_ARTBOARD",
-            "there is no artboard to export",
-        )
-        .with_remediation("write one with design_write"));
+        return Err(
+            DesignError::new("DESIGN_NO_ARTBOARD", "there is no artboard to export")
+                .with_remediation("write one with design_write"),
+        );
     }
     let clean_title = leaf(title).unwrap_or_else(|_| "design".to_string());
     let dir = export_dir(root)?;
@@ -285,9 +287,8 @@ pub fn export_with_pages(
             }
             if docs.len() > 1 {
                 let index = index_html(title, docs);
-                std::fs::write(dir.join("index.html"), index.as_bytes()).map_err(|e| {
-                    DesignError::new("DESIGN_WRITE", format!("index.html: {e}"))
-                })?;
+                std::fs::write(dir.join("index.html"), index.as_bytes())
+                    .map_err(|e| DesignError::new("DESIGN_WRITE", format!("index.html: {e}")))?;
                 notes.push("index.html tabs between the screens".to_string());
             }
             Ok(ExportOutcome {
@@ -305,17 +306,13 @@ pub fn export_with_pages(
             let mut zip = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            let mut write = |zip: &mut zip::ZipWriter<std::fs::File>,
-                             name: &str,
-                             body: &str|
-             -> Result<()> {
-                zip.start_file(name, options).map_err(|e| {
-                    DesignError::new("DESIGN_WRITE", format!("{name}: {e}"))
-                })?;
-                zip.write_all(body.as_bytes()).map_err(|e| {
-                    DesignError::new("DESIGN_WRITE", format!("{name}: {e}"))
-                })
-            };
+            let mut write =
+                |zip: &mut zip::ZipWriter<std::fs::File>, name: &str, body: &str| -> Result<()> {
+                    zip.start_file(name, options)
+                        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{name}: {e}")))?;
+                    zip.write_all(body.as_bytes())
+                        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{name}: {e}")))
+                };
             for doc in docs {
                 write(
                     &mut zip,
@@ -332,7 +329,8 @@ pub fn export_with_pages(
                 DesignError::new("DESIGN_WRITE", format!("{}: {e}", path.display()))
             })?;
             let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-            notes.push("one HTML per screen, plus index.html, HANDOFF.md and DESIGN.md".to_string());
+            notes
+                .push("one HTML per screen, plus index.html, HANDOFF.md and DESIGN.md".to_string());
             Ok(ExportOutcome {
                 format: "zip",
                 path: path.display().to_string(),
@@ -435,7 +433,8 @@ fn write_pdf(path: &Path, title: &str, pages: &[PageImage]) -> Result<u64> {
 
         fn object(&mut self, num: usize, body: &str) {
             self.offsets.push(self.out.len());
-            self.out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            self.out
+                .extend_from_slice(format!("{num} 0 obj\n").as_bytes());
             self.out.extend_from_slice(body.as_bytes());
             self.out.extend_from_slice(b"\nendobj\n");
         }
@@ -644,8 +643,8 @@ fn write_pptx(path: &Path, title: &str, pages: &[PageImage]) -> Result<u64> {
     let deflated = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     // JPEG is already compressed; storing it keeps the package size honest.
-    let stored = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
     let count = pages.len();
     let (cx, cy) = (
@@ -712,7 +711,12 @@ ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide
         "</p:sldIdLst><p:sldSz cx=\"{cx}\" cy=\"{cy}\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/>\
 <p:defaultTextStyle/></p:presentation>"
     ));
-    part(&mut zip, "ppt/presentation.xml", presentation.as_bytes(), deflated)?;
+    part(
+        &mut zip,
+        "ppt/presentation.xml",
+        presentation.as_bytes(),
+        deflated,
+    )?;
 
     let mut presentation_rels = vec![(
         "rId1".to_string(),
@@ -949,7 +953,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod page_export_tests {
     use super::*;
@@ -1051,15 +1054,7 @@ mod page_export_tests {
         let t = checkout();
         let pages = [page(1920, 1080), page(1920, 1080), page(1920, 1080)];
         let docs: Vec<ArtboardDoc> = (1..=3).map(|n| doc(&format!("slide{n}"))).collect();
-        let out = export_with_pages(
-            &t.0,
-            ExportFormat::Pptx,
-            "Deck",
-            &docs,
-            None,
-            &pages,
-        )
-        .unwrap();
+        let out = export_with_pages(&t.0, ExportFormat::Pptx, "Deck", &docs, None, &pages).unwrap();
         assert_eq!(out.format, "pptx");
         let bytes = std::fs::read(&out.path).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
@@ -1081,7 +1076,10 @@ mod page_export_tests {
             "ppt/slides/_rels/slide3.xml.rels",
             "ppt/media/image3.jpeg",
         ] {
-            assert!(names.contains(&expected.to_string()), "{expected} missing from {names:?}");
+            assert!(
+                names.contains(&expected.to_string()),
+                "{expected} missing from {names:?}"
+            );
         }
         // Every relationship in the package resolves to a part that exists.
         for name in names.iter().filter(|n| n.ends_with(".rels")) {
@@ -1119,7 +1117,10 @@ mod page_export_tests {
                 .read_to_string(&mut presentation)
                 .unwrap();
         }
-        assert!(presentation.contains("<p:sldSz cx=\"18288000\" cy=\"10287000\"/>"), "{presentation}");
+        assert!(
+            presentation.contains("<p:sldSz cx=\"18288000\" cy=\"10287000\"/>"),
+            "{presentation}"
+        );
         assert_eq!(presentation.matches("<p:sldId ").count(), 3);
     }
 

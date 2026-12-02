@@ -748,8 +748,8 @@ impl CdpDriver {
         page: &Page,
         argv: &[String],
     ) -> Result<serde_json::Value, BrowserError> {
-        let file =
-            flag_value(argv, "--file").ok_or_else(|| self.unsupported("render (missing --file)"))?;
+        let file = flag_value(argv, "--file")
+            .ok_or_else(|| self.unsupported("render (missing --file)"))?;
         let width = self.pixel_flag(argv, "render", "--width")?;
         self.viewport(page, argv, width, 900).await?;
         self.load_file(page, argv, &file).await?;
@@ -771,8 +771,9 @@ impl CdpDriver {
         let width = self.pixel_flag(argv, "capture", "--width")?;
         self.viewport(page, argv, width, 900).await?;
         self.load_file(page, argv, &file).await?;
-        let measured: serde_json::Value =
-            self.eval_js(page, argv, &measure::measure_js(width)).await?;
+        let measured: serde_json::Value = self
+            .eval_js(page, argv, &measure::measure_js(width))
+            .await?;
         let height = flag_value(argv, "--height")
             .and_then(|value| value.trim().parse::<u32>().ok())
             .filter(|height| *height > 0)
@@ -807,12 +808,7 @@ impl CdpDriver {
 
     /// A pixel width argument: a whole number, and wide enough to be a page
     /// rather than a thumbnail.
-    fn pixel_flag(
-        &self,
-        argv: &[String],
-        command: &str,
-        flag: &str,
-    ) -> Result<u32, BrowserError> {
+    fn pixel_flag(&self, argv: &[String], command: &str, flag: &str) -> Result<u32, BrowserError> {
         let raw = flag_value(argv, flag)
             .ok_or_else(|| self.unsupported(&format!("{command} (missing {flag})")))?;
         raw.trim()
@@ -835,12 +831,8 @@ impl CdpDriver {
         width: u32,
         height: u32,
     ) -> Result<(), BrowserError> {
-        let params = emulation::SetDeviceMetricsOverrideParams::new(
-            width as i64,
-            height as i64,
-            1.0,
-            false,
-        );
+        let params =
+            emulation::SetDeviceMetricsOverrideParams::new(width as i64, height as i64, 1.0, false);
         page.execute(params)
             .await
             .map_err(|e| self.cdp_err(argv, e))?;

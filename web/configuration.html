@@ -273,7 +273,13 @@ terminal = true    # shell calls allowed
 files    = true    # file reads and writes allowed
 browser  = false   # browser tools are not registered at all
 memory   = false   # memory is read-only; writes stay on ask
+design   = true    # artboards, the design gate, versions and export
 </code></pre>
+<p class="my-3 leading-relaxed">The <code>design</code> group registers the <code>design_*</code> tools. It grants the two</p>
+<p class="my-3 leading-relaxed">filesystem capabilities and nothing else: a rendered gate needs <code>browser</code> and a</p>
+<p class="my-3 leading-relaxed">design-system import from a network source needs <code>network.outbound</code>, and those</p>
+<p class="my-3 leading-relaxed">stay separate decisions. Without them the tool refuses and says what it needs</p>
+<p class="my-3 leading-relaxed">instead of quietly skipping the check.</p>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li>An absent <code>[tools]</code> section means every group enabled, which is what a fresh install gets.</li>
 <li>Selecting a group promotes its normal operations to allow.</li>

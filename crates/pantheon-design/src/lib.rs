@@ -36,9 +36,7 @@ pub use document_group::{
     Artboard, Bbox, Comment, CommentStatus,
 };
 pub use export_group::{export, export_with_pages, ExportFormat, ExportOutcome};
-pub use gate_group::{
-    audit, repair, Finding, GateReport, Repair, Rule, Severity, AuditRequest,
-};
+pub use gate_group::{audit, repair, AuditRequest, Finding, GateReport, Repair, Rule, Severity};
 pub use render_group::{
     CaptureRequest, PageImage, RenderReport, RenderRequest, Renderer, WidthReport,
 };
@@ -138,9 +136,8 @@ mod tests {
 
     #[test]
     fn an_error_carries_a_code_and_a_next_step() {
-        let err = DesignError::new("DESIGN_NOPE", "there is no artboard").with_remediation(
-            "run design_list",
-        );
+        let err = DesignError::new("DESIGN_NOPE", "there is no artboard")
+            .with_remediation("run design_list");
         assert_eq!(err.to_string(), "DESIGN_NOPE: there is no artboard");
         let host = to_pantheon_error(err);
         assert_eq!(host.code, "DESIGN_NOPE");

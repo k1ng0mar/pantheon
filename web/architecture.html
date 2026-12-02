@@ -206,6 +206,24 @@
 <p class="my-3 leading-relaxed">The security backbone: fine-grained capabilities (<code>filesystem.read</code>, <code>shell.execute</code>, <code>git.push</code>, <code>memory.write</code>, <code>agent.spawn</code>, ...) mapped through per-agent policies. Knowing something never means being allowed to do something: skills, memories, and tool descriptions inform; only the policy permits.</p>
 <h2 id="execution" class="text-xl font-bold tracking-tight mt-10 mb-3">Execution</h2>
 <p class="my-3 leading-relaxed">Tools run inside sandbox boundaries chosen by the policy (process isolation up to containers and strict namespace jails - there is no VM backend). A boundary that cannot start fails closed: the tool reports <code>SANDBOX_UNAVAILABLE</code> instead of running unconfined. File writes go through atomic apply with checkpoints and rollback.</p>
+<h2 id="design-studio" class="text-xl font-bold tracking-tight mt-10 mb-3">Design Studio</h2>
+<p class="my-3 leading-relaxed">Artboards are HTML files in the checkout under <code>.pantheon/design/</code>, flat or in a</p>
+<p class="my-3 leading-relaxed">studio folder, so turn changes, diffs and worktree merges cover them like any</p>
+<p class="my-3 leading-relaxed">other file. Everything around them is <code>pantheon-design</code>: artifact types and their</p>
+<p class="my-3 leading-relaxed">build contracts, design systems and their measured contrast, the model-free gate</p>
+<p class="my-3 leading-relaxed">and its repairs, versions, and export.</p>
+<p class="my-3 leading-relaxed">The gate has two halves. The static half reads HTML and CSS and needs nothing</p>
+<p class="my-3 leading-relaxed">else; the rendered half reads what a browser measured at real widths. The crate</p>
+<p class="my-3 leading-relaxed">never drives that browser itself - a host implements <code>Renderer</code> - so a machine</p>
+<p class="my-3 leading-relaxed">with no browser reports <code>render-unverified</code> as a finding instead of a silent</p>
+<p class="my-3 leading-relaxed">pass. The critic works the same way: the crate owns the rubric and the answer&#x27;s</p>
+<p class="my-3 leading-relaxed">shape, the host makes the auxiliary model call.</p>
+<p class="my-3 leading-relaxed">The document and its history have different lifetimes. The file belongs to the</p>
+<p class="my-3 leading-relaxed">checkout; versions, gate runs and slider values belong to the surface, in</p>
+<p class="my-3 leading-relaxed"><code>design.db</code>. One tool group, <code>[tools] design</code>, is the permission story: reading</p>
+<p class="my-3 leading-relaxed">and writing artboards need the filesystem capabilities the group grants, while a</p>
+<p class="my-3 leading-relaxed">rendered gate (<code>Browser</code>) and a network system import (<code>NetworkOutbound</code>) stay</p>
+<p class="my-3 leading-relaxed">separate policy decisions the tool refuses without.</p>
 <h2 id="memory-and-storage" class="text-xl font-bold tracking-tight mt-10 mb-3">Memory and storage</h2>
 <p class="my-3 leading-relaxed">Five memory layers (global → agent → project → task → ephemeral) behind one write path: suggest → permission → label the source → validate → store. Storage is SQLite by default: the event record, durable operation state, and a search index for sessions, all in one file.</p>
 <h2 id="secrets" class="text-xl font-bold tracking-tight mt-10 mb-3">Secrets</h2>
@@ -234,6 +252,7 @@
 <tr><td><code>pantheon-exec</code></td><td>Process/file execution engine, skills, plugins, supervision, sandbox levels + enforcement</td></tr>
 <tr><td><code>pantheon-tools</code></td><td>Callable tools + registry (builtins, memory/vault/session-search/skill tools)</td></tr>
 <tr><td><code>pantheon-web</code></td><td>Browser automation + web search</td></tr>
+<tr><td><code>pantheon-design</code></td><td>Design Studio: artboards, design systems, the model-free gate and its repairs, versions, export. The renderer and the critic are host-implemented seams</td></tr>
 <tr><td><code>pantheon-memory</code></td><td>Layers, write path, backends</td></tr>
 <tr><td><code>pantheon-secrets</code></td><td>Vaults, broker</td></tr>
 <tr><td><code>pantheon-providers</code></td><td>Adapters, catalog, backup chain</td></tr>

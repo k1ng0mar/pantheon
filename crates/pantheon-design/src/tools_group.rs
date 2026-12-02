@@ -292,15 +292,24 @@ fn bad(code: &'static str, message: &str) -> PantheonError {
 }
 
 /// Run one design tool. `args` is the raw JSON the model sent.
-pub fn dispatch(opts: &DesignOptions, name: &str, args: &str) -> std::result::Result<String, PantheonError> {
+pub fn dispatch(
+    opts: &DesignOptions,
+    name: &str,
+    args: &str,
+) -> std::result::Result<String, PantheonError> {
     let value: serde_json::Value = if args.trim().is_empty() {
         serde_json::json!({})
     } else {
-        serde_json::from_str(args).map_err(|e| bad("DESIGN_BAD_ARGS", &format!("arguments are not JSON: {e}")))?
+        serde_json::from_str(args)
+            .map_err(|e| bad("DESIGN_BAD_ARGS", &format!("arguments are not JSON: {e}")))?
     };
     let out = run(opts, name, &value).map_err(to_pantheon_error)?;
-    serde_json::to_string_pretty(&out)
-        .map_err(|e| bad("DESIGN_BAD_OUTPUT", &format!("could not serialize the result: {e}")))
+    serde_json::to_string_pretty(&out).map_err(|e| {
+        bad(
+            "DESIGN_BAD_OUTPUT",
+            &format!("could not serialize the result: {e}"),
+        )
+    })
 }
 
 fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
@@ -343,8 +352,7 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
             let note = arg(args, "note").unwrap_or_default();
             let saved = doc::write(opts.root(), &studio, &artboard, html)?;
             let store = opts.store()?;
-            let studio_id =
-                store.upsert_studio(&opts.root_id(), &saved.studio, "", "")?;
+            let studio_id = store.upsert_studio(&opts.root_id(), &saved.studio, "", "")?;
             let v = store.push_version(
                 studio_id,
                 &saved.name,
@@ -521,9 +529,7 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
             if let Some(values) = args.get("values").and_then(serde_json::Value::as_object) {
                 let incoming: BTreeMap<String, String> = values
                     .iter()
-                    .filter_map(|(key, value)| {
-                        value.as_str().map(|v| (key.clone(), v.to_string()))
-                    })
+                    .filter_map(|(key, value)| value.as_str().map(|v| (key.clone(), v.to_string())))
                     .collect();
                 saved.extend(incoming);
                 store.set_knob_values(studio_row, &file, &saved)?;
@@ -608,11 +614,8 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
             let format_value = arg(args, "format")
                 .ok_or_else(|| crate::DesignError::new("DESIGN_BAD_ARGS", "format is required"))?;
             let format = ExportFormat::parse(&format_value).ok_or_else(|| {
-                crate::DesignError::new(
-                    "DESIGN_BAD_ARGS",
-                    format!("unknown format {format_value}"),
-                )
-                .with_remediation("use html, zip, design.md, handoff, pdf or pptx")
+                crate::DesignError::new("DESIGN_BAD_ARGS", format!("unknown format {format_value}"))
+                    .with_remediation("use html, zip, design.md, handoff, pdf or pptx")
             })?;
             let store = opts.store()?;
             let studio_row = store.upsert_studio(&opts.root_id(), &studio, "", "")?;
@@ -661,10 +664,7 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                         crate::digest(&standalone)
                     ));
                     std::fs::write(&file, &standalone).map_err(|e| {
-                        crate::DesignError::new(
-                            "DESIGN_WRITE",
-                            format!("{}: {e}", file.display()),
-                        )
+                        crate::DesignError::new("DESIGN_WRITE", format!("{}: {e}", file.display()))
                     })?;
                     let captured = opts.renderer.capture(&CaptureRequest {
                         file: file.clone(),
