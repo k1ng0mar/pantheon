@@ -33,6 +33,15 @@ jobs:
         run: |
           cargo fmt --all
           cargo fmt --all --manifest-path desktop/src-tauri/Cargo.toml
+      # The desktop is a separate workspace with its own lockfile. Adding a path
+      # dependency there (a crate the desktop already builds against) leaves that
+      # lock stale, and every desktop job runs `--locked`. Resolving it here is
+      # the same shape as the formatting above: the toolchain writes what the
+      # maintainer cannot, and `ci/fmt` carries it. Cargo keeps the versions that
+      # are already locked and adds only what the new edge needs, so this never
+      # upgrades an unrelated dependency.
+      - name: resolve the desktop lockfile from its manifest
+        run: cargo metadata --manifest-path desktop/src-tauri/Cargo.toml --format-version 1 > /dev/null
       - name: regenerate the docs pages
         run: python3 web/build.py
       - name: publish when there is anything to publish

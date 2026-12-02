@@ -13,7 +13,7 @@
 //! Nothing in this module makes a decision the runtime did not already make.
 
 use pantheon_api::model::AuxiliaryKind;
-use pantheon_design::critic_group::{messages, parse, Critic, Critique, CritiqueRequest};
+use pantheon_design::critic_group::{CallbackCritic, Critic};
 use pantheon_design::tools_group::DesignOptions;
 use pantheon_design::DesignError;
 use pantheon_providers::OneShotClient;
@@ -22,45 +22,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The critic: the `[verify]` auxiliary model, asked the design rubric.
-struct AuxCritic {
-    client: OneShotClient,
-}
-
-impl Critic for AuxCritic {
-    fn critique(&self, req: &CritiqueRequest) -> Result<Critique, DesignError> {
-        let (system, user) = messages(req);
-        let reply = self
-            .client
-            .complete(&format!("{system}\n\n{user}"))
-            .map_err(|e| {
-                DesignError::new(
-                    "DESIGN_CRITIC_FAILED",
-                    format!("the critic model call failed: {}", e.cause),
-                )
-                .with_remediation("check the [verify] slot's endpoint and model")
-            })?;
-        // An answer that is not the rubric's object is no review at all: it
-        // must never become a silent pass.
-        let mut critique = parse(&reply).ok_or_else(|| {
-            DesignError::new(
-                "DESIGN_CRITIC_UNREADABLE",
-                "the critic's reply was not the JSON object the rubric asks for",
-            )
-            .with_remediation("run design_critique again, or read the design yourself")
-        })?;
-        critique.model = self.client.target.model.clone();
-        Ok(critique)
-    }
-}
-
-/// The critic for this session, or `None` when `[verify]` is unconfigured
-/// (the slot is off by default, so this is the ordinary case).
+///
+/// The rubric, the request shape and the parse are the design crate's; this
+/// supplies the one model call, so the desktop can reuse the same critic with
+/// its own provider settings and no second implementation.
 pub fn critic(
     policy: &pantheon_api::model::ModelPolicy,
     api_key: Option<pantheon_secrets::SecretValue>,
 ) -> Option<Arc<dyn Critic>> {
     let client = OneShotClient::from_policy(policy, AuxiliaryKind::Verify, api_key, 900)?;
-    Some(Arc::new(AuxCritic { client }))
+    let model = client.target.model.clone();
+    Some(Arc::new(CallbackCritic {
+        model,
+        complete: Arc::new(move |prompt: &str| {
+            client.complete(prompt).map_err(|e| {
+                DesignError::new(
+                    "DESIGN_CRITIC_FAILED",
+                    format!("the critic model call failed: {}", e.cause),
+                )
+                .with_remediation("check the [verify] slot's endpoint and model")
+            })
+        }),
+    }))
 }
 
 /// The options the `design_*` tools run with.

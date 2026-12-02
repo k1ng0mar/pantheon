@@ -222,6 +222,34 @@ pub trait Critic: Send + Sync {
     fn critique(&self, req: &CritiqueRequest) -> Result<Critique>;
 }
 
+/// A critic whose model call is the host's, so no surface has to write the
+/// rubric, the request shape or the parse a second time. The host supplies one
+/// single-shot completion; everything above it is this crate's.
+pub struct CallbackCritic {
+    /// The prompt in, the reply text out.
+    pub complete: std::sync::Arc<dyn Fn(&str) -> Result<String, DesignError> + Send + Sync>,
+    /// Which model answers, so a stored review can be read years later.
+    pub model: String,
+}
+
+impl Critic for CallbackCritic {
+    fn critique(&self, req: &CritiqueRequest) -> Result<Critique> {
+        let (system, user) = messages(req);
+        let reply = (self.complete)(&format!("{system}\n\n{user}"))?;
+        // An answer that is not the rubric's object is no review at all: it
+        // must never become a silent pass.
+        let mut critique = parse(&reply).ok_or_else(|| {
+            DesignError::new(
+                "DESIGN_CRITIC_UNREADABLE",
+                "the critic's reply was not the JSON object the rubric asks for",
+            )
+            .with_remediation("run the review again, or read the design yourself")
+        })?;
+        critique.model = self.model.clone();
+        Ok(critique)
+    }
+}
+
 /// A host with no critic model configured. Failing here is honest: the
 /// studio says no review ran, instead of reporting a silent pass.
 #[derive(Clone, Debug, Default)]

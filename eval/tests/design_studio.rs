@@ -45,8 +45,10 @@ fn the_tool_group_is_a_new_group_and_reads_as_one() {
     assert_eq!(ToolGroup::all().len(), 17);
     // Absent means on, like every other group.
     assert!(ToolsSection::default().is_enabled(ToolGroup::Design));
-    let mut section = ToolsSection::default();
-    section.design = Some(false);
+    let section = ToolsSection {
+        design: Some(false),
+        ..Default::default()
+    };
     assert!(!section.is_enabled(ToolGroup::Design));
     // A setup answer that leaves everything on writes no section at all.
     assert!(ToolsSection::from_enabled(&ToolGroup::all()).is_none());

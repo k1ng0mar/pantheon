@@ -30,7 +30,9 @@ pub mod systems_group;
 pub mod tools_group;
 pub mod types_group;
 
-pub use critic_group::{Critic, Critique, CritiqueIssue, CritiqueRequest, CritiqueVerdict};
+pub use critic_group::{
+    CallbackCritic, Critic, Critique, CritiqueIssue, CritiqueRequest, CritiqueVerdict,
+};
 pub use document_group::{
     artboard_name, artboard_path, comments, list, read, resolve_comment, save_comments, write,
     Artboard, Bbox, Comment, CommentStatus,

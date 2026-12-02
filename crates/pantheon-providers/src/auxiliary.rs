@@ -2347,6 +2347,23 @@ pub mod one_shot {
             })
         }
 
+        /// A client for a target the host resolved itself, rather than one it
+        /// read from a run's policy: the desktop keeps its own provider
+        /// settings, and this is the same client either way.
+        pub fn from_target(
+            target: DefaultModel,
+            api_key: Option<SecretValue>,
+            timeout_secs: u64,
+            max_tokens: u32,
+        ) -> Self {
+            Self {
+                target,
+                transport: aux_transport(timeout_secs.max(1)),
+                api_key,
+                max_tokens: max_tokens.clamp(64, 8192),
+            }
+        }
+
         /// Test seam: replay a canned response through any transport.
         pub fn with_transport(mut self, transport: Box<dyn ChatTransport>) -> Self {
             self.transport = transport;
