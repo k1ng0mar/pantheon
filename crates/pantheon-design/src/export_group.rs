@@ -248,32 +248,36 @@ pub fn export_with_pages(
     match format {
         ExportFormat::Pdf | ExportFormat::Pptx => {
             require_pages(format, docs, pages)?;
-            if format == ExportFormat::Pdf {
+            let (path, bytes, note) = if format == ExportFormat::Pdf {
                 let path = dir.join(format!("{clean_title}.pdf"));
                 let bytes = write_pdf(&path, title, pages)?;
-                notes.push(format!(
-                    "one page per screen at {} x {} pixels, scaled to points",
-                    pages[0].width, pages[0].height
-                ));
-                return Ok(ExportOutcome {
-                    format: "pdf",
-                    path: path.display().to_string(),
+                (
+                    path,
                     bytes,
-                    notes,
-                });
-            }
-            let path = dir.join(format!("{clean_title}.pptx"));
-            let bytes = write_pptx(&path, title, pages)?;
-            notes.push(format!(
-                "one slide per screen, each the rendered image at {} x {} pixels",
-                pages[0].width, pages[0].height
-            ));
-            return Ok(ExportOutcome {
-                format: "pptx",
+                    format!(
+                        "one page per screen at {} x {} pixels, scaled to points",
+                        pages[0].width, pages[0].height
+                    ),
+                )
+            } else {
+                let path = dir.join(format!("{clean_title}.pptx"));
+                let bytes = write_pptx(&path, title, pages)?;
+                (
+                    path,
+                    bytes,
+                    format!(
+                        "one slide per screen, each the rendered image at {} x {} pixels",
+                        pages[0].width, pages[0].height
+                    ),
+                )
+            };
+            notes.push(note);
+            Ok(ExportOutcome {
+                format: format.as_str(),
                 path: path.display().to_string(),
                 bytes,
                 notes,
-            });
+            })
         }
         ExportFormat::Html => {
             let mut total = 0u64;
@@ -422,7 +426,7 @@ fn write_pdf(path: &Path, title: &str, pages: &[PageImage]) -> Result<u64> {
     }
 
     impl Pdf {
-        fn new() -> Self {
+        fn start() -> Self {
             let mut out = Vec::with_capacity(64 * 1024);
             out.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
             Self {
@@ -471,7 +475,7 @@ fn write_pdf(path: &Path, title: &str, pages: &[PageImage]) -> Result<u64> {
         .map(|index| format!("{} 0 R", 3 + index * 3))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut pdf = Pdf::new();
+    let mut pdf = Pdf::start();
     pdf.object(1, "<< /Type /Catalog /Pages 2 0 R >>");
     pdf.object(
         2,

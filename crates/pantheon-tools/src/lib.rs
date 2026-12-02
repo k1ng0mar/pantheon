@@ -24,7 +24,6 @@ pub mod tools_group;
 pub mod builtins {
     pub use crate::tools_group::builtins::*;
 }
-pub mod arg_repair;
 pub mod code_mode {
     pub use crate::tools_group::code_mode::*;
 }

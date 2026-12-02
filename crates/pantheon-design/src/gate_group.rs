@@ -410,7 +410,7 @@ fn colour_findings(_html: &str, css: &str, system: Option<&DesignSystem>) -> Vec
         let mut drift = Vec::new();
         for (_, _, found) in hex_spans(css) {
             if colour::nearest(found, &tokens, colour::SNAP).is_none()
-                && !drift.iter().any(|c: &Rgb| *c == found)
+                && !drift.contains(&found)
             {
                 drift.push(found);
             }
@@ -787,13 +787,10 @@ fn prop_findings(html: &str) -> Vec<Finding> {
             ),
         ));
     }
+    // Both knob findings are about the declaration itself, so they land in
+    // the structure family.
     for (rule, message) in document_group::audit_knobs(html) {
-        let family = if rule == "knobs-unbound" {
-            Family::Structure
-        } else {
-            Family::Structure
-        };
-        out.push(should(rule, family, message));
+        out.push(should(rule, Family::Structure, message));
     }
     out
 }

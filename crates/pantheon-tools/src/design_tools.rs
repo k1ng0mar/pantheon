@@ -6,10 +6,11 @@
 //! design group is the permission story and no new capability is needed.
 
 use pantheon_api::error::PantheonError;
+use pantheon_api::message::ToolSchema;
 use pantheon_design::tools_group::{self as design, DesignOptions};
 use std::sync::Arc;
 
-use crate::tools::{ToolRegistry, ToolSchema};
+use crate::tools::ToolRegistry;
 
 /// Register every design tool. The caller decides whether the group is
 /// enabled; a disabled group must not call this at all.
