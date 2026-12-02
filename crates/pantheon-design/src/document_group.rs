@@ -1259,11 +1259,13 @@ body { background: var(--bg); padding: var(--gutter); }</style></head><body>x</b
 
     #[test]
     fn props_apply_and_unknown_markers_stay() {
-        let html = r#"<html><head><script type="application/json" id="dh-props">{"props":[
+        // `##` because the JSON carries a `"#start"` value, whose first two
+        // characters would close a single-hash raw string.
+        let html = r##"<html><head><script type="application/json" id="dh-props">{"props":[
  {"key":"name","label":"Name","type":"text","default":"Acme"},
  {"key":"cta","label":"Call to action","type":"link","default":"#start"},
  {"key":"promo","label":"Promo","type":"toggle","default":"true"}]}</script></head>
-<body><h1>{{name}}</h1><a href="{{cta}}">Start</a>{{#promo}}<p>Offer</p>{{/promo}}<p>{{left}}</p></body></html>"#;
+<body><h1>{{name}}</h1><a href="{{cta}}">Start</a>{{#promo}}<p>Offer</p>{{/promo}}<p>{{left}}</p></body></html>"##;
         let out = apply_props(html, &BTreeMap::new());
         assert!(out.contains("<h1>Acme</h1>"));
         assert!(out.contains("href=\"#start\""));

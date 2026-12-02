@@ -2363,6 +2363,7 @@ version = "1.2.0"
 dependencies = [
  "pantheon-agent",
  "pantheon-api",
+ "pantheon-design",
  "pantheon-exec",
  "pantheon-extensions",
  "pantheon-gateway",
@@ -2440,6 +2441,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pantheon-design"
+version = "1.2.0"
+dependencies = [
+ "pantheon-api",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "pantheon-doctor"
 version = "1.2.0"
 dependencies = [
@@ -2466,6 +2480,7 @@ dependencies = [
  "pantheon-agent",
  "pantheon-api",
  "pantheon-dashboard",
+ "pantheon-design",
  "pantheon-exec",
  "pantheon-extensions",
  "pantheon-gateway",
@@ -2642,6 +2657,7 @@ dependencies = [
  "libc",
  "pantheon-agent",
  "pantheon-api",
+ "pantheon-design",
  "pantheon-exec",
  "pantheon-extensions",
  "pantheon-gateway",
@@ -2708,6 +2724,7 @@ name = "pantheon-tools"
 version = "1.2.0"
 dependencies = [
  "pantheon-api",
+ "pantheon-design",
  "pantheon-exec",
  "pantheon-extensions",
  "pantheon-memory",
@@ -2734,6 +2751,7 @@ dependencies = [
  "pantheon-agent",
  "pantheon-api",
  "pantheon-dashboard",
+ "pantheon-design",
  "pantheon-doctor",
  "pantheon-exec",
  "pantheon-extensions",
@@ -2765,6 +2783,7 @@ dependencies = [
  "chromiumoxide",
  "futures",
  "pantheon-api",
+ "pantheon-design",
  "pantheon-exec",
  "pantheon-secrets",
  "pantheon-tools",
