@@ -368,7 +368,7 @@ fn structure_findings(html: &str) -> Vec<Finding> {
     out
 }
 
-fn colour_findings(html: &str, css: &str, system: Option<&DesignSystem>) -> Vec<Finding> {
+fn colour_findings(_html: &str, css: &str, system: Option<&DesignSystem>) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut pairs = 0usize;
     for rule in css_rules(css) {

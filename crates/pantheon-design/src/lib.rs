@@ -36,7 +36,7 @@ pub use document_group::{
     Artboard, Bbox, Comment, CommentStatus,
 };
 pub use export_group::{export, export_with_pages, ExportFormat, ExportOutcome};
-pub use gate_group::{audit, repair, AuditRequest, Finding, GateReport, Repair, Rule, Severity};
+pub use gate_group::{audit, repair, AuditRequest, Finding, GateReport, Repair, Severity};
 pub use render_group::{
     CaptureRequest, PageImage, RenderReport, RenderRequest, Renderer, WidthReport,
 };

@@ -306,7 +306,7 @@ pub fn export_with_pages(
             let mut zip = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            let mut write =
+            let write =
                 |zip: &mut zip::ZipWriter<std::fs::File>, name: &str, body: &str| -> Result<()> {
                     zip.start_file(name, options)
                         .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{name}: {e}")))?;

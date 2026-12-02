@@ -708,7 +708,7 @@ pub fn read_knobs(html: &str) -> KnobSet {
                 dropped += 1;
                 continue;
             };
-            if !uses(sheet, &knob.name) {
+            if !uses(&sheet, &knob.name) {
                 dropped += 1;
                 continue;
             }
