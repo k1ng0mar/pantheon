@@ -239,9 +239,7 @@ impl Critic for NoCritic {
                 self.reason.clone()
             },
         )
-        .with_remediation(
-            "pin a critic model in the [verify] aux slot, or skip the review",
-        ))
+        .with_remediation("pin a critic model in the [verify] aux slot, or skip the review"))
     }
 }
 
@@ -257,7 +255,10 @@ mod tests {
         assert_eq!(critique.verdict, CritiqueVerdict::Ship);
         assert!(!critique.has_must_fix());
         assert_eq!(critique.issues.len(), 1);
-        assert_eq!(critique.fix_lines()[0], "[P1] The footer is tight -> Add 24px above it");
+        assert_eq!(
+            critique.fix_lines()[0],
+            "[P1] The footer is tight -> Add 24px above it"
+        );
     }
 
     #[test]

@@ -82,7 +82,9 @@ impl DesignSystem {
     }
 
     pub fn role(&self, role: &str) -> Option<Rgb> {
-        self.roles.get(role).and_then(|value| colour::parse_hex(value))
+        self.roles
+            .get(role)
+            .and_then(|value| colour::parse_hex(value))
     }
 
     /// Pairs that must pass, and how far they must pass. Text needs 4.5:1;
@@ -182,7 +184,12 @@ impl DesignSystem {
     pub fn from_design_md(text: &str) -> Option<Self> {
         let name = text
             .lines()
-            .find_map(|line| line.trim().strip_prefix("# ").map(str::trim).map(str::to_string))
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("# ")
+                    .map(str::trim)
+                    .map(str::to_string)
+            })
             .filter(|n| !n.is_empty())?;
         let mut roles = BTreeMap::new();
         let mut rules = Vec::new();
@@ -277,7 +284,9 @@ impl DesignSystem {
     /// The folder a bound system lives in, inside the checkout, so the
     /// document and the system that governs it travel together.
     pub fn bound(root: &Path) -> Option<Self> {
-        let dir = crate::document_group::design_dir(root, false).ok()??.join("system");
+        let dir = crate::document_group::design_dir(root, false)
+            .ok()??
+            .join("system");
         let text = std::fs::read_to_string(dir.join("DESIGN.md")).ok()?;
         let mut system = DesignSystem::from_design_md(&text)?;
         system.kind = SystemKind::Css;
@@ -479,7 +488,11 @@ mod tests {
         assert_eq!(system.role("text"), colour::parse_hex("#16150f"));
         assert_eq!(system.role("accent"), colour::parse_hex("#b3341f"));
         assert!(system.role("radius").is_none());
-        assert!(system.contrast_findings().is_empty(), "{:?}", system.contrast_findings());
+        assert!(
+            system.contrast_findings().is_empty(),
+            "{:?}",
+            system.contrast_findings()
+        );
         assert!(system.tokens_css.contains("--ground: #faf9f6;"));
     }
 
@@ -487,7 +500,11 @@ mod tests {
     fn a_failing_pair_is_moved_and_the_move_is_recorded() {
         let css = ":root { --bg: #ffffff; --text: #eeeeee; --accent: #ffee00; }";
         let system = DesignSystem::from_css("Weak", css);
-        assert!(system.contrast_findings().is_empty(), "{:?}", system.contrast_findings());
+        assert!(
+            system.contrast_findings().is_empty(),
+            "{:?}",
+            system.contrast_findings()
+        );
         assert!(!system.adjustments.is_empty());
         assert!(system.adjustments[0].contains("text moved from #eeeeee"));
     }

@@ -104,7 +104,10 @@ fn a_static_gate_run_names_what_is_wrong_and_passes_a_sound_page() {
     });
     assert_eq!(sound.verdict, "pass");
     let sound_rules: Vec<&str> = sound.findings.iter().map(|f| f.rule).collect();
-    assert!(sound_rules.contains(&"render-unverified"), "{sound_rules:?}");
+    assert!(
+        sound_rules.contains(&"render-unverified"),
+        "{sound_rules:?}"
+    );
 
     let flawed = page().replace(
         "<h1>A clinic in Leeds</h1>",
@@ -123,10 +126,7 @@ fn a_static_gate_run_names_what_is_wrong_and_passes_a_sound_page() {
     assert!(rules.contains(&"placeholder-copy"), "{rules:?}");
     assert!(rules.contains(&"tell-eyebrow"), "{rules:?}");
     assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.severity == Severity::Must),
+        report.findings.iter().any(|f| f.severity == Severity::Must),
         "a placeholder is a must"
     );
 }
@@ -202,10 +202,19 @@ fn exports_that_need_a_rendered_page_refuse_by_name() {
         props: BTreeMap::new(),
         knobs: BTreeMap::new(),
     }];
-    let zip = export_group::export(&root, export_group::ExportFormat::Zip, "Clinic", &docs, None)
-        .expect("a zip export needs no renderer");
+    let zip = export_group::export(
+        &root,
+        export_group::ExportFormat::Zip,
+        "Clinic",
+        &docs,
+        None,
+    )
+    .expect("a zip export needs no renderer");
     assert!(std::path::Path::new(&zip.path).is_file());
-    for format in [export_group::ExportFormat::Pdf, export_group::ExportFormat::Pptx] {
+    for format in [
+        export_group::ExportFormat::Pdf,
+        export_group::ExportFormat::Pptx,
+    ] {
         let err = export_group::export(&root, format, "Clinic", &docs, None).unwrap_err();
         assert_eq!(err.code, "DESIGN_EXPORT_UNAVAILABLE");
     }

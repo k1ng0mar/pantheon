@@ -80,10 +80,7 @@ fn invalid(code: &'static str, cause: impl Into<String>) -> DesignError {
 fn leaf_name(name: &str) -> std::result::Result<String, DesignError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(invalid(
-            "DESIGN_BAD_NAME",
-            "a name is required".to_string(),
-        ));
+        return Err(invalid("DESIGN_BAD_NAME", "a name is required".to_string()));
     }
     let valid = (1..=64).contains(&trimmed.len())
         && !trimmed.starts_with('.')
@@ -157,9 +154,9 @@ pub fn design_dir(root: &Path, create: bool) -> Result<Option<PathBuf>> {
             Err(_) => return Ok(None),
         }
     }
-    let dir = dir.canonicalize().map_err(|e| {
-        invalid("DESIGN_NO_DIR", format!("{DIR} is unreadable: {e}"))
-    })?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| invalid("DESIGN_NO_DIR", format!("{DIR} is unreadable: {e}")))?;
     if !dir.starts_with(&root) {
         return Err(invalid(
             "DESIGN_DIR_ESCAPE",
@@ -174,8 +171,12 @@ pub fn design_dir(root: &Path, create: bool) -> Result<Option<PathBuf>> {
 pub fn artboard_path(root: &Path, studio: &str, name: &str) -> Result<PathBuf> {
     let file = artboard_name(name)?;
     let studio = studio_name(studio)?;
-    let dir = design_dir(root, true)?
-        .ok_or_else(|| invalid("DESIGN_NO_DIR", "the design folder is unavailable".to_string()))?;
+    let dir = design_dir(root, true)?.ok_or_else(|| {
+        invalid(
+            "DESIGN_NO_DIR",
+            "the design folder is unavailable".to_string(),
+        )
+    })?;
     if studio.is_empty() {
         return Ok(dir.join(file));
     }
@@ -315,7 +316,9 @@ pub fn list(root: &Path) -> Result<Vec<Artboard>> {
             boards.extend(artboards_in(&entry.path(), &name));
         }
     }
-    boards.sort_by(|a, b| (a.studio.as_str(), a.name.as_str()).cmp(&(b.studio.as_str(), b.name.as_str())));
+    boards.sort_by(|a, b| {
+        (a.studio.as_str(), a.name.as_str()).cmp(&(b.studio.as_str(), b.name.as_str()))
+    });
     boards.truncate(MAX_ARTBOARDS);
     Ok(boards)
 }
@@ -488,8 +491,12 @@ pub fn save_comments(root: &Path, list: &[Comment]) -> Result<()> {
             "the comment list is too large".to_string(),
         ));
     }
-    let dir = design_dir(root, true)?
-        .ok_or_else(|| invalid("DESIGN_NO_DIR", "the design folder is unavailable".to_string()))?;
+    let dir = design_dir(root, true)?.ok_or_else(|| {
+        invalid(
+            "DESIGN_NO_DIR",
+            "the design folder is unavailable".to_string(),
+        )
+    })?;
     write_atomic(&dir.join("comments.json"), &text)
 }
 
@@ -635,7 +642,9 @@ impl Knob {
         let name_ok = self.name.starts_with("--")
             && self.name.len() > 2
             && self.name.len() <= 50
-            && self.name[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && self.name[2..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
         if !name_ok {
             return false;
         }
@@ -874,10 +883,7 @@ fn safe_value(value: &str) -> bool {
 }
 
 /// Keep only values that belong to a knob and are safe to write as CSS.
-pub fn sanitize_knobs(
-    knobs: &[Knob],
-    values: &BTreeMap<String, String>,
-) -> Vec<(String, String)> {
+pub fn sanitize_knobs(knobs: &[Knob], values: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for knob in knobs {
         let Some(raw) = values.get(&knob.name) else {
@@ -1177,7 +1183,10 @@ mod tests {
     #[test]
     fn names_refuse_traversal_and_hidden_files() {
         assert_eq!(artboard_name("home").unwrap(), "home.html");
-        assert_eq!(artboard_name("v2.home-page_x.html").unwrap(), "v2.home-page_x.html");
+        assert_eq!(
+            artboard_name("v2.home-page_x.html").unwrap(),
+            "v2.home-page_x.html"
+        );
         for bad in ["../x", "a/b", ".hidden", "a..b", "", "x y", "é"] {
             assert!(artboard_name(bad).is_err(), "{bad}");
         }
@@ -1193,7 +1202,10 @@ mod tests {
         let t = checkout();
         assert!(list(&t.0).unwrap().is_empty());
         let saved = write(&t.0, "", "home", "<h1>Hi</h1>").unwrap();
-        assert_eq!((saved.studio.as_str(), saved.path.as_str()), ("", ".pantheon/design/home.html"));
+        assert_eq!(
+            (saved.studio.as_str(), saved.path.as_str()),
+            ("", ".pantheon/design/home.html")
+        );
         write(&t.0, "launch", "hero", "<h1>Launch</h1>").unwrap();
         let all = list(&t.0).unwrap();
         assert_eq!(all.len(), 2);
@@ -1239,7 +1251,10 @@ h1 { color: var(--accent); padding: var(--hero); }</style>
         assert_eq!(set.knobs[0].name, "--hero");
         assert_eq!(set.dropped, 1);
         assert_eq!(
-            knob_css(&set.knobs, &BTreeMap::from([("--hero".to_string(), "400".to_string())])),
+            knob_css(
+                &set.knobs,
+                &BTreeMap::from([("--hero".to_string(), "400".to_string())])
+            ),
             ":root { --hero: 400px !important; }"
         );
         assert!(audit_knobs(html).is_empty());

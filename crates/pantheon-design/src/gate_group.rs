@@ -368,11 +368,7 @@ fn structure_findings(html: &str) -> Vec<Finding> {
     out
 }
 
-fn colour_findings(
-    html: &str,
-    css: &str,
-    system: Option<&DesignSystem>,
-) -> Vec<Finding> {
+fn colour_findings(html: &str, css: &str, system: Option<&DesignSystem>) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut pairs = 0usize;
     for rule in css_rules(css) {
@@ -420,11 +416,7 @@ fn colour_findings(
             }
         }
         if !drift.is_empty() {
-            let listed: Vec<String> = drift
-                .iter()
-                .take(3)
-                .map(|c| colour::hex(*c))
-                .collect();
+            let listed: Vec<String> = drift.iter().take(3).map(|c| colour::hex(*c)).collect();
             out.push(should(
                 "token-drift",
                 Family::Colour,
@@ -473,14 +465,19 @@ fn colour_findings(
 fn type_findings(css: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     let lower = css.to_ascii_lowercase();
-    let stock = ["inter", "geist", "poppins", "montserrat", "roboto", "open sans"];
+    let stock = [
+        "inter",
+        "geist",
+        "poppins",
+        "montserrat",
+        "roboto",
+        "open sans",
+    ];
     if let Some(used) = stock.iter().find(|face| lower.contains(**face)) {
         out.push(should(
             "type-stock-font",
             Family::Type,
-            format!(
-                "{used} is a default-reach face: it reads as unexamined rather than chosen"
-            ),
+            format!("{used} is a default-reach face: it reads as unexamined rather than chosen"),
         ));
     }
     if lower.contains("text-align: justify") {
@@ -654,7 +651,10 @@ fn content_findings(html: &str) -> Vec<Finding> {
         out.push(should(
             "tell-buzzwords",
             Family::Content,
-            format!("marketing words doing the work of facts: {}", hits.join(", ")),
+            format!(
+                "marketing words doing the work of facts: {}",
+                hits.join(", ")
+            ),
         ));
     }
     if count_of(&text, "—") >= 3 {
@@ -671,9 +671,9 @@ fn content_findings(html: &str) -> Vec<Finding> {
         .filter(|clause| !clause.is_empty())
         .collect();
     let words = |text: &str| text.split_whitespace().count();
-    let slogan = clauses.windows(2).any(|pair| {
-        pair[0].contains("not ") && words(pair[0]) <= 6 && words(pair[1]) <= 6
-    });
+    let slogan = clauses
+        .windows(2)
+        .any(|pair| pair[0].contains("not ") && words(pair[0]) <= 6 && words(pair[1]) <= 6);
     if slogan {
         out.push(note(
             "copy-not-x",
@@ -726,7 +726,9 @@ fn wire_findings(html: &str, css: &str) -> Vec<Finding> {
             ));
         }
     }
-    if html.to_ascii_lowercase().contains("<img") || css.to_ascii_lowercase().contains("background-image") {
+    if html.to_ascii_lowercase().contains("<img")
+        || css.to_ascii_lowercase().contains("background-image")
+    {
         out.push(should(
             "wire-imagery",
             Family::Wire,
@@ -757,7 +759,11 @@ fn prop_findings(html: &str) -> Vec<Finding> {
         .split("{{")
         .skip(1)
         .filter_map(|rest| rest.split("}}").next())
-        .map(|key| key.trim_start_matches('#').trim_start_matches('/').to_string())
+        .map(|key| {
+            key.trim_start_matches('#')
+                .trim_start_matches('/')
+                .to_string()
+        })
         .filter(|key| !key.is_empty() && key.len() < 40)
         .collect();
     let declared = document_group::props_schema(html);
@@ -772,7 +778,12 @@ fn prop_findings(html: &str) -> Vec<Finding> {
             Family::Structure,
             format!(
                 "{} has no field in dh-props, so it ships as braces",
-                missing.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                missing
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ));
     }
@@ -820,7 +831,10 @@ fn render_findings(report: Option<&RenderReport>) -> Vec<Finding> {
             out.push(must(
                 "render-empty",
                 Family::Layout,
-                format!("at {}px the page renders {}px tall", width.width, width.height),
+                format!(
+                    "at {}px the page renders {}px tall",
+                    width.width, width.height
+                ),
             ));
         }
         for problem in &width.clipped {
@@ -886,8 +900,8 @@ pub fn audit(req: &AuditRequest<'_>) -> GateReport {
     let mut waived = Vec::new();
     let mut kept = Vec::new();
     for finding in findings {
-        let allowed = allows(req.artifact_type, finding.family)
-            && !exempt(req.artifact_type, finding.rule);
+        let allowed =
+            allows(req.artifact_type, finding.family) && !exempt(req.artifact_type, finding.rule);
         if !allowed {
             continue;
         }
@@ -1139,7 +1153,9 @@ pub fn family_of(rule: &str) -> Family {
         }
     } else if rule.starts_with("type-") {
         Family::Type
-    } else if rule.starts_with("copy-") || rule.starts_with("placeholder-") || rule == "stat-unlabelled"
+    } else if rule.starts_with("copy-")
+        || rule.starts_with("placeholder-")
+        || rule == "stat-unlabelled"
     {
         Family::Content
     } else if rule.starts_with("motion-") {
@@ -1179,7 +1195,10 @@ p {{ font-size: 18px; line-height: 1.6; }}
 
     #[test]
     fn a_sound_page_passes_and_only_the_render_is_unverified() {
-        let report = audit_html(&page("<h1>A clinic in Leeds</h1><p>Book a nurse visit.</p>"), None);
+        let report = audit_html(
+            &page("<h1>A clinic in Leeds</h1><p>Book a nurse visit.</p>"),
+            None,
+        );
         assert_eq!(report.verdict, "pass");
         let rules: Vec<&str> = report.findings.iter().map(|f| f.rule).collect();
         assert!(rules.contains(&"render-unverified"), "{rules:?}");
@@ -1247,7 +1266,8 @@ p {{ font-size: 18px; line-height: 1.6; }}
         assert!(!is_waivable("contrast-pairs"));
         assert!(!is_waivable("render-clipped"));
         assert!(is_waivable("tell-pill"));
-        let marked = page("<h1>Clinic</h1><div data-dh-ignore=\"tell-eyebrow\" class=\"eyebrow\">NEW</div>");
+        let marked =
+            page("<h1>Clinic</h1><div data-dh-ignore=\"tell-eyebrow\" class=\"eyebrow\">NEW</div>");
         let report = audit_html(&marked, None);
         assert!(!report.findings.iter().any(|f| f.rule == "tell-eyebrow"));
     }
@@ -1290,10 +1310,7 @@ p {{ font-size: 18px; line-height: 1.6; }}
 ";
         let outcome = repair(broken, None);
         assert!(outcome.html.contains("</style>"));
-        assert!(outcome
-            .repairs
-            .iter()
-            .any(|r| r.rule == "unclosed-style"));
+        assert!(outcome.repairs.iter().any(|r| r.rule == "unclosed-style"));
         assert!(outcome.repairs.iter().any(|r| r.rule == "contrast-pairs"));
         let after = format!("{}</body></html>", outcome.html);
         let report = audit_html(&after, None);

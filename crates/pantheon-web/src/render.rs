@@ -48,10 +48,7 @@ impl ChromeRenderer {
     /// The path to render, or the reason this host will not open it.
     fn open(&self, file: &Path) -> Result<String, DesignError> {
         let canonical = file.canonicalize().map_err(|e| {
-            DesignError::new(
-                "DESIGN_RENDER_REFUSED",
-                format!("{}: {e}", file.display()),
-            )
+            DesignError::new("DESIGN_RENDER_REFUSED", format!("{}: {e}", file.display()))
         })?;
         if !canonical.is_file() {
             return Err(DesignError::new(

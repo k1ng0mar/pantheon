@@ -257,12 +257,7 @@ impl DesignStore {
         Ok(v)
     }
 
-    pub fn versions(
-        &self,
-        studio_id: i64,
-        artboard: &str,
-        limit: i64,
-    ) -> Result<Vec<VersionRow>> {
+    pub fn versions(&self, studio_id: i64, artboard: &str, limit: i64) -> Result<Vec<VersionRow>> {
         let mut stmt = self
             .conn
             .prepare(
@@ -297,11 +292,8 @@ impl DesignStore {
             .optional()
             .map_err(db_err)?
             .ok_or_else(|| {
-                DesignError::new(
-                    "DESIGN_NO_VERSION",
-                    format!("no version {v} of {artboard}"),
-                )
-                .with_remediation("run design_versions for the versions that exist")
+                DesignError::new("DESIGN_NO_VERSION", format!("no version {v} of {artboard}"))
+                    .with_remediation("run design_versions for the versions that exist")
             })
     }
 
@@ -407,7 +399,9 @@ mod tests {
     #[test]
     fn studios_are_one_per_checkout_and_name() {
         let store = store();
-        let first = store.upsert_studio("root", "", "website", "a clinic").unwrap();
+        let first = store
+            .upsert_studio("root", "", "website", "a clinic")
+            .unwrap();
         let again = store.upsert_studio("root", "launch", "", "").unwrap();
         assert_ne!(first, again);
         assert_eq!(store.upsert_studio("root", "", "", "").unwrap(), first);
@@ -429,13 +423,23 @@ mod tests {
         assert_eq!(first, 1);
         for n in 2..=5 {
             store
-                .push_version(studio, "home.html", "refine", "", &format!("<h1>{n}</h1>"), 3)
+                .push_version(
+                    studio,
+                    "home.html",
+                    "refine",
+                    "",
+                    &format!("<h1>{n}</h1>"),
+                    3,
+                )
                 .unwrap();
         }
         let rows = store.versions(studio, "home.html", 10).unwrap();
         assert_eq!(rows.len(), 3, "retention trims to three");
         assert_eq!(rows[0].v, 5);
-        assert_eq!(store.version_html(studio, "home.html", 5).unwrap(), "<h1>5</h1>");
+        assert_eq!(
+            store.version_html(studio, "home.html", 5).unwrap(),
+            "<h1>5</h1>"
+        );
         let err = store.version_html(studio, "home.html", 1).unwrap_err();
         assert_eq!(err.code, "DESIGN_NO_VERSION");
         // A second artboard numbers its own versions from one.
@@ -477,10 +481,8 @@ mod tests {
         let store = store();
         let studio = store.upsert_studio("root", "", "", "").unwrap();
         assert!(store.knob_values(studio, "home.html").unwrap().is_empty());
-        let values = std::collections::BTreeMap::from([(
-            "--hero".to_string(),
-            "128px".to_string(),
-        )]);
+        let values =
+            std::collections::BTreeMap::from([("--hero".to_string(), "128px".to_string())]);
         store.set_knob_values(studio, "home.html", &values).unwrap();
         assert_eq!(store.knob_values(studio, "home.html").unwrap(), values);
     }

@@ -164,10 +164,31 @@ mod tests {
 
     #[test]
     fn hex_round_trips_in_both_forms() {
-        assert_eq!(parse_hex("#c2410c"), Some(Rgb { r: 194, g: 65, b: 12 }));
+        assert_eq!(
+            parse_hex("#c2410c"),
+            Some(Rgb {
+                r: 194,
+                g: 65,
+                b: 12
+            })
+        );
         assert_eq!(parse_hex("c2410c"), parse_hex("#c2410c"));
-        assert_eq!(parse_hex("#fff"), Some(Rgb { r: 255, g: 255, b: 255 }));
-        assert_eq!(hex(Rgb { r: 194, g: 65, b: 12 }), "#c2410c");
+        assert_eq!(
+            parse_hex("#fff"),
+            Some(Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            })
+        );
+        assert_eq!(
+            hex(Rgb {
+                r: 194,
+                g: 65,
+                b: 12
+            }),
+            "#c2410c"
+        );
         for bad in ["", "#12", "#12345", "#gggggg", "red"] {
             assert!(parse_hex(bad).is_none(), "{bad}");
         }
@@ -176,7 +197,11 @@ mod tests {
     #[test]
     fn contrast_matches_the_wcag_ends() {
         let black = Rgb { r: 0, g: 0, b: 0 };
-        let white = Rgb { r: 255, g: 255, b: 255 };
+        let white = Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
         assert!((contrast(black, white) - 21.0).abs() < 0.01);
         assert!((contrast(white, white) - 1.0).abs() < 0.001);
         assert_eq!(contrast(black, white), contrast(white, black));

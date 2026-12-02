@@ -170,9 +170,7 @@ pub fn require_measured(report: &RenderReport) -> Result<()> {
             .clone()
             .unwrap_or_else(|| "the renderer returned no widths".to_string()),
     )
-    .with_remediation(
-        "set a browser backend in [browser], or run the static gate only",
-    ))
+    .with_remediation("set a browser backend in [browser], or run the static gate only"))
 }
 
 #[cfg(test)]

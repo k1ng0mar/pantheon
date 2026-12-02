@@ -55,7 +55,10 @@ impl Critic for AuxCritic {
 
 /// The critic for this session, or `None` when `[verify]` is unconfigured
 /// (the slot is off by default, so this is the ordinary case).
-pub fn critic(policy: &pantheon_api::model::ModelPolicy, api_key: Option<pantheon_secrets::SecretValue>) -> Option<Arc<dyn Critic>> {
+pub fn critic(
+    policy: &pantheon_api::model::ModelPolicy,
+    api_key: Option<pantheon_secrets::SecretValue>,
+) -> Option<Arc<dyn Critic>> {
     let client = OneShotClient::from_policy(policy, AuxiliaryKind::Verify, api_key, 900)?;
     Some(Arc::new(AuxCritic { client }))
 }
@@ -105,7 +108,10 @@ mod tests {
                 dark: false,
             })
             .unwrap();
-        assert!(!report.is_measured(), "the default renderer measures nothing");
+        assert!(
+            !report.is_measured(),
+            "the default renderer measures nothing"
+        );
         assert!(report.unavailable.is_some());
     }
 }
