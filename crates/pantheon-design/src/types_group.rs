@@ -156,6 +156,7 @@ pub fn infer_from_brief(brief: &str) -> Option<&'static ArtifactType> {
                 "marketing",
                 "homepage",
                 "startup",
+                "pricing",
             ],
         ),
         (

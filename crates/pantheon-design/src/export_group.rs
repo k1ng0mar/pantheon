@@ -1010,9 +1010,14 @@ mod page_export_tests {
         }
     }
 
-    /// Resolve a relationship target against the folder its `.rels` lives in.
+    /// Resolve a relationship target against the folder its owning part lives
+    /// in: `ppt/slides/_rels/slide1.xml.rels` owns `ppt/slides/`, and
+    /// `ppt/_rels/presentation.xml.rels` owns `ppt/`.
     fn resolve(rels_name: &str, target: &str) -> String {
-        let base = rels_name.strip_suffix("_rels/").unwrap_or("");
+        let base = match rels_name.split_once("/_rels/") {
+            Some((folder, _)) => folder,
+            None => "",
+        };
         let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
         for part in target.split('/') {
             match part {
@@ -1047,17 +1052,27 @@ mod page_export_tests {
         assert_eq!(text.matches("/Type /Page ").count(), 2);
         assert_eq!(text.matches("/Filter /DCTDecode").count(), 2);
         assert!(text.contains("(Clinic)"));
-        // startxref names a byte offset that really is the xref table.
-        let start = text.rfind("startxref").unwrap();
-        let offset: usize = text[start..]
-            .lines()
-            .nth(1)
+        // startxref names a byte offset that really is the xref table. The
+        // pages are embedded as raw JPEG, so the offset is checked against the
+        // bytes: the lossy text above moves by whatever it replaced.
+        let marker = bytes
+            .windows(b"startxref".len())
+            .position(|window| window == b"startxref")
+            .expect("a startxref")
+            + b"startxref".len();
+        let rest = &bytes[marker..];
+        let first = rest.iter().position(u8::is_ascii_digit).expect("an offset");
+        let last = first
+            + rest[first..]
+                .iter()
+                .position(|byte| !byte.is_ascii_digit())
+                .expect("the end of the offset");
+        let offset: usize = std::str::from_utf8(&rest[first..last])
             .unwrap()
-            .trim()
             .parse()
             .unwrap();
-        assert!(text[offset..].starts_with("xref"), "offset {offset}");
-        assert!(text.trim_end().ends_with("%%EOF"));
+        assert!(bytes[offset..].starts_with(b"xref"), "offset {offset}");
+        assert!(bytes.ends_with(b"%%EOF\n"));
     }
 
     #[test]

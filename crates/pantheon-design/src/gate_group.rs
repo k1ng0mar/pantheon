@@ -662,9 +662,13 @@ fn content_findings(html: &str) -> Vec<Finding> {
             "an em dash in nearly every sentence: a rhythm nobody writes by hand",
         ));
     }
-    // "Not X. Y.": two short clauses where the first denies something.
+    // "Not X. Y.": two short clauses where the first denies something. A line
+    // break ends a clause the same way a full stop does: body text loses the
+    // tags, so a heading and the paragraph after it are otherwise one run-on
+    // sentence.
     let clauses: Vec<&str> = lower
-        .split(". ")
+        .split('\n')
+        .flat_map(|line| line.split(". "))
         .map(str::trim)
         .filter(|clause| !clause.is_empty())
         .collect();

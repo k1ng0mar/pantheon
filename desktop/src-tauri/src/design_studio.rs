@@ -32,6 +32,7 @@ fn options(root: &Path) -> DesignOptions {
 /// The same options with the data dir and the config named, so a test never
 /// writes its versions into the operator's own `design.db`, and never
 /// inherits their `[tools]` or `[verify]`.
+#[cfg(test)]
 fn options_at(
     root: &Path,
     data_dir: &Path,

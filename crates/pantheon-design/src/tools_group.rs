@@ -473,7 +473,12 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                 widths,
                 profile: profile.clone(),
                 dark: false,
-            })?;
+            });
+            // That copy exists only so the renderer can open a document: the
+            // artboard itself is the one in the checkout. Remove it before any
+            // error can return, so a gate run leaves nothing behind.
+            let _ = std::fs::remove_file(&render_file);
+            let rendered = rendered?;
             let report = gate::audit(&gate::AuditRequest {
                 html: &html,
                 artifact_type,

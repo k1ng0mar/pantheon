@@ -1250,12 +1250,22 @@ h1 { color: var(--accent); padding: var(--hero); }</style>
         assert_eq!(set.knobs.len(), 1);
         assert_eq!(set.knobs[0].name, "--hero");
         assert_eq!(set.dropped, 1);
+        // A value inside the declared range is written as given; one outside
+        // it is clamped to the slider's own bounds, so the declaration is the
+        // envelope the design holds to.
+        assert_eq!(
+            knob_css(
+                &set.knobs,
+                &BTreeMap::from([("--hero".to_string(), "128".to_string())])
+            ),
+            ":root { --hero: 128px !important; }"
+        );
         assert_eq!(
             knob_css(
                 &set.knobs,
                 &BTreeMap::from([("--hero".to_string(), "400".to_string())])
             ),
-            ":root { --hero: 400px !important; }"
+            ":root { --hero: 160px !important; }"
         );
         assert!(audit_knobs(html).is_empty());
     }

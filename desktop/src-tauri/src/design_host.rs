@@ -175,7 +175,7 @@ pub fn shutdown() {
 mod tests {
     use super::*;
     use pantheon_api::config::{ModelSection, ToolsSection, VerifySection};
-    use pantheon_design::render_group::{RenderRequest, Renderer};
+    use pantheon_design::render_group::RenderRequest;
 
     fn browser_off() -> Config {
         Config {
