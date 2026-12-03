@@ -198,7 +198,6 @@ impl Renderer for ChromeRenderer {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
