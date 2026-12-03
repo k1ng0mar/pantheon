@@ -32,7 +32,7 @@ session, closed when the renderer is dropped or the app quits.
 
 | Invariant | Enforced in | Proved by |
 | --- | --- | --- |
-| only a staged document is opened; symlinks resolve before the check | `ChromeRenderer::open` (canonicalise, `is_file`, `starts_with(root)`) | `pantheon-web/src/render.rs` unit tests; `chrome_render.rs` refuses a document outside the folder |
+| only a staged document is opened; symlinks resolve before the check | `ChromeRenderer::open` (canonicalise, `is_file`, `starts_with(root)`) | `pantheon-web/src/render.rs::only_a_document_inside_a_root_is_opened` |
 | scripts never run | the staged policy | `chrome_render.rs::a_script_in_an_artboard_does_not_run` |
 | measurements describe the page | `browser/measure.rs` | `chrome_render.rs::a_tall_page_is_measured_and_captured_whole`, `two_widths_are_measured_and_reach_the_gate` |
 | each screen's own picture is in the export | `export_group::export_with_pages` | `chrome_render.rs::each_artboard_takes_its_own_picture_into_the_export`, `export_group::each_screen_embeds_its_own_capture_in_order` |

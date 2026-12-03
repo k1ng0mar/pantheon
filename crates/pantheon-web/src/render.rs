@@ -197,3 +197,74 @@ impl Renderer for ChromeRenderer {
         })
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-render-roots-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn request(file: PathBuf) -> RenderRequest {
+        RenderRequest {
+            file,
+            widths: vec![390],
+            profile: "website".into(),
+            dark: false,
+        }
+    }
+
+    /// A refused path never reaches the browser, so this needs no Chrome: what
+    /// is being checked is the folder rule, not the render.
+    #[test]
+    fn only_a_document_inside_a_root_is_opened() {
+        let root = temp_dir("root");
+        let outside = temp_dir("outside");
+        let inside = root.join("page.html");
+        std::fs::write(&inside, "<h1>in</h1>").unwrap();
+        let secret = outside.join("secret.html");
+        std::fs::write(&secret, "<h1>secret</h1>").unwrap();
+        let renderer = ChromeRenderer::new(None, vec![root.clone()]);
+
+        let refused = renderer.render(&request(secret.clone())).unwrap_err();
+        assert_eq!(refused.code, "DESIGN_RENDER_REFUSED");
+        assert!(refused.cause.contains("outside"), "{}", refused.cause);
+
+        // A link that points out of the folder resolves to its target, so the
+        // check sees where it really lands rather than where it sits.
+        #[cfg(unix)]
+        {
+            let link = root.join("link.html");
+            let _ = std::os::unix::fs::symlink(&secret, &link);
+            let refused = renderer.render(&request(link)).unwrap_err();
+            assert_eq!(refused.code, "DESIGN_RENDER_REFUSED");
+        }
+
+        // A folder is not a document, even inside a root.
+        let refused = renderer.render(&request(root.clone())).unwrap_err();
+        assert_eq!(refused.code, "DESIGN_RENDER_REFUSED");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// The gate and the export both stage through the crate, and the staged
+    /// copy is what carries the policy: a document written by an agent never
+    /// reaches the browser with its own.
+    #[test]
+    fn a_staged_copy_is_the_document_the_browser_sees() {
+        let file = pantheon_design::stage("<html><head></head><body>x</body></html>").unwrap();
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert!(body.contains(pantheon_design::STAGE_CSP), "{body}");
+        assert!(file.starts_with(pantheon_design::stage_dir()));
+        let _ = std::fs::remove_file(&file);
+    }
+}

@@ -47,7 +47,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features
 
       - name: test
-        run: cargo test --workspace --locked
+        # One run reports every failing binary, not the first: a crate that
+        # does not compile or a stale test used to hide the crates after it.
+        run: cargo test --workspace --locked --no-fail-fast
 
   audit:
     name: dependency advisories

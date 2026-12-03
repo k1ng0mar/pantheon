@@ -147,12 +147,12 @@ mod tests {
         let js = measure_js(390);
         assert!(js.contains("const W = 390;"));
         for key in [
-            "\"scroll_width\"",
+            "scroll_width: 0",
             "out.scroll_width",
             "out.height",
-            "out.clipped",
-            "out.text_over_image",
-            "out.unmeasured",
+            "clipped: []",
+            "text_over_image: []",
+            "unmeasured: []",
         ] {
             assert!(js.contains(key), "{key}");
         }
