@@ -87,7 +87,12 @@ Stage two, in this crate and in the host:
   text over a photograph with no colour behind it, which the document-level
   renderer cannot sample honestly.
 
-Still open on the same crate: the desktop's dedicated studio view (its canvas is
-unchanged), photo and asset sourcing, design-system imports from a live site or a
+The desktop has a dedicated studio view and its own host for both seams, resolved
+from the same `config.toml`: one headless browser for the life of the process
+when `[tools] browser` allows it, and the `[verify]` slot as the critic, keyed
+through the secrets broker. Its renderer opens only the system temp dir and the
+data dir, because the gate and the export each render their own copy there.
+
+Still open: photo and asset sourcing, design-system imports from a live site or a
 repository, and the dashboard's read-only studio page. None of them changes the
 boundaries above.
