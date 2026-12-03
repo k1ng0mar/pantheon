@@ -227,7 +227,8 @@ pub trait Critic: Send + Sync {
 /// single-shot completion; everything above it is this crate's.
 pub struct CallbackCritic {
     /// The prompt in, the reply text out.
-    pub complete: std::sync::Arc<dyn Fn(&str) -> Result<String, DesignError> + Send + Sync>,
+    pub complete:
+        std::sync::Arc<dyn Fn(&str) -> std::result::Result<String, DesignError> + Send + Sync>,
     /// Which model answers, so a stored review can be read years later.
     pub model: String,
 }
