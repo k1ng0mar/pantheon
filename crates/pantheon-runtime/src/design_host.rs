@@ -120,10 +120,7 @@ mod tests {
         assert!(options.critic.is_none());
         // A host with no source carries the reason, so a search names the
         // piece that is missing rather than "nothing matched".
-        let gap = options
-            .sourcing
-            .search("rooftop solar", 5)
-            .unwrap_err();
+        let gap = options.sourcing.search("rooftop solar", 5).unwrap_err();
         assert_eq!(gap.code, "DESIGN_NO_SOURCING");
         assert!(gap.cause.contains("no source here"), "{}", gap.cause);
         let report = options
