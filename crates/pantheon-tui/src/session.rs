@@ -11014,7 +11014,13 @@ fn design_options() -> pantheon_design::tools_group::DesignOptions {
     // No sourcing and no critic: the terminal resolves neither a browser
     // renderer's aux model nor a `[websearch]` provider on its own, so
     // `/design critic` and `/design asset search` report why nothing ran.
-    pantheon_runtime::design_host::options(&project, &data_dir, browser.then_some(None), None, None)
+    pantheon_runtime::design_host::options(
+        &project,
+        &data_dir,
+        browser.then_some(None),
+        None,
+        Err("the terminal resolves no [websearch] provider on its own".to_string()),
+    )
 }
 
 /// One `design_*` call, summarised for the transcript.

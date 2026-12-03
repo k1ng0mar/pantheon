@@ -81,13 +81,14 @@ subsystem's two seams from the same `config.toml` the agent reads:
 Neither is implied by opening the studio, and a studio with neither still
 lists, writes, gates what it can read, restores and exports html and zip.
 
-Asset search is the runtime's grant today: a run's session resolves the
-`[websearch]` provider and hands it to the subsystem, so a run's
-`design_asset` searches. The desktop host resolves the renderer and the
-critic, and a studio window with no source still lists, records, embeds and
-exports while `design_asset search` and `fetch` report `DESIGN_NO_SOURCING`.
-Sharing the `[websearch]` resolution with the desktop is the next step in
-this slice, not a claim it already does.
+The source is the third grant, and the desktop resolves it from the same
+`config.toml` and the same secrets broker: the `[websearch]` provider, its
+key and its per-provider endpoint, with the WebSearch group as the group
+that grants the network. `[tools] design` never implies it, so opening the
+studio reaches no network; a studio with no source still lists, records,
+embeds and exports while `design_asset search` and `fetch` report
+`DESIGN_NO_SOURCING` with the missing piece named (the switched-off group,
+the switched-off section, or the key variable).
 
 ## What stays local, and what leaves
 

@@ -30,29 +30,25 @@ use std::sync::Arc;
 /// provider and key `web_search` resolves, so a provider switch moves
 /// both and the two surfaces never search different indexes.
 ///
-/// `None` when `[websearch]` is off, the provider id is unknown, or a
-/// keyed provider has no key: the studio then names the gap instead of
-/// searching nothing. A keyless provider (Marginalia, the `*_free`
-/// fallbacks, `ddgs`, self-hosted SearXNG) needs none.
+/// The resolution itself is `pantheon_web::assets::sourcing`, so the
+/// desktop builds the same source and gives the same reason when it
+/// cannot: `Err` names the missing switch, provider or key.
 pub fn sourcing(
     config: &crate::tool_config::WebsearchToolConfig,
     api_key: Option<pantheon_secrets::SecretValue>,
-) -> Option<Arc<dyn Sourcing>> {
-    if !config.enabled {
-        return None;
-    }
+) -> std::result::Result<Arc<dyn Sourcing>, String> {
     let key = api_key.map(|value| value.expose().trim().to_string());
-    let keyed = pantheon_web::websearch::default_key_env(&config.provider).is_some();
-    if keyed && key.as_deref().unwrap_or("").is_empty() {
-        return None;
-    }
-    let provider = pantheon_web::websearch::build_provider(
-        &config.provider,
+    let secret = config
+        .api_key_secret
+        .as_deref()
+        .or_else(|| pantheon_web::websearch::default_key_env(&config.provider));
+    pantheon_web::assets::sourcing(pantheon_web::assets::SourcingConfig {
+        enabled: config.enabled,
+        provider: &config.provider,
+        secret,
         key,
-        config.base_url_for(&config.provider),
-    )
-    .ok()?;
-    Some(Arc::new(pantheon_web::assets::WebSourcing::new(provider)))
+        base_url: config.base_url_for(&config.provider),
+    })
 }
 
 /// The critic: the `[verify]` auxiliary model, asked the design rubric.
@@ -86,12 +82,16 @@ pub fn critic(
 /// `None` for the binary leaves Chromium's own discovery to find it. With
 /// `chrome` at `None` the gate measures the document and reports that it
 /// could not measure the page.
+///
+/// `sourcing` is the resolution, not a switch: an `Err` names what is
+/// missing, and the studio carries that sentence in
+/// `DESIGN_NO_SOURCING` instead of searching nothing.
 pub fn options(
     workspace: &Path,
     data_dir: &Path,
     chrome: Option<Option<PathBuf>>,
     critic: Option<Arc<dyn Critic>>,
-    sourcing: Option<Arc<dyn Sourcing>>,
+    sourcing: std::result::Result<Arc<dyn Sourcing>, String>,
 ) -> DesignOptions {
     let mut options = DesignOptions::new(workspace, data_dir);
     if let Some(binary) = chrome {
@@ -102,9 +102,10 @@ pub fn options(
         options.renderer = Arc::new(ChromeRenderer::new(binary, roots));
     }
     options.critic = critic;
-    if let Some(sourcing) = sourcing {
-        options.sourcing = sourcing;
-    }
+    options.sourcing = match sourcing {
+        Ok(source) => source,
+        Err(reason) => Arc::new(pantheon_design::assets_group::NoSourcing::new(&reason)),
+    };
     options
 }
 
@@ -115,8 +116,16 @@ mod tests {
     #[test]
     fn no_browser_grant_means_no_renderer_and_no_critic_by_default() {
         let dir = std::env::temp_dir();
-        let options = options(&dir, &dir, None, None, None);
+        let options = options(&dir, &dir, None, None, Err("no source here".to_string()));
         assert!(options.critic.is_none());
+        // A host with no source carries the reason, so a search names the
+        // piece that is missing rather than "nothing matched".
+        let gap = options
+            .sourcing
+            .search("rooftop solar", 5)
+            .unwrap_err();
+        assert_eq!(gap.code, "DESIGN_NO_SOURCING");
+        assert!(gap.cause.contains("no source here"), "{}", gap.cause);
         let report = options
             .renderer
             .render(&pantheon_design::RenderRequest {

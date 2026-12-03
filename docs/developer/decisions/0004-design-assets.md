@@ -55,8 +55,10 @@ one index, and a provider switch moves both. A host with none reports
 - The record in `design.db` keeps the address, credit and stated licence
   next to the state, so an export can attribute the picture without the
   copy.
-- The desktop studio names the gap until it resolves `[websearch]` itself;
-  a run's session resolves it today.
+- Both hosts resolve the same grant through
+  `pantheon_web::assets::sourcing`: the desktop from `[websearch]` and the
+  WebSearch group, a run's session from the resolved config, so the reason a
+  studio gives for having no source is the same sentence in both.
 
 Not in this record: generating images, cropping or editing them, and any
 licence verification. The last one is not deferred — it is not something

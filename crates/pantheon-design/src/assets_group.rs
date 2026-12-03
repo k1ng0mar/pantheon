@@ -356,7 +356,7 @@ pub fn record(
             .with_remediation("place a smaller copy of the picture"));
         }
         let ext = mime_of(&path.display().to_string())
-            .and_then(|mime| extension_of(mime))
+            .and_then(extension_of)
             .ok_or_else(|| {
                 DesignError::new(
                     "DESIGN_ASSET_TYPE",

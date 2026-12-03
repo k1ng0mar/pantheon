@@ -69,6 +69,57 @@ impl Sourcing for WebSourcing {
     }
 }
 
+/// What a host resolved from its own config, so both hosts build the
+/// source the same way and give the same reason when it cannot be built.
+pub struct SourcingConfig<'a> {
+    /// `[websearch] enabled`: the feature's own master switch.
+    pub enabled: bool,
+    /// a `pantheon-web` registry id.
+    pub provider: &'a str,
+    /// the secret name the host resolved the key from, when it resolved
+    /// nothing: the reason then names the name the operator can set.
+    pub secret: Option<&'a str>,
+    /// the provider's key, already resolved by the host and never logged.
+    pub key: Option<String>,
+    /// `[websearch.base_urls.<provider>]`, for this provider alone.
+    pub base_url: Option<&'a str>,
+}
+
+/// Build the studio's source, or say exactly what is missing.
+///
+/// The reason is the tool's own: a studio with no source must never
+/// search nothing and call it "no results". A keyed provider with no key
+/// names the variable; a switched-off section names its switch.
+pub fn sourcing(config: SourcingConfig<'_>) -> Result<Arc<dyn Sourcing>, String> {
+    if !config.enabled {
+        return Err(
+            "web search is off: set [websearch] enabled = true to let the studio source assets"
+                .to_string(),
+        );
+    }
+    let provider = config.provider.trim().to_ascii_lowercase();
+    if provider.is_empty() {
+        return Err("no [websearch] provider is configured".to_string());
+    }
+    let key = config
+        .key
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let keyed = websearch::default_key_env(&provider).is_some();
+    if keyed && key.is_none() {
+        let name = config
+            .secret
+            .or_else(|| websearch::default_key_env(&provider))
+            .unwrap_or("the provider's key variable");
+        return Err(format!(
+            "[websearch] provider {provider} needs a key: set {name} or store it in the OS keychain"
+        ));
+    }
+    let built = websearch::build_provider(&provider, key, config.base_url)
+        .map_err(|e| format!("[websearch] provider {provider}: {e}"))?;
+    Ok(Arc::new(WebSourcing::new(built)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,8 +161,8 @@ mod tests {
             published: None,
             score: None,
         }]);
-        let sourcing = WebSourcing::new(provider.clone());
-        let found = sourcing.search("rooftop solar", 99).unwrap();
+        let source = WebSourcing::new(provider.clone());
+        let found = source.search("rooftop solar", 99).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].url, "https://example.com/article");
         // The cap is the design crate's, not the caller's: a request for
