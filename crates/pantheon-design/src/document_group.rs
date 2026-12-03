@@ -1267,7 +1267,12 @@ h1 { color: var(--accent); padding: var(--hero); }</style>
             ),
             ":root { --hero: 160px !important; }"
         );
-        assert!(audit_knobs(html).is_empty());
+        // The declaration nothing reads is a defect the author hears about,
+        // not a silent drop.
+        let audit = audit_knobs(html);
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        assert_eq!(audit[0].0, "knobs-unbound");
+        assert!(audit[0].1.contains("--nobody"), "{}", audit[0].1);
     }
 
     #[test]
