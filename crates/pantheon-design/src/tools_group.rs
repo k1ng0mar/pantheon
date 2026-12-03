@@ -572,12 +572,14 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                     let embedded = assets_group::embed(
                         &store,
                         opts.root(),
-                        studio_row,
-                        &studio,
-                        &artboard,
-                        &id,
-                        arg(args, "slot").as_deref(),
-                        opts.max_versions,
+                        &assets_group::EmbedRequest {
+                            studio_id: studio_row,
+                            studio: &studio,
+                            artboard: &artboard,
+                            asset_id: &id,
+                            slot: arg(args, "slot").as_deref(),
+                            max_versions: opts.max_versions,
+                        },
                     )?;
                     Ok(serde_json::json!({"embedded": embedded}))
                 }

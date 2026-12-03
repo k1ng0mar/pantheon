@@ -542,6 +542,19 @@ pub struct Embedded {
     pub bytes: u64,
 }
 
+/// What an embed fills: the artboard, the asset, and the slot when the
+/// design marks one rather than naming the address.
+pub struct EmbedRequest<'a> {
+    pub studio_id: i64,
+    pub studio: &'a str,
+    pub artboard: &'a str,
+    pub asset_id: &'a str,
+    /// the `data-asset` slot a placeholder carries; `None` replaces the
+    /// asset's own address instead.
+    pub slot: Option<&'a str>,
+    pub max_versions: i64,
+}
+
 /// Inline a downloaded asset into an artboard, as a new version.
 ///
 /// The address in the document becomes a `data:` URI, which is what the
@@ -550,16 +563,15 @@ pub struct Embedded {
 /// still says where it came from. Embedding needs a recorded licence:
 /// an asset whose terms nobody wrote down is one this crate will not
 /// place in a page it hands to a client.
-pub fn embed(
-    store: &DesignStore,
-    root: &Path,
-    studio_id: i64,
-    studio: &str,
-    artboard: &str,
-    asset_id: &str,
-    slot: Option<&str>,
-    max_versions: i64,
-) -> Result<Embedded> {
+pub fn embed(store: &DesignStore, root: &Path, req: &EmbedRequest<'_>) -> Result<Embedded> {
+    let EmbedRequest {
+        studio_id,
+        studio,
+        artboard,
+        asset_id,
+        slot,
+        max_versions,
+    } = *req;
     let mut asset = store
         .asset(studio_id, asset_id)?
         .ok_or_else(|| missing(asset_id))?;
@@ -900,7 +912,19 @@ mod tests {
             },
         )
         .unwrap();
-        let embedded = embed(&store, &root.0, studio, "", "home", &asset.id, None, 20).unwrap();
+        let embedded = embed(
+            &store,
+            &root.0,
+            &EmbedRequest {
+                studio_id: studio,
+                studio: "",
+                artboard: "home",
+                asset_id: &asset.id,
+                slot: None,
+                max_versions: 20,
+            },
+        )
+        .unwrap();
         assert_eq!(embedded.replaced, 1);
         assert_eq!(embedded.version, 2, "an embed is a version, not an edit");
         let html = crate::document_group::read(&root.0, "", "home").unwrap();
@@ -939,7 +963,19 @@ mod tests {
         std::fs::create_dir_all(dir(&root.0)).unwrap();
         std::fs::write(dir(&root.0).join("abc.png"), png()).unwrap();
         store.save_asset(studio, &asset).unwrap();
-        let err = embed(&store, &root.0, studio, "", "home", "abc", None, 20).unwrap_err();
+        let err = embed(
+            &store,
+            &root.0,
+            &EmbedRequest {
+                studio_id: studio,
+                studio: "",
+                artboard: "home",
+                asset_id: "abc",
+                slot: None,
+                max_versions: 20,
+            },
+        )
+        .unwrap_err();
         assert_eq!(err.code, "DESIGN_ASSET_NO_LICENSE");
     }
 
@@ -967,7 +1003,19 @@ mod tests {
             },
         )
         .unwrap();
-        let err = embed(&store, &root.0, studio, "", "home", &asset.id, None, 20).unwrap_err();
+        let err = embed(
+            &store,
+            &root.0,
+            &EmbedRequest {
+                studio_id: studio,
+                studio: "",
+                artboard: "home",
+                asset_id: &asset.id,
+                slot: None,
+                max_versions: 20,
+            },
+        )
+        .unwrap_err();
         assert_eq!(err.code, "DESIGN_ASSET_NOT_REFERENCED");
     }
 
@@ -1130,12 +1178,14 @@ mod tests {
         let embedded = embed(
             &store,
             &root.0,
-            studio,
-            "",
-            "home",
-            &asset.id,
-            Some("hero"),
-            20,
+            &EmbedRequest {
+                studio_id: studio,
+                studio: "",
+                artboard: "home",
+                asset_id: &asset.id,
+                slot: Some("hero"),
+                max_versions: 20,
+            },
         )
         .unwrap();
         assert_eq!(embedded.replaced, 1);
@@ -1146,12 +1196,14 @@ mod tests {
         let err = embed(
             &store,
             &root.0,
-            studio,
-            "",
-            "home",
-            &asset.id,
-            Some("pricing"),
-            20,
+            &EmbedRequest {
+                studio_id: studio,
+                studio: "",
+                artboard: "home",
+                asset_id: &asset.id,
+                slot: Some("pricing"),
+                max_versions: 20,
+            },
         )
         .unwrap_err();
         assert_eq!(err.code, "DESIGN_ASSET_NOT_REFERENCED");
