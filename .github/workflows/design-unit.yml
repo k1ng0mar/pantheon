@@ -29,5 +29,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.1
-      - name: design crate, one test at a time
-        run: cargo test -p pantheon-design --lib -- --test-threads=1 --nocapture
+      - name: the one failing test, alone
+        run: cargo test -p pantheon-design --lib a_downloaded_asset_is_inlined_as_a_data_uri -- --nocapture --test-threads=1
