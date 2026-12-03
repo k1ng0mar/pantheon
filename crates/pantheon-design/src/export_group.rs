@@ -1158,4 +1158,75 @@ mod page_export_tests {
         assert!(err.cause.contains("1 of 2"), "{}", err.cause);
         assert!(err.remediation.contains("html"));
     }
+
+    #[test]
+    fn each_screen_embeds_its_own_capture_in_order() {
+        // The pages differ only in their bytes, so a writer that embedded one
+        // picture twice, or wrote the screens out of order, fails here.
+        let t = checkout();
+        let first = PageImage {
+            width: 1280,
+            height: 800,
+            jpeg: b"\xFF\xD8\xFF\xE0FIRST\xFF\xD9".to_vec(),
+        };
+        let second = PageImage {
+            width: 1280,
+            height: 800,
+            jpeg: b"\xFF\xD8\xFF\xE0SECOND\xFF\xD9".to_vec(),
+        };
+        let docs = [doc("home"), doc("pricing")];
+
+        let out = export_with_pages(
+            &t.0,
+            ExportFormat::Pdf,
+            "Clinic",
+            &docs,
+            None,
+            &[first.clone(), second.clone()],
+        )
+        .unwrap();
+        let pdf = std::fs::read(&out.path).unwrap();
+        let at = |needle: &[u8]| {
+            pdf.windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap_or_else(|| panic!("{needle:?} is not in the pdf"))
+        };
+        assert!(
+            at(&first.jpeg) < at(&second.jpeg),
+            "the first screen's picture comes first"
+        );
+
+        let out = export_with_pages(
+            &t.0,
+            ExportFormat::Pptx,
+            "Deck",
+            &docs,
+            None,
+            &[first.clone(), second.clone()],
+        )
+        .unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&out.path).unwrap())).unwrap();
+        let mut media: Vec<(String, Vec<u8>)> = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).expect("entry");
+            let name = entry.name().expect("a part name").to_string();
+            if name.starts_with("ppt/media/") {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                media.push((name, bytes));
+            }
+        }
+        let picture = |part: &str| {
+            media
+                .iter()
+                .find(|(name, _)| name == part)
+                .unwrap_or_else(|| panic!("{part} is not in the package: {media:?}"))
+                .1
+                .clone()
+        };
+        assert_eq!(picture("ppt/media/image1.jpeg"), first.jpeg);
+        assert_eq!(picture("ppt/media/image2.jpeg"), second.jpeg);
+    }
 }

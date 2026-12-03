@@ -24,6 +24,11 @@ pantheon-api = { path = "../../crates/pantheon-api" }
 # Design Studio: the artboards, gate, versions and export the workspace shows
 # are the subsystem's, called through its tool dispatcher.
 pantheon-design = { path = "../../crates/pantheon-design" }
+# The two seams that subsystem leaves to its host: the browser that measures
+# and captures a page, and the `[verify]` model that reviews it.
+pantheon-web = { path = "../../crates/pantheon-web" }
+pantheon-providers = { path = "../../crates/pantheon-providers" }
+pantheon-secrets = { path = "../../crates/pantheon-secrets" }
 tauri = { version = "2", features = ["macos-private-api", "unstable", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"

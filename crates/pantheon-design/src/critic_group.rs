@@ -344,4 +344,57 @@ mod tests {
         let err = NoCritic::default().critique(&req).unwrap_err();
         assert_eq!(err.code, "DESIGN_NO_CRITIC");
     }
+
+    fn request() -> CritiqueRequest {
+        CritiqueRequest {
+            brief: "a one-pager for a solar installer".into(),
+            html: "<h1>Solar</h1>".into(),
+            gate_summary: String::new(),
+            screenshot: None,
+        }
+    }
+
+    #[test]
+    fn a_host_supplied_call_is_parsed_and_stamped_with_its_model() {
+        // The desktop's critic: the host owns the transport, the crate owns
+        // the rubric and the parse, so this is the same review a run gets.
+        let critic = CallbackCritic {
+            model: "cheap-mini".into(),
+            complete: std::sync::Arc::new(|_prompt: &str| -> crate::Result<String> {
+                Ok(r#"{"verdict":"fix","summary":"Two headlines fight.","issues":[{"severity":"P0","issue":"Two focal points","fix":"Keep the hero"}]}"#.to_string())
+            }),
+        };
+        let critique = critic.critique(&request()).expect("a parseable review");
+        assert_eq!(critique.verdict, CritiqueVerdict::Fix);
+        assert_eq!(critique.model, "cheap-mini");
+        assert!(critique.has_must_fix());
+        assert_eq!(
+            critique.fix_lines()[0],
+            "[P0] Two focal points -> Keep the hero"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_answer_or_a_failed_call_is_no_review() {
+        let chatter = CallbackCritic {
+            model: "cheap-mini".into(),
+            complete: std::sync::Arc::new(|_prompt: &str| -> crate::Result<String> {
+                Ok("It feels quite nice to me.".to_string())
+            }),
+        };
+        let err = chatter.critique(&request()).unwrap_err();
+        assert_eq!(err.code, "DESIGN_CRITIC_UNREADABLE");
+
+        let broken = CallbackCritic {
+            model: "cheap-mini".into(),
+            complete: std::sync::Arc::new(|_prompt: &str| -> crate::Result<String> {
+                Err(DesignError::new(
+                    "DESIGN_CRITIC_FAILED",
+                    "the provider answered 401",
+                ))
+            }),
+        };
+        let err = broken.critique(&request()).unwrap_err();
+        assert_eq!(err.code, "DESIGN_CRITIC_FAILED");
+    }
 }

@@ -29,9 +29,9 @@ through.
   version, so nothing is rewritten in place.
 - **HTML**: the document as it is on disk, editable and saved through
   `design_write` (one version per save).
-- **Export**: html, zip, handoff, DESIGN.md. PDF and PPTX need one rendered page
-  per screen, which this host cannot take yet, so they say so instead of writing
-  a file that only looks like the design.
+- **Export**: html, zip, handoff, DESIGN.md, and — with the browser grant — PDF
+  and PPTX, one rendered page per screen. Without that grant those two refuse
+  with the reason instead of writing a file that only looks like the design.
 
 ## Persistence
 
@@ -56,10 +56,21 @@ wrong box.
 `_export`, `_comments`, `_resolve`. Each takes `projectId`/`sessionId` and runs
 through `Store::workspace_root`, so a remote mirror is refused.
 
-`DesignOptions` here wires no renderer and no critic. The gate therefore reports
-`render-unverified` and a critique reports `DESIGN_NO_CRITIC`; both close by
-handing `DesignOptions` a `Renderer` (a browser, or the app's own webview) and a
-`Critic`, not by changing this module's shape.
+`DesignOptions` comes from `src-tauri/src/design_host.rs`, which wires the
+subsystem's two seams from the same `config.toml` the agent reads:
+
+- the renderer is `pantheon_web::render::ChromeRenderer` — one headless Chrome
+  for the life of the process, closed when the app quits — and only when
+  `[tools] browser` allows it. With it the gate measures the page and PDF/PPTX
+  capture one picture per artboard. Without it the gate reports
+  `render-unverified` and those formats refuse by name.
+- the critic is the `[verify]` auxiliary model, resolved against `[model]`
+  through `pantheon_providers::catalog::resolve_aux_target` and keyed through
+  the secrets broker, the same resolution a run uses. Without it a critique
+  reports `DESIGN_NO_CRITIC`.
+
+Neither is implied by opening the studio, and a studio with neither still
+lists, writes, gates what it can read, restores and exports html and zip.
 
 ## Tests
 

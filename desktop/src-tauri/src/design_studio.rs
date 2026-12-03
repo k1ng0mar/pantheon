@@ -7,11 +7,11 @@
 //! and exports, and shows what came back. That is what keeps the studio, the
 //! terminal and a run from disagreeing about what an artboard or a verdict is.
 //!
-//! This host wires no renderer and no critic yet: the gate therefore reports
-//! `render-unverified` instead of pretending it measured the page, and a
-//! critique reports why no review ran. Both are honest gaps, and both close by
-//! handing `DesignOptions` a `Renderer` / `Critic`, not by changing this file's
-//! shape.
+//! This host's two seams are wired in [`crate::design_host`], from the same
+//! `config.toml` the agent reads: the rendered pass needs `[tools] browser`,
+//! and the critic is the `[verify]` auxiliary slot. Without either, the gate
+//! reports `render-unverified` and a critique reports why no review ran. Both
+//! are honest gaps, and neither closes by opening the studio.
 
 use pantheon_design::tools_group::{self as design, DesignOptions};
 use serde_json::{json, Value};
@@ -26,13 +26,18 @@ type Result<T> = std::result::Result<T, String>;
 /// data dir, so `design.db` is the same history the terminal and the agent
 /// read.
 fn options(root: &Path) -> DesignOptions {
-    options_at(root, &pantheon_api::data_dir::resolve())
+    crate::design_host::options(root, &pantheon_api::data_dir::resolve())
 }
 
-/// The same options with the data dir named, so a test never writes its
-/// versions into the operator's own `design.db`.
-fn options_at(root: &Path, data_dir: &Path) -> DesignOptions {
-    DesignOptions::new(root, data_dir)
+/// The same options with the data dir and the config named, so a test never
+/// writes its versions into the operator's own `design.db`, and never
+/// inherits their `[tools]` or `[verify]`.
+fn options_at(
+    root: &Path,
+    data_dir: &Path,
+    config: &pantheon_api::config::Config,
+) -> DesignOptions {
+    crate::design_host::options_with(root, data_dir, config)
 }
 
 /// One tool call, parsed back into a value the renderer can show.
@@ -304,9 +309,10 @@ pub async fn design_studio_system(
     .await
 }
 
-/// Export. PDF and PPTX need a rendered page per screen, which this host
-/// cannot take yet, so they say so instead of writing a file that only looks
-/// like the design.
+/// Export. PDF and PPTX need a rendered page per screen: with the browser
+/// granted the studio captures each artboard at its own width, and without it
+/// the export refuses by name instead of writing a file that only looks like
+/// the design.
 #[tauri::command]
 pub async fn design_studio_export(
     state: State<'_, AppState>,
@@ -391,11 +397,23 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
+    /// No grants: the browser group off and no `[verify]` slot, which is what
+    /// this host has to report honestly rather than paper over.
+    fn ungranted() -> pantheon_api::config::Config {
+        pantheon_api::config::Config {
+            tools: Some(pantheon_api::config::ToolsSection {
+                browser: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_command_is_one_dispatcher_call_and_a_version_is_written() {
         let root = temp_dir("write");
         let data = temp_dir("write-data");
-        let options = options_at(&root, &data);
+        let options = options_at(&root, &data, &ungranted());
         let saved = call(
             &options,
             "design_write",
@@ -422,7 +440,7 @@ mod tests {
     fn a_studios_type_is_declared_and_read_back() {
         let root = temp_dir("type");
         let data = temp_dir("type-data");
-        let options = options_at(&root, &data);
+        let options = options_at(&root, &data, &ungranted());
         let declared = call(
             &options,
             "design_type",
@@ -440,6 +458,41 @@ mod tests {
         )
         .unwrap_err();
         assert!(refused.contains("DESIGN_BAD_ARGS"), "{refused}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_studio_with_no_grants_names_every_gap() {
+        // No browser and no `[verify]`: the surface must still list, write and
+        // gate what it can read, and say plainly what it could not do.
+        let root = temp_dir("gaps");
+        let data = temp_dir("gaps-data");
+        let options = options_at(&root, &data, &ungranted());
+        call(
+            &options,
+            "design_write",
+            json!({"name": "home", "html": "<!doctype html><html lang=\"en\"><head><title>Home</title></head><body><h1>Hi</h1></body></html>"}),
+        )
+        .unwrap();
+        let gate = call(&options, "design_gate", json!({"name": "home"})).unwrap();
+        let rules: Vec<&str> = gate["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["rule"].as_str())
+            .collect();
+        assert!(rules.contains(&"render-unverified"), "{rules:?}");
+        let critique = call(&options, "design_critique", json!({"name": "home"})).unwrap_err();
+        assert!(critique.contains("DESIGN_NO_CRITIC"), "{critique}");
+        let export = call(&options, "design_export", json!({"format": "pdf"})).unwrap_err();
+        assert!(
+            export.contains("DESIGN_NO_CAPTURE") || export.contains("DESIGN_EXPORT_UNAVAILABLE"),
+            "{export}"
+        );
+        // The formats that need no picture still work.
+        let zipped = call(&options, "design_export", json!({"format": "zip"})).unwrap();
+        assert_eq!(zipped["export"]["format"], "zip");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data);
     }

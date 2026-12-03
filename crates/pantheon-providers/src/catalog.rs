@@ -313,6 +313,35 @@ pub fn canonical_provider_id(id: &str) -> String {
     t.to_string()
 }
 
+/// Default-model aux inheritance: `provider = "default"` (or absent/empty)
+/// inherits the default model's provider; an absent/empty `model` inherits
+/// the default model's model. Explicit values always win - slots stay
+/// independent, they just don't have to repeat the default. Pure so tests
+/// don't touch env.
+///
+/// One implementation, because every surface that reads an aux slot (the
+/// terminal's slot list, a dashboard run, the desktop's design critic) has to
+/// agree about what a pin means.
+pub fn resolve_aux_target(
+    provider: Option<&str>,
+    model: Option<&str>,
+    default: &pantheon_api::model::DefaultModel,
+) -> (String, String) {
+    let provider = match provider.map(str::trim).filter(|p| !p.is_empty()) {
+        None => default.provider.clone(),
+        Some(p) if p.eq_ignore_ascii_case("default") => default.provider.clone(),
+        // `custom:<name>` is accepted in aux sections too, and a bare
+        // `custom` recovers the one registered endpoint.
+        Some(p) => canonical_provider_id(p),
+    };
+    let model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default.model.clone());
+    (provider, model)
+}
+
 fn single_custom_id() -> Option<String> {
     let customs = CUSTOM.read().ok()?;
     match customs.len() {

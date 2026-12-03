@@ -346,11 +346,30 @@ impl CdpDriver {
     }
 
     /// execute one canonical command in `session`
+    ///
+    /// A browser that has died leaves its event-handler task finished, so a
+    /// failed command checks that before it is reported: a dead connection is
+    /// replaced once, and the retry's own error - not a stale one - is what
+    /// the caller sees. A failure on a live browser is that command's
+    /// failure and is returned unchanged.
     pub fn execute(
         &self,
         argv: &[String],
         session: &str,
     ) -> Result<serde_json::Value, BrowserError> {
+        match self.run(argv, session) {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                if !self.replace_dead_browser() {
+                    return Err(e);
+                }
+                self.run(argv, session)
+            }
+        }
+    }
+
+    /// One attempt at one command on the browser this driver has.
+    fn run(&self, argv: &[String], session: &str) -> Result<serde_json::Value, BrowserError> {
         let cmd = argv.first().map(String::as_str).unwrap_or("");
         if cmd.is_empty() {
             return Err(self.unsupported("(empty command)"));
@@ -366,6 +385,27 @@ impl CdpDriver {
                 })?
         })
     }
+
+    /// Drop the browser when its connection has gone, so the next command
+    /// launches a fresh one. The handler future ends when Chrome's end of the
+    /// pipe closes, which is the one signal that cannot be confused with a
+    /// command that merely failed.
+    fn replace_dead_browser(&self) -> bool {
+        shared_runtime().block_on(async {
+            let mut inner = self.inner.lock().await;
+            let dead = inner
+                ._handler_task
+                .as_ref()
+                .is_some_and(|task| task.is_finished());
+            if dead {
+                inner.browser = None;
+                inner.sessions.clear();
+                inner._handler_task = None;
+            }
+            dead
+        })
+    }
+
     fn unsupported(&self, command: &str) -> BrowserError {
         BrowserError::UnsupportedCommand {
             command: command.to_string(),

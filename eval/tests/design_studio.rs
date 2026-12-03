@@ -241,3 +241,207 @@ fn the_tool_dispatch_writes_a_versioned_artboard() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// A renderer the test owns: it records every document it was asked to
+/// capture and answers with a picture that carries that document's marker, so
+/// an export that captured one screen twice, or wrote them out of order, can
+/// never pass.
+struct Recorder {
+    captures: std::sync::Mutex<Vec<(u32, String)>>,
+    scroll: u32,
+}
+
+impl Recorder {
+    fn new(scroll: u32) -> Self {
+        Self {
+            captures: std::sync::Mutex::new(Vec::new()),
+            scroll,
+        }
+    }
+
+    fn markers(&self) -> Vec<String> {
+        self.captures
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, marker)| marker.clone())
+            .collect()
+    }
+
+    fn widths(&self) -> Vec<u32> {
+        self.captures
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(width, _)| *width)
+            .collect()
+    }
+}
+
+/// The marker a page carries: the artboard's own name in the heading.
+fn marker_of(html: &str) -> String {
+    html.split("data-marker=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_default()
+        .to_string()
+}
+
+impl pantheon_design::render_group::Renderer for Recorder {
+    fn render(
+        &self,
+        req: &pantheon_design::render_group::RenderRequest,
+    ) -> pantheon_design::Result<pantheon_design::render_group::RenderReport> {
+        let widths = req
+            .widths
+            .iter()
+            .map(|width| pantheon_design::render_group::WidthReport {
+                width: *width,
+                height: 900,
+                scroll_width: self.scroll,
+                clipped: vec![],
+                text_over_image: vec![],
+                unmeasured: vec![],
+            })
+            .collect();
+        Ok(pantheon_design::render_group::RenderReport {
+            widths,
+            unavailable: None,
+        })
+    }
+
+    fn capture(
+        &self,
+        req: &pantheon_design::render_group::CaptureRequest,
+    ) -> pantheon_design::Result<pantheon_design::render_group::PageImage> {
+        let html = std::fs::read_to_string(&req.file).unwrap_or_default();
+        let marker = marker_of(&html);
+        self.captures
+            .lock()
+            .unwrap()
+            .push((req.width, marker.clone()));
+        let mut jpeg = b"\xFF\xD8\xFF\xE0".to_vec();
+        jpeg.extend_from_slice(marker.as_bytes());
+        jpeg.extend_from_slice(b"\xFF\xD9");
+        Ok(pantheon_design::render_group::PageImage {
+            width: req.width,
+            height: 900,
+            jpeg,
+        })
+    }
+}
+
+fn marked_page(name: &str) -> String {
+    page().replace(
+        "<h1>A clinic in Leeds</h1>",
+        &format!("<h1 data-marker=\"{name}\">A clinic in Leeds</h1>"),
+    )
+}
+
+#[test]
+fn a_measurement_reaches_the_gate_and_a_page_reaches_the_export() {
+    // The desktop's path, end to end: the same renderer that measured a page
+    // decides what the gate says, and its picture is what a PDF embeds - one
+    // capture per artboard, in order.
+    let root = temp_dir("rendered-root");
+    let data = temp_dir("rendered-data");
+    let mut opts = DesignOptions::new(root.clone(), data.clone());
+    let recorder = std::sync::Arc::new(Recorder::new(1430));
+    opts.renderer = recorder.clone();
+    for name in ["home", "pricing"] {
+        pantheon_design::tools_group::dispatch(
+            &opts,
+            "design_write",
+            &serde_json::json!({"name": name, "html": marked_page(name)}).to_string(),
+        )
+        .expect("write");
+    }
+
+    let gate: serde_json::Value = serde_json::from_str(
+        &pantheon_design::tools_group::dispatch(
+            &opts,
+            "design_gate",
+            &serde_json::json!({"name": "home"}).to_string(),
+        )
+        .expect("gate"),
+    )
+    .unwrap();
+    let rules: Vec<&str> = gate["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|finding| finding["rule"].as_str())
+        .collect();
+    assert!(
+        rules.contains(&"render-overflow-x"),
+        "a page wider than the screen is a finding, not a pass: {rules:?}"
+    );
+    assert!(!rules.contains(&"render-unverified"), "{rules:?}");
+
+    let exported: serde_json::Value = serde_json::from_str(
+        &pantheon_design::tools_group::dispatch(
+            &opts,
+            "design_export",
+            &serde_json::json!({"format": "pdf", "title": "Clinic"}).to_string(),
+        )
+        .expect("export"),
+    )
+    .unwrap();
+    assert_eq!(
+        recorder.markers(),
+        vec!["home".to_string(), "pricing".to_string()],
+        "each artboard is captured once, in the order it is exported"
+    );
+    assert!(recorder.widths().iter().all(|width| *width > 0));
+    let pdf = std::fs::read(exported["export"]["path"].as_str().unwrap()).unwrap();
+    let first = pdf
+        .windows(b"home".len())
+        .position(|window| window == b"home")
+        .expect("the first screen's picture is in the pdf");
+    let second = pdf
+        .windows(b"pricing".len())
+        .position(|window| window == b"pricing")
+        .expect("the second screen's picture is in the pdf");
+    assert!(first < second, "the screens keep their order");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn an_export_without_a_capture_refuses_instead_of_shipping_a_file() {
+    struct Blind;
+    impl pantheon_design::render_group::Renderer for Blind {
+        fn render(
+            &self,
+            _req: &pantheon_design::render_group::RenderRequest,
+        ) -> pantheon_design::Result<pantheon_design::render_group::RenderReport> {
+            Ok(pantheon_design::render_group::RenderReport::unavailable(
+                "no browser on this host",
+            ))
+        }
+    }
+    let root = temp_dir("blind-root");
+    let data = temp_dir("blind-data");
+    let mut opts = DesignOptions::new(root.clone(), data.clone());
+    opts.renderer = std::sync::Arc::new(Blind);
+    pantheon_design::tools_group::dispatch(
+        &opts,
+        "design_write",
+        &serde_json::json!({"name": "home", "html": marked_page("home")}).to_string(),
+    )
+    .expect("write");
+    let err = pantheon_design::tools_group::dispatch(
+        &opts,
+        "design_export",
+        &serde_json::json!({"format": "pptx"}).to_string(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "DESIGN_NO_CAPTURE");
+    assert!(
+        err.remediation.contains("html") || err.remediation.contains("zip"),
+        "{}",
+        err.remediation
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&data);
+}

@@ -70,9 +70,17 @@ impl ChromeRenderer {
     }
 
     fn execute(&self, argv: &[String]) -> Result<serde_json::Value, DesignError> {
-        self.driver
+        let outcome = self
+            .driver
             .execute(argv, &self.session)
-            .map_err(|e| DesignError::new("DESIGN_RENDER", format!("the browser said: {e:?}")))
+            .map_err(|e| DesignError::new("DESIGN_RENDER", format!("the browser said: {e:?}")));
+        if outcome.is_err() {
+            // A command that failed may have left the page mid-navigation or
+            // holding a viewport it did not finish setting. Drop it, so the
+            // next render measures a fresh page rather than the last one.
+            self.driver.close_session(&self.session);
+        }
+        outcome
     }
 }
 
@@ -133,29 +141,47 @@ impl Renderer for ChromeRenderer {
             "--output".to_string(),
             output.display().to_string(),
         ];
-        let value = self.execute(&argv)?;
-        let jpeg = std::fs::read(&output).map_err(|e| {
+        let value = self.execute(&argv);
+        // The file is ours whether or not the browser wrote it: read it, then
+        // remove it before any error can return, so a failed capture leaves
+        // nothing behind.
+        let jpeg = std::fs::read(&output);
+        let _ = std::fs::remove_file(&output);
+        let value = value?;
+        let jpeg = jpeg.map_err(|e| {
             DesignError::new(
                 "DESIGN_NO_CAPTURE",
                 format!("the browser wrote no picture to {}: {e}", output.display()),
             )
         })?;
-        let _ = std::fs::remove_file(&output);
         if jpeg.is_empty() {
             return Err(DesignError::new(
                 "DESIGN_NO_CAPTURE",
                 "the browser returned an empty picture",
             ));
         }
+        // The page's size is measured, never assumed: a PDF built on a guess
+        // would crop the design or leave half a page blank.
+        let measured = |name: &str| {
+            value
+                .get(name)
+                .and_then(serde_json::Value::as_u64)
+                .filter(|pixels| *pixels > 0)
+                .map(|pixels| pixels as u32)
+        };
+        let (width, height) = match (measured("width"), measured("height")) {
+            (Some(width), Some(height)) => (width, height),
+            _ => {
+                return Err(DesignError::new(
+                    "DESIGN_RENDER_BAD_OUTPUT",
+                    "the browser did not report the size of the page it captured",
+                )
+                .with_remediation("export html or zip, which need no rendered page"))
+            }
+        };
         Ok(PageImage {
-            width: value
-                .get("width")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(req.width as u64) as u32,
-            height: value
-                .get("height")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(req.height as u64) as u32,
+            width,
+            height,
             jpeg,
         })
     }

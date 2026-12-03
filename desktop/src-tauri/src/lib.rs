@@ -14,6 +14,7 @@ mod connections;
 mod context_recovery;
 mod conversation_fork;
 mod design;
+mod design_host;
 mod design_studio;
 mod error_report;
 mod file_preview;
@@ -4085,6 +4086,9 @@ pub fn run() {
             app.state::<vm::Vms>().shutdown();
             cloud::aws_screen::close(None);
             providers::shutdown_all();
+            // The design studio's browser is a headless Chrome of its own;
+            // quitting the app closes it.
+            design_host::shutdown();
         }
     });
 }

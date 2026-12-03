@@ -262,31 +262,6 @@ pub mod config {
         cfg
     }
 
-    /// Default-model aux inheritance: `provider = "default"` (or absent/empty)
-    /// inherits the default model's provider; an absent/empty `model` inherits
-    /// the default model's model. Explicit values always win - slots stay
-    /// independent, they just don't have to repeat the default. Pure so tests
-    /// don't touch env.
-    fn resolve_aux_target(
-        provider: Option<&str>,
-        model: Option<&str>,
-        default: &pantheon_api::model::DefaultModel,
-    ) -> (String, String) {
-        let provider = match provider.map(str::trim).filter(|p| !p.is_empty()) {
-            None => default.provider.clone(),
-            Some(p) if p.eq_ignore_ascii_case("default") => default.provider.clone(),
-            // `custom:<name>` is accepted in aux sections too, and a bare
-            // `custom` recovers the one registered endpoint.
-            Some(p) => pantheon_providers::catalog::canonical_provider_id(p),
-        };
-        let model = model
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| default.model.clone());
-        (provider, model)
-    }
-
     /// Resolve one slot's target from its section + env pair, applying
     /// Inheritance against the default model. `PANTHEON_*` env
     /// overrides win field-wise over the section; `"default"`/empty then
@@ -308,7 +283,7 @@ pub mod config {
         if section.is_none() && env_provider.is_none() && env_model.is_none() {
             return None;
         }
-        let (provider, model) = resolve_aux_target(
+        let (provider, model) = pantheon_providers::catalog::resolve_aux_target(
             env_provider
                 .as_deref()
                 .or_else(|| section.map(|s| s.provider.as_str())),
@@ -373,7 +348,7 @@ pub mod config {
         let env_model = std::env::var("PANTHEON_REFLECTION_MODEL")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let (provider, model) = resolve_aux_target(
+        let (provider, model) = pantheon_providers::catalog::resolve_aux_target(
             env_provider
                 .as_deref()
                 .or_else(|| nightly.as_ref().map(|m| m.provider.as_str()))
@@ -421,7 +396,7 @@ pub mod config {
         let env_model = std::env::var("PANTHEON_CONSOLIDATION_MODEL")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let (provider, model) = resolve_aux_target(
+        let (provider, model) = pantheon_providers::catalog::resolve_aux_target(
             env_provider
                 .as_deref()
                 .or_else(|| nightly.as_ref().map(|m| m.provider.as_str()))
