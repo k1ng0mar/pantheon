@@ -460,13 +460,10 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
             let artifact_type = types_group::by_id(&declared);
             let profile = artifact_type.map_or_else(|| "all".to_string(), |t| t.id.to_string());
             let deliberate = deliberate_rules(opts, args);
-            let render_file = std::env::temp_dir().join(format!(
-                "pantheon-design-gate-{}.html",
-                crate::digest(&html)
-            ));
-            std::fs::write(&render_file, &html).map_err(|e| {
-                crate::DesignError::new("DESIGN_WRITE", format!("{}: {e}", render_file.display()))
-            })?;
+            // The copy a browser is given: the artboard with the render policy
+            // declared, staged under a name of its own so a concurrent run on
+            // the same document cannot delete it mid-render.
+            let render_file = render::stage(&html)?;
             let widths = render::widths_for(&profile, doc::width_of(&html));
             let rendered = opts.renderer.render(&RenderRequest {
                 file: render_file.clone(),
@@ -678,13 +675,7 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                     .map_or_else(String::new, |t| t.id.to_string());
                 for entry in &docs {
                     let standalone = export::standalone(entry);
-                    let file = std::env::temp_dir().join(format!(
-                        "pantheon-design-page-{}.html",
-                        crate::digest(&standalone)
-                    ));
-                    std::fs::write(&file, &standalone).map_err(|e| {
-                        crate::DesignError::new("DESIGN_WRITE", format!("{}: {e}", file.display()))
-                    })?;
+                    let file = render::stage(&standalone)?;
                     let captured = opts.renderer.capture(&CaptureRequest {
                         file: file.clone(),
                         width: doc::width_of(&standalone),

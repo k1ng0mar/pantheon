@@ -1924,6 +1924,7 @@ pub mod tool_config {
             section.computer_use = Some(false);
             section.plugins = Some(false);
             section.code_intel = Some(false);
+            section.design = Some(false);
             let enablement = ToolEnablement::from_section(&section);
             for group in [
                 pantheon_api::config::ToolGroup::WebSearch,

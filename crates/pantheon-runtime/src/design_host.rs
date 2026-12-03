@@ -60,13 +60,10 @@ pub fn options(
 ) -> DesignOptions {
     let mut options = DesignOptions::new(workspace, data_dir);
     if let Some(binary) = chrome {
-        // The gate renders its own copy of the artboard in the system temp
-        // dir; the studio may render the document where it lives.
-        let roots = vec![
-            std::env::temp_dir(),
-            workspace.to_path_buf(),
-            data_dir.to_path_buf(),
-        ];
+        // The gate and the export each stage their own copy of the artboard in
+        // the crate's render folder, and that folder is the only root: neither
+        // the checkout nor the data dir can be read through the renderer.
+        let roots = vec![pantheon_design::stage_dir()];
         options.renderer = Arc::new(ChromeRenderer::new(binary, roots));
     }
     options.critic = critic;

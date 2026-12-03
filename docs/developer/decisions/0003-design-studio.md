@@ -70,8 +70,11 @@ Stage two, in this crate and in the host:
   the shared CDP driver through two commands the driver owns: `render` (pin the
   layout viewport, load the document, measure) and `capture` (the whole page as
   one JPEG). It launches its own headless Chrome, so a render never disturbs a
-  run's `browser_*` session, and it opens only documents under the roots the
-  runtime hands it: the gate's copy, the project, the data dir.
+  run's `browser_*` session. The only folder it opens is
+  `<temp>/pantheon-design-render`, where the gate's copy and the export's page
+  are staged under names of their own; those copies carry a content policy that
+  allows inline styles and `data:` images and nothing else. See
+  [the security review](../design-renderer-security.md).
 - **The rendered pass is a grant.** The runtime wires the renderer only when
   `[tools] browser` is on. `[tools] design` alone still measures nothing, and the
   gate still says `render-unverified`.

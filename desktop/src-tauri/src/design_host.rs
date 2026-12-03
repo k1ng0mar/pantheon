@@ -40,7 +40,7 @@ pub fn options(root: &Path, data_dir: &Path) -> DesignOptions {
 pub fn options_with(root: &Path, data_dir: &Path, config: &Config) -> DesignOptions {
     let mut options = DesignOptions::new(root, data_dir);
     if browser_granted(config) {
-        options.renderer = renderer(data_dir);
+        options.renderer = renderer();
     }
     options.critic = critic(config);
     options
@@ -136,18 +136,18 @@ fn aux_key(provider: &str) -> Option<pantheon_secrets::SecretValue> {
 /// seconds each time and leave the previous one running. Rendering is
 /// serialised inside the renderer, so one browser serves every call.
 ///
-/// The gate renders its own copy of the artboard in the system temp dir and
-/// the export renders one there too, so those are the only folders it opens:
-/// no project root is needed, and no document outside them can be read
-/// through the renderer.
-fn renderer(data_dir: &Path) -> Arc<ChromeRenderer> {
+/// The gate and the export each stage their own copy of the artboard in the
+/// crate's render folder, and that folder is the renderer's only root: the
+/// project and the data dir cannot be read through it, and no document outside
+/// it can be opened at all.
+fn renderer() -> Arc<ChromeRenderer> {
     let mut slot = browser_slot();
     if let Some(existing) = slot.as_ref() {
         return Arc::clone(existing);
     }
     let created = Arc::new(ChromeRenderer::new(
         None,
-        vec![std::env::temp_dir(), data_dir.to_path_buf()],
+        vec![pantheon_design::stage_dir()],
     ));
     *slot = Some(Arc::clone(&created));
     created

@@ -1,0 +1,60 @@
+# The design renderer against a real browser.
+#
+# `crates/pantheon-web/tests/chrome_render.rs` is all `#[ignore]`: the ordinary
+# suite must not need Chrome, and those tests are worthless without it. This is
+# the machine that has one - the ubuntu image ships Google Chrome - so the
+# rendered half of the gate is verified somewhere rather than assumed.
+#
+# Kept out of `ci.yml` on purpose: a browser test that flakes blocks every
+# unrelated change. It runs on what can break it (the renderer, the crate it
+# renders for, this file) and on demand.
+name: design renderer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'crates/pantheon-web/**'
+      - 'crates/pantheon-design/**'
+      - '.github/workflows/design-render.yml'
+  pull_request:
+    paths:
+      - 'crates/pantheon-web/**'
+      - 'crates/pantheon-design/**'
+      - '.github/workflows/design-render.yml'
+
+concurrency:
+  group: design-render-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  chrome:
+    name: renderer tests with chrome
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.99.1
+      # The driver finds Chrome through `which chrome`; on this image the binary
+      # is `google-chrome`. Proving it is here first turns a broken image into
+      # one clear line instead of nine failing renders.
+      - name: chrome is on the image
+        run: |
+          google-chrome --version
+          echo "CHROME_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      # One test at a time: each one owns a headless browser, and the recovery
+      # test kills the browser its own process started.
+      - name: render, measure, capture, recover
+        run: cargo test -p pantheon-web --test chrome_render -- --ignored --test-threads=1 --nocapture
+      # The suite must still say those tests are ignored when Chrome is absent,
+      # so a green `cargo test` never claims the renderer was verified.
+      - name: the ordinary suite skips them
+        run: cargo test -p pantheon-web --test chrome_render 2>&1 | tee /tmp/ignored.log
+      - name: and reports them as ignored
+        run: grep -E '0 passed; 0 failed; [0-9]+ ignored' /tmp/ignored.log

@@ -40,7 +40,8 @@ pub use document_group::{
 pub use export_group::{export, export_with_pages, ExportFormat, ExportOutcome};
 pub use gate_group::{audit, repair, AuditRequest, Finding, GateReport, Repair, Severity};
 pub use render_group::{
-    CaptureRequest, PageImage, RenderReport, RenderRequest, Renderer, WidthReport,
+    stage, stage_dir, stage_html, CaptureRequest, PageImage, RenderReport, RenderRequest, Renderer,
+    WidthReport, STAGE_CSP,
 };
 pub use store_group::DesignStore;
 pub use systems_group::{DesignSystem, SystemKind};

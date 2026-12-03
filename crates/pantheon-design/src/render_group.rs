@@ -110,9 +110,7 @@ pub struct CaptureRequest {
 #[derive(Clone, Debug, Default)]
 pub struct NoRenderer {
     pub reason: String,
-}
-
-impl NoRenderer {
+}impl NoRenderer {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
@@ -173,6 +171,84 @@ pub fn require_measured(report: &RenderReport) -> Result<()> {
     .with_remediation("set a browser backend in [browser], or run the static gate only"))
 }
 
+/* ---- the copy a browser is given ---- */
+
+/// Where a document is staged for rendering.
+///
+/// Deliberately not the whole temporary directory: the renderer's roots should
+/// hold nothing but what this crate put there, so "render this file" cannot
+/// become "screenshot anything under /tmp".
+pub fn stage_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("pantheon-design-render")
+}
+
+/// What a staged document may load: inline styles and `data:` images, and
+/// nothing else.
+///
+/// A design is a document, not a program. With this on the copy, a script in an
+/// artboard never runs, a `fetch`/`<img>` to a remote host never leaves the
+/// machine, and a `file:` reference to another local file never resolves -
+/// which is what `design_write` already promises, now enforced by the document
+/// rather than by advice.
+pub const STAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; \
+img-src data: blob:; font-src data:; media-src data:";
+
+/// `html` with [`STAGE_CSP`] declared in its head. The document as written is
+/// untouched; this is only ever the copy handed to a browser.
+pub fn stage_html(html: &str) -> String {
+    let meta = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{STAGE_CSP}\">");
+    let open = html
+        .to_ascii_lowercase()
+        .find("<head")
+        .and_then(|at| html[at..].find('>').map(|end| at + end + 1));
+    match open {
+        Some(at) => {
+            let mut out = String::with_capacity(html.len() + meta.len());
+            out.push_str(&html[..at]);
+            out.push_str(&meta);
+            out.push_str(&html[at..]);
+            out
+        }
+        // No head: a bare fragment. The meta still applies as the document's
+        // first element once the browser parses it as a page.
+        None => format!("{meta}{html}"),
+    }
+}
+
+/// Stage one document for a render and return its path.
+///
+/// Every call gets a name of its own, so two gate runs on the same artboard -
+/// in one process or two - cannot delete each other's copy mid-render. The
+/// caller removes it once the renderer has answered.
+pub fn stage(html: &str) -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = stage_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", dir.display())))?;
+    // Ours alone: where the temp dir is shared (Linux's /tmp), another account
+    // must not be able to read or replace a copy that is about to be rendered.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "page-{}-{seq}-{}.html",
+        std::process::id(),
+        crate::digest(html).get(..16).unwrap_or_default()
+    ));
+    std::fs::write(&path, stage_html(html))
+        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +276,36 @@ mod tests {
         let err = require_measured(&report).unwrap_err();
         assert_eq!(err.code, "DESIGN_NOT_RENDERED");
         assert_eq!(width_list(&report), "");
+    }
+
+    #[test]
+    fn a_staged_copy_declares_the_policy_and_keeps_the_document() {
+        let html = "<!doctype html><html lang=\"en\"><head><title>x</title>\
+<style>body{margin:0}</style></head><body><h1>Hi</h1><script>steal()</script></body></html>";
+        let staged = stage_html(html);
+        assert!(staged.contains(STAGE_CSP), "{staged}");
+        // Inside the head, before anything the document declares.
+        let head = staged.find("<head").unwrap();
+        let meta = staged.find("Content-Security-Policy").unwrap();
+        let title = staged.find("<title>").unwrap();
+        assert!(head < meta && meta < title, "{staged}");
+        // The document's own content is untouched: the copy is what runs, the
+        // artboard on disk is what ships.
+        assert!(staged.contains("<h1>Hi</h1>"));
+        assert!(html.contains("<script>steal()</script>"));
+        // A fragment with no head still carries it.
+        assert!(stage_html("<h1>Hi</h1>").starts_with("<meta http-equiv"));
+    }
+
+    #[test]
+    fn staging_never_reuses_a_name() {
+        let first = stage("<h1>a</h1>").unwrap();
+        let second = stage("<h1>a</h1>").unwrap();
+        assert_ne!(first, second, "two renders must not share a file");
+        assert!(first.starts_with(stage_dir()));
+        let body = std::fs::read_to_string(&first).unwrap();
+        assert!(body.contains("Content-Security-Policy"), "{body}");
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
     }
 }

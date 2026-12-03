@@ -34,6 +34,12 @@ impl ChromeRenderer {
     /// `chrome` is the executable to launch, or `None` for Chromium's own
     /// discovery. `roots` are the only folders a document may come from.
     pub fn new(chrome: Option<PathBuf>, roots: Vec<PathBuf>) -> Self {
+        // A root that does not exist yet cannot be canonicalised, and the
+        // staging folder is only created when the first document is staged:
+        // create it here so the first render is not refused by its own host.
+        for root in &roots {
+            let _ = std::fs::create_dir_all(root);
+        }
         Self {
             driver: CdpDriver::launch_lazy(chrome, true, "design-render").with_op_timeout(120),
             roots: roots
@@ -90,6 +96,19 @@ impl Drop for ChromeRenderer {
     }
 }
 
+/// A fresh file for one capture. Two captures never share a name, so a retry
+/// or a second request cannot read the other's picture, and the file lands in
+/// the staging folder the renderer is rooted at - nowhere else.
+fn shot_path(width: u32) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    pantheon_design::stage_dir().join(format!(
+        "shot-{}-{width}-{seq}.jpg",
+        std::process::id()
+    ))
+}
+
 impl Renderer for ChromeRenderer {
     fn render(&self, req: &RenderRequest) -> Result<RenderReport, DesignError> {
         let file = self.open(&req.file)?;
@@ -126,12 +145,7 @@ impl Renderer for ChromeRenderer {
     fn capture(&self, req: &CaptureRequest) -> Result<PageImage, DesignError> {
         let file = self.open(&req.file)?;
         let _one_at_a_time = self.gate.lock();
-        let output = std::env::temp_dir().join(format!(
-            "pantheon-design-page-{}-{}-{}.jpg",
-            std::process::id(),
-            req.width,
-            pantheon_design::digest(&file)
-        ));
+        let output = shot_path(req.width);
         let argv = vec![
             "capture".to_string(),
             "--file".to_string(),

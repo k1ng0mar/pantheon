@@ -87,12 +87,8 @@ test('Solve starts a linked thread that works on the issue', async ({ page }) =>
 test('pull requests open for review, or in a thread with the prompt ready', async ({ page }) => {
   await openHub(page);
   await tab(page, /Pull requests/).click();
-  await row(page, 130).hover();
-  await row(page, 130).getByRole('button', { name: 'Review' }).click();
-  await expect(page.locator('#transcript .user-message').last()).toContainText('Review pull request #130 (feat/instant-search → main)');
-  await expect(page.locator('#navigation .task-item.selected')).toContainText('Review #130');
-  await expectSideThread(page);
-
+  // The menu first: a turn's own content updates close open menus, so this
+  // step runs before the review below starts one.
   await row(page, 127).hover();
   await row(page, 127).getByRole('button', { name: 'More actions for #127' }).click();
   const menu = page.locator('.choice-menu');
@@ -101,6 +97,13 @@ test('pull requests open for review, or in a thread with the prompt ready', asyn
   await expect(page.locator('#prompt')).toHaveValue('Let’s work on pull request #127: '.replace('’', "'"));
   await expect(page.locator('#prompt')).toBeFocused();
   await expect(page.locator('#transcript .user-message')).toHaveCount(0);
+
+  // Then the review, which starts a turn of its own.
+  await row(page, 130).hover();
+  await row(page, 130).getByRole('button', { name: 'Review' }).click();
+  await expect(page.locator('#transcript .user-message').last()).toContainText('Review pull request #130 (feat/instant-search → main)');
+  await expect(page.locator('#navigation .task-item.selected')).toContainText('Review #130');
+  await expectSideThread(page);
 });
 
 test('a thread starts from the Threads tab', async ({ page }) => {

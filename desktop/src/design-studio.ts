@@ -107,6 +107,9 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
   const viewport = $('.ds-viewport'), world = $('.ds-world'), sheet = $<HTMLDivElement>('.ds-sheet'), frame = $<HTMLIFrameElement>('.ds-sheet iframe'), picker = $('.ds-pick'), empty = $('.ds-empty');
   const list = $('.ds-list');
   const tool = (name: string) => root.querySelector<HTMLElement>(`[data-ds="${name}"]`)!;
+  // A new document starts from the stored slider values, not the ones baked in
+  // when it was written.
+  frame.addEventListener('load', () => { if (state) applyKnobs(); });
 
   let overview: Overview | null = null;
   let state: ArtboardState | null = null;
@@ -119,6 +122,9 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
   let visible = false, stale = true, contextKey = '', loading = false;
   let studio = '';
   let draftHtml = '';
+  /// The document the canvas is showing, so a save, a restore or a switch to
+  /// another artboard paints the one that arrived instead of the last one.
+  let painted = '';
 
   const context = (): StudioContext | null => host.context();
   const failure = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -205,12 +211,15 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
     sheet.hidden = !state;
     if (!state) { renderSide(); return; }
     sheet.style.width = `${state.width}px`;
-    if (frame.contentDocument?.documentElement) {
-      // Re-render only when the document actually changed, so a selection and
-      // the zoom survive a slider move.
-      applyKnobs();
-    } else {
+    if (painted !== state.html || !frame.contentDocument?.documentElement) {
+      // A different document: show it, and let the canvas fit its new width.
+      painted = state.html;
+      delete frame.dataset.fitted;
       frame.srcdoc = state.html;
+    } else {
+      // The same document: the selection, the zoom and the scroll survive a
+      // slider move.
+      applyKnobs();
     }
     sheet.dataset.width = String(state.width);
     renderSide();
@@ -347,7 +356,7 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
         <option value="pptx">PPTX</option>
       </select></label>
       <button type="button" class="primary-button" data-ds="export">Export</button>
-      <p class="ds-hint">PDF and PPTX need one rendered page per screen, which this window cannot take yet: they say so instead of writing a file that only looks like the design.</p>
+      <p class="ds-hint">PDF and PPTX need one rendered page per screen: they work where <code>[tools] browser</code> allows rendering, and say why they cannot otherwise.</p>
       <p class="ds-gap" data-export-note hidden></p>`;
   }
 
