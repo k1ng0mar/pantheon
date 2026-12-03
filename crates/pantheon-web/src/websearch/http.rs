@@ -303,11 +303,7 @@ pub fn fetch_bytes(url: &str, max_bytes: u64) -> Result<(String, Vec<u8>), Searc
     let response = match req.call() {
         Ok(r) => r,
         Err(e) if is_timeout(&e) => return Err(SearchError::Timeout),
-        Err(e) => {
-            return Err(SearchError::RequestFailed(format!(
-                "transport error: {e}"
-            )))
-        }
+        Err(e) => return Err(SearchError::RequestFailed(format!("transport error: {e}"))),
     };
     let code = response.status().as_u16();
     if code >= 400 {

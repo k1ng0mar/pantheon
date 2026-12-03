@@ -205,9 +205,8 @@ pub struct RecordRequest<'a> {
 }
 
 fn missing(id: &str) -> DesignError {
-    DesignError::new("DESIGN_ASSET_UNKNOWN", format!("no asset {id}")).with_remediation(
-        "run design_asset list to see the recorded assets",
-    )
+    DesignError::new("DESIGN_ASSET_UNKNOWN", format!("no asset {id}"))
+        .with_remediation("run design_asset list to see the recorded assets")
 }
 
 fn write_err(path: &Path, e: impl std::fmt::Display) -> DesignError {
@@ -261,11 +260,10 @@ fn inside(root: &Path, file: &str) -> Result<PathBuf> {
         return Err(DesignError::new("DESIGN_ASSET_FILE", "file is empty"));
     }
     if Path::new(file).is_absolute() {
-        return Err(DesignError::new(
-            "DESIGN_ASSET_FILE",
-            format!("{file} is an absolute path"),
-        )
-        .with_remediation("pass a path inside the project"));
+        return Err(
+            DesignError::new("DESIGN_ASSET_FILE", format!("{file} is an absolute path"))
+                .with_remediation("pass a path inside the project"),
+        );
     }
     let root = root
         .canonicalize()
@@ -349,7 +347,11 @@ pub fn record(
         if bytes.len() as u64 > MAX_BYTES {
             return Err(DesignError::new(
                 "DESIGN_ASSET_TOO_LARGE",
-                format!("{local} is {} bytes, over the {} an asset may be", bytes.len(), MAX_BYTES),
+                format!(
+                    "{local} is {} bytes, over the {} an asset may be",
+                    bytes.len(),
+                    MAX_BYTES
+                ),
             )
             .with_remediation("place a smaller copy of the picture"));
         }
@@ -454,7 +456,11 @@ pub fn embed(
     if asset.file.is_empty() || asset.state == AssetState::Licensed {
         return Err(DesignError::new(
             "DESIGN_ASSET_NOT_DOWNLOADED",
-            format!("{} is {}, and has no copy to inline", asset.url, asset.state.as_str()),
+            format!(
+                "{} is {}, and has no copy to inline",
+                asset.url,
+                asset.state.as_str()
+            ),
         )
         .with_remediation("run design_asset fetch first"));
     }
@@ -794,7 +800,9 @@ mod tests {
         let sourcing = NoSourcing::new("this host wires no asset search");
         let err = sourcing.search("solar", 5).unwrap_err();
         assert_eq!(err.code, "DESIGN_NO_SOURCING");
-        let err = sourcing.fetch("https://images.example/x.png", MAX_BYTES).unwrap_err();
+        let err = sourcing
+            .fetch("https://images.example/x.png", MAX_BYTES)
+            .unwrap_err();
         assert_eq!(err.code, "DESIGN_NO_SOURCING");
     }
 

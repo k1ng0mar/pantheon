@@ -424,7 +424,9 @@ impl DesignStore {
                  FROM assets WHERE studio_id = ?1 ORDER BY created_ms DESC, id",
             )
             .map_err(db_err)?;
-        let rows = stmt.query_map(params![studio_id], asset_row).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![studio_id], asset_row)
+            .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(db_err)?);
