@@ -5329,13 +5329,7 @@ Extracted:
             };
             pantheon_tools::design_tools::register(
                 &mut reg,
-                crate::design_host::options(
-                    &workspace_root,
-                    &data_dir,
-                    render,
-                    critic,
-                    sourcing,
-                ),
+                crate::design_host::options(&workspace_root, &data_dir, render, critic, sourcing),
             );
         }
         let n_design = reg.names().len() - before_design;

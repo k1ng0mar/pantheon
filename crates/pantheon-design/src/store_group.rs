@@ -135,7 +135,8 @@ fn asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::assets_group::A
         // An unreadable state reads as the weakest claim, never as one
         // the operator may have licensed.
         state,
-        bytes: row.get(10)?,
+        // The column is an INTEGER, and rusqlite has no `FromSql` for u64.
+        bytes: row.get::<_, i64>(10)? as u64,
         digest: row.get(11)?,
         file: row.get(12)?,
     })
@@ -392,7 +393,9 @@ impl DesignStore {
                     license_name,
                     license_url,
                     asset.state.as_str(),
-                    asset.bytes,
+                    // rusqlite has no `ToSql` for u64: the column is an
+                    // INTEGER, which is i64.
+                    asset.bytes as i64,
                     asset.digest,
                     asset.file,
                     now
@@ -424,7 +427,9 @@ impl DesignStore {
                  FROM assets WHERE studio_id = ?1 ORDER BY created_ms DESC, id",
             )
             .map_err(db_err)?;
-        let rows = stmt.query_map(params![studio_id], asset_row).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![studio_id], asset_row)
+            .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(db_err)?);
