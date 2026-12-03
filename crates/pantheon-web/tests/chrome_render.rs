@@ -184,19 +184,28 @@ fn two_widths_are_measured_and_reach_the_gate() {
 #[ignore = "needs Chrome"]
 fn a_script_in_an_artboard_does_not_run() {
     // The staged copy declares `default-src 'none'`, so a design is a document
-    // and not a program: a script that would add 3000px of red never runs, and
-    // the measurement says so.
+    // and not a program. The proof is a control: the same page without the
+    // script measures the same height, so the script added nothing.
     let renderer = renderer();
-    let html = "<!doctype html><html lang=\"en\"><head><title>Scripted</title></head>\
+    let scripted = "<!doctype html><html lang=\"en\"><head><title>Scripted</title></head>\
 <body><script>document.write('<div style=\"height:3000px;background:red\"></div>')</script>\
 <p>Text</p></body></html>";
-    let (file, report) = render(&renderer, &html, vec![1280]);
+    let plain = "<!doctype html><html lang=\"en\"><head><title>Plain</title></head>\
+<body><p>Text</p></body></html>";
+    let (file, ran) = render(&renderer, scripted, vec![1280]);
     let _ = std::fs::remove_file(&file);
-    assert!(report.is_measured(), "{:?}", report.unavailable);
-    let height = report.widths[0].height;
+    assert!(ran.is_measured(), "{:?}", ran.unavailable);
+    let (file, control) = render(&renderer, plain, vec![1280]);
+    let _ = std::fs::remove_file(&file);
+    assert!(control.is_measured(), "{:?}", control.unavailable);
+    assert_eq!(
+        ran.widths[0].height, control.widths[0].height,
+        "the script added nothing to the page"
+    );
     assert!(
-        height < 400,
-        "a page whose script did nothing is short; measured {height}"
+        ran.widths[0].height < 2000,
+        "a page whose script did nothing is short; measured {}",
+        ran.widths[0].height
     );
 }
 

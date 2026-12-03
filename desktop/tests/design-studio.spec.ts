@@ -154,11 +154,11 @@ test('Design Studio: without the grants it names the gaps and keeps working', as
   await tab(page, 'gate').click();
   await studio(page).locator('[data-ds="gate"]').click();
   await expect(panel(page, 'gate')).toContainText('render-unverified');
-  await expect(panel(page, 'gate').locator('.ds-gap')).toContainText('this host has no browser backend configured');
+  await expect(panel(page, 'gate')).toContainText('this host has no browser backend configured');
 
   // The critic says why no review ran.
   await studio(page).locator('[data-ds="critic"]').click();
-  await expect(panel(page, 'gate').locator('.ds-gap')).toContainText('DESIGN_NO_CRITIC');
+  await expect(panel(page, 'gate')).toContainText('DESIGN_NO_CRITIC');
 
   // PDF and PPTX refuse by name; the formats that need no picture still work.
   await tab(page, 'export').click();

@@ -308,8 +308,18 @@ impl CdpDriver {
             // task for the connection's lifetime. unknown CDP events arrive
             // as `CdpEvent::Other` and are ignored — schema drift never
             // wedges the driver.
+            //
+            // The task finishing is how the driver learns the browser is
+            // gone (see `replace_dead_browser`), so an ended stream and a
+            // broken one must both end it: swallowing the error would leave a
+            // dead browser looking alive and every later request waiting for
+            // a reply that cannot come.
             inner._handler_task = Some(tokio::spawn(async move {
-                while handler.next().await.is_some() {}
+                while let Some(event) = handler.next().await {
+                    if event.is_err() {
+                        break;
+                    }
+                }
             }));
             inner.browser = Some(browser);
         }
