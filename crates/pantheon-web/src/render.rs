@@ -8,9 +8,10 @@
 //! launches a browser on its own, and the runtime wires this only when the
 //! operator granted `Browser`.
 //!
-//! Only files under the roots handed in at construction are rendered: the
-//! gate's own copy, the project, and the data dir. Rendering a page is not a
-//! way to read an arbitrary local file into a process the agent drives.
+//! Only files under the roots handed in at construction are rendered. Both
+//! hosts hand in one root, the crate's staging folder, so a page is never
+//! opened from the project or the data dir: rendering a page is not a way to
+//! read an arbitrary local file into a process the agent drives.
 
 use crate::browser::cdp::CdpDriver;
 use pantheon_design::{

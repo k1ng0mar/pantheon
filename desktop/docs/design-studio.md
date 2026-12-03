@@ -21,8 +21,10 @@ through.
 - **Gate**: the mechanical findings with their severities, the waived rules, and
   the repairs the gate can make without a model. A finding whose message names
   an element offers **Show**, which selects that element.
-- **Critique**: the `[verify]` auxiliary model's review. With no critic
-  configured the panel shows the reason, never a pass.
+- **Critique**: the `[verify]` auxiliary model's review. The call carries the
+  brief, the gate's findings and the document's HTML to that provider - the
+  one thing the studio sends off the machine - and no screenshot is attached.
+  With no critic configured the panel shows the reason, never a pass.
 - **Comments**: the reader's comments on named elements, resolvable here; new
   ones attach to the selected element.
 - **Versions**: every save is a version; **Restore** brings one back as a new
@@ -71,6 +73,24 @@ subsystem's two seams from the same `config.toml` the agent reads:
 
 Neither is implied by opening the studio, and a studio with neither still
 lists, writes, gates what it can read, restores and exports html and zip.
+
+## What stays local, and what leaves
+
+The document opens no request: the staged copy the browser is given declares a
+policy that denies every load it initiates, so an artboard cannot fetch a URL,
+pull a remote image or run a script. Chrome itself has the account's network
+access, and a Chrome exploit would be that account;
+`docs/developer/design-renderer-security.md` states what that boundary does and
+does not hold, and why the remaining risk is accepted.
+
+A critique is the only operation that sends the design anywhere: the document's
+HTML, the brief and the gate's findings go to the `[verify]` provider. To keep
+the document local, review it with the gate alone.
+
+No key enters the document, the staged copy or Chrome's arguments. The critic's
+key is resolved in the app process, from the OS keychain first and the
+environment last, so a key kept in the keychain is not in the environment for
+Chrome to inherit.
 
 ## Tests
 

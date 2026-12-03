@@ -1,6 +1,6 @@
 # CI
 
-Five workflows live in `.github/workflows/`:
+Six workflows live in `.github/workflows/`:
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
@@ -9,6 +9,7 @@ Five workflows live in `.github/workflows/`:
 | `pages.yml` | docs changes | documentation site |
 | `weekly.yml` | weekly cron | fmt, clippy, test, audit |
 | `format.yml` | every push to `master`, manual dispatch | `fmt`: formats both workspaces and the docs pages, publishes `ci/fmt` |
+| `design-render.yml` | push or PR touching `crates/pantheon-web` or `crates/pantheon-design`, manual dispatch | `chrome` |
 
 ## The jobs
 
@@ -134,6 +135,32 @@ cause. Three causes:
 A spec is repaired by updating its expectations to the app as it is now, then
 removing it from `testIgnore`. Deleting a spec to make CI green is not a
 repair, and neither is raising the per-test timeout to hide a hang.
+
+## Design Studio coverage
+
+Two suites, both permanent, and neither is evidence for the other.
+
+**`design-render.yml`** — the rendered half of the design gate against a real
+Chrome. `crates/pantheon-web/tests/chrome_render.rs` is all `#[ignore]`, so the
+ordinary suite never needs a browser and never claims to have had one; the job
+runs those tests with `--ignored --test-threads=1` on the ubuntu image, whose
+Chrome it proves first with `google-chrome --version`. Each test owns a headless
+browser, and the recovery test kills the browser its own process started, so
+they cannot share a process. The last step greps the ordinary suite for
+`0 passed; 0 failed; N ignored` and fails the job if the tests stop being
+ignored, which is what keeps "no browser needed" from drifting into "verified
+without one". It is outside `ci.yml` on purpose: a browser test that flakes
+must not block every unrelated change.
+
+**`desktop ui tests`** — `desktop/tests/design-studio.spec.ts` drives the
+actual workspace, not the mounting: a studio and an artboard, an edit saved as
+a version, a gate run over measured widths, the critic's P0, a restore as a new
+version, and a PDF export, then the same studio with no grants, where the
+writes and the html and zip exports work while `render-unverified`,
+`DESIGN_NO_CRITIC` and `DESIGN_EXPORT_UNAVAILABLE` are reported as the gaps
+they are. Both halves stay: the granted one is what proves the renderer and the
+critic are wired, and the ungranted one is what proves the permission
+boundary.
 
 ## Not covered yet
 

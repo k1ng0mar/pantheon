@@ -3,8 +3,8 @@
 The rendered half of the design gate runs a real browser over a document an
 agent wrote. That is the one place in Design Studio where a file the model
 produced is *executed* by a program that can open sockets and files, so it gets
-its own review. This page is the result: the boundary, what enforces it, what
-each test proves, and what is still assumed.
+its own review. This page is the result: the threat model, the boundary, what
+enforces it, what each test proves, and what is accepted on purpose.
 
 ## The boundary in one paragraph
 
@@ -15,6 +15,45 @@ there, each under a name of its own. That copy carries a content policy that
 allows inline styles and `data:` images and nothing else. The browser driving
 it is a headless Chrome of this process's own, serialised behind a mutex, one
 session, closed when the renderer is dropped or the app quits.
+
+## The threat model
+
+Who is involved, what is at stake, and which line is drawn where.
+
+**Assets**, in the order a wrong answer would hurt:
+
+| Asset | What a mistake costs |
+| --- | --- |
+| the operator's files | "render this artboard" becomes "screenshot anything the account can read" |
+| the operator's network position | an artboard that fetches is an SSRF and an exfiltration channel at once |
+| the account's privileges | Chrome runs as the account, so a browser exploit is that account's shell |
+| provider credentials | a key in the document, in Chrome's arguments or in a model call is a key somebody else can spend |
+| the design itself | it is the operator's work, and it leaves the machine only when a critique is asked |
+| the gate's verdict | a pass nothing measured is a claim the operator will act on |
+
+**Actors**:
+
+- *the model.* It writes the document, and everything it writes is untrusted
+  input, including markup it copied from a page it was asked to imitate.
+- *the document.* It is the model's output, executed by Chrome. It is content,
+  not capability - but content can still lie, so a convincing phishing page in
+  an artboard renders convincingly.
+- *Chrome.* A large program with a large attack surface, running with the
+  account's privileges. It is the weakest component inside this boundary.
+- *the critic's provider.* A third party that receives the document when a
+  critique runs, and everything the document contains.
+- *another local account.* Where the temp dir is shared, it is a neighbour of
+  the staging folder, and the folder's mode is what keeps it out.
+
+**Boundaries**, and what each one actually enforces:
+
+| Boundary | Enforced by | It holds | It does not hold |
+| --- | --- | --- | --- |
+| the agent to the checkout | a name with no separators, in `document_group` and `store_group` | a write cannot leave `.pantheon/design`, and one write is one version | the content of the document, which is whatever the model was asked to write |
+| the checkout to the browser | `ChromeRenderer::open`: canonicalise, regular file, inside a root | no file outside the staging folder is opened, and a symlink resolves before the check | a hard link the account itself created, which is that account's access |
+| the document to the machine | the staged copy's `STAGE_CSP` | no script, no fetch, no remote subresource, no `file:` resolution | what a Chrome exploit could do: the policy bounds the document, not the browser |
+| the browser to the account | the capability gate, one browser per process | the browser exists only when `[tools] browser` allows it, and closes with the app | anything after a browser escape, which is why D1 and D4 below are decisions and not gaps |
+| the document to the provider | `critic_group::messages`, one call per critique | nothing is sent unless `[verify]` is pinned | the document, which is what that call is for |
 
 ## What changed in this review
 
@@ -93,19 +132,97 @@ keep is in `cdp.rs`: never add a launch flag that logs or forwards it.
 The renderer's error text carries the argv it built (file path, width) and
 Chrome's own message. Neither contains a secret.
 
-## Residual risk, stated plainly
+What that is worth, spelled out:
 
-- **Chrome is not sandboxed from the account it runs under.** The policy bounds
-  what the *document* may do, not what a Chrome exploit could do. Treat a
-  rendering machine as trusted with what the account can reach.
-- **The gate trusts the staged copy's policy.** If a future change renders a
-  document without `stage_html`, the browser gets the document's own policy
-  again. Both call sites (`design_gate`, `design_export`) go through
-  `render_group::stage`, and that is the invariant to keep.
-- **Chrome renders what the document draws.** A convincing phishing page in an
-  artboard renders convincingly. That is content, not a capability; the human
-  reading the canvas is the check.
-- **The critic is a model call.** It sees the document, so it sees whatever the
-  document contains, and the provider it is pinned to sees that too. The
-  `[verify]` slot is the operator's choice, and the review is only as private as
-  that provider.
+- **The key is not in the document.** A write stages the artboard's own bytes
+  plus `STAGE_CSP`; no function in `document_group`, `render_group` or
+  `export_group` takes a key, and the critic's key is resolved in
+  `design_host::critic` and held there as a `SecretValue`.
+- **The key is not in Chrome's arguments.** The launch argv is the binary,
+  `--headless` and Chromium's own defaults; the error text a render carries is
+  the file and the width, which is all `cdp.rs` was given.
+- **The key can be in Chrome's environment, and need not be.** Chrome inherits
+  the environment of the process that starts it, so a key exported as
+  `PANTHEON_API_KEY` or a provider's own variable is visible to the browser
+  process - not to a page, which cannot read it - and to anything a browser
+  escape could reach. The broker resolves its durable vaults before the
+  environment, so a key kept in the OS keychain (the first vault it consults
+  where the host has one) is found with no environment variable existing at
+  all, and there is nothing for Chrome to inherit. That is the arrangement to
+  recommend; its absence is D4 below.
+
+## Accepted decisions, and what each one costs
+
+These are decisions, not oversights. Each names what it accepts, why, and what
+would reopen it.
+
+**D1 - Chrome runs with the account's privileges.** A headless Chrome started
+by Pantheon is a process like any other the operator starts; there is no user
+namespace or second account in front of it. Accepted because a stronger
+boundary is a host feature Pantheon would have to own and operate, while the
+control that matters for a *document* is the staged policy. Cost: a Chrome
+exploit is the account. Reopen it when the renderer gets a sandbox of its own;
+until then, render on a machine trusted with what that account can reach.
+
+**D2 - the gate trusts `stage_html`.** The policy lives on the copy, so a
+document rendered without staging carries the document's own policy again,
+which is the document as written, scripts and all. Accepted because both call
+sites (`design_gate`, `design_export`) go through `render_group::stage`, and
+one invariant in one function is easier to keep than a check in every caller.
+Cost: a new render path that skips `stage` silently loses the policy. Reopen
+it if a second entry point appears: adding one without staging is a defect in
+review, not a documented exception.
+
+**D3 - the critic is a third-party model call.** The `[verify]` slot points at
+a provider the operator chose, and the review is only as private as that
+provider. Accepted because a local critic would need a vision model on the
+device, which Pantheon does not ship; an operator who wants none leaves
+`[verify]` unset, and the critique then reports `DESIGN_NO_CRITIC`. Cost: the
+document, the brief and the gate's findings leave the machine (see "What a
+critique discloses"). Reopen it if a local critic lands, or if a redaction
+pass is put in front of the call.
+
+**D4 - Chrome inherits the environment.** Accepted because chromiumoxide
+launches with the account's own environment and a browser needs some of it (a
+proxy, a display); no page can read it and no argument carries a key. Cost: a
+key exported into the environment is visible to the browser process, though
+not to any document it renders. Reopen it if a launch flag would forward or
+log the environment, and close it for an operator by keeping the key out of
+the environment (see "Credentials").
+
+Not a decision, but worth saying plainly: Chrome renders what the document
+draws, and the person reading the canvas is the check on it. No capability
+boundary tells a well-designed page from a convincing fake.
+
+## What a critique discloses
+
+A critique is the one operation that sends the design off the machine. The call
+carries the brief, the gate's findings and the whole document, as
+`critic_group::messages` builds it, to the model pinned in `[verify]`. No
+screenshot is attached in this version: `design_critique` passes
+`screenshot: None`, so the provider sees the markup and never the rendered
+page. The result names the model that answered, so a stored review says who
+saw the document.
+
+An operator who needs the document kept local reviews it with the gate alone
+and does not run `design_critique`. That is a choice to make before the call,
+not after it.
+
+## Coverage that stays
+
+Two suites, and neither stands in for the other:
+
+- `crates/pantheon-web/tests/chrome_render.rs` is `#[ignore]`d, and
+  `.github/workflows/design-render.yml` runs it on a runner with Chrome, one
+  test at a time and outside `ci.yml` so a browser flake cannot block an
+  unrelated change. Its last step fails if the ordinary suite stops reporting
+  those tests as ignored, which is what keeps "no browser needed" and "not
+  verified" two separate facts.
+- `desktop/tests/design-studio.spec.ts` drives the workspace twice, with the
+  grants and without them, so the boundaries above are also checked from the
+  operator's side: a write is a version, the gate reports what it measured,
+  the critic's finding is shown, and a host with no browser still lists,
+  writes, exports html and names the gap.
+
+Neither suite is deleted to turn another green. A green `cargo test` says
+nothing about rendering, and a green desktop suite says nothing about Chrome.

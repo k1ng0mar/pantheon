@@ -93,8 +93,20 @@ Stage two, in this crate and in the host:
 The desktop has a dedicated studio view and its own host for both seams, resolved
 from the same `config.toml`: one headless browser for the life of the process
 when `[tools] browser` allows it, and the `[verify]` slot as the critic, keyed
-through the secrets broker. Its renderer opens only the system temp dir and the
-data dir, because the gate and the export each render their own copy there.
+through the secrets broker. Its renderer opens only the crate's staging folder,
+because the gate and the export each render their own copy there.
+
+## Audit
+
+Checked once the desktop host landed, against the claims this decision rests on:
+
+| Claim | Where it is held | How it was checked |
+| --- | --- | --- |
+| every document mutation goes through the crate | `document_group` (temp + rename), `store_group` (versions) | no `std::fs::write` to a design file outside `pantheon-design`; the desktop host's four tools are `dispatch` calls |
+| the desktop, the terminal and the agent share one dispatcher | `pantheon_design::tools_group::dispatch` | `desktop/src-tauri/src/design.rs`, `design_studio.rs`, `pantheon-tui/src/session.rs` and `pantheon-tools/src/design_tools.rs` all call it, and none keeps a design rule of its own |
+| rendering and critique are independent grants | `design_host::options`, in the runtime and in the desktop, each from its own section | `[tools] browser` alone gives a renderer and `[verify]` alone a critic; neither implies the other, and neither is implied by opening the studio |
+| versions, restores and exports read the authoritative store | `design_versions`, `design_restore`, `design_export` | each opens `opts.store()`, and a restore writes the old document back through `document_group` as a new version |
+| no legacy execution path remains | the workspace | `drafthouse` appears only in this record, as the reference it is; the terminal's old lint shell-out and the `web-designer` passes are gone |
 
 Still open: photo and asset sourcing, design-system imports from a live site or a
 repository, and the dashboard's read-only studio page. None of them changes the
