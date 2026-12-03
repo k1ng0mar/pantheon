@@ -889,13 +889,14 @@ mod tests {
         let store = store();
         let studio = store.upsert_studio("plan", "", "", "").unwrap();
         std::fs::write(root.0.join("hero.png"), png()).unwrap();
-        crate::document_group::write(
-            &root.0,
-            "",
-            "home",
-            "<html><head></head><body><img src=\"https://images.example/roof.png\"></body></html>",
-        )
-        .unwrap();
+        let written =
+            "<html><head></head><body><img src=\"https://images.example/roof.png\"></body></html>";
+        crate::document_group::write(&root.0, "", "home", written).unwrap();
+        // The artboard as a person would have written it: one version.
+        let first = store
+            .push_version(studio, "home.html", "write", "", written, 20)
+            .unwrap();
+        assert_eq!(first, 1, "the artboard starts as a version");
         let asset = record(
             &store,
             &root.0,

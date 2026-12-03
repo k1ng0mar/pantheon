@@ -341,7 +341,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        let err = sourcing(&config).unwrap_err();
+        let Err(err) = sourcing(&config) else {
+            panic!("a switched-off group must be refused");
+        };
         assert!(err.contains("web_search = false"), "{err}");
     }
 
@@ -357,7 +359,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        let err = sourcing(&config).unwrap_err();
+        let Err(err) = sourcing(&config) else {
+            panic!("a keyed provider with no key must be refused");
+        };
         assert!(err.contains("A_TEST_SECRET_NEVER_SET"), "{err}");
         assert!(err.contains("keychain"), "{err}");
     }
@@ -371,7 +375,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        let err = sourcing(&config).unwrap_err();
+        let Err(err) = sourcing(&config) else {
+            panic!("a switched-off section must be refused");
+        };
         assert!(err.contains("enabled = true"), "{err}");
     }
 
