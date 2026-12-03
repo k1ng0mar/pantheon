@@ -6,6 +6,7 @@
 //! `FilesystemWrite`, reading one is `FilesystemRead` - because the tool
 //! group, not a new capability, is the permission story.
 
+use crate::assets_group;
 use crate::critic_group::{CritiqueRequest, NoCritic};
 use crate::document_group as doc;
 use crate::export_group::{self as export, ArtboardDoc, ExportFormat};
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What a host must provide: where the checkout is, where the bookkeeping
-/// goes, and which renderer and critic it can offer.
+/// goes, and which renderer, critic and asset source it can offer.
 #[derive(Clone)]
 pub struct DesignOptions {
     /// the project folder: artboards live under `.pantheon/design/`.
@@ -35,6 +36,11 @@ pub struct DesignOptions {
     pub renderer: Arc<dyn Renderer>,
     /// a critic, or `None`: a host with no aux model configured.
     pub critic: Option<Arc<dyn crate::critic_group::Critic>>,
+    /// a source for assets, or [`crate::assets_group::NoSourcing`] when the
+    /// host wires no web access. Searching and downloading are a grant,
+    /// like the browser and the critic: the design group never implies
+    /// them, and a studio with none still lists, embeds and exports.
+    pub sourcing: Arc<dyn assets_group::Sourcing>,
     /// versions kept per artboard.
     pub max_versions: i64,
     /// rules the reader marked deliberate in this studio.
@@ -50,6 +56,7 @@ impl DesignOptions {
                 "this host has no browser backend configured",
             )),
             critic: None,
+            sourcing: assets_group::no_sourcing(),
             max_versions: store::DEFAULT_VERSIONS,
             deliberate: Vec::new(),
         }
@@ -270,6 +277,33 @@ pub fn tools() -> Vec<(ToolSchema, Capability)> {
         ),
         (
             spec(
+                "design_asset",
+                "Source an image for a design. Four states, four claims: discoverable (a search hit: nothing recorded, no licence read), licensed (what the source states about the licence and who it credits, recorded as stated and never verified), downloaded (the bytes are in .pantheon/design/assets/), embedded (an artboard references the copy as a data: URI, which the rendered policy already allows). search returns pages, not pictures: open one and pass the image's own address to add. add and fetch need the web search group; embed needs a recorded licence and writes a version.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["search", "add", "fetch", "embed", "list"]},
+                        "query": {"type": "string", "description": "search: what to look for."},
+                        "url": {"type": "string", "description": "add, fetch: the image's own address. add takes http(s) only."},
+                        "id": {"type": "string", "description": "fetch, embed: the asset id; omit to use the url."},
+                        "file": {"type": "string", "description": "add: a file inside the project, copied in as the local copy."},
+                        "title": {"type": "string"},
+                        "page": {"type": "string", "description": "add: the piece the asset illustrates."},
+                        "source": {"type": "string", "description": "add: the provider that returned it."},
+                        "credit": {"type": "string", "description": "add: who the source credits, as stated."},
+                        "license": {"type": "string", "description": "add: the licence name the source states. Required, recorded as stated, never verified."},
+                        "license_url": {"type": "string", "description": "add: where the source states the licence."},
+                        "name": {"type": "string", "description": "embed: the artboard."},
+                        "studio": {"type": "string"},
+                        "limit": {"type": "integer", "description": "search: 1-10, default 5."}
+                    },
+                    "required": ["action"]
+                }),
+            ),
+            Capability::FilesystemWrite,
+        ),
+        (
+            spec(
                 "design_types",
                 "List the artifact types and the build contract each carries (structure, framing, sizing). Pick one before writing a design.",
                 serde_json::json!({"type": "object", "properties": {}}),
@@ -303,6 +337,21 @@ fn arg(args: &serde_json::Value, key: &str) -> Option<String> {
 
 fn bad(code: &'static str, message: &str) -> PantheonError {
     to_pantheon_error(crate::DesignError::new(code, message.to_string()))
+}
+
+/// The asset a fetch or embed names: an explicit id, or the one its
+/// address has.
+fn asset_id(args: &serde_json::Value) -> Result<String> {
+    if let Some(id) = arg(args, "id") {
+        return Ok(id);
+    }
+    if let Some(url) = arg(args, "url") {
+        return Ok(assets_group::id(&url));
+    }
+    Err(crate::DesignError::new(
+        "DESIGN_BAD_ARGS",
+        "id or url is required",
+    ))
 }
 
 /// Run one design tool. `args` is the raw JSON the model sent.
@@ -412,6 +461,103 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                 "name": file,
                 "versions": store.versions(studio_row, &file, limit)?,
             }))
+        }
+        "design_asset" => {
+            let action = arg(args, "action")
+                .ok_or_else(|| crate::DesignError::new("DESIGN_BAD_ARGS", "action is required"))?;
+            let store = opts.store()?;
+            let studio_row = store.upsert_studio(&opts.root_id(), &studio, "", "")?;
+            match action.as_str() {
+                "search" => {
+                    let query = arg(args, "query").ok_or_else(|| {
+                        crate::DesignError::new("DESIGN_BAD_ARGS", "query is required")
+                    })?;
+                    let limit = args
+                        .get("limit")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|n| n.clamp(1, assets_group::MAX_RESULTS as u64) as usize)
+                        .unwrap_or(assets_group::DEFAULT_RESULTS);
+                    let candidates = opts.sourcing.search(&query, limit)?;
+                    Ok(serde_json::json!({
+                        "query": query,
+                        "candidates": candidates,
+                        "recorded": false,
+                        "note": "a hit is discoverable, not a choice: nothing was recorded and no licence was read; open the page and pass the image's own address to add",
+                    }))
+                }
+                "list" => Ok(serde_json::json!({
+                    "assets": store.assets(studio_row)?,
+                    "note": "a licence here is what the source stated, as the operator recorded it; Pantheon does not verify it",
+                })),
+                "add" => {
+                    let url = arg(args, "url").ok_or_else(|| {
+                        crate::DesignError::new("DESIGN_BAD_ARGS", "url is required")
+                    })?;
+                    let license = arg(args, "license").ok_or_else(|| {
+                        crate::DesignError::new(
+                            "DESIGN_ASSET_NO_LICENSE",
+                            format!("{url} was given no licence"),
+                        )
+                        .with_remediation(
+                            "pass what the source states (license, and license_url when it has \
+                             one); Pantheon records the claim and never verifies it",
+                        )
+                    })?;
+                    let title = arg(args, "title").unwrap_or_default();
+                    let page = arg(args, "page").unwrap_or_default();
+                    let query = arg(args, "query").unwrap_or_default();
+                    let source = arg(args, "source").unwrap_or_default();
+                    let credit = arg(args, "credit").unwrap_or_default();
+                    let license_url = arg(args, "license_url").unwrap_or_default();
+                    let local = arg(args, "file");
+                    let request = assets_group::RecordRequest {
+                        url: &url,
+                        title: &title,
+                        page: &page,
+                        query: &query,
+                        source: &source,
+                        credit: &credit,
+                        license: assets_group::License {
+                            name: license,
+                            url: license_url,
+                        },
+                        local: local.as_deref(),
+                    };
+                    let asset = assets_group::record(&store, opts.root(), studio_row, &request)?;
+                    Ok(serde_json::json!({"asset": asset}))
+                }
+                "fetch" => {
+                    let id = asset_id(args)?;
+                    let asset = assets_group::download(
+                        &store,
+                        opts.root(),
+                        opts.sourcing.as_ref(),
+                        studio_row,
+                        &id,
+                    )?;
+                    Ok(serde_json::json!({"asset": asset}))
+                }
+                "embed" => {
+                    let artboard = arg(args, "name").ok_or_else(|| {
+                        crate::DesignError::new("DESIGN_BAD_ARGS", "name is required")
+                    })?;
+                    let id = asset_id(args)?;
+                    let embedded = assets_group::embed(
+                        &store,
+                        opts.root(),
+                        studio_row,
+                        &studio,
+                        &artboard,
+                        &id,
+                        opts.max_versions,
+                    )?;
+                    Ok(serde_json::json!({"embedded": embedded}))
+                }
+                other => Err(crate::DesignError::new(
+                    "DESIGN_BAD_ARGS",
+                    format!("unknown action {other}: use search, add, fetch, embed or list"),
+                )),
+            }
         }
         "design_restore" => {
             let artboard = arg(args, "name")
@@ -853,6 +999,53 @@ mod tests {
     }
 
     #[test]
+    fn an_asset_is_recorded_by_its_address_and_the_licence_it_states() {
+        let (_root, _data, opts) = options();
+        // No sourcing wired: the search names the gap, never an empty
+        // list that would read as "nothing matched".
+        let gap = dispatch(
+            &opts,
+            "design_asset",
+            &serde_json::json!({"action": "search", "query": "rooftop solar"}).to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(gap.code, "DESIGN_NO_SOURCING");
+        // An address with no licence is refused: nothing is recorded that
+        // would let an embed look licensed when nobody said so.
+        let refused = dispatch(
+            &opts,
+            "design_asset",
+            &serde_json::json!({"action": "add", "url": "https://example.com/x.jpg"}).to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "DESIGN_ASSET_NO_LICENSE");
+        let added = dispatch(
+            &opts,
+            "design_asset",
+            &serde_json::json!({
+                "action": "add",
+                "url": "https://example.com/x.jpg",
+                "credit": "A. Photographer",
+                "license": "Unsplash License",
+                "license_url": "https://unsplash.com/license"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(added.contains("\"licensed\""), "{added}");
+        let listed = dispatch(
+            &opts,
+            "design_asset",
+            &serde_json::json!({"action": "list"}).to_string(),
+        )
+        .unwrap();
+        assert!(listed.contains("https://example.com/x.jpg"), "{listed}");
+        // What was recorded is what the source said, and the list says so:
+        // a licence here is never a verification.
+        assert!(listed.contains("does not verify"), "{listed}");
+    }
+
+    #[test]
     fn every_tool_has_a_schema_and_an_existing_capability() {
         let tools = tools();
         assert!(tools.len() >= 12);
@@ -865,6 +1058,7 @@ mod tests {
             "design_critique",
             "design_system",
             "design_export",
+            "design_asset",
         ] {
             assert!(names.contains(&expected.to_string()), "{names:?}");
         }

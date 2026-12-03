@@ -15,10 +15,12 @@
 //!
 //! what this crate deliberately does not own: who may write (policy and
 //! capabilities), which browser renders a page, which model answers the
-//! critic, and where a run's events land. those are the host's, passed in
-//! through [`seams::Renderer`], [`critic_group::Critic`] and the tool
-//! group registration.
+//! critic, which search returns an asset, and where a run's events land.
+//! those are the host's, passed in through [`render_group::Renderer`],
+//! [`critic_group::Critic`], [`assets_group::Sourcing`] and the tool group
+//! registration.
 
+pub mod assets_group;
 pub mod colour_group;
 pub mod critic_group;
 pub mod document_group;
@@ -30,6 +32,9 @@ pub mod systems_group;
 pub mod tools_group;
 pub mod types_group;
 
+pub use assets_group::{
+    Asset, AssetState, Embedded, Found, License, NoSourcing, RecordRequest, Sourcing,
+};
 pub use critic_group::{
     CallbackCritic, Critic, Critique, CritiqueIssue, CritiqueRequest, CritiqueVerdict,
 };
@@ -102,9 +107,14 @@ pub fn to_pantheon_error(err: DesignError) -> pantheon_api::error::PantheonError
 /// sha256 of a string, hex-lowercase. Used for asset identity and for the
 /// "unchanged document" shortcut in the version store.
 pub fn digest(text: &str) -> String {
+    digest_bytes(text.as_bytes())
+}
+
+/// The same digest over bytes, for a copy that never was text.
+pub fn digest_bytes(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
+    hasher.update(bytes);
     hasher
         .finalize()
         .iter()

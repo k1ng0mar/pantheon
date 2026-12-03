@@ -5309,9 +5309,33 @@ Extracted:
                     .map(|aux| self.resolve_aux_key(&aux.provider));
                 crate::design_host::critic(&policy, key.flatten())
             };
+            let sourcing = {
+                // The same provider and key `web_search` resolves: the
+                // studio searches the index the agent would, so a provider
+                // switch moves both. Off, unknown or keyless-with-no-key,
+                // the studio names the gap rather than searching nothing.
+                let wcfg = self
+                    .websearch_config
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let name = wcfg.api_key_secret.clone().or_else(|| {
+                    pantheon_web::websearch::default_key_env(&wcfg.provider).map(str::to_string)
+                });
+                let key = name
+                    .as_deref()
+                    .and_then(|name| self.secrets.inject(name).ok().flatten());
+                crate::design_host::sourcing(&wcfg, key)
+            };
             pantheon_tools::design_tools::register(
                 &mut reg,
-                crate::design_host::options(&workspace_root, &data_dir, render, critic),
+                crate::design_host::options(
+                    &workspace_root,
+                    &data_dir,
+                    render,
+                    critic,
+                    sourcing,
+                ),
             );
         }
         let n_design = reg.names().len() - before_design;

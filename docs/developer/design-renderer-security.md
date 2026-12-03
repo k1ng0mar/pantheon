@@ -29,6 +29,7 @@ Who is involved, what is at stake, and which line is drawn where.
 | the account's privileges | Chrome runs as the account, so a browser exploit is that account's shell |
 | provider credentials | a key in the document, in Chrome's arguments or in a model call is a key somebody else can spend |
 | the design itself | it is the operator's work, and it leaves the machine only when a critique is asked |
+| the operator's right to use an image | an embed nobody licensed is a claim their client may hold them to |
 | the gate's verdict | a pass nothing measured is a claim the operator will act on |
 
 **Actors**:
@@ -52,6 +53,7 @@ Who is involved, what is at stake, and which line is drawn where.
 | the agent to the checkout | a name with no separators, in `document_group` and `store_group` | a write cannot leave `.pantheon/design`, and one write is one version | the content of the document, which is whatever the model was asked to write |
 | the checkout to the browser | `ChromeRenderer::open`: canonicalise, regular file, inside a root | no file outside the staging folder is opened, and a symlink resolves before the check | a hard link the account itself created, which is that account's access |
 | the document to the machine | the staged copy's `STAGE_CSP` | no script, no fetch, no remote subresource, no `file:` resolution | what a Chrome exploit could do: the policy bounds the document, not the browser |
+| the source to the checkout | `Sourcing::fetch` with its size and type caps | only a png, jpeg, gif or webp, capped, in `.pantheon/design/assets/` | whether the operator may use it: the licence is recorded as stated, never checked |
 | the browser to the account | the capability gate, one browser per process | the browser exists only when `[tools] browser` allows it, and closes with the app | anything after a browser escape, which is why D1 and D4 below are decisions and not gaps |
 | the document to the provider | `critic_group::messages`, one call per critique | nothing is sent unless `[verify]` is pinned | the document, which is what that call is for |
 
@@ -150,6 +152,26 @@ What that is worth, spelled out:
   where the host has one) is found with no environment variable existing at
   all, and there is nothing for Chrome to inherit. That is the arrangement to
   recommend; its absence is D4 below.
+
+## Assets: on disk, and in the document
+
+An asset is the second thing the studio brings in from outside, and it is
+held to the same rule as the document:
+
+- **one folder of copies.** `design_asset fetch` writes to
+  `.pantheon/design/assets/` (`0700`, each copy `0600`, temp + rename),
+  and the record keeps the address, the credit and the licence the source
+  states. A search hit is never written: it is a candidate, and it is not
+  even recorded.
+- **the inline copy is a `data:` URI.** `design_asset embed` replaces the
+  address in the artboard with `data:<type>;base64,...`, which `STAGE_CSP`
+  already allows (`img-src data: blob:`). Inlining an asset therefore never
+  widens the policy the renderer runs under: nothing here adds `file:`,
+  `http:` or a type that carries script, and an SVG is refused by name.
+- **attribution is recorded as stated.** A licence and a credit are what
+  the operator copied from the source, and nothing verifies them: an asset
+  with no recorded licence cannot be embedded at all, and the record keeps
+  the address for the attribution an export needs.
 
 ## Accepted decisions, and what each one costs
 

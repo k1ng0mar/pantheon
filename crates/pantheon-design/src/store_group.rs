@@ -85,11 +85,60 @@ CREATE TABLE IF NOT EXISTS overrides (
   texts_json TEXT NOT NULL DEFAULT '{}',
   knobs_json TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (studio_id, artboard)
-);";
+);
+CREATE TABLE IF NOT EXISTS assets (
+  id TEXT PRIMARY KEY,
+  studio_id INTEGER NOT NULL,
+  query TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  page TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL,
+  credit TEXT NOT NULL DEFAULT '',
+  license_name TEXT NOT NULL DEFAULT '',
+  license_url TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  digest TEXT NOT NULL DEFAULT '',
+  file TEXT NOT NULL DEFAULT '',
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assets_studio ON assets(studio_id);";
 
 fn db_err(e: impl std::fmt::Display) -> DesignError {
     DesignError::new("DESIGN_DB", format!("the design store failed: {e}"))
         .with_remediation("delete <data_dir>/design.db to start the history again")
+}
+
+/// One asset row, as the schema orders the columns.
+fn asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::assets_group::Asset> {
+    use crate::assets_group::{Asset, AssetState, License};
+    let name: String = row.get(7)?;
+    let url: String = row.get(8)?;
+    let license = if name.trim().is_empty() {
+        None
+    } else {
+        Some(License { name, url })
+    };
+    let raw: String = row.get(9)?;
+    let state = AssetState::parse(&raw).unwrap_or(AssetState::Discoverable);
+    Ok(Asset {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        url: row.get(2)?,
+        page: row.get(3)?,
+        query: row.get(4)?,
+        source: row.get(5)?,
+        credit: row.get(6)?,
+        license,
+        // An unreadable state reads as the weakest claim, never as one
+        // the operator may have licensed.
+        state,
+        bytes: row.get(10)?,
+        digest: row.get(11)?,
+        file: row.get(12)?,
+    })
 }
 
 fn now_ms() -> i64 {
@@ -297,6 +346,92 @@ impl DesignStore {
             })
     }
 
+    /// Record one asset: where it came from, what the source credits, and
+    /// what it states about the licence. The row keeps the state, so a
+    /// second call with the same address updates it rather than forking a
+    /// second record for one picture.
+    pub fn save_asset(&self, studio_id: i64, asset: &crate::assets_group::Asset) -> Result<()> {
+        let now = now_ms();
+        let (license_name, license_url) = match &asset.license {
+            Some(license) => (license.name.clone(), license.url.clone()),
+            None => (String::new(), String::new()),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO assets (id, studio_id, query, source, title, page, url, credit,
+                   license_name, license_url, state, bytes, digest, file, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                   studio_id = excluded.studio_id,
+                   title = excluded.title,
+                   page = excluded.page,
+                   credit = excluded.credit,
+                   license_name = excluded.license_name,
+                   license_url = excluded.license_url,
+                   query = CASE WHEN excluded.query = '' THEN assets.query ELSE excluded.query END,
+                   source = CASE WHEN excluded.source = '' THEN assets.source ELSE excluded.source END,
+                   -- A later claim about a licence never wipes the copy a
+                   -- download made, and never downgrades the state a
+                   -- picture already reached.
+                   state = CASE
+                     WHEN assets.state IN ('downloaded', 'embedded') THEN assets.state
+                     ELSE excluded.state END,
+                   bytes = CASE WHEN excluded.bytes > 0 THEN excluded.bytes ELSE assets.bytes END,
+                   digest = CASE WHEN excluded.digest = '' THEN assets.digest ELSE excluded.digest END,
+                   file = CASE WHEN excluded.file = '' THEN assets.file ELSE excluded.file END,
+                   updated_ms = excluded.updated_ms",
+                params![
+                    asset.id,
+                    studio_id,
+                    asset.query,
+                    asset.source,
+                    asset.title,
+                    asset.page,
+                    asset.url,
+                    asset.credit,
+                    license_name,
+                    license_url,
+                    asset.state.as_str(),
+                    asset.bytes,
+                    asset.digest,
+                    asset.file,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn asset(&self, studio_id: i64, id: &str) -> Result<Option<crate::assets_group::Asset>> {
+        self.conn
+            .query_row(
+                "SELECT id, title, url, page, query, source, credit, license_name, license_url,
+                   state, bytes, digest, file
+                 FROM assets WHERE studio_id = ?1 AND id = ?2",
+                params![studio_id, id],
+                asset_row,
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub fn assets(&self, studio_id: i64) -> Result<Vec<crate::assets_group::Asset>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, title, url, page, query, source, credit, license_name, license_url,
+                   state, bytes, digest, file
+                 FROM assets WHERE studio_id = ?1 ORDER BY created_ms DESC, id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map(params![studio_id], asset_row).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
     pub fn record_gate(
         &self,
         studio_id: i64,
@@ -485,5 +620,43 @@ mod tests {
             std::collections::BTreeMap::from([("--hero".to_string(), "128px".to_string())]);
         store.set_knob_values(studio, "home.html", &values).unwrap();
         assert_eq!(store.knob_values(studio, "home.html").unwrap(), values);
+    }
+
+    #[test]
+    fn an_asset_round_trips_and_keeps_one_row_per_address() {
+        use crate::assets_group::{Asset, AssetState, License};
+        let store = store();
+        let studio = store.upsert_studio("root", "", "", "").unwrap();
+        let mut asset = Asset {
+            id: "abc".to_string(),
+            title: "Hero".to_string(),
+            url: "https://example.com/hero.jpg".to_string(),
+            page: String::new(),
+            query: "rooftop".to_string(),
+            source: "stub".to_string(),
+            credit: "A. Photographer".to_string(),
+            license: Some(License {
+                name: "Unsplash License".to_string(),
+                url: String::new(),
+            }),
+            state: AssetState::Licensed,
+            bytes: 0,
+            digest: String::new(),
+            file: String::new(),
+        };
+        store.save_asset(studio, &asset).unwrap();
+        let read = store.asset(studio, "abc").unwrap().unwrap();
+        assert_eq!(read.license.as_ref().unwrap().name, "Unsplash License");
+        assert_eq!(read.state, AssetState::Licensed);
+        // A later stage of the same picture updates its row: one picture
+        // is one row, and its history is the state it passed.
+        asset.state = AssetState::Embedded;
+        asset.file = "abc.jpg".to_string();
+        store.save_asset(studio, &asset).unwrap();
+        let assets = store.assets(studio).unwrap();
+        assert_eq!(assets.len(), 1, "one picture is one row");
+        assert_eq!(assets[0].state, AssetState::Embedded);
+        assert_eq!(assets[0].file, "abc.jpg");
+        assert!(store.assets(studio + 1).unwrap().is_empty());
     }
 }

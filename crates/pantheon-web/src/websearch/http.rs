@@ -291,6 +291,56 @@ pub fn mcp_text_payload(body: &str) -> Result<String, super::error::SearchError>
     ))
 }
 
+/// GET the bytes of one file, capped while reading: a response larger
+/// than `max_bytes` is refused rather than buffered whole.
+///
+/// Returns the content type without its parameters, lowercased, so a
+/// provider that answers `image/png; charset=binary` still names the
+/// picture. The caller decides which types it accepts; this never guesses
+/// one from the address.
+pub fn fetch_bytes(url: &str, max_bytes: u64) -> Result<(String, Vec<u8>), SearchError> {
+    let req = agent().get(url).header("User-Agent", user_agent().as_str());
+    let response = match req.call() {
+        Ok(r) => r,
+        Err(e) if is_timeout(&e) => return Err(SearchError::Timeout),
+        Err(e) => {
+            return Err(SearchError::RequestFailed(format!(
+                "transport error: {e}"
+            )))
+        }
+    };
+    let code = response.status().as_u16();
+    if code >= 400 {
+        return Err(status_error("asset", code, response));
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    use std::io::Read as _;
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(|e| SearchError::BadResponse(format!("could not read the body: {e}")))?;
+    if body.len() as u64 > max_bytes {
+        return Err(SearchError::RequestFailed(format!(
+            "{url} is larger than {max_bytes} bytes"
+        )));
+    }
+    Ok((content_type, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -27,6 +27,13 @@ through.
   With no critic configured the panel shows the reason, never a pass.
 - **Comments**: the reader's comments on named elements, resolvable here; new
   ones attach to the selected element.
+- **Assets**: the studio's images, one state at a time - discoverable (a
+  search hit), licensed (what the source states about the licence and who it
+  credits, recorded as stated and never verified), downloaded (a copy under
+  `.pantheon/design/assets/`), embedded (the artboard references the copy
+  as a `data:` URI, so the render policy is unchanged). Search and fetch
+  use the `[websearch]` provider the agent's `web_search` uses; without one
+  the panel names the gap, never an empty result.
 - **Versions**: every save is a version; **Restore** brings one back as a new
   version, so nothing is rewritten in place.
 - **HTML**: the document as it is on disk, editable and saved through
@@ -74,6 +81,14 @@ subsystem's two seams from the same `config.toml` the agent reads:
 Neither is implied by opening the studio, and a studio with neither still
 lists, writes, gates what it can read, restores and exports html and zip.
 
+Asset search is the runtime's grant today: a run's session resolves the
+`[websearch]` provider and hands it to the subsystem, so a run's
+`design_asset` searches. The desktop host resolves the renderer and the
+critic, and a studio window with no source still lists, records, embeds and
+exports while `design_asset search` and `fetch` report `DESIGN_NO_SOURCING`.
+Sharing the `[websearch]` resolution with the desktop is the next step in
+this slice, not a claim it already does.
+
 ## What stays local, and what leaves
 
 The document opens no request: the staged copy the browser is given declares a
@@ -86,6 +101,10 @@ does not hold, and why the remaining risk is accepted.
 A critique is the only operation that sends the design anywhere: the document's
 HTML, the brief and the gate's findings go to the `[verify]` provider. To keep
 the document local, review it with the gate alone.
+
+An asset search sends the query, and a fetch reads the one file the operator
+picked. Neither records a hit: a candidate is discoverable, and a licence or
+credit is only ever what the source stated.
 
 No key enters the document, the staged copy or Chrome's arguments. The critic's
 key is resolved in the app process, from the OS keychain first and the

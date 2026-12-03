@@ -81,6 +81,7 @@ mod tests {
                     | "design_system"
                     | "design_export"
                     | "design_type"
+                    | "design_asset"
             );
             let expected = if writes {
                 Capability::FilesystemWrite

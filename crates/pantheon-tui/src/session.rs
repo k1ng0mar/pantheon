@@ -11011,7 +11011,10 @@ fn design_options() -> pantheon_design::tools_group::DesignOptions {
         .and_then(|config| config.tools)
         .map(|tools| tools.is_enabled(pantheon_api::config::ToolGroup::Browser))
         .unwrap_or(false);
-    pantheon_runtime::design_host::options(&project, &data_dir, browser.then_some(None), None)
+    // No sourcing and no critic: the terminal resolves neither a browser
+    // renderer's aux model nor a `[websearch]` provider on its own, so
+    // `/design critic` and `/design asset search` report why nothing ran.
+    pantheon_runtime::design_host::options(&project, &data_dir, browser.then_some(None), None, None)
 }
 
 /// One `design_*` call, summarised for the transcript.
