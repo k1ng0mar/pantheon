@@ -217,15 +217,13 @@ fn each_artboard_takes_its_own_picture_into_the_export() {
     let root = temp_dir("export");
     let docs: Vec<pantheon_design::export_group::ArtboardDoc> = documents
         .iter()
-        .map(
-            |(name, html)| pantheon_design::export_group::ArtboardDoc {
-                studio: String::new(),
-                name: (*name).to_string(),
-                html: html.clone(),
-                props: BTreeMap::new(),
-                knobs: BTreeMap::new(),
-            },
-        )
+        .map(|(name, html)| pantheon_design::export_group::ArtboardDoc {
+            studio: String::new(),
+            name: (*name).to_string(),
+            html: html.clone(),
+            props: BTreeMap::new(),
+            knobs: BTreeMap::new(),
+        })
         .collect();
     let out = pantheon_design::export_group::export_with_pages(
         &root,
@@ -305,7 +303,11 @@ fn concurrent_requests_do_not_mix_pages() {
     }
     for (index, handle) in handles.into_iter().enumerate() {
         let (width, height, report, page) = handle.join().expect("thread");
-        assert!(report.is_measured(), "job {index}: {:?}", report.unavailable);
+        assert!(
+            report.is_measured(),
+            "job {index}: {:?}",
+            report.unavailable
+        );
         let measured = report
             .widths
             .iter()
@@ -353,8 +355,7 @@ fn chrome_children() -> Vec<i32> {
             if !status.lines().any(|line| line == parent) {
                 continue;
             }
-            let cmdline =
-                std::fs::read_to_string(entry.path().join("cmdline")).unwrap_or_default();
+            let cmdline = std::fs::read_to_string(entry.path().join("cmdline")).unwrap_or_default();
             if (cmdline.contains("headless") || cmdline.contains("chrome"))
                 && name.parse::<i32>().is_ok()
             {

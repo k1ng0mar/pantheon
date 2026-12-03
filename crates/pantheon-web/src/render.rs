@@ -103,10 +103,7 @@ fn shot_path(width: u32) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    pantheon_design::stage_dir().join(format!(
-        "shot-{}-{width}-{seq}.jpg",
-        std::process::id()
-    ))
+    pantheon_design::stage_dir().join(format!("shot-{}-{width}-{seq}.jpg", std::process::id()))
 }
 
 impl Renderer for ChromeRenderer {

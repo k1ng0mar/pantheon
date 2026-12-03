@@ -110,7 +110,8 @@ pub struct CaptureRequest {
 #[derive(Clone, Debug, Default)]
 pub struct NoRenderer {
     pub reason: String,
-}impl NoRenderer {
+}
+impl NoRenderer {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
