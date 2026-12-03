@@ -33,7 +33,8 @@ pub mod tools_group;
 pub mod types_group;
 
 pub use assets_group::{
-    Asset, AssetState, Embedded, Found, License, NoSourcing, RecordRequest, Sourcing,
+    placeholder, preview, Asset, AssetState, Embedded, Found, License, NoSourcing, Preview,
+    RecordRequest, Sourcing, SLOT,
 };
 pub use critic_group::{
     CallbackCritic, Critic, Critique, CritiqueIssue, CritiqueRequest, CritiqueVerdict,

@@ -127,10 +127,129 @@ pub struct Found {
 }
 
 /// The bytes of one file, capped by the host while it reads.
+#[derive(Debug)]
 pub struct Fetched {
     /// what the host says the file is, e.g. `image/png`.
     pub content_type: String,
     pub bytes: Vec<u8>,
+}
+
+/// The attribute a placeholder carries, so an embed fills the same slot
+/// again instead of guessing which picture goes where.
+pub const SLOT: &str = "data-asset";
+
+/// A placeholder for a picture the design does not have yet.
+///
+/// It is an `<img>` whose source is a generated SVG in a `data:` URI, which
+/// the staged policy already allows: it renders its frame and caption in the
+/// canvas, the gate's screenshot and every export with no network and no
+/// change to the policy. The slot it carries is where the real picture
+/// goes later, so the same place is replaced rather than guessed.
+pub fn placeholder(label: &str, width: u32, height: u32) -> String {
+    let label = if label.trim().is_empty() {
+        "image"
+    } else {
+        label.trim()
+    };
+    let width = width.max(1);
+    let height = height.max(1);
+    let attr = html_escape(label);
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {width} {height}\">\
+         <rect x=\".5\" y=\".5\" width=\"{w}\" height=\"{h}\" fill=\"#f2efe8\" \
+         stroke=\"#c9c2b4\" stroke-dasharray=\"8 6\"/>\
+         <text x=\"50%\" y=\"50%\" text-anchor=\"middle\" dominant-baseline=\"middle\" \
+         fill=\"#57534a\" font-family=\"system-ui, sans-serif\" font-size=\"{size}\">\
+         {attr} · {width} × {height}</text></svg>",
+        w = width.saturating_sub(1),
+        h = height.saturating_sub(1),
+        size = (width.min(height) / 18).max(10),
+    );
+    format!(
+        "<img {SLOT}=\"{attr}\" alt=\"{attr}\" width=\"{width}\" height=\"{height}\" \
+         style=\"display:block;width:100%;height:auto;border-radius:6px\" \
+         src=\"data:image/svg+xml;base64,{}\">",
+        base64(svg.as_bytes())
+    )
+}
+
+/// `text` escaped for an attribute and for text, so a label never closes
+/// the tag it sits in.
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Fill `<img … data-asset="slot" …>` with `src="…"`, and keep the slot.
+///
+/// A slot is an image tag: the placeholder it carries and the copy an
+/// embed inlines are the same element, so a second picture replaces the
+/// same place rather than leaving two.
+fn fill_slot(html: &str, slot: &str, uri: &str) -> (String, usize) {
+    let needle = format!("{SLOT}=\"{}\"", html_escape(slot));
+    let mut out = String::with_capacity(html.len() + uri.len());
+    let mut rest = html;
+    let mut count = 0;
+    while let Some(at) = rest.find(&needle) {
+        let start = rest[..at].rfind('<');
+        let end = rest[at..].find('>').map(|end| at + end + 1);
+        match (start, end) {
+            (Some(start), Some(end)) if rest[start..].starts_with("<img") => {
+                out.push_str(&rest[..start]);
+                out.push_str(&replace_src(&rest[start..end], uri));
+                count += 1;
+                rest = &rest[end..];
+            }
+            _ => {
+                let next = at + needle.len();
+                out.push_str(&rest[..next]);
+                rest = &rest[next..];
+            }
+        }
+    }
+    out.push_str(rest);
+    (out, count)
+}
+
+/// The tag with its `src` set to `uri`: an existing value replaced, a
+/// missing one inserted before the tag closes.
+fn replace_src(tag: &str, uri: &str) -> String {
+    if let Some(at) = tag.find(" src=\"") {
+        let value = at + " src=\"".len();
+        if let Some(len) = tag[value..].find('"') {
+            let mut out = String::with_capacity(tag.len() + uri.len());
+            out.push_str(&tag[..value]);
+            out.push_str(uri);
+            out.push_str(&tag[value + len..]);
+            return out;
+        }
+    }
+    if let Some(end) = tag.rfind('>') {
+        let mut out = String::with_capacity(tag.len() + uri.len() + 6);
+        out.push_str(tag[..end].trim_end());
+        out.push_str(&format!(" src=\"{uri}\""));
+        out.push_str(&tag[end..]);
+        return out;
+    }
+    tag.to_string()
+}
+
+/// One recorded asset's local copy, for the preview in the studio.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Preview {
+    pub id: String,
+    pub data: String,
+    pub bytes: u64,
 }
 
 /// The host's side of sourcing: one search, one download.
@@ -438,6 +557,7 @@ pub fn embed(
     studio: &str,
     artboard: &str,
     asset_id: &str,
+    slot: Option<&str>,
     max_versions: i64,
 ) -> Result<Embedded> {
     let mut asset = store
@@ -486,18 +606,29 @@ pub fn embed(
     })?;
     let uri = format!("data:{mime};base64,{}", base64(&bytes));
     let html = doc::read(root, studio, artboard)?;
-    let replaced = html.matches(asset.url.as_str()).count();
+    let slot = slot.map(str::trim).filter(|slot| !slot.is_empty());
+    let (next, replaced) = match slot {
+        // A slot the design marks is where the picture goes: fill it, and
+        // leave an image that already has a source alone.
+        Some(slot) => fill_slot(&html, slot, &uri),
+        None => {
+            let replaced = html.matches(asset.url.as_str()).count();
+            (html.replace(asset.url.as_str(), &uri), replaced)
+        }
+    };
     if replaced == 0 {
         return Err(DesignError::new(
             "DESIGN_ASSET_NOT_REFERENCED",
-            format!("{artboard} does not reference {}", asset.url),
+            match slot {
+                Some(slot) => format!("{artboard} has no empty {SLOT}=\"{slot}\" image"),
+                None => format!("{artboard} does not reference {}", asset.url),
+            },
         )
         .with_remediation(
-            "write the address into the document first: <img src=\"...\" alt=\"...\" width=\"…\" \
-             height=\"…\">, then embed",
+            "write the address or the placeholder into the document first: \
+             <img data-asset=\"hero\" alt=\"...\">, then embed",
         ));
     }
-    let next = html.replace(asset.url.as_str(), &uri);
     let saved = doc::write(root, studio, artboard, &next)?;
     let version = store.push_version(
         studio_id,
@@ -513,6 +644,51 @@ pub fn embed(
         id: asset.id,
         version,
         replaced,
+        bytes: bytes.len() as u64,
+    })
+}
+
+/// One recorded asset's local copy as a `data:` URI, for the studio's own
+/// preview. The copy is the one an embed would inline; nothing is fetched.
+pub fn preview(
+    store: &DesignStore,
+    root: &Path,
+    studio_id: i64,
+    asset_id: &str,
+) -> Result<Preview> {
+    let asset = store
+        .asset(studio_id, asset_id)?
+        .ok_or_else(|| missing(asset_id))?;
+    if asset.file.is_empty() {
+        return Err(DesignError::new(
+            "DESIGN_ASSET_NOT_DOWNLOADED",
+            format!("{} has no local copy to preview", asset.url),
+        )
+        .with_remediation("run design_asset fetch first"));
+    }
+    let path = dir(root).join(&asset.file);
+    let bytes = std::fs::read(&path).map_err(|e| write_err(&path, e))?;
+    if bytes.len() as u64 > MAX_INLINE_BYTES {
+        return Err(DesignError::new(
+            "DESIGN_ASSET_TOO_LARGE",
+            format!(
+                "{} is {} bytes, over the {} a preview shows",
+                asset.file,
+                bytes.len(),
+                MAX_INLINE_BYTES
+            ),
+        )
+        .with_remediation("place a smaller copy of the picture"));
+    }
+    let mime = mime_of(&asset.file).ok_or_else(|| {
+        DesignError::new(
+            "DESIGN_ASSET_TYPE",
+            format!("{} has no image type", asset.file),
+        )
+    })?;
+    Ok(Preview {
+        id: asset.id,
+        data: format!("data:{mime};base64,{}", base64(&bytes)),
         bytes: bytes.len() as u64,
     })
 }
@@ -724,7 +900,7 @@ mod tests {
             },
         )
         .unwrap();
-        let embedded = embed(&store, &root.0, studio, "", "home", &asset.id, 20).unwrap();
+        let embedded = embed(&store, &root.0, studio, "", "home", &asset.id, None, 20).unwrap();
         assert_eq!(embedded.replaced, 1);
         assert_eq!(embedded.version, 2, "an embed is a version, not an edit");
         let html = crate::document_group::read(&root.0, "", "home").unwrap();
@@ -763,7 +939,7 @@ mod tests {
         std::fs::create_dir_all(dir(&root.0)).unwrap();
         std::fs::write(dir(&root.0).join("abc.png"), png()).unwrap();
         store.save_asset(studio, &asset).unwrap();
-        let err = embed(&store, &root.0, studio, "", "home", "abc", 20).unwrap_err();
+        let err = embed(&store, &root.0, studio, "", "home", "abc", None, 20).unwrap_err();
         assert_eq!(err.code, "DESIGN_ASSET_NO_LICENSE");
     }
 
@@ -791,7 +967,7 @@ mod tests {
             },
         )
         .unwrap();
-        let err = embed(&store, &root.0, studio, "", "home", &asset.id, 20).unwrap_err();
+        let err = embed(&store, &root.0, studio, "", "home", &asset.id, None, 20).unwrap_err();
         assert_eq!(err.code, "DESIGN_ASSET_NOT_REFERENCED");
     }
 
@@ -878,5 +1054,111 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "DESIGN_ASSET_FILE");
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn a_label_never_closes_the_placeholder_it_sits_in() {
+        let block = placeholder("a \"quote\" & <tag>", 3, 2);
+        assert!(
+            block.contains("data-asset=\"a &quot;quote&quot; &amp; &lt;tag&gt;\""),
+            "{block}"
+        );
+        assert!(
+            block.contains("src=\"data:image/svg+xml;base64,"),
+            "a placeholder draws itself: {block}"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_renders_without_an_image_and_its_slot_takes_one() {
+        let root = root("placeholder");
+        let store = store();
+        let studio = store.upsert_studio("plan", "", "", "").unwrap();
+        let block = placeholder("hero", 1200, 800);
+        assert!(block.contains("data-asset=\"hero\""), "{block}");
+        assert!(
+            block.contains("src=\"data:image/svg+xml;base64,"),
+            "a slot with no picture still draws a frame and its size: {block}"
+        );
+        assert!(
+            !block.contains("http://") && !block.contains("https://"),
+            "a placeholder reaches nothing: {block}"
+        );
+        let html = format!("<html><body><h1>A roof</h1>{block}</body></html>");
+        crate::document_group::write(&root.0, "", "home", &html).unwrap();
+        // A placeholder page is a document an export writes as it is:
+        // nothing in it reaches the network.
+        let docs = vec![crate::export_group::ArtboardDoc {
+            studio: String::new(),
+            name: "home.html".to_string(),
+            html: crate::document_group::read(&root.0, "", "home").unwrap(),
+            props: std::collections::BTreeMap::new(),
+            knobs: std::collections::BTreeMap::new(),
+        }];
+        let exported = crate::export_group::export(
+            &root.0,
+            crate::export_group::ExportFormat::Html,
+            "Clinic",
+            &docs,
+            None,
+        )
+        .unwrap();
+        let written =
+            std::fs::read_to_string(std::path::PathBuf::from(&exported.path).join("home.html"))
+                .unwrap();
+        assert!(written.contains("data-asset=\"hero\""), "{written}");
+
+        std::fs::write(root.0.join("hero.png"), png()).unwrap();
+        let asset = record(
+            &store,
+            &root.0,
+            studio,
+            &RecordRequest {
+                url: "https://images.example/roof.png",
+                title: "A roof",
+                page: "",
+                query: "",
+                source: "",
+                credit: "B. Photographer",
+                license: license(),
+                local: Some("hero.png"),
+            },
+        )
+        .unwrap();
+        // The slot is where the picture goes: filling it keeps the slot,
+        // so a second picture replaces the same place.
+        let embedded = embed(
+            &store,
+            &root.0,
+            studio,
+            "",
+            "home",
+            &asset.id,
+            Some("hero"),
+            20,
+        )
+        .unwrap();
+        assert_eq!(embedded.replaced, 1);
+        let after = crate::document_group::read(&root.0, "", "home").unwrap();
+        assert!(after.contains("data:image/png;base64,"), "{after}");
+        assert!(after.contains("data-asset=\"hero\""), "{after}");
+        // A slot the document does not carry is refused, not skipped.
+        let err = embed(
+            &store,
+            &root.0,
+            studio,
+            "",
+            "home",
+            &asset.id,
+            Some("pricing"),
+            20,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "DESIGN_ASSET_NOT_REFERENCED");
+        assert!(err.cause.contains("pricing"), "{}", err.cause);
+        // The preview shows the same copy the embed inlines.
+        let preview = preview(&store, &root.0, studio, &asset.id).unwrap();
+        assert!(preview.data.starts_with("data:image/png;base64,"));
+        assert!(preview.bytes > 0);
     }
 }

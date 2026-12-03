@@ -166,8 +166,10 @@ held to the same rule as the document:
 - **the inline copy is a `data:` URI.** `design_asset embed` replaces the
   address in the artboard with `data:<type>;base64,...`, which `STAGE_CSP`
   already allows (`img-src data: blob:`). Inlining an asset therefore never
-  widens the policy the renderer runs under: nothing here adds `file:`,
-  `http:` or a type that carries script, and an SVG is refused by name.
+  widens the policy the renderer runs under: nothing here adds `file:` or
+  `http:`, and an SVG fetched from a source is refused by name. A
+  `design_asset` placeholder is the one generated SVG: it is the crate's
+  own frame and caption, carried inline, with no script and no import.
 - **attribution is recorded as stated.** A licence and a credit are what
   the operator copied from the source, and nothing verifies them: an asset
   with no recorded licence cannot be embedded at all, and the record keeps

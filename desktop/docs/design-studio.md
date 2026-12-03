@@ -31,9 +31,19 @@ through.
   search hit), licensed (what the source states about the licence and who it
   credits, recorded as stated and never verified), downloaded (a copy under
   `.pantheon/design/assets/`), embedded (the artboard references the copy
-  as a `data:` URI, so the render policy is unchanged). Search and fetch
-  use the `[websearch]` provider the agent's `web_search` uses; without one
-  the panel names the gap, never an empty result.
+  as a `data:` URI, so the render policy is unchanged). The panel lists the
+  recorded assets with a preview, their source and their stated licence,
+  fetches a licensed one, and embeds a downloaded one into the selected
+  artboard. Search and fetch use the `[websearch]` provider the agent's
+  `web_search` uses; without one the panel names the gap, never an empty
+  result.
+- **Placeholders**: an image the design does not have yet is an `<img>` the
+  agent places with `design_asset` action `placeholder` - a slot named by
+  `data-asset`, whose source is a generated SVG that draws its frame and
+  caption - so it renders in the canvas, the gate's screenshot and every
+  export with no picture, no network and no change to the policy. `embed`
+  with a `slot` fills that slot and keeps it, so a second picture replaces
+  the same place.
 - **Versions**: every save is a version; **Restore** brings one back as a new
   version, so nothing is rewritten in place.
 - **HTML**: the document as it is on disk, editable and saved through

@@ -41,6 +41,29 @@ fn options_at(
     crate::design_host::options_with(root, data_dir, config)
 }
 
+/// One asset call: list, add, fetch, preview, placeholder or embed. The
+/// same `design_asset` a run goes through, so the studio's library is the
+/// subsystem's record, never a desktop store.
+#[tauri::command]
+pub async fn design_studio_asset(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    action: String,
+    payload: Option<Value>,
+) -> Result<Value> {
+    let root = state.root(&project_id, session_id.as_deref())?;
+    crate::blocking(move || {
+        let mut payload = match payload {
+            Some(Value::Object(map)) => Value::Object(map),
+            _ => json!({}),
+        };
+        payload["action"] = json!(action);
+        call(&options(&root), "design_asset", payload)
+    })
+    .await
+}
+
 /// One tool call, parsed back into a value the renderer can show.
 fn call(options: &DesignOptions, tool: &str, args: Value) -> Result<Value> {
     let text = design::dispatch(options, tool, &args.to_string())

@@ -19,6 +19,8 @@ export type Version = { v: number; kind: string; note: string; ts_ms: number };
 export type Critique = { verdict: 'ship' | 'fix'; summary: string; issues: { severity: 'P0' | 'P1'; issue: string; fix: string }[]; model: string };
 export type Overview = { folder: string; artboards: Artboard[]; studios: Studio[]; openComments: number; types: ArtifactType[]; system: { bound?: string | null; builtin?: string[]; library?: string[] } };
 export type ArtboardState = { name: string; studio: string; html: string; width: number; slides: number; knobs: Knob[]; values: Record<string, string>; knobSource: string; knobAudit: [string, string][]; versions: Version[]; type: string; gate: Gate };
+export type DesignAsset = { id: string; title: string; url: string; page: string; state: 'discoverable' | 'licensed' | 'downloaded' | 'embedded'; credit: string; license: { name: string; url: string } | null; bytes: number; file: string };
+export type AssetPreview = { id: string; data: string; bytes: number };
 export type DesignComment = { id: string; artboard: string; studio?: string; selector: string; bbox: { x: number; y: number; width: number; height: number }; text: string; status: 'open' | 'resolved'; createdAt: number; note?: string };
 export type StudioContext = { projectId: string; sessionId: string | null };
 
@@ -89,6 +91,7 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
           <button type="button" data-tab="knobs">Knobs</button>
           <button type="button" data-tab="system">System</button>
           <button type="button" data-tab="comments">Comments</button>
+          <button type="button" data-tab="assets">Assets</button>
           <button type="button" data-tab="versions">Versions</button>
           <button type="button" data-tab="document">HTML</button>
           <button type="button" data-tab="export">Export</button>
@@ -98,6 +101,7 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
         <div class="ds-panel" data-panel="knobs" hidden></div>
         <div class="ds-panel" data-panel="system" hidden></div>
         <div class="ds-panel" data-panel="comments" hidden></div>
+        <div class="ds-panel" data-panel="assets" hidden></div>
         <div class="ds-panel" data-panel="versions" hidden></div>
         <div class="ds-panel" data-panel="document" hidden></div>
         <div class="ds-panel" data-panel="export" hidden></div>
@@ -114,6 +118,8 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
   let overview: Overview | null = null;
   let state: ArtboardState | null = null;
   let comments: DesignComment[] = [];
+  let assets: DesignAsset[] = [];
+  let previews: Record<string, string> = {};
   let critique: Critique | null = null;
   let critiqueError = '';
   let pick: Pick | null = null;
@@ -152,6 +158,7 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
     overview = await host.call<Overview>('design_studio_overview', key);
     renderList();
     renderPickers();
+    await loadAssets();
     const wanted = state?.name ?? overview.artboards[0]?.name;
     const studioOf = state?.studio ?? overview.artboards[0]?.studio ?? '';
     if (wanted) await loadArtboard(wanted, studioOf);
@@ -174,6 +181,14 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
     if (!key) return;
     const answer = await host.call<{ comments: DesignComment[] }>('design_studio_comments', { ...key, status: 'all' });
     comments = answer.comments;
+  }
+
+  /** The recorded assets: the subsystem's record, never a store here. */
+  async function loadAssets(): Promise<void> {
+    const key = args();
+    if (!key) { assets = []; return; }
+    const listed = await host.call<{ assets: DesignAsset[] }>('design_studio_asset', { ...key, action: 'list' });
+    assets = listed.assets;
   }
 
   /* ---- painting ---- */
@@ -251,6 +266,7 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
       case 'knobs': panel.innerHTML = knobsPanel(); break;
       case 'system': panel.innerHTML = systemPanel(); break;
       case 'comments': panel.innerHTML = commentsPanel(); break;
+      case 'assets': panel.innerHTML = assetsPanel(); break;
       case 'versions': panel.innerHTML = versionsPanel(); break;
       case 'document': panel.innerHTML = documentPanel(); break;
       case 'export': panel.innerHTML = exportPanel(); break;
@@ -332,6 +348,28 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
       ${comment.status === 'open' ? `<button type="button" class="ds-link" data-resolve="${escape(comment.id)}">Resolve</button>` : `<button type="button" class="ds-link" data-reveal="${escape(comment.selector)}">Show</button>`}
     </li>`).join('');
     return `<p class="ds-hint">${open.length} open. Click an element, then "Comment on this" to add one.</p><ul class="ds-comments">${rows || '<li class="ds-hint">No comments yet.</li>'}</ul>`;
+  }
+
+  function assetsPanel(): string {
+    const rows = assets.map(asset => {
+      const licence = asset.license
+        ? `${escape(asset.license.name)} <small>stated</small>`
+        : '<small>no licence recorded</small>';
+      const picture = previews[asset.id];
+      const image = picture ? `<img src="${picture}" alt="${escape(asset.title || asset.id)}">` : '';
+      const source = /^https?:\/\//.test(asset.url)
+        ? `<a class="ds-link" href="${escape(asset.url)}" target="_blank" rel="noreferrer">Source</a>`
+        : '';
+      const actions = asset.state === 'licensed'
+        ? `<button type="button" class="ds-link" data-asset-fetch="${escape(asset.id)}">Fetch</button>`
+        : `<button type="button" class="ds-link" data-asset-preview="${escape(asset.id)}">Preview</button><button type="button" class="ds-link" data-asset-embed="${escape(asset.id)}">Embed</button>`;
+      return `<li class="ds-asset"><div class="ds-thumb">${image}</div>
+        <div><p>${escape(asset.title || asset.id)}</p><small>${escape(asset.state)}</small><small>${licence}</small>${asset.credit ? `<small>${escape(asset.credit)}</small>` : ''}</div>
+        <div class="ds-row">${source}${actions}</div></li>`;
+    }).join('');
+    return `<p class="ds-hint">A licence here is what the source stated, as it was recorded; nothing here is verified. Embed inlines the copy, so the render policy stays as it is.</p>
+      <div class="ds-row"><button type="button" class="secondary-button" data-ds="placeholder">${icon('plus')} Placeholder</button></div>
+      <ul class="ds-assets">${rows || '<li class="ds-hint">No assets yet. Ask the agent for one, or place a placeholder.</li>'}</ul>`;
   }
 
   function versionsPanel(): string {
@@ -483,6 +521,12 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
         .then(async restored => { if (restored && state) { await loadArtboard(state.name, state.studio); await loadOverview(); } });
       return;
     }
+    const fetchButton = target.closest<HTMLElement>('[data-asset-fetch]');
+    if (fetchButton) { void fetchAsset(fetchButton.dataset.assetFetch!); return; }
+    const previewButton = target.closest<HTMLElement>('[data-asset-preview]');
+    if (previewButton) { void previewAsset(previewButton.dataset.assetPreview!); return; }
+    const embedButton = target.closest<HTMLElement>('[data-asset-embed]');
+    if (embedButton) { void embedAsset(embedButton.dataset.assetEmbed!); return; }
     const resolve = target.closest<HTMLElement>('[data-resolve]');
     if (resolve) {
       const key = args();
@@ -516,6 +560,12 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
       }
       case 'save': void saveHtml(); break;
       case 'revert': if (state) { draftHtml = state.html; renderSide(); } break;
+      case 'placeholder': {
+        // The snippet is the subsystem's, not this view's: it composes a
+        // prompt, and the agent places the figure through design_write.
+        host.compose(`In .pantheon/design/${state?.name ?? 'this artboard'}, use design_asset with action "placeholder" for the image slot, paste the figure where the picture goes, then design_write.`);
+        break;
+      }
       case 'export': void runExport(); break;
       case 'bind-go': {
         const name = $<HTMLSelectElement>('[data-ds="bind"]')?.value ?? '';
@@ -580,6 +630,35 @@ p { color: var(--muted); max-width: 34rem; }</style></head>
     if (!saved) return;
     await loadOverview();
     await loadArtboard(name.endsWith('.html') ? name : `${name}.html`, studio);
+  }
+
+  /** One asset's copy, fetched, previewed or inlined through the subsystem. */
+  async function fetchAsset(id: string): Promise<void> {
+    const key = args();
+    if (!key) return;
+    const saved = await run(host.call('design_studio_asset', { ...key, action: 'fetch', payload: { id } }));
+    if (!saved) return;
+    await loadAssets();
+    renderSide();
+  }
+
+  async function previewAsset(id: string): Promise<void> {
+    const key = args();
+    if (!key) return;
+    const answer = await run(host.call<{ preview: AssetPreview }>('design_studio_asset', { ...key, action: 'preview', payload: { id } }));
+    if (!answer) return;
+    previews[id] = answer.preview.data;
+    renderSide();
+  }
+
+  async function embedAsset(id: string): Promise<void> {
+    const key = args();
+    if (!key || !state) return;
+    const done = await run(host.call('design_studio_asset', { ...key, action: 'embed', payload: { id, name: state.name, studio: state.studio } }));
+    if (!done) return;
+    await loadArtboard(state.name, state.studio);
+    await loadAssets();
+    host.notify(`Embedded ${id} into ${state.name}`);
   }
 
   async function addComment(): Promise<void> {

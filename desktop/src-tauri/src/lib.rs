@@ -3984,6 +3984,7 @@ pub fn run() {
                 design_studio::design_studio_export,
                 design_studio::design_studio_comments,
                 design_studio::design_studio_resolve,
+                design_studio::design_studio_asset,
                 workspace_image,
                 resolve_workspace_files,
                 prepare_file_preview,

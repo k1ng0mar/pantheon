@@ -33,7 +33,10 @@ four states that are four different claims:
   the licence.
 - **embedded.** An artboard references the copy as a `data:` URI. `STAGE_CSP`
   already allows `data:` images, so inlining adds no policy and no
-  capability; SVG is refused because it is a document, not a picture.
+  capability; an SVG fetched from a source is refused because it is a
+  document, not a picture. A placeholder is the one generated SVG - the
+  crate's own frame and caption, inlined, with no script and no import - so
+  a design can ship before it has a photograph.
 
 Recording an asset requires a licence, and embedding requires a recorded
 one. An asset nobody licensed can be listed and downloaded, never placed in

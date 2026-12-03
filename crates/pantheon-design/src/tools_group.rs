@@ -278,15 +278,19 @@ pub fn tools() -> Vec<(ToolSchema, Capability)> {
         (
             spec(
                 "design_asset",
-                "Source an image for a design. Four states, four claims: discoverable (a search hit: nothing recorded, no licence read), licensed (what the source states about the licence and who it credits, recorded as stated and never verified), downloaded (the bytes are in .pantheon/design/assets/), embedded (an artboard references the copy as a data: URI, which the rendered policy already allows). search returns pages, not pictures: open one and pass the image's own address to add. add and fetch need the web search group; embed needs a recorded licence and writes a version.",
+                "Source an image for a design, or a placeholder where the image goes. Four states, four claims: discoverable (a search hit: nothing recorded, no licence read), licensed (what the source states about the licence and who it credits, recorded as stated and never verified), downloaded (the bytes are in .pantheon/design/assets/), embedded (the artboard references the copy as a data: URI, which the rendered policy already allows). placeholder returns an image that draws its own frame and caption from a generated SVG, so it renders with no picture and no network; paste it, then design_write. add and fetch need the web search group; embed needs a recorded licence and fills an address, or the empty data-asset slot a placeholder carries.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["search", "add", "fetch", "embed", "list"]},
+                        "action": {"type": "string", "enum": ["search", "add", "fetch", "embed", "placeholder", "preview", "list"]},
                         "query": {"type": "string", "description": "search: what to look for."},
                         "url": {"type": "string", "description": "add, fetch: the image's own address. add takes http(s) only."},
-                        "id": {"type": "string", "description": "fetch, embed: the asset id; omit to use the url."},
+                        "id": {"type": "string", "description": "fetch, embed, preview: the asset id; omit to use the url."},
                         "file": {"type": "string", "description": "add: a file inside the project, copied in as the local copy."},
+                        "slot": {"type": "string", "description": "embed: the data-asset slot a placeholder carries; omit to replace the address."},
+                        "label": {"type": "string", "description": "placeholder: the slot name and the caption, e.g. \"hero\"."},
+                        "width": {"type": "integer", "description": "placeholder: the slot's width in pixels; default 1200."},
+                        "height": {"type": "integer", "description": "placeholder: the slot's height in pixels; default 800."},
                         "title": {"type": "string"},
                         "page": {"type": "string", "description": "add: the piece the asset illustrates."},
                         "source": {"type": "string", "description": "add: the provider that returned it."},
@@ -489,6 +493,29 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                     "assets": store.assets(studio_row)?,
                     "note": "a licence here is what the source stated, as the operator recorded it; Pantheon does not verify it",
                 })),
+                "placeholder" => {
+                    let label = arg(args, "label")
+                        .or_else(|| arg(args, "title"))
+                        .unwrap_or_else(|| "image".to_string());
+                    let width = args
+                        .get("width")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1200);
+                    let height = args
+                        .get("height")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(800);
+                    Ok(serde_json::json!({
+                        "html": assets_group::placeholder(&label, width as u32, height as u32),
+                        "slot": assets_group::SLOT,
+                        "note": "paste it where the picture goes, then design_write; it renders with no image and no network",
+                    }))
+                }
+                "preview" => {
+                    let id = asset_id(args)?;
+                    let preview = assets_group::preview(&store, opts.root(), studio_row, &id)?;
+                    Ok(serde_json::json!({"preview": preview}))
+                }
                 "add" => {
                     let url = arg(args, "url").ok_or_else(|| {
                         crate::DesignError::new("DESIGN_BAD_ARGS", "url is required")
@@ -549,6 +576,7 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                         &studio,
                         &artboard,
                         &id,
+                        arg(args, "slot").as_deref(),
                         opts.max_versions,
                     )?;
                     Ok(serde_json::json!({"embedded": embedded}))
