@@ -222,13 +222,17 @@ pub trait Critic: Send + Sync {
     fn critique(&self, req: &CritiqueRequest) -> Result<Critique>;
 }
 
+/// The host's model call: the prompt in, the reply text out. Named here so a
+/// host reads as a `CallbackCritic` rather than a nest of `Arc`/`Fn` bounds.
+pub type CompletionFn =
+    std::sync::Arc<dyn Fn(&str) -> std::result::Result<String, DesignError> + Send + Sync>;
+
 /// A critic whose model call is the host's, so no surface has to write the
 /// rubric, the request shape or the parse a second time. The host supplies one
 /// single-shot completion; everything above it is this crate's.
 pub struct CallbackCritic {
     /// The prompt in, the reply text out.
-    pub complete:
-        std::sync::Arc<dyn Fn(&str) -> std::result::Result<String, DesignError> + Send + Sync>,
+    pub complete: CompletionFn,
     /// Which model answers, so a stored review can be read years later.
     pub model: String,
 }
