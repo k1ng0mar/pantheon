@@ -187,7 +187,7 @@ fn session_search_has_no_tool_group() {
     // The Tools screen cannot list what the group enum does not know:
     // session search stays hidden by construction.
     assert!(ToolGroup::parse("session_search").is_none());
-    assert_eq!(ToolGroup::all().len(), 16);
+    assert_eq!(ToolGroup::all().len(), 17);
 }
 
 #[test]

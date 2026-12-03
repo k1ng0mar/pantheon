@@ -5291,6 +5291,7 @@ Extracted:
         // browser (the Browser group), and the critic is the `[verify]` aux
         // slot. Without either, the gate says `render-unverified` and the
         // critique says why it did not run - a gap, never a pass.
+        let before_design = reg.names().len();
         if self.tools_on(pantheon_api::config::ToolGroup::Design) {
             let data_dir = self.supervisor.data_dir().to_path_buf();
             let render = if self.tools_on(pantheon_api::config::ToolGroup::Browser) {
@@ -5313,7 +5314,7 @@ Extracted:
                 crate::design_host::options(&workspace_root, &data_dir, render, critic),
             );
         }
-        let n_design = reg.names().len();
+        let n_design = reg.names().len() - before_design;
         // SafeWriter is the safe file-writing path: it belongs to Files.
         if tools.files {
             register_safewrite_with(
@@ -5368,7 +5369,7 @@ Extracted:
         // direct registry call returns a structured host-mediated error.
         pantheon_tools::code_mode::register_code_mode_stub(&mut reg);
 
-        let n_builtin = reg.names().len() - n_design;
+        let n_builtin = reg.names().len();
         if tools.code_intel {
             let undo_state = self.supervisor.state_dir().join("git_undo");
             pantheon_tools::gitundo_tools::register_gitundo(&mut reg, undo_state);
@@ -5865,7 +5866,10 @@ Extracted:
             reg.remove(&name);
         }
         let counts = ToolCounts {
-            builtin: n_builtin,
+            // `n_builtin` is the run of cumulative counts, design included;
+            // its own tools are reported in `design`, so they come out here
+            // rather than being counted twice in `total()`.
+            builtin: n_builtin - n_design,
 
             skills: n_skills - n_builtin - n_codeintel,
             vault: n_vault - n_skills,
