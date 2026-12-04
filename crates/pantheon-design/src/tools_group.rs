@@ -1287,7 +1287,12 @@ mod import_tests {
         dir.canonicalize().unwrap()
     }
 
-    fn call(opts: &DesignOptions, args: serde_json::Value) -> Result<serde_json::Value> {
+    /// The dispatcher reports the host's error type, so a refused import is
+    /// read the same way every other tool call reads one.
+    fn call(
+        opts: &DesignOptions,
+        args: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, PantheonError> {
         let text = dispatch(opts, "design_system", &args.to_string())?;
         Ok(serde_json::from_str(&text).expect("a design_system answer is JSON"))
     }
