@@ -1134,7 +1134,6 @@ mod tests {
     }
 }
 
-
 /* ---- design-system import ---- */
 
 /// The stylesheet text an import reads, what sort of source it is, and how
@@ -1273,7 +1272,6 @@ fn bind_system(
     store.bind_system(studio_row, &system.name)?;
     Ok(dir)
 }
-
 
 #[cfg(test)]
 mod import_tests {

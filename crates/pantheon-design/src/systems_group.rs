@@ -335,7 +335,9 @@ impl DesignSystem {
                 "DESIGN_IMPORT_EMPTY",
                 "there is no stylesheet text to import",
             )
-            .with_remediation("pass the CSS itself, a .css file inside the project, or its address"));
+            .with_remediation(
+                "pass the CSS itself, a .css file inside the project, or its address",
+            ));
         }
         let mut roles = BTreeMap::new();
         let mut report = ImportReport {
@@ -374,9 +376,7 @@ impl DesignSystem {
                 "DESIGN_IMPORT_EMPTY",
                 "the stylesheet declares no custom property holding a hex colour",
             )
-            .with_remediation(
-                "a design system is --name: #rrggbb pairs; paste the :root block",
-            ));
+            .with_remediation("a design system is --name: #rrggbb pairs; paste the :root block"));
         }
         report.tokens = roles.len();
         if report.ignored > 0 {
@@ -386,11 +386,7 @@ impl DesignSystem {
                 if report.ignored == 1 { "y" } else { "ies" }
             ));
         }
-        let name: String = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
+        let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
         let name = name.trim();
         let mut system = DesignSystem {
             name: if name.is_empty() {
@@ -696,7 +692,10 @@ a { color: var(--ink); }\n\
         assert_eq!(report.tokens, 3);
         assert_eq!(report.ignored, 2);
         assert!(
-            report.examples.iter().any(|example| example.contains("--radius")),
+            report
+                .examples
+                .iter()
+                .any(|example| example.contains("--radius")),
             "{:?}",
             report.examples
         );
@@ -735,7 +734,11 @@ a { color: var(--ink); }\n\
         assert_eq!(system.roles.len(), 1, "{:?}", system.roles);
         assert_eq!(system.role("ground"), colour::parse_hex("#ffffff"));
         assert!(report.ignored >= 2, "{report:?}");
-        assert!(!system.tokens_css.contains("javascript"), "{}", system.tokens_css);
+        assert!(
+            !system.tokens_css.contains("javascript"),
+            "{}",
+            system.tokens_css
+        );
         assert!(!system.tokens_css.contains("expression"));
     }
 
