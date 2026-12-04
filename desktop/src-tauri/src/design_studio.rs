@@ -308,7 +308,10 @@ pub async fn design_studio_type(
     .await
 }
 
-/// Bind, import or read the design system the studio builds inside.
+/// Bind, import or read the design system the studio builds inside. An
+/// import reads CSS the project did not write, so it goes through
+/// `design_system import`: hex custom properties only, saved to the library
+/// and bound to the studio.
 #[tauri::command]
 pub async fn design_studio_system(
     state: State<'_, AppState>,
@@ -317,6 +320,8 @@ pub async fn design_studio_system(
     action: String,
     name: Option<String>,
     css: Option<String>,
+    file: Option<String>,
+    url: Option<String>,
 ) -> Result<Value> {
     let root = state.root(&project_id, session_id.as_deref())?;
     crate::blocking(move || {
@@ -327,6 +332,12 @@ pub async fn design_studio_system(
         }
         if let Some(css) = css.as_deref().filter(|c| !c.trim().is_empty()) {
             args["css"] = json!(css);
+        }
+        if let Some(file) = file.as_deref().filter(|f| !f.trim().is_empty()) {
+            args["file"] = json!(file);
+        }
+        if let Some(url) = url.as_deref().filter(|u| !u.trim().is_empty()) {
+            args["url"] = json!(url);
         }
         call(&options, "design_system", args)
     })

@@ -13,7 +13,7 @@ use crate::export_group::{self as export, ArtboardDoc, ExportFormat};
 use crate::gate_group as gate;
 use crate::render_group::{self as render, CaptureRequest, RenderRequest, Renderer};
 use crate::store_group::{self as store, DesignStore};
-use crate::systems_group::DesignSystem;
+use crate::systems_group::{DesignSystem, SystemKind, MAX_IMPORT_BYTES};
 use crate::types_group;
 use crate::{to_pantheon_error, Result};
 use pantheon_api::capability::Capability;
@@ -245,13 +245,16 @@ pub fn tools() -> Vec<(ToolSchema, Capability)> {
         (
             spec(
                 "design_system",
-                "The design system bound to this project: list the built-in and library systems, bind one (copying DESIGN.md and tokens.css into .pantheon/design/system/), or import one from pasted CSS.",
+                "The design system bound to this project: list the built-in and library systems, bind one, show the bound one, or import one from CSS - pasted text, a .css file inside the project, or a stylesheet's http(s) address. An import is read for hex custom properties only, saves the system to the library and binds it unless bind is false.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["list", "bind", "import", "show"]},
-                        "name": {"type": "string"},
-                        "css": {"type": "string"}
+                        "name": {"type": "string", "description": "The system to bind, or the name to record an import under."},
+                        "css": {"type": "string", "description": "Stylesheet text to import."},
+                        "file": {"type": "string", "description": "A .css or .txt file inside the project to import."},
+                        "url": {"type": "string", "description": "An http(s) stylesheet address to import; needs the WebSearch group and [websearch]."},
+                        "bind": {"type": "boolean", "description": "Bind an imported system (default true); false saves it to the library only."}
                     },
                     "required": ["action"]
                 }),
@@ -763,37 +766,59 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                         "design_md": bound.to_design_md(),
                     }))
                 }
-                "bind" | "import" => {
-                    let system = if let Some(css) = arg(args, "css") {
-                        let name = arg(args, "name").unwrap_or_else(|| "Imported".to_string());
-                        DesignSystem::from_css(&name, &css)
-                    } else {
-                        let wanted = arg(args, "name").ok_or_else(|| {
-                            crate::DesignError::new("DESIGN_BAD_ARGS", "name is required")
+                "bind" => {
+                    let wanted = arg(args, "name").ok_or_else(|| {
+                        crate::DesignError::new("DESIGN_BAD_ARGS", "name is required")
+                    })?;
+                    let system = DesignSystem::builtins()
+                        .into_iter()
+                        .chain(DesignSystem::library(&opts.data_dir))
+                        .find(|system| system.name.eq_ignore_ascii_case(&wanted))
+                        .ok_or_else(|| {
+                            crate::DesignError::new(
+                                "DESIGN_NO_SYSTEM",
+                                format!("no design system named {wanted}"),
+                            )
+                            .with_remediation("run design_system list")
                         })?;
-                        DesignSystem::builtins()
-                            .into_iter()
-                            .chain(DesignSystem::library(&opts.data_dir))
-                            .find(|system| system.name.eq_ignore_ascii_case(&wanted))
-                            .ok_or_else(|| {
-                                crate::DesignError::new(
-                                    "DESIGN_NO_SYSTEM",
-                                    format!("no design system named {wanted}"),
-                                )
-                                .with_remediation("run design_system list")
-                            })?
-                    };
                     let name = system.name.clone();
-                    let dir = system.bind(opts.root())?;
-                    let store = opts.store()?;
-                    let studio_row = store.upsert_studio(&opts.root_id(), &studio, "", "")?;
-                    store.bind_system(studio_row, &name)?;
+                    let dir = bind_system(opts, &studio, &system)?;
                     let _ = system.save_to_library(&opts.data_dir);
                     Ok(serde_json::json!({
                         "bound": name,
                         "folder": dir.display().to_string(),
                         "contrast": system.contrast_findings(),
                         "adjustments": system.adjustments,
+                    }))
+                }
+                // An import reads text the crate did not write: pasted CSS, a
+                // file the project holds, or a stylesheet over the network
+                // when the host wired a source (and the operator granted it).
+                "import" => {
+                    let (text, kind, source) = import_text(opts, args)?;
+                    let name = arg(args, "name").unwrap_or_else(|| suggest_system_name(&source));
+                    let (system, report) = DesignSystem::import(&name, &text, kind, &source)?;
+                    let library = system.save_to_library(&opts.data_dir)?;
+                    let bind = args
+                        .get("bind")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    let folder = if bind {
+                        Some(bind_system(opts, &studio, &system)?)
+                    } else {
+                        None
+                    };
+                    Ok(serde_json::json!({
+                        "name": system.name,
+                        "kind": system.kind.as_str(),
+                        "source": system.source,
+                        "library": library.display().to_string(),
+                        "bound": folder.is_some(),
+                        "folder": folder.map(|dir| dir.display().to_string()),
+                        "roles": system.roles,
+                        "contrast": system.contrast_findings(),
+                        "adjustments": system.adjustments,
+                        "report": report,
                     }))
                 }
                 other => Err(crate::DesignError::new(
@@ -1106,5 +1131,255 @@ mod tests {
         let (_root, _data, opts) = options();
         let err = dispatch(&opts, "design_nope", "{}").unwrap_err();
         assert_eq!(err.code, "DESIGN_UNKNOWN_TOOL");
+    }
+}
+
+
+/* ---- design-system import ---- */
+
+/// The stylesheet text an import reads, what sort of source it is, and how
+/// the record should name it.
+fn import_text(
+    opts: &DesignOptions,
+    args: &serde_json::Value,
+) -> Result<(String, SystemKind, String)> {
+    if let Some(css) = arg(args, "css") {
+        return Ok((css, SystemKind::Css, "pasted CSS".to_string()));
+    }
+    if let Some(file) = arg(args, "file") {
+        let path = workspace_file(opts.root(), &file)?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| crate::DesignError::new("DESIGN_IMPORT_FILE", format!("{file}: {e}")))?;
+        return Ok((text, SystemKind::Repo, file));
+    }
+    if let Some(url) = arg(args, "url") {
+        let address = url.trim();
+        let lower = address.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err(crate::DesignError::new(
+                "DESIGN_BAD_ARGS",
+                format!("{address} is not an http(s) address"),
+            )
+            .with_remediation("pass the stylesheet's own address, or paste the CSS"));
+        }
+        // The host owns the network: this asks it, and it answers with the
+        // gap when the operator granted no web access.
+        let fetched = opts.sourcing.fetch(address, MAX_IMPORT_BYTES as u64)?;
+        let content_type = fetched.content_type.to_ascii_lowercase();
+        if !content_type.is_empty()
+            && !content_type.starts_with("text/")
+            && !content_type.contains("css")
+        {
+            return Err(crate::DesignError::new(
+                "DESIGN_IMPORT_TYPE",
+                format!("{address} answered {content_type}, not a stylesheet"),
+            )
+            .with_remediation("import the address of a .css file, or paste the CSS"));
+        }
+        return Ok((
+            String::from_utf8_lossy(&fetched.bytes).to_string(),
+            SystemKind::Site,
+            address.to_string(),
+        ));
+    }
+    Err(crate::DesignError::new(
+        "DESIGN_BAD_ARGS",
+        "css, file or url is required to import a design system",
+    )
+    .with_remediation(
+        "pass the CSS text, a .css file inside the project, or an http(s) stylesheet address",
+    ))
+}
+
+/// A stylesheet the project holds. It must resolve inside the checkout, so a
+/// link that points elsewhere is refused rather than read.
+fn workspace_file(root: &std::path::Path, file: &str) -> Result<std::path::PathBuf> {
+    let root = root.canonicalize().map_err(|e| {
+        crate::DesignError::new(
+            "DESIGN_NO_CHECKOUT",
+            format!("the project folder is unavailable: {e}"),
+        )
+    })?;
+    let candidate = root.join(file.trim().trim_start_matches('/'));
+    let canonical = candidate.canonicalize().map_err(|e| {
+        crate::DesignError::new("DESIGN_IMPORT_FILE", format!("{file}: {e}"))
+            .with_remediation("pass a stylesheet the project holds")
+    })?;
+    if !canonical.starts_with(&root) || !canonical.is_file() {
+        return Err(crate::DesignError::new(
+            "DESIGN_IMPORT_FILE",
+            format!("{file} is not a file inside the project"),
+        )
+        .with_remediation("import a stylesheet the project holds"));
+    }
+    let stylesheet = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            ext == "css" || ext == "txt"
+        })
+        .unwrap_or(false);
+    if !stylesheet {
+        return Err(crate::DesignError::new(
+            "DESIGN_IMPORT_FILE",
+            format!("{file} is not a .css or .txt file"),
+        )
+        .with_remediation("import the stylesheet, not another file"));
+    }
+    Ok(canonical)
+}
+
+/// A name for a system nobody named: an address's host, or a file's own name.
+fn suggest_system_name(source: &str) -> String {
+    let source = source.trim();
+    let stem = if let Some((_, rest)) = source.split_once("://") {
+        rest.split('/').next().unwrap_or(rest)
+    } else if source.eq_ignore_ascii_case("pasted CSS") {
+        ""
+    } else {
+        source.rsplit('/').next().unwrap_or(source)
+    };
+    let stem = stem.trim_end_matches(".css").trim();
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .take(64)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "Imported system".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Bind one system to the studio: the copy in the checkout and the studio's
+/// own row, which is what `design_system show` and the System panel read.
+fn bind_system(
+    opts: &DesignOptions,
+    studio: &str,
+    system: &DesignSystem,
+) -> Result<std::path::PathBuf> {
+    let dir = system.bind(opts.root())?;
+    let store = opts.store()?;
+    let studio_row = store.upsert_studio(&opts.root_id(), studio, "", "")?;
+    store.bind_system(studio_row, &system.name)?;
+    Ok(dir)
+}
+
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-design-import-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn call(opts: &DesignOptions, args: serde_json::Value) -> Result<serde_json::Value> {
+        let text = dispatch(opts, "design_system", &args.to_string())?;
+        Ok(serde_json::from_str(&text).expect("a design_system answer is JSON"))
+    }
+
+    #[test]
+    fn a_pasted_stylesheet_becomes_the_bound_system_and_a_library_entry() {
+        let root = temp("pasted-root");
+        let data = temp("pasted-data");
+        let opts = DesignOptions::new(root.clone(), data.clone());
+        let out = call(
+            &opts,
+            serde_json::json!({
+                "action": "import",
+                "name": "Acme",
+                "css": ":root { --bg: #f7f6f3; --ink: #141414; --accent: #b3341f; --radius: 8px; }",
+            }),
+        )
+        .unwrap();
+        assert_eq!(out["name"], "Acme");
+        assert_eq!(out["kind"], "css");
+        assert_eq!(out["bound"], true);
+        assert_eq!(out["report"]["tokens"], serde_json::json!(3));
+        assert_eq!(out["report"]["ignored"], serde_json::json!(1));
+        assert!(root.join(".pantheon/design/system/DESIGN.md").is_file());
+        assert!(data.join("design-systems/Acme/DESIGN.md").is_file());
+        // Everything that reads a system reads the one it just bound.
+        let shown = dispatch(&opts, "design_system", "{\"action\":\"show\"}").unwrap();
+        assert!(shown.contains("Acme"), "{shown}");
+        let listed = dispatch(&opts, "design_system", "{\"action\":\"list\"}").unwrap();
+        assert!(listed.contains("Acme"), "{listed}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_file_import_reads_only_inside_the_project() {
+        let root = temp("file-root");
+        let data = temp("file-data");
+        std::fs::write(
+            root.join("brand.css"),
+            ":root { --ground: #ffffff; --text: #111111; }",
+        )
+        .unwrap();
+        let opts = DesignOptions::new(root.clone(), data.clone());
+        let out = call(
+            &opts,
+            serde_json::json!({"action": "import", "file": "brand.css", "bind": false}),
+        )
+        .unwrap();
+        assert_eq!(out["kind"], "repo");
+        assert_eq!(out["name"], "brand");
+        assert_eq!(out["bound"], false);
+        // It is in the library even when it is not bound.
+        assert!(data.join("design-systems/brand/DESIGN.md").is_file());
+        let refused = call(
+            &opts,
+            serde_json::json!({"action": "import", "file": "../outside.css"}),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "DESIGN_IMPORT_FILE");
+        let refused = call(
+            &opts,
+            serde_json::json!({"action": "import", "file": "brand.css.bak"}),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "DESIGN_IMPORT_FILE");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_url_import_without_a_source_names_the_gap() {
+        let root = temp("url-root");
+        let data = temp("url-data");
+        let opts = DesignOptions::new(root.clone(), data.clone());
+        let err = call(
+            &opts,
+            serde_json::json!({"action": "import", "url": "https://example.com/tokens.css"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "DESIGN_NO_SOURCING");
+        assert!(err.cause.to_lowercase().contains("web"), "{}", err.cause);
+        // An address that is not http(s) is refused before any host is asked.
+        let err = call(
+            &opts,
+            serde_json::json!({"action": "import", "url": "file:///etc/tokens.css"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "DESIGN_BAD_ARGS");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

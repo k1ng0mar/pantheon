@@ -72,6 +72,28 @@ fn role_of(token: &str) -> Option<&'static str> {
     }
 }
 
+/// How much stylesheet text one import will read. A site's CSS can be
+/// minified and megabyte-sized; what an import maps is a handful of custom
+/// properties, so text past this is refused rather than truncated.
+pub const MAX_IMPORT_BYTES: usize = 512 * 1024;
+
+/// What one import kept, and what it left behind.
+///
+/// An import reads untrusted text, so it says what it did with it: the
+/// declarations that became roles, the ones whose value was not a colour,
+/// and a few of those by name. Nothing is dropped silently.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ImportReport {
+    pub bytes: usize,
+    /// distinct colour tokens the system now holds
+    pub tokens: usize,
+    /// custom properties whose value was not a hex colour
+    pub ignored: usize,
+    /// up to five of those, as `--name: value`
+    pub examples: Vec<String>,
+    pub notes: Vec<String>,
+}
+
 impl DesignSystem {
     /// Every hex token, named by its custom property with the `--` removed.
     pub fn tokens(&self) -> Vec<(String, Rgb)> {
@@ -279,6 +301,112 @@ impl DesignSystem {
         }
         system.tokens_css = tokens_css(&system.roles);
         system.adjusted()
+    }
+
+    /// A system from stylesheet text this crate did not write.
+    ///
+    /// The text is untrusted. It is read for `--name: #rrggbb` declarations
+    /// and nothing else: selectors, at-rules, `url()`, `expression()` and
+    /// script are never copied anywhere, because the only thing taken from a
+    /// declaration is a value that parses as a hex colour. What was not a
+    /// colour is counted and named in the report instead of being dropped in
+    /// silence.
+    ///
+    /// `kind` says where it came from (`css` pasted, `site` fetched, `repo`
+    /// read from the project) and `source` is the address or file, kept short.
+    pub fn import(
+        name: &str,
+        css: &str,
+        kind: SystemKind,
+        source: &str,
+    ) -> Result<(Self, ImportReport)> {
+        if css.len() > MAX_IMPORT_BYTES {
+            return Err(DesignError::new(
+                "DESIGN_IMPORT_TOO_LARGE",
+                format!(
+                    "{} bytes of stylesheet, over the {MAX_IMPORT_BYTES} an import reads",
+                    css.len()
+                ),
+            )
+            .with_remediation("import the stylesheet's :root block, or bind a built-in"));
+        }
+        if css.trim().is_empty() {
+            return Err(DesignError::new(
+                "DESIGN_IMPORT_EMPTY",
+                "there is no stylesheet text to import",
+            )
+            .with_remediation("pass the CSS itself, a .css file inside the project, or its address"));
+        }
+        let mut roles = BTreeMap::new();
+        let mut report = ImportReport {
+            bytes: css.len(),
+            ..ImportReport::default()
+        };
+        for (token, value) in custom_properties(css) {
+            let value = value.trim();
+            let Some(found) = colour::parse_hex(value) else {
+                report.ignored += 1;
+                if report.examples.len() < 5 {
+                    report.examples.push(format!(
+                        "{token}: {}",
+                        value.chars().take(40).collect::<String>()
+                    ));
+                }
+                continue;
+            };
+            let key = match role_of(&token) {
+                Some(role) => role.to_string(),
+                // An unknown token keeps its own name so token drift is still
+                // measured against what the source declared.
+                None => token
+                    .trim_start_matches("--")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(40)
+                    .collect(),
+            };
+            // The first declaration wins: a token redefined later, inside a
+            // media query or a theme block, must not quietly move the ground.
+            roles.entry(key).or_insert_with(|| colour::hex(found));
+        }
+        if roles.is_empty() {
+            return Err(DesignError::new(
+                "DESIGN_IMPORT_EMPTY",
+                "the stylesheet declares no custom property holding a hex colour",
+            )
+            .with_remediation(
+                "a design system is --name: #rrggbb pairs; paste the :root block",
+            ));
+        }
+        report.tokens = roles.len();
+        if report.ignored > 0 {
+            report.notes.push(format!(
+                "{} custom propert{} did not hold a colour and were not mapped",
+                report.ignored,
+                if report.ignored == 1 { "y" } else { "ies" }
+            ));
+        }
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let name = name.trim();
+        let mut system = DesignSystem {
+            name: if name.is_empty() {
+                "Imported system".to_string()
+            } else {
+                name.to_string()
+            },
+            kind,
+            roles,
+            tokens_css: String::new(),
+            rules: Vec::new(),
+            source: source.chars().take(300).collect(),
+            adjustments: Vec::new(),
+        };
+        system.tokens_css = tokens_css(&system.roles);
+        Ok((system.adjusted(), report))
     }
 
     /// The folder a bound system lives in, inside the checkout, so the
@@ -548,5 +676,75 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, "--accent");
         assert_eq!(found[0].1, "#123456");
+    }
+
+    #[test]
+    fn an_import_keeps_the_colours_and_names_what_it_could_not_map() {
+        // A site's stylesheet: selectors and media queries around the tokens,
+        // which are the only thing an import takes.
+        let css = "/* brand tokens */\n:root { --bg: #f7f6f3; --ink: #141414; --radius: 8px; --font: 'Inter'; }\n\
+a { color: var(--ink); }\n\
+@media (min-width: 600px) { :root { --accent: #b3341f; } }";
+        let (system, report) =
+            DesignSystem::import("Brand", css, SystemKind::Site, "https://example.com")
+                .expect("a stylesheet with colours imports");
+        assert_eq!(system.role("ground"), colour::parse_hex("#f7f6f3"));
+        assert_eq!(system.role("text"), colour::parse_hex("#141414"));
+        assert_eq!(system.role("accent"), colour::parse_hex("#b3341f"));
+        assert_eq!(system.kind, SystemKind::Site);
+        assert_eq!(system.source, "https://example.com");
+        assert_eq!(report.tokens, 3);
+        assert_eq!(report.ignored, 2);
+        assert!(
+            report.examples.iter().any(|example| example.contains("--radius")),
+            "{:?}",
+            report.examples
+        );
+        assert!(
+            report.notes.join(" ").contains("did not hold a colour"),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[test]
+    fn an_import_refuses_what_it_cannot_map_and_says_why() {
+        let err = DesignSystem::import("x", "a { color: red; }", SystemKind::Css, "pasted CSS")
+            .unwrap_err();
+        assert_eq!(err.code, "DESIGN_IMPORT_EMPTY");
+        assert!(err.remediation.contains("--name"), "{}", err.remediation);
+        let err = DesignSystem::import("x", "   ", SystemKind::Css, "pasted CSS").unwrap_err();
+        assert_eq!(err.code, "DESIGN_IMPORT_EMPTY");
+        let big = format!(
+            ":root {{ --ground: #ffffff; }}\n/*{}*/",
+            "x".repeat(MAX_IMPORT_BYTES)
+        );
+        let err = DesignSystem::import("x", &big, SystemKind::Css, "pasted CSS").unwrap_err();
+        assert_eq!(err.code, "DESIGN_IMPORT_TOO_LARGE");
+    }
+
+    #[test]
+    fn an_imported_value_is_never_anything_but_a_colour() {
+        // Nothing in a declaration but a hex colour can reach the system, so
+        // the policy an imported stylesheet is rendered under cannot be
+        // widened by importing it.
+        let css = ":root { --text: url(javascript:alert(1)); --accent: expression(alert(1)); \
+--ground: #ffffff; }";
+        let (system, report) =
+            DesignSystem::import("x", css, SystemKind::Css, "https://example.test/a.css").unwrap();
+        assert_eq!(system.roles.len(), 1, "{:?}", system.roles);
+        assert_eq!(system.role("ground"), colour::parse_hex("#ffffff"));
+        assert!(report.ignored >= 2, "{report:?}");
+        assert!(!system.tokens_css.contains("javascript"), "{}", system.tokens_css);
+        assert!(!system.tokens_css.contains("expression"));
+    }
+
+    #[test]
+    fn the_first_declaration_of_a_token_wins() {
+        // A token redefined in a print or theme block must not move the
+        // system the reader bound.
+        let css = ":root { --ground: #ffffff; }\n@media print { :root { --ground: #000000; } }";
+        let (system, _) = DesignSystem::import("x", css, SystemKind::Css, "pasted CSS").unwrap();
+        assert_eq!(system.role("ground"), colour::parse_hex("#ffffff"));
     }
 }

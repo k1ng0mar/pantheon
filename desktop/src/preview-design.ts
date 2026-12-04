@@ -97,7 +97,9 @@ export function createPreviewStudio() {
     type: (wanted?: string) => { if (wanted) studioType = wanted; return { studio: '', type: studioType, types: [] }; },
     system: (action: string) => action === 'list'
       ? { bound: null, builtin: ['Ink', 'Obsidian', 'Midnight'], library: [] }
-      : { bound: 'Ink', folder: '.pantheon/design/system', contrast: [], adjustments: [] },
+      : action === 'import'
+        ? { name: 'Imported', kind: 'css', bound: true, folder: '.pantheon/design/system', report: { tokens: 3, ignored: 0 }, contrast: [], adjustments: [] }
+        : { bound: 'Ink', folder: '.pantheon/design/system', contrast: [], adjustments: [] },
     export: (format: string) => {
       if (format === 'pdf' || format === 'pptx') throw new Error(`DESIGN_EXPORT_UNAVAILABLE: ${format} needs one rendered page per screen and 0 of 1 screens were rendered - set a browser backend so the design can be captured, or export html or zip`);
       exported += 1;

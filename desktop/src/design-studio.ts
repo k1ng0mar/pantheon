@@ -338,7 +338,9 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
     const options = [...builtin, ...library].filter(name => name !== bound);
     return `${bound ? `<p class="ds-ok">Building inside <strong>${escape(bound)}</strong></p>` : '<p class="ds-hint">No design system bound. The gate can still judge the document, but token drift and contrast pairs need one.</p>'}
       ${options.length ? `<label class="ds-field"><span>Bind</span><select data-ds="bind">${options.map(name => `<option value="${escape(name)}">${escape(name)}</option>`).join('')}</select></label><button type="button" class="secondary-button" data-ds="bind-go">Bind it</button>` : ''}
-      <p class="ds-hint">A bound system writes <code>DESIGN.md</code> and <code>tokens.css</code> into the project's design folder, so it travels with the work.</p>`;
+      <label class="ds-field"><span>Import</span><textarea class="ds-css" data-system-css spellcheck="false" aria-label="Stylesheet CSS" placeholder="Paste a stylesheet: :root { --ground: #faf9f6; --text: #16150f; }"></textarea></label>
+      <button type="button" class="secondary-button" data-ds="import-system">Import the CSS</button>
+      <p class="ds-hint">An import reads hex custom properties only and saves the system to the library. A bound system writes <code>DESIGN.md</code> and <code>tokens.css</code> into the project's design folder, so it travels with the work.</p>`;
   }
 
   function commentsPanel(): string {
@@ -585,6 +587,20 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
       state.values[knob.var] = knobValue(knob, target.value);
       applyKnobs();
       void saveKnobs({ [knob.var]: state.values[knob.var] });
+      return;
+    }
+    if (target.dataset.ds === 'import-system') {
+      const key = args();
+      const css = root.querySelector<HTMLTextAreaElement>('[data-system-css]')?.value ?? '';
+      if (!key || !css.trim()) { host.notify('Paste a stylesheet to import.'); return; }
+      void run(host.call<{ name: string; bound: boolean; report?: { tokens: number } }>('design_studio_system', { ...key, action: 'import', css }))
+        .then(async imported => {
+          if (!imported) return;
+          host.notify(`Imported ${imported.name} (${imported.report?.tokens ?? 0} tokens)`);
+          if (state) await loadArtboard(state.name, state.studio);
+          tab = 'system';
+          renderSide();
+        });
       return;
     }
     if (target.dataset.ds === 'type' && state) {

@@ -184,3 +184,12 @@
   padding: 8px;
   resize: vertical;
 }
+
+
+/* The system import's stylesheet box: code, not prose. */
+.ds-css {
+  width: 100%;
+  min-height: 88px;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  resize: vertical;
+}

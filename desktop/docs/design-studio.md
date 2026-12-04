@@ -129,3 +129,17 @@ version, a gate run names its gap, an unknown type is refused) without a window.
 The browser preview mocks these commands in `src/preview-design.ts`
 (`createPreviewStudio`); the view itself is `src/design-studio.ts` with
 `design-studio.css`.
+
+
+## Design systems
+
+The System tab shows the system the project is building inside, binds a
+built-in or library one, and imports one by pasting a stylesheet. An import is
+read for hex custom properties only: the answer says how many tokens were kept
+and how many declarations were not colours, so nothing is dropped in silence.
+
+The same `design_system import` action also takes a `.css` file inside the
+project (`file`, kind `repo`) or a stylesheet's address (`url`, kind `site`);
+the address goes through the host's own fetch and needs `[tools] web_search`
+and `[websearch]`, so opening Design Studio never reaches the network by
+itself. Pasted CSS needs neither.
