@@ -444,8 +444,10 @@ For a bundled plugin this entry wins over the plugin manifest's own `enabled` fl
 | `ledger.db` | The record of everything that happened |
 | `memory.db` | What it remembers |
 | `memory-backend.toml` | Chosen memory backend |
+| `design.db` | Artboard versions, gate runs and slider values |
 | `extensions/` | Installed plugins |
 | `skills/` | Imported skills |
+| `design-systems/` | Imported design systems, one folder per name |
 | `agents/` | Agent personality files (`AGENTS.md`, `SOUL.md`) |
 | `gateway/` | Chat app state and outgoing messages |
 | `logs/` | `agent.log`, `errors.log`, `gateway.log` |

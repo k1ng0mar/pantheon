@@ -138,6 +138,7 @@ Pantheon Desktop lives in [desktop/](desktop/README.md) as a first-party client.
 | --- | --- |
 | [Getting started](docs/getting-started.md) | Install, configure, first session, platform notes |
 | [Sessions](docs/user-guide/sessions.md) | The terminal app, past conversations, one-off tasks |
+| [Design](docs/user-guide/design.md) | Artboards, the gate and the critic, design systems, pictures, export |
 | [Agents](docs/user-guide/agents.md) | Named agents, profiles, working together |
 | [Memory](docs/user-guide/memory.md) | What is remembered and how trust is applied |
 | [Runs](docs/user-guide/runs.md) | Lifecycle, approvals, recovery, pipelines |

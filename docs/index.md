@@ -17,6 +17,7 @@ Everyday users, professionals and small teams, developers, and researchers or bu
 | Page | Contents |
 |---|---|
 | [Sessions](user-guide/sessions.md) | The terminal app, one-off tasks, looking back at old conversations |
+| [Design](user-guide/design.md) | Artboards, the gate and the critic, design systems, pictures, export |
 | [Agents](user-guide/agents.md) | Named assistants with their own personality and memory |
 | [Memory](user-guide/memory.md) | What it remembers, and how it earns your trust |
 | [Runs](user-guide/runs.md) | How work happens, permissions, recovering from crashes |

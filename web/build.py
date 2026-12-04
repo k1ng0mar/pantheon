@@ -22,6 +22,7 @@ PAGES = {
     "index.md": "docs.html",
     "getting-started.md": "getting-started.html",
     "user-guide/sessions.md": "sessions.html",
+    "user-guide/design.md": "design.html",
     "user-guide/agents.md": "agents.html",
     "user-guide/memory.md": "memory.html",
     "user-guide/runs.md": "runs.html",
