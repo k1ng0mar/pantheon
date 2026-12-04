@@ -308,6 +308,17 @@ pub async fn design_studio_type(
     .await
 }
 
+/// Where an import reads its stylesheet from when it is not pasted in: a file
+/// inside the checkout, or an address the host's sourcing may fetch. Neither
+/// changes what an import accepts — the dispatcher reads hex declarations and
+/// nothing else, whatever the source.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct SystemSource {
+    file: Option<String>,
+    url: Option<String>,
+}
+
 /// Bind, import or read the design system the studio builds inside. An
 /// import reads CSS the project did not write, so it goes through
 /// `design_system import`: hex custom properties only, saved to the library
@@ -320,8 +331,7 @@ pub async fn design_studio_system(
     action: String,
     name: Option<String>,
     css: Option<String>,
-    file: Option<String>,
-    url: Option<String>,
+    source: Option<SystemSource>,
 ) -> Result<Value> {
     let root = state.root(&project_id, session_id.as_deref())?;
     crate::blocking(move || {
@@ -333,11 +343,15 @@ pub async fn design_studio_system(
         if let Some(css) = css.as_deref().filter(|c| !c.trim().is_empty()) {
             args["css"] = json!(css);
         }
-        if let Some(file) = file.as_deref().filter(|f| !f.trim().is_empty()) {
-            args["file"] = json!(file);
-        }
-        if let Some(url) = url.as_deref().filter(|u| !u.trim().is_empty()) {
-            args["url"] = json!(url);
+        if let Some(source) = source.as_ref() {
+            let file = source.file.as_deref().filter(|f| !f.trim().is_empty());
+            if let Some(file) = file {
+                args["file"] = json!(file);
+            }
+            let url = source.url.as_deref().filter(|u| !u.trim().is_empty());
+            if let Some(url) = url {
+                args["url"] = json!(url);
+            }
         }
         call(&options, "design_system", args)
     })
