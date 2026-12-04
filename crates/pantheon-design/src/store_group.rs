@@ -373,9 +373,12 @@ impl DesignStore {
                    source = CASE WHEN excluded.source = '' THEN assets.source ELSE excluded.source END,
                    -- A later claim about a licence never wipes the copy a
                    -- download made, and never downgrades the state a
-                   -- picture already reached.
+                   -- picture already reached. The ladder only goes up:
+                   -- discoverable, licensed, downloaded, embedded.
                    state = CASE
-                     WHEN assets.state IN ('downloaded', 'embedded') THEN assets.state
+                     WHEN assets.state = 'embedded' OR excluded.state = 'embedded' THEN 'embedded'
+                     WHEN assets.state = 'downloaded' OR excluded.state = 'downloaded' THEN 'downloaded'
+                     WHEN assets.state = 'licensed' OR excluded.state = 'licensed' THEN 'licensed'
                      ELSE excluded.state END,
                    bytes = CASE WHEN excluded.bytes > 0 THEN excluded.bytes ELSE assets.bytes END,
                    digest = CASE WHEN excluded.digest = '' THEN assets.digest ELSE excluded.digest END,
