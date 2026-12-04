@@ -678,7 +678,9 @@ mod tests {
     fn every_checkout_is_in_the_overview_and_each_artboard_names_its_newest_version() {
         let store = store();
         let one = store.upsert_studio("root-a", "", "website", "").unwrap();
-        let two = store.upsert_studio("root-b", "launch", "slides", "").unwrap();
+        let two = store
+            .upsert_studio("root-b", "launch", "slides", "")
+            .unwrap();
         store
             .push_version(one, "home.html", "generate", "", "<h1>1</h1>", 20)
             .unwrap();

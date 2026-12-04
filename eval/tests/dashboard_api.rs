@@ -793,7 +793,6 @@ fn dashboard_closed_path_shapes_still_fail_safe() {
     }
 }
 
-
 /// Seed the history the agent's `design_*` tools would have written: two
 /// studios in one checkout, versions behind them, and a gate run that covers
 /// the first of the two versions.

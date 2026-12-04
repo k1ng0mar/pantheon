@@ -144,9 +144,7 @@ pub mod design {
         };
         let store = match open(app) {
             Ok(Some(store)) => store,
-            Ok(None) => {
-                return err_json(404, "DESIGN_NO_STUDIO", &format!("no studio {wanted}"))
-            }
+            Ok(None) => return err_json(404, "DESIGN_NO_STUDIO", &format!("no studio {wanted}")),
             Err(e) => return err_json(500, "DESIGN_DB", &format!("open design.db: {e}")),
         };
         let studios = match store.all_studios() {
