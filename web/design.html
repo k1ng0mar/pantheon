@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pantheon: Design</title>
+  <meta name="description" content="Pantheon documentation.">
+  <meta property="og:title" content="Pantheon docs">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="logo.png">
+  <link rel="icon" href="logo.png">
+  <!-- Third-party fonts are a documented exception for this static site (D8):
+       the app self-hosts its faces (crates/pantheon-dashboard/assets/fonts/)
+       and this site self-hosts its own too (fonts.css, Cascadia Code and
+       Inter). Only the display faces come from Fontshare, and the site loads
+       the Tailwind CDN script. The home page's Privacy section tells visitors
+       which providers see their IP, so keep those claims in sync. -->
+  <link rel="preconnect" href="https://api.fontshare.com">
+  <link href="https://api.fontshare.com/v2/css?f[]=array@400,500,600,700&f[]=alpino@400,500,600,700&display=swap" rel="stylesheet">
+  <script>
+    (function() {
+      var saved = localStorage.getItem('pantheon-theme');
+      var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var theme = saved ? saved : (prefersDark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme', theme);
+    })();
+  </script>
+  <link rel="stylesheet" href="fonts.css">
+  <link rel="stylesheet" href="tokens.css">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: ['selector', '[data-theme="dark"]'],
+      theme: {
+        extend: {
+          colors: {
+            brand: '#7223FF', branddark: '#5c1de0'
+          },
+          fontFamily: {
+            mono: ['Cascadia Code', 'monospace'],
+            sans: ['Alpino', 'Inter', 'sans-serif']
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { background: var(--ground); color: var(--ink); font-family: 'Alpino', 'Inter', sans-serif; font-size: 1.0625rem; line-height: 1.7; transition: background 0.2s ease, color 0.2s ease; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .hairline { height: 1px; background: var(--rule-soft); }
+    .logo-mark { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; flex: none;
+      filter: drop-shadow(0 2px 8px rgba(114,35,255,.25)); transition: transform .2s; }
+    .logo-mark:hover { transform: scale(1.08); }
+    .logo-mark img { height: 38px; width: auto; }
+
+    /* Doc content type scale: h1 30 / h2 22 / h3 20 / body 16 (each step >= 1.25x) */
+    .doc h1 { font-family: 'Array', sans-serif; font-size: 2rem; font-weight: 600; line-height: 1.2; letter-spacing: -0.02em; color: var(--ink); margin-bottom: 1rem; }
+    .doc h2 { font-size: 1.375rem; font-weight: 600; line-height: 1.25; letter-spacing: -0.01em; color: var(--ink); margin-top: 2rem; margin-bottom: 0.5rem; }
+    .doc h3 { font-size: 1.2rem; font-weight: 600; line-height: 1.3; color: var(--ink); margin-top: 1.5rem; }
+    .doc p, .doc li { color: var(--ink-2); }
+    .doc strong { color: var(--ink); }
+    .doc pre {
+      background: var(--inset);
+      border: 1px solid var(--rule-soft);
+      border-radius: 12px;
+      padding: 1.25rem 1.4rem;
+      overflow-x: auto;
+      margin: 1.5rem 0;
+      position: relative;
+    }
+    .doc pre code { font-family: 'Cascadia Code', monospace; font-size: .85rem; color: var(--ink); background: none; padding: 0; }
+    .doc code:not(pre code) {
+      font-family: 'Cascadia Code', monospace;
+      font-size: .85em;
+      color: var(--accent-strong);
+      background: var(--accent-soft);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .doc table { border-collapse: collapse; width: 100%; margin: 1.5rem 0; font-size: 0.95rem; }
+    .doc th, .doc td { border-bottom: 1px solid var(--rule-soft); padding: .75rem .9rem; text-align: left; vertical-align: top; }
+    .doc th { font-size: .75rem; font-weight: 600; color: var(--ink-3); text-transform: uppercase; letter-spacing: .06em; }
+    .doc tr:hover td { background: var(--hover); }
+    .doc blockquote {
+      border-left: 3px solid var(--accent);
+      background: var(--accent-soft);
+      border-radius: 0 10px 10px 0;
+      padding: 0.9rem 1.25rem;
+      margin: 1.5rem 0;
+      color: var(--ink-2);
+    }
+    .doc p a, .doc li a, .doc td a { color: var(--accent-strong); text-decoration: underline; text-underline-offset: 3px; }
+    .doc p a:hover, .doc li a:hover, .doc td a:hover { color: var(--accent); }
+    .doc ul { list-style: disc; padding-left: 1.5rem; }
+    .doc ol { list-style: decimal; padding-left: 1.5rem; }
+
+
+    .pre-wrap { position: relative; margin: 1.5rem 0; }
+    .pre-wrap pre { margin: 0; }
+    .copy-code-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      font-family: 'Cascadia Code', monospace;
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--rule-soft);
+      color: var(--ink-2);
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity 0.15s ease, background 0.15s ease;
+    }
+    .pre-wrap:hover .copy-code-btn { opacity: 1; }
+    .copy-code-btn:hover { background: var(--hover); color: var(--ink); }
+
+
+    .theme-toggle-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--rule-soft);
+      background: var(--surface);
+      color: var(--ink-2);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .theme-toggle-btn:hover { color: var(--ink); border-color: var(--rule); background: var(--hover); }
+    [data-theme="dark"] .icon-sun { display: block; }
+    [data-theme="dark"] .icon-moon { display: none; }
+    [data-theme="light"] .icon-sun { display: none; }
+    [data-theme="light"] .icon-moon { display: block; }
+
+    @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+    @media (max-width: 640px) {
+      .doc table { display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    }
+  </style>
+</head>
+<body class="antialiased">
+
+  <header class="max-w-6xl mx-auto px-6 md:px-10 pt-8 flex items-center justify-between border-b pb-6" style="border-color: var(--rule-soft);">
+    <a href="index.html" class="flex items-center gap-2.5" aria-label="Pantheon home">
+      <span class="logo-mark"><img src="logo.svg" alt="" width="38" height="38"></span>
+      <span class="font-semibold text-lg tracking-tight" style="color: var(--ink)">pantheon</span>
+    </a>
+    <nav class="flex items-center gap-5 md:gap-7 text-[15px]" aria-label="Main">
+      <a href="product.html" class="hidden sm:inline transition-colors" style="color: var(--ink-2);" onmouseover="this.style.color='var(--ink)'" onmouseout="this.style.color='var(--ink-2)'">Product</a>
+      <a href="install.html" class="hidden sm:inline transition-colors" style="color: var(--ink-2);" onmouseover="this.style.color='var(--ink)'" onmouseout="this.style.color='var(--ink-2)'">Install</a>
+      <a href="docs.html" class="hidden sm:inline font-semibold" style="color: var(--ink);">Docs</a>
+      <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" class="hidden sm:inline transition-colors" style="color: var(--ink-2);" onmouseover="this.style.color='var(--ink)'" onmouseout="this.style.color='var(--ink-2)'">GitHub</a>
+
+      <button id="theme-btn" class="theme-toggle-btn" aria-label="Toggle dark/light theme" title="Toggle theme">
+        <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></svg>
+        <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+
+      <button type="button" id="menu-btn" class="sm:hidden text-sm px-3 py-2 min-h-[44px]" style="color: var(--ink-2);" aria-expanded="false" aria-controls="menu">menu</button>
+    </nav>
+  </header>
+  <div id="menu" class="hidden sm:hidden max-w-6xl mx-auto px-6 py-4 flex-col gap-1 text-[15px] border-b" style="border-color: var(--rule-soft);">
+    <a href="product.html" class="py-2.5 block" style="color: var(--ink-2);">Product</a>
+    <a href="install.html" class="py-2.5 block" style="color: var(--ink-2);">Install</a>
+    <a href="docs.html" class="py-2.5 block font-semibold" style="color: var(--ink);">Docs</a>
+    <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" class="py-2.5 block" style="color: var(--ink-2);">GitHub</a>
+  </div>
+
+  <main class="doc max-w-3xl mx-auto px-6 pt-24 pb-16">
+<h1 id="design" class="text-3xl font-bold tracking-tight mb-2">Design</h1><div class="hairline my-6"></div>
+<p class="my-3 leading-relaxed">Design Studio is where the agent builds a design (a page, a deck, a dashboard)</p>
+<p class="my-3 leading-relaxed">and checks it before you look at it. Four surfaces share one dispatcher: the</p>
+<p class="my-3 leading-relaxed">agent&#x27;s <code>design_*</code> tools, the terminal&#x27;s <code>/design</code>, the desktop studio and the</p>
+<p class="my-3 leading-relaxed">dashboard&#x27;s overview. None of them keeps a design rule of its own, so they cannot</p>
+<p class="my-3 leading-relaxed">disagree about what an artboard, a version or a verdict is.</p>
+<h2 id="where-a-design-lives" class="text-xl font-bold tracking-tight mt-10 mb-3">Where a design lives</h2>
+<ul class="list-disc pl-6 my-3 space-y-1">
+<li><strong>The document is a file.</strong> Artboards are HTML in the checkout under</li>
+</ul>
+<p class="my-3 leading-relaxed">  <code>.pantheon/design/</code>, flat or in a studio folder; a studio is a folder, and</p>
+<p class="my-3 leading-relaxed">  flat artboards are the default studio. Turn changes, diffs and worktree merges</p>
+<p class="my-3 leading-relaxed">  cover them like any other file.</p>
+<ul class="list-disc pl-6 my-3 space-y-1">
+<li><strong>The history is a database.</strong> Versions, gate runs and slider values live in</li>
+</ul>
+<p class="my-3 leading-relaxed">  <code>&lt;data dir&gt;/design.db</code>. The file belongs to the checkout; the history belongs</p>
+<p class="my-3 leading-relaxed">  to the surface, and survives a restart.</p>
+<ul class="list-disc pl-6 my-3 space-y-1">
+<li><strong>One write, one version.</strong> <code>design_write</code> saves a complete document: inline</li>
+</ul>
+<p class="my-3 leading-relaxed">  <code>&lt;style&gt;</code>, no scripts, no remote assets, up to 128 KiB. <code>design_restore</code></p>
+<p class="my-3 leading-relaxed">  brings an old version back as a new one, so nothing is rewritten in place.</p>
+<ul class="list-disc pl-6 my-3 space-y-1">
+<li><code>&lt;meta name=&quot;artboard-width&quot; content=&quot;390&quot;&gt;</code> sets the canvas width; the</li>
+</ul>
+<p class="my-3 leading-relaxed">  default is 1280.</p>
+<h2 id="in-the-terminal" class="text-xl font-bold tracking-tight mt-10 mb-3">In the terminal</h2>
+<table class="my-6"><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>/design</code></td><td>the artboards of this project</td></tr>
+<tr><td><code>/design types</code></td><td>the artifact types and the build contract each carries</td></tr>
+<tr><td><code>/design read &lt;artboard&gt;</code></td><td>the document as it is on disk</td></tr>
+<tr><td><code>/design write &lt;artboard&gt; &lt;file.html&gt;</code></td><td>save a document you already have</td></tr>
+<tr><td><code>/design gate &lt;artboard&gt;</code></td><td>the mechanical checks and the repairs</td></tr>
+<tr><td><code>/design critic &lt;artboard&gt;</code></td><td>the design director&#x27;s review</td></tr>
+<tr><td><code>/design knobs &lt;artboard&gt; [var=value ...]</code></td><td>the sliders and their values</td></tr>
+<tr><td><code>/design versions &lt;artboard&gt;</code></td><td>the version history</td></tr>
+<tr><td><code>/design restore &lt;artboard&gt; &lt;v&gt;</code></td><td>bring one version back</td></tr>
+<tr><td><code>/design system [list, show or bind] [name]</code></td><td>the design system</td></tr>
+<tr><td><code>/design export &lt;format&gt; [artboard]</code></td><td>html, zip, handoff, pdf, pptx</td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed">The terminal resolves neither a browser nor an auxiliary model of its own, so</p>
+<p class="my-3 leading-relaxed"><code>/design gate</code> there reports <code>render-unverified</code> and <code>/design critic</code> says why no</p>
+<p class="my-3 leading-relaxed">review ran. Neither is a pass.</p>
+<h2 id="the-gate" class="text-xl font-bold tracking-tight mt-10 mb-3">The gate</h2>
+<p class="my-3 leading-relaxed">Two halves. The static half reads HTML and CSS and needs nothing else: contrast,</p>
+<p class="my-3 leading-relaxed">placeholder copy, generated-design tells, structure, props and slider binding.</p>
+<p class="my-3 leading-relaxed">The rendered half reads what a browser measured at real widths. A finding comes</p>
+<p class="my-3 leading-relaxed">with a severity:</p>
+<table class="my-6"><thead><tr><th>Severity</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>Must</code></td><td>a client would notice; it blocks the ship</td></tr>
+<tr><td><code>Should</code></td><td>worth fixing, and does not block on its own</td></tr>
+<tr><td><code>Note</code></td><td>a habit, a measurement, or an honest gap</td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed">The gate also repairs three defects without a model: a colour a hair off its</p>
+<p class="my-3 leading-relaxed">token, a text colour that fails contrast, and an unclosed <code>&lt;style&gt;</code>. A repair is</p>
+<p class="my-3 leading-relaxed">reported like a finding, because a design that changed has to say how.</p>
+<p class="my-3 leading-relaxed">Without the browser grant the gate reports <code>render-unverified</code> as a finding. An</p>
+<p class="my-3 leading-relaxed">unmeasured page and a clean page never look the same.</p>
+<p class="my-3 leading-relaxed">The critic is the <code>[verify]</code> auxiliary model: taste and fit rather than</p>
+<p class="my-3 leading-relaxed">mechanics, a ship/fix verdict and at most five issues. With none configured the</p>
+<p class="my-3 leading-relaxed">review reports <code>DESIGN_NO_CRITIC</code>, and an unreadable answer is no review.</p>
+<h2 id="sliders-and-comments" class="text-xl font-bold tracking-tight mt-10 mb-3">Sliders and comments</h2>
+<p class="my-3 leading-relaxed"><code>design_knobs</code> reads the sliders a document declares (<code>&lt;script id=&quot;dh-knobs&quot;&gt;</code>,</p>
+<p class="my-3 leading-relaxed">else derived from <code>:root</code>). Setting a value changes no document: it is saved per</p>
+<p class="my-3 leading-relaxed">artboard and baked into every export.</p>
+<p class="my-3 leading-relaxed"><code>design_comments</code> reads your comments on named elements (the CSS path, the tag,</p>
+<p class="my-3 leading-relaxed">the text and the box). <code>design_resolve</code> marks one resolved once the agent has</p>
+<p class="my-3 leading-relaxed">addressed it, with an optional note for you.</p>
+<h2 id="design-systems" class="text-xl font-bold tracking-tight mt-10 mb-3">Design systems</h2>
+<p class="my-3 leading-relaxed">A design system here is colours with roles, plus the rules a repository&#x27;s own</p>
+<p class="my-3 leading-relaxed"><code>DESIGN.md</code> carries. <code>design_system</code> lists the built-in and library systems,</p>
+<p class="my-3 leading-relaxed">binds one, shows the bound one, and imports one from CSS:</p>
+<table class="my-6"><thead><tr><th>Source</th><th>How it is read</th></tr></thead><tbody>
+<tr><td><code>css</code></td><td>text you paste</td></tr>
+<tr><td><code>file</code></td><td>a <code>.css</code> or <code>.txt</code> file inside the checkout, refused if it resolves outside</td></tr>
+<tr><td><code>url</code></td><td>a stylesheet&#x27;s http(s) address, which needs <code>[tools] web_search</code> and <code>[websearch]</code></td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed">An import takes <code>--name: #hex</code> declarations only. Selectors, at-rules, <code>url()</code>,</p>
+<p class="my-3 leading-relaxed"><code>@import</code> and script cannot enter, because the only thing lifted out of a</p>
+<p class="my-3 leading-relaxed">declaration is a colour; an imported system therefore cannot widen what the</p>
+<p class="my-3 leading-relaxed">canvas may load. Values that are not colours are counted and named, never</p>
+<p class="my-3 leading-relaxed">dropped in silence, and the first declaration of a token wins. An import is</p>
+<p class="my-3 leading-relaxed">capped at 512 KiB: over the cap it is refused (<code>DESIGN_IMPORT_TOO_LARGE</code>),</p>
+<p class="my-3 leading-relaxed">never truncated.</p>
+<p class="my-3 leading-relaxed">The system is saved to <code>&lt;data dir&gt;/design-systems/&lt;name&gt;/</code> and bound to the</p>
+<p class="my-3 leading-relaxed">studio unless <code>bind</code> is false. Binding writes <code>.pantheon/design/system/DESIGN.md</code></p>
+<p class="my-3 leading-relaxed">and <code>tokens.css</code>. Type scales, spacing, radii, shadows and fonts are not</p>
+<p class="my-3 leading-relaxed">imported: the gate has no vocabulary for them.</p>
+<h2 id="pictures" class="text-xl font-bold tracking-tight mt-10 mb-3">Pictures</h2>
+<p class="my-3 leading-relaxed">An image is in one of four states, and each one is a different claim:</p>
+<table class="my-6"><thead><tr><th>State</th><th>What it claims</th></tr></thead><tbody>
+<tr><td>discoverable</td><td>a search returned it: a candidate, nothing recorded, no licence read</td></tr>
+<tr><td>licensed</td><td>what the source states about the licence and who it credits, recorded as stated</td></tr>
+<tr><td>downloaded</td><td>the bytes are in <code>.pantheon/design/assets/</code>; a copy is not permission</td></tr>
+<tr><td>embedded</td><td>the artboard references the copy as a <code>data:</code> URI, which the canvas policy already allows</td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed">Recording an asset requires a licence, and embedding requires a recorded one.</p>
+<p class="my-3 leading-relaxed">Pantheon cannot verify a licence and never says it did.</p>
+<p class="my-3 leading-relaxed"><code>design_asset placeholder</code> covers a design that has no photograph yet: an image</p>
+<p class="my-3 leading-relaxed">in a <code>data-asset</code> slot that draws its own frame and caption from a generated</p>
+<p class="my-3 leading-relaxed">SVG, so it renders with no picture and no network.</p>
+<p class="my-3 leading-relaxed">Searching and fetching need the WebSearch group. Without it they report</p>
+<p class="my-3 leading-relaxed"><code>DESIGN_NO_SOURCING</code> and name the missing piece.</p>
+<h2 id="exporting" class="text-xl font-bold tracking-tight mt-10 mb-3">Exporting</h2>
+<table class="my-6"><thead><tr><th>Format</th><th>What you get</th></tr></thead><tbody>
+<tr><td><code>html</code></td><td>one file per screen</td></tr>
+<tr><td><code>zip</code></td><td>every screen plus an index, <code>HANDOFF.md</code> and <code>DESIGN.md</code></td></tr>
+<tr><td><code>design.md</code></td><td>the tokens</td></tr>
+<tr><td><code>handoff</code></td><td>the screen map and the measured contrast</td></tr>
+<tr><td><code>pdf</code>, <code>pptx</code></td><td>one rendered page or slide per screen</td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed">PDF and PPTX need one rendered page per screen and refuse with</p>
+<p class="my-3 leading-relaxed"><code>DESIGN_EXPORT_UNAVAILABLE</code> rather than writing a file that only looks like the</p>
+<p class="my-3 leading-relaxed">design.</p>
+<h2 id="the-overview" class="text-xl font-bold tracking-tight mt-10 mb-3">The overview</h2>
+<p class="my-3 leading-relaxed">The dashboard has a Design page, read-only: <code>GET /api/design</code> lists every studio</p>
+<p class="my-3 leading-relaxed">on this machine with its artboards, the newest version behind each, the last gate</p>
+<p class="my-3 leading-relaxed">verdict and how many artboards still need a run, and <code>GET /api/design/studios/:id</code></p>
+<p class="my-3 leading-relaxed">adds the versions behind each artboard. A POST to either falls through to the</p>
+<p class="my-3 leading-relaxed">existing 404, so a studio cannot be changed from the dashboard.</p>
+<p class="my-3 leading-relaxed">An artboard&#x27;s state is mechanical, and only about the gate:</p>
+<table class="my-6"><thead><tr><th>State</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>pass</code></td><td>the last run covers the newest version and did not fail</td></tr>
+<tr><td><code>failing</code></td><td>the last run covers the newest version and failed</td></tr>
+<tr><td><code>stale</code></td><td>the last run was against an older version, so what is there now was never gated</td></tr>
+<tr><td><code>ungated</code></td><td>no run was ever recorded for this artboard</td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed">A studio is keyed by a digest of its checkout, so the overview reports that key</p>
+<p class="my-3 leading-relaxed">and does not name the project; the desktop studio and the terminal name it.</p>
+<h2 id="what-it-needs" class="text-xl font-bold tracking-tight mt-10 mb-3">What it needs</h2>
+<p class="my-3 leading-relaxed"><code>[tools] design</code> registers the <code>design_*</code> tools and grants the two filesystem</p>
+<p class="my-3 leading-relaxed">capabilities, nothing else:</p>
+<pre><code>
+[tools]
+design = true
+</code></pre>
+<p class="my-3 leading-relaxed">Everything around it is a separate grant: <code>[tools] browser</code> for the rendered</p>
+<p class="my-3 leading-relaxed">gate and for PDF and PPTX, <code>[tools] web_search</code> plus <code>[websearch]</code> for a system</p>
+<p class="my-3 leading-relaxed">import from an address, for asset search and for a fetch, and <code>[verify]</code> for the</p>
+<p class="my-3 leading-relaxed">critic. Opening the studio implies none of them.</p>
+<h2 id="see-also" class="text-xl font-bold tracking-tight mt-10 mb-3">See also</h2>
+<ul class="list-disc pl-6 my-3 space-y-1">
+<li><a href="sessions.html">Sessions</a>: the terminal these commands run in</li>
+<li><a href="configuration.html">Configuration</a>: <code>[tools]</code>, <code>[verify]</code>, <code>[websearch]</code></li>
+<li><a href="architecture.html">Architecture</a>: the crate and its two seams</li>
+</ul>
+</main>
+
+  <footer class="border-t mt-16" style="border-color: var(--rule-soft);">
+    <div class="max-w-6xl mx-auto px-6 md:px-10 py-14">
+      <div class="flex flex-col md:flex-row md:items-center justify-between gap-8">
+        <div class="flex items-center gap-2.5">
+          <span class="logo-mark"><img src="logo.svg" alt="" width="38" height="38"></span>
+          <span class="font-semibold" style="color: var(--ink)">pantheon</span>
+        </div>
+        <div class="flex flex-wrap gap-x-8 gap-y-3 text-sm">
+          <a href="product.html" style="color: var(--ink-2);">Product</a>
+          <a href="install.html" style="color: var(--ink-2);">Install</a>
+          <a href="docs.html" style="color: var(--ink-2);">Docs</a>
+          <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
+        </div>
+      </div>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed.</p>
+    </div>
+  </footer>
+
+  <script>
+
+    var themeBtn = document.getElementById('theme-btn');
+    if (themeBtn) {
+      themeBtn.addEventListener('click', function() {
+        var current = document.documentElement.getAttribute('data-theme') || 'dark';
+        var next = current === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        localStorage.setItem('pantheon-theme', next);
+      });
+    }
+
+
+    var menuBtn = document.getElementById('menu-btn');
+    var menu = document.getElementById('menu');
+    if (menuBtn && menu) {
+      menuBtn.addEventListener('click', function () {
+        var isHidden = menu.classList.toggle('hidden');
+        menu.classList.toggle('flex', !isHidden);
+        menuBtn.setAttribute('aria-expanded', String(!isHidden));
+      });
+    }
+
+
+    document.querySelectorAll('.doc pre').forEach(function(pre) {
+      var wrap = document.createElement('div');
+      wrap.className = 'pre-wrap';
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+
+      var btn = document.createElement('button');
+      btn.className = 'copy-code-btn';
+      btn.textContent = 'Copy';
+      btn.setAttribute('aria-label', 'Copy code snippet');
+      wrap.appendChild(btn);
+
+      btn.addEventListener('click', function() {
+        var text = pre.querySelector('code') ? pre.querySelector('code').textContent : pre.textContent;
+        navigator.clipboard.writeText(text).then(function() {
+          btn.textContent = 'Copied!';
+          setTimeout(function() { btn.textContent = 'Copy'; }, 1800);
+        });
+      });
+    });
+  </script>
+
+</body>
+</html>
