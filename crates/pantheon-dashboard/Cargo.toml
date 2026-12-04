@@ -12,6 +12,10 @@ authors.workspace = true
 
 [dependencies]
 pantheon-api = { path = "../pantheon-api" }
+# Design Studio history: `/api/design` reads the same `design.db` the agent's
+# `design_*` tools and the terminal write, through the design crate's own
+# store. design -> api only, so dashboard -> design stays cycle-free.
+pantheon-design = { path = "../pantheon-design" }
 pantheon-storage = { path = "../pantheon-storage" }
 pantheon-runtime = { path = "../pantheon-runtime" }
 pantheon-secrets = { path = "../pantheon-secrets" }

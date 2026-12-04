@@ -33,10 +33,23 @@ pub struct VersionRow {
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct GateRecord {
     pub id: i64,
+    /// The version the gate ran against. Older than the artboard's newest
+    /// version means that version was never gated.
+    pub version: i64,
     pub verdict: String,
     pub must_count: i64,
     pub findings: serde_json::Value,
     pub ts_ms: i64,
+}
+
+/// One artboard as the version history knows it: the newest version, how many
+/// the store still keeps, and when it last changed.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ArtboardRow {
+    pub name: String,
+    pub versions: i64,
+    pub latest: i64,
+    pub updated_ms: i64,
 }
 
 /// Versions kept per artboard. A reader can raise it in `[design]`; the
@@ -142,6 +155,18 @@ fn asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::assets_group::A
     })
 }
 
+/// One studio row, as the schema orders the columns.
+fn studio_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Studio> {
+    Ok(Studio {
+        id: row.get(0)?,
+        root_id: row.get(1)?,
+        name: row.get(2)?,
+        artifact_type: row.get(3)?,
+        brief: row.get(4)?,
+        system: row.get(5)?,
+    })
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -209,16 +234,7 @@ impl DesignStore {
                 "SELECT id, root_id, name, artifact_type, brief, system FROM studios
                  WHERE root_id = ?1 AND name = ?2",
                 params![root_id, name],
-                |row| {
-                    Ok(Studio {
-                        id: row.get(0)?,
-                        root_id: row.get(1)?,
-                        name: row.get(2)?,
-                        artifact_type: row.get(3)?,
-                        brief: row.get(4)?,
-                        system: row.get(5)?,
-                    })
-                },
+                studio_row,
             )
             .optional()
             .map_err(db_err)
@@ -233,14 +249,51 @@ impl DesignStore {
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![root_id], |row| {
-                Ok(Studio {
-                    id: row.get(0)?,
-                    root_id: row.get(1)?,
-                    name: row.get(2)?,
-                    artifact_type: row.get(3)?,
-                    brief: row.get(4)?,
-                    system: row.get(5)?,
+            .query_map(params![root_id], studio_row)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Every studio in the store, whatever checkout owns it: the dashboard's
+    /// overview reads the whole history, not one project's slice of it.
+    pub fn all_studios(&self) -> Result<Vec<Studio>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, root_id, name, artifact_type, brief, system FROM studios
+                 ORDER BY root_id, name",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], studio_row).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    /// The artboards a studio holds, most recently changed first. An artboard
+    /// is here once something was written through the subsystem; an HTML file
+    /// with no version behind it is not one yet.
+    pub fn artboards(&self, studio_id: i64) -> Result<Vec<ArtboardRow>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT artboard, COUNT(*), MAX(v), MAX(ts_ms) FROM versions
+                 WHERE studio_id = ?1 GROUP BY artboard ORDER BY MAX(ts_ms) DESC, artboard",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![studio_id], |row| {
+                Ok(ArtboardRow {
+                    name: row.get(0)?,
+                    versions: row.get(1)?,
+                    latest: row.get(2)?,
+                    updated_ms: row.get(3)?,
                 })
             })
             .map_err(db_err)?;
@@ -474,18 +527,19 @@ impl DesignStore {
     pub fn last_gate(&self, studio_id: i64, artboard: &str) -> Result<Option<GateRecord>> {
         self.conn
             .query_row(
-                "SELECT id, verdict, must_count, findings_json, ts_ms FROM gate_runs
+                "SELECT id, version, verdict, must_count, findings_json, ts_ms FROM gate_runs
                  WHERE studio_id = ?1 AND artboard = ?2 ORDER BY id DESC LIMIT 1",
                 params![studio_id, artboard],
                 |row| {
-                    let findings: String = row.get(3)?;
+                    let findings: String = row.get(4)?;
                     Ok(GateRecord {
                         id: row.get(0)?,
-                        verdict: row.get(1)?,
-                        must_count: row.get(2)?,
+                        version: row.get(1)?,
+                        verdict: row.get(2)?,
+                        must_count: row.get(3)?,
                         findings: serde_json::from_str(&findings)
                             .unwrap_or(serde_json::Value::Array(Vec::new())),
-                        ts_ms: row.get(4)?,
+                        ts_ms: row.get(5)?,
                     })
                 },
             )
@@ -613,10 +667,48 @@ mod tests {
         let id = store.record_gate(studio, "home.html", 3, &report).unwrap();
         let last = store.last_gate(studio, "home.html").unwrap().unwrap();
         assert_eq!(last.id, id);
+        assert_eq!(last.version, 3);
         assert_eq!(last.verdict, "fail");
         assert_eq!(last.must_count, 1);
         assert_eq!(last.findings.as_array().unwrap()[0]["rule"], "doc-title");
         assert!(store.last_gate(studio, "other.html").unwrap().is_none());
+    }
+
+    #[test]
+    fn every_checkout_is_in_the_overview_and_each_artboard_names_its_newest_version() {
+        let store = store();
+        let one = store.upsert_studio("root-a", "", "website", "").unwrap();
+        let two = store.upsert_studio("root-b", "launch", "slides", "").unwrap();
+        store
+            .push_version(one, "home.html", "generate", "", "<h1>1</h1>", 20)
+            .unwrap();
+        store
+            .push_version(one, "home.html", "refine", "", "<h1>2</h1>", 20)
+            .unwrap();
+        store
+            .push_version(one, "pricing.html", "generate", "", "<p>x</p>", 20)
+            .unwrap();
+        store
+            .push_version(two, "deck.html", "generate", "", "<p>y</p>", 20)
+            .unwrap();
+
+        // The overview spans checkouts: one row per studio, whichever root
+        // recorded it.
+        let studios = store.all_studios().unwrap();
+        assert_eq!(studios.len(), 2);
+        assert_eq!(studios[0].root_id, "root-a");
+        assert_eq!(studios[1].root_id, "root-b");
+
+        // One row per artboard, carrying its newest version, never one row
+        // per version written.
+        let artboards = store.artboards(one).unwrap();
+        assert_eq!(artboards.len(), 2);
+        let home = artboards.iter().find(|a| a.name == "home.html").unwrap();
+        assert_eq!(home.versions, 2);
+        assert_eq!(home.latest, 2);
+        let deck = store.artboards(two).unwrap();
+        assert_eq!(deck.len(), 1);
+        assert_eq!(deck[0].latest, 1);
     }
 
     #[test]

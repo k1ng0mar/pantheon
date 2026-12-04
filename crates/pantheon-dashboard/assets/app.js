@@ -249,6 +249,7 @@ function icon(name, size) {
     profiles: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/>',
     users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.4 2.9-5.5 6.5-5.5s6.5 2.1 6.5 5.5"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M17.6 14.7c2.3.7 4 2.5 4 5.3"/>',
     swarm: '<circle cx="12" cy="5" r="2.4"/><circle cx="5" cy="19" r="2.4"/><circle cx="19" cy="19" r="2.4"/><path d="M12 7.4 6 16.8M12 7.4l6 9.4M7.4 19h9.2"/>',
+    design: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/>',
   };
   return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     (paths[name] || paths.home) + "</svg>";
@@ -314,6 +315,7 @@ async function previewThenApply({ title, intro, names, apply }) {
 const VIEWS = [
   ["overview", "Overview", "home"],
   ["runs", "Runs", "runs"],
+  ["design", "Design", "design"],
   ["approvals", "Approvals", "approvals", () => state.pendingApprovals],
   ["schedule", "Schedule", "schedule"],
   ["stats", "Stats", "stats"],
@@ -1262,6 +1264,113 @@ renderers.approvals = async function () {
   } catch (e) {
     setView(viewHead("Approvals", "") + errorState(e.message, true));
     $("[data-retry]").onclick = () => renderers.approvals();
+  }
+};
+
+/* Design Studio, read-only. Studios, artboards and versions are written by
+   the agent's design tools, the terminal's /design and the desktop studio;
+   nothing on this page writes, and every state below is the gate's own
+   verdict on a version, never this page's opinion of a document. */
+function studioLabel(s) {
+  return s.name ? s.name : "default studio";
+}
+function gatePill(state) {
+  const map = {
+    pass: ["ok", "pass"],
+    failing: ["failed", "failing"],
+    stale: ["warn", "stale"],
+    ungated: ["paused", "ungated"],
+  };
+  const [kind, label] = map[state] || ["", state || "unknown"];
+  return '<span class="pill" data-s="' + esc(kind) + '">' + esc(label) + "</span>";
+}
+function gateCell(gate) {
+  if (!gate) return '<span class="text-faint">no gate run</span>';
+  return esc(gate.verdict) + ' <span class="text-faint mono">v' + esc(String(gate.version)) +
+    " · " + esc(String(gate.must)) + " must</span>";
+}
+async function renderDesignStudio(id) {
+  setView(viewHead("Design", "studio") + loading("artboards"));
+  try {
+    const data = await api("GET", "/api/design/studios/" + encodeURIComponent(id));
+    const s = data.studio;
+    const head = viewHead(studioLabel(s), "checkout " + s.root,
+      '<a class="btn small" href="#/design">' + icon("back", 14) + " All studios</a>");
+    const facts = '<div class="panel"><div class="panel-body"><dl class="kv">' +
+      "<dt>Artifact</dt><dd>" + esc(s.artifact_type || " - ") + "</dd>" +
+      "<dt>Brief</dt><dd>" + esc(s.brief || " - ") + "</dd>" +
+      "<dt>System</dt><dd>" + (s.system ? esc(s.system) : '<span class="text-faint">none bound</span>') + "</dd>" +
+      "</dl></div></div>";
+    const panels = data.artboards.map((a) => {
+      const history = a.history.map((v) =>
+        "<tr><td class='mono'>v" + esc(String(v.v)) + "</td>" +
+        "<td>" + esc(v.kind) + "</td>" +
+        "<td>" + esc(v.note || " - ") + "</td>" +
+        "<td class='mono'>" + fmtTime(v.ts_ms) + "</td></tr>"
+      ).join("");
+      return '<div class="panel"><div class="panel-head"><span class="panel-title mono">' + esc(a.name) + "</span>" +
+        " " + gatePill(a.state) + '<span class="spacer"></span>' +
+        '<span class="view-sub">' + gateCell(a.gate) + "</span></div>" +
+        '<div class="panel-body flush">' +
+        (history
+          ? '<table class="grid"><thead><tr><th>Version</th><th>Kind</th><th>Note</th><th>When</th></tr></thead><tbody>' + history + "</tbody></table>"
+          : emptyState("No versions", "")) +
+        "</div></div>";
+    }).join("");
+    setView(head + facts + (panels || emptyState("No artboards", "Nothing has been written in this studio yet.")));
+  } catch (e) {
+    setView(viewHead("Design", "studio") + errorState(e.message, true));
+    $("[data-retry]").onclick = () => renderDesignStudio(id);
+  }
+}
+
+renderers.design = async function () {
+  if (state.param) return renderDesignStudio(state.param);
+  setView(viewHead("Design", "studios") + loading("studios"));
+  try {
+    const data = await api("GET", "/api/design");
+    const totals = data.totals || {};
+    const head = viewHead("Design",
+      fmtNum(totals.studios) + " studios · " + fmtNum(totals.artboards) + " artboards · " +
+      fmtNum(totals.outstanding) + " outstanding");
+    if (!data.studios.length) {
+      setView(head + emptyState("No studios yet",
+        "A studio appears once a design tool writes an artboard in a project."));
+      return;
+    }
+    const panels = data.studios.map((s) => {
+      const rows = s.artboards.map((a) =>
+        "<tr><td class='mono'>" + esc(a.name) + "</td>" +
+        "<td class='mono'>v" + esc(String(a.latest)) +
+        " <span class='text-faint'>of " + esc(String(a.versions)) + "</span></td>" +
+        "<td>" + gateCell(a.gate) + "</td>" +
+        "<td>" + gatePill(a.state) + "</td>" +
+        "<td class='mono'>" + relTime(a.updated_ms) + "</td></tr>"
+      ).join("");
+      return '<div class="panel"><div class="panel-head">' +
+        '<a class="panel-title" href="#/design/' + encodeURIComponent(s.id) + '">' + esc(studioLabel(s)) + "</a>" +
+        (s.artifact_type ? ' <span class="pill">' + esc(s.artifact_type) + "</span>" : "") +
+        (s.system
+          ? ' <span class="pill" data-s="accent">' + esc(s.system) + "</span>"
+          : ' <span class="text-faint">no system</span>') +
+        '<span class="spacer"></span>' +
+        (s.outstanding
+          ? '<span class="pill" data-s="warn">' + esc(String(s.outstanding)) + " outstanding</span>"
+          : '<span class="pill" data-s="ok">all gated</span>') +
+        '</div><div class="panel-body flush">' +
+        (rows
+          ? '<table class="grid"><thead><tr><th>Artboard</th><th>Latest</th><th>Gate</th>' +
+            "<th>State</th><th>Changed</th></tr></thead><tbody>" + rows + "</tbody></table>"
+          : emptyState("No artboards", "Nothing has been written in this studio yet.")) +
+        "</div></div>";
+    }).join("");
+    setView(head + panels +
+      '<p class="view-sub">Read-only: artboards and versions are written by the agent\'s design tools, ' +
+      "the terminal's /design and the desktop studio. The checkout key names the project folder a " +
+      "studio belongs to.</p>");
+  } catch (e) {
+    setView(viewHead("Design", "") + errorState(e.message, true));
+    $("[data-retry]").onclick = () => renderers.design();
   }
 };
 

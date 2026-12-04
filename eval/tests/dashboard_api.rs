@@ -792,3 +792,116 @@ fn dashboard_closed_path_shapes_still_fail_safe() {
         assert_eq!(r.status, 401, "GET {path} without token must be 401");
     }
 }
+
+
+/// Seed the history the agent's `design_*` tools would have written: two
+/// studios in one checkout, versions behind them, and a gate run that covers
+/// the first of the two versions.
+fn seed_design(dir: &std::path::Path) -> i64 {
+    let store =
+        pantheon_design::DesignStore::open(&dir.join("design.db")).expect("open design store");
+    let studio = store
+        .upsert_studio("root-a", "", "website", "a clinic")
+        .expect("studio");
+    store.bind_system(studio, "Ink").expect("bind system");
+    let first = store
+        .push_version(studio, "home.html", "generate", "first", "<h1>1</h1>", 20)
+        .expect("version 1");
+    store
+        .push_version(studio, "home.html", "refine", "", "<h1>2</h1>", 20)
+        .expect("version 2");
+    let report = pantheon_design::GateReport {
+        profile: "website".into(),
+        verdict: "pass",
+        findings: Vec::new(),
+        repairs: Vec::new(),
+        waived: Vec::new(),
+    };
+    store
+        .record_gate(studio, "home.html", first, &report)
+        .expect("gate");
+    let other = store
+        .upsert_studio("root-a", "launch", "", "")
+        .expect("second studio");
+    store
+        .push_version(other, "deck.html", "generate", "", "<p>x</p>", 20)
+        .expect("version");
+    studio
+}
+
+/// `GET /api/design` answers the history the subsystem recorded, and the
+/// routes under it are read-only: a mutation is not a route, so nothing can
+/// change a studio behind the gate's back.
+#[test]
+fn dashboard_design_overview_reads_the_history_and_cannot_write() {
+    let (port, token, dir) = boot();
+    let studio = seed_design(dir.path());
+    let a = auth(&token);
+
+    let r = raw_request(port, "GET", "/api/design", &a, None);
+    assert_eq!(r.status, 200, "GET /api/design: {}", r.body);
+    let v = json(&r.body);
+    assert_eq!(v["totals"]["studios"], 2);
+    assert_eq!(v["totals"]["artboards"], 2);
+    // The gate ran against version 1; version 2 was written after it, so the
+    // artboard holds a document no gate has seen.
+    assert_eq!(v["totals"]["stale"], 1);
+    assert_eq!(v["totals"]["ungated"], 1, "deck.html was never gated");
+
+    let studios = v["studios"].as_array().expect("studios");
+    let default = studios
+        .iter()
+        .find(|s| s["id"] == studio)
+        .expect("the studio that was seeded");
+    assert_eq!(default["system"], "Ink");
+    assert_eq!(default["artifact_type"], "website");
+    let artboard = &default["artboards"][0];
+    assert_eq!(artboard["name"], "home.html");
+    assert_eq!(artboard["latest"], 2);
+    assert_eq!(artboard["versions"], 2);
+    assert_eq!(artboard["gate"]["version"], 1);
+    assert_eq!(artboard["state"], "stale");
+    assert_eq!(default["outstanding"], 1);
+
+    // The studio page carries the versions behind each artboard, newest first.
+    let r = raw_request(
+        port,
+        "GET",
+        &format!("/api/design/studios/{studio}"),
+        &a,
+        None,
+    );
+    assert_eq!(r.status, 200, "GET studio: {}", r.body);
+    let d = json(&r.body);
+    assert_eq!(d["studio"]["name"], "");
+    let history = d["artboards"][0]["history"]
+        .as_array()
+        .expect("version history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["v"], 2, "newest version first");
+    assert_eq!(history[1]["kind"], "generate");
+
+    // A studio that is not there is a 404, never an empty studio.
+    let r = raw_request(port, "GET", "/api/design/studios/99999", &a, None);
+    assert_eq!(r.status, 404);
+
+    // Reading is all this surface does.
+    for method in ["POST", "PUT", "DELETE"] {
+        let r = raw_request(port, method, "/api/design", &a, Some("{}"));
+        assert_eq!(r.status, 404, "{method} /api/design must not be routed");
+    }
+}
+
+/// A data dir that never ran a design tool has no `design.db`; asking for the
+/// overview must not create one.
+#[test]
+fn dashboard_design_overview_creates_no_store() {
+    let (port, token, dir) = boot();
+    let r = raw_request(port, "GET", "/api/design", &auth(&token), None);
+    assert_eq!(r.status, 200, "GET /api/design: {}", r.body);
+    assert_eq!(json(&r.body)["totals"]["studios"], 0);
+    assert!(
+        !dir.path().join("design.db").exists(),
+        "looking at the overview must not create the design store"
+    );
+}

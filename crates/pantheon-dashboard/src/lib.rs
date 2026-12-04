@@ -5,11 +5,13 @@
 //! non-loopback binds warn that a reverse proxy with authentication is needed.
 //! `DashboardMount` adds routes to the gateway; it does not run a second server.
 
+mod design_group;
 mod ops_group;
 mod plugins_group;
 mod settings_group;
 mod web_group;
 mod workspace_group;
+use design_group::design;
 use ops_group::approvals;
 use ops_group::logs;
 pub(crate) use ops_group::runs;
@@ -483,6 +485,12 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("DELETE", "runs", id, "", "") if !id.is_empty() => runs::prune(app, req, id),
         // Link preview for chat link cards.
         ("GET", "link-preview", "", "", "") => link_preview::link_preview(req),
+        // Design Studio: a read-only view of the history `design.db` holds
+        // (see design_group). Studios change through the agent's `design_*`
+        // tools, the terminal's `/design` and the desktop studio; no route here
+        // writes, so a mutation falls through to the 404 below.
+        ("GET", "design", "", "", "") => design::overview(app),
+        ("GET", "design", "studios", id, "") if !id.is_empty() => design::studio(app, id),
         // Ideas: nightly-gated proactive suggestions (see ideas.rs). Additive
         // section: no existing arm moved or reordered.
         ("GET", "ideas", "", "", "") => ideas::list(app),
