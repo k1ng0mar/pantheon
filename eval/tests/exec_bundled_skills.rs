@@ -103,13 +103,37 @@ fn superpowers_workflow_skills_parse_and_credit_upstream() {
                 .join("SKILL.md"),
         )
         .unwrap_or_else(|e| panic!("{name}/SKILL.md missing: {e}"));
-        let skill = parse_skill(&text, Path::new("bundled")).unwrap_or_else(|e| {
-            panic!("{name}/SKILL.md must parse: {e}")
-        });
+        let skill = parse_skill(&text, Path::new("bundled"))
+            .unwrap_or_else(|e| panic!("{name}/SKILL.md must parse: {e}"));
         assert_eq!(skill.meta.name, name, "{name}: name matches its folder");
         assert!(
             text.contains("obra/superpowers (MIT)"),
             "{name}: credits its upstream"
+        );
+    }
+}
+
+#[test]
+fn external_tool_integrations_parse_and_credit_upstream() {
+    for (name, upstream) in [
+        ("graphify", "Graphify-Labs/graphify (MIT)"),
+        ("design-taste", "Leonxlnx/taste-skill (MIT)"),
+        ("strix-pentest", "usestrix/strix (Apache-2.0)"),
+        ("agent-reach", "Panniantong/agent-reach (MIT)"),
+    ] {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../crates/pantheon-exec/bundled-skills")
+                .join(name)
+                .join("SKILL.md"),
+        )
+        .unwrap_or_else(|e| panic!("{name}/SKILL.md missing: {e}"));
+        let skill = parse_skill(&text, Path::new("bundled"))
+            .unwrap_or_else(|e| panic!("{name}/SKILL.md must parse: {e}"));
+        assert_eq!(skill.meta.name, name, "{name}: name matches its folder");
+        assert!(
+            text.contains(upstream),
+            "{name}: credits {upstream} explicitly"
         );
     }
 }
