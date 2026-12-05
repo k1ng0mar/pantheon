@@ -186,6 +186,14 @@ GITHUB_TOKEN = &quot;env:GITHUB_TOKEN&quot;
 </code></pre>
 <p class="my-3 leading-relaxed">Servers imported from another agent setup by <code>pantheon migrate apply</code> also work: their declarations live under <code>&lt;data_dir&gt;/mcp/*.json</code> and fill in any names the config section doesn&#x27;t define. The config section always wins on a name clash.</p>
 <p class="my-3 leading-relaxed">A codebase index is not special: it&#x27;s just another <code>[mcp.servers.&lt;name&gt;]</code> entry pointing at whatever MCP server indexes your repo. There is no bespoke codebase-memory integration to configure.</p>
+<p class="my-3 leading-relaxed">When you add one with overlapping tools, a name collision is resolved by a</p>
+<p class="my-3 leading-relaxed">suffix (<code>mcp_&lt;server&gt;_&lt;tool&gt;_2</code>, <code>_3</code>, …) rather than overwriting a native or</p>
+<p class="my-3 leading-relaxed">another server&#x27;s tool. Choose the tool by purpose instead: Pantheon&#x27;s own</p>
+<p class="my-3 leading-relaxed"><code>codebase.*</code> for symbol-level navigation during a change, a third-party graph</p>
+<p class="my-3 leading-relaxed">such as Graphify for a mixed corpus, cross-language documents, and questions</p>
+<p class="my-3 leading-relaxed">you want to ask again later. Third-party graphs also carry <code>McpUnclassified</code></p>
+<p class="my-3 leading-relaxed">status, so their calls park for approval by default, and may write their</p>
+<p class="my-3 leading-relaxed">output (e.g. <code>graphify-out/</code>) inside the checkout.</p>
 <h2 id="adding-and-testing-a-server" class="text-xl font-bold tracking-tight mt-10 mb-3">Adding and testing a server</h2>
 <p class="my-3 leading-relaxed">The CLI writes the same table you would type, so there is no second format to learn:</p>
 <pre><code>
