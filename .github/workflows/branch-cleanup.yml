@@ -1,0 +1,37 @@
+# Temporary: deletes every remote branch except `master`, then reports what is
+# left. A branch ref can only be removed by a push, and the maintainer has no
+# shell, so this is the toolchain for that one push. Removed in the commit that
+# follows, once the log shows the result. It never touches `master` and never
+# writes a commit, so it cannot trigger another CI run.
+name: branch cleanup
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  delete:
+    name: delete every branch but master
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: delete
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for branch in $(git ls-remote --heads "$remote" | awk '{print $2}' | sed 's#refs/heads/##'); do
+            if [ "$branch" = "master" ]; then
+              continue
+            fi
+            echo "delete $branch"
+            git push "$remote" --delete "$branch"
+          done
+          echo "branches left:"
+          git ls-remote --heads "$remote"
