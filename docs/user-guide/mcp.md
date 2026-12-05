@@ -19,6 +19,15 @@ Servers imported from another agent setup by `pantheon migrate apply` also work:
 
 A codebase index is not special: it's just another `[mcp.servers.<name>]` entry pointing at whatever MCP server indexes your repo. There is no bespoke codebase-memory integration to configure.
 
+When you add one with overlapping tools, a name collision is resolved by a
+suffix (`mcp_<server>_<tool>_2`, `_3`, …) rather than overwriting a native or
+another server's tool. Choose the tool by purpose instead: Pantheon's own
+`codebase.*` for symbol-level navigation during a change, a third-party graph
+such as Graphify for a mixed corpus, cross-language documents, and questions
+you want to ask again later. Third-party graphs also carry `McpUnclassified`
+status, so their calls park for approval by default, and may write their
+output (e.g. `graphify-out/`) inside the checkout.
+
 ## Adding and testing a server
 
 The CLI writes the same table you would type, so there is no second format to learn:
