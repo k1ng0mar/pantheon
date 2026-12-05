@@ -205,6 +205,43 @@ pantheon mcp approve github
 </code></pre>
 <p class="my-3 leading-relaxed">The approval is bound to three things: the server&#x27;s name, the version it reports, and a hash of what would run (the binary and its script arguments for <code>stdio</code>, the endpoint URL for remote servers). Upgrade the server or change its arguments and the approval stops matching - you&#x27;re asked again. To see what&#x27;s declared and whether it&#x27;s approved: <code>pantheon mcp list</code>.</p>
 <p class="my-3 leading-relaxed">Secrets a server needs go in its <code>env</code> map as <code>&quot;env:NAME&quot;</code> references. They resolve from your vault (or environment) when the server launches and are never printed - <code>mcp list</code> and the dashboard only ever show variable *names*.</p>
+<h2 id="composio-the-saas-tool-catalog" class="text-xl font-bold tracking-tight mt-10 mb-3">Composio: the SaaS tool catalog</h2>
+<p class="my-3 leading-relaxed">Composio exposes Gmail, Slack, Notion, Linear, GitHub and hundreds of other</p>
+<p class="my-3 leading-relaxed">apps through one remote MCP server. Pantheon&#x27;s existing MCP stack supports</p>
+<p class="my-3 leading-relaxed">both ways in: static API-key headers and MCP OAuth over streamable HTTP.</p>
+<p class="my-3 leading-relaxed"><strong>Composio Connect</strong>, the shared server:</p>
+<pre><code>
+[mcp.servers.composio]
+transport = &quot;http&quot;
+url = &quot;https://connect.composio.dev/mcp&quot;
+auth = &quot;oauth&quot;
+</code></pre>
+<p class="my-3 leading-relaxed">With <code>auth = &quot;oauth&quot;</code>, Pantheon discovers the server&#x27;s protected-resource</p>
+<p class="my-3 leading-relaxed">metadata, uses dynamic client registration when needed, and opens the Composio</p>
+<p class="my-3 leading-relaxed">sign-in in a browser. Adding the server still requires the normal explicit</p>
+<p class="my-3 leading-relaxed"><code>pantheon mcp approve composio</code>. An alternative for clients that cannot use</p>
+<p class="my-3 leading-relaxed">OAuth is Composio&#x27;s API-key header:</p>
+<pre><code>
+[mcp.servers.composio]
+transport = &quot;http&quot;
+url = &quot;https://connect.composio.dev/mcp&quot;
+headers = { &quot;x-consumer-api-key&quot; = &quot;env:COMPOSIO_API_KEY&quot; }
+</code></pre>
+<p class="my-3 leading-relaxed"><strong>A per-user session endpoint</strong>, created with Composio&#x27;s SDK or API, uses the</p>
+<p class="my-3 leading-relaxed">session&#x27;s own URL and its exported headers. Pantheon can consume those headers</p>
+<p class="my-3 leading-relaxed">directly — no Composio SDK is needed in the agent runtime:</p>
+<pre><code>
+[mcp.servers.composio-session]
+transport = &quot;http&quot;
+url = &quot;&lt;session.mcp.url&gt;&quot;
+headers = { &quot;x-api-key&quot; = &quot;env:COMPOSIO_API_KEY&quot; }
+</code></pre>
+<p class="my-3 leading-relaxed">Composio&#x27;s meta-tools discover and execute app tools at runtime, so hundreds</p>
+<p class="my-3 leading-relaxed">of tool definitions do not enter the agent&#x27;s context. Their tools still pass</p>
+<p class="my-3 leading-relaxed">through Pantheon&#x27;s MCP approval and namespace machinery. A remote MCP</p>
+<p class="my-3 leading-relaxed">integration is also a network trust boundary: review what the server can do,</p>
+<p class="my-3 leading-relaxed">keep approvals for actions that need them, and note that Composio&#x27;s own</p>
+<p class="my-3 leading-relaxed"><code>beforeExecute</code>/<code>afterExecute</code> SDK hooks do not run on the MCP route.</p>
 <h2 id="watching-them-run" class="text-xl font-bold tracking-tight mt-10 mb-3">Watching them run</h2>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><code>pantheon mcp list</code> - declared servers, transports, approval state.</li>
