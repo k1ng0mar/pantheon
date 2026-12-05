@@ -31,7 +31,7 @@ pantheon-web = { path = "../pantheon-web" }
 pantheon-design = { path = "../pantheon-design" }
 # The Runtime API's AG-UI path encodes generative-UI frames, SSE and
 # signing through the gateway's shared encoders (dispatcher move: api →
-# runtime, decision D4 in docs/decisions/0001).
+# runtime).
 pantheon-gateway = { path = "../pantheon-gateway" }
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }

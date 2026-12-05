@@ -6,7 +6,7 @@ origin: bundled
 
 # Graphify
 
-Adapted from Graphify-Labs/graphify (MIT), `skills/graphify/skill.md`; the
+Adapted from Graphify-Labs/graphify (Apache-2.0), `skills/graphify/skill.md`; the
 text here is Pantheon's own. The work is done by the **external graphify
 tool**, not by this skill: Pantheon reads and writes its ordinary files, and
 the `graphify` CLI is a third-party dependency the operator installs.

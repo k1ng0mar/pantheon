@@ -104,10 +104,9 @@ the switched-off section, or the key variable).
 
 The document opens no request: the staged copy the browser is given declares a
 policy that denies every load it initiates, so an artboard cannot fetch a URL,
-pull a remote image or run a script. Chrome itself has the account's network
-access, and a Chrome exploit would be that account;
-`docs/developer/design-renderer-security.md` states what that boundary does and
-does not hold, and why the remaining risk is accepted.
+pull a remote image or run a script. That boundary is the document's, not
+Chrome's: Chrome itself has the account's network access, and a Chrome exploit
+would be that account, which the staged policy cannot prevent.
 
 A critique is the only operation that sends the design anywhere: the document's
 HTML, the brief and the gate's findings go to the `[verify]` provider. To keep

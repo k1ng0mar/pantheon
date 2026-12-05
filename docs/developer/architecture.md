@@ -123,5 +123,4 @@ Terminal app, terminal commands, web (`serve`), and chat gateways (Discord, Tele
 ## See also
 
 - [Contributing](contributing.md): boundaries and change mechanics
-- [Decisions](decisions/): the records behind the locks above
 - [Terminal reference](../reference/terminal.md): the surface this architecture serves

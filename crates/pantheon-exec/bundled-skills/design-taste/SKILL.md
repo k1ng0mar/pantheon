@@ -10,6 +10,21 @@ Adapted from Leonxlnx/taste-skill (MIT), `design-taste-frontend`; the text here
 is Pantheon's own. Artboards go through `design write` and the studio's own
 gate, never through a second HTML pipeline.
 
+## Where it fits
+
+Four design skills can apply to one page. Use one, not all four:
+
+| Skill | Use it for |
+|---|---|
+| `app-designer` | an iPhone app's screens |
+| `web-designer` | building a site in the user's stack, with its motion work and cross-browser matrix |
+| `art-director` | a page whose type, grid, colour or one signature motion is the problem |
+| this skill | a company or product page judged against taste rules, with the studio gate behind it |
+
+A page built under `web-designer` or `art-director` still goes through
+`design write` and the studio's gate: this skill's browser check is an extra
+review, not a second gate.
+
 ## Classify before building
 
 Name the kind of page: `software`, `gaming`, `tech`, `product`, `service` or

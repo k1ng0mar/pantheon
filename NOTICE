@@ -36,7 +36,27 @@ Fonts
   crates/pantheon-dashboard/assets, desktop/public and
   desktop/mobile/assets.
 
-Bundled skills under crates/pantheon-exec/bundled-skills/ that were
-written elsewhere name their origin in their SKILL.md frontmatter
-(`origin:`); several do not yet state a license, which is tracked in
-docs/developer/audit-2026-11-12.md.
+Bundled skills and plugins under crates/pantheon-exec/ that were written
+elsewhere name their origin in their SKILL.md frontmatter (`origin:`) and
+their upstream license in the first paragraph. These state one, read from
+the upstream LICENSE:
+
+crates/pantheon-exec/bundled-skills/agent-reach
+  Panniantong/agent-reach, MIT (Copyright 2025 Agent Eyes).
+
+crates/pantheon-exec/bundled-skills/graphify
+  Graphify-Labs/graphify, Apache-2.0.
+
+crates/pantheon-exec/bundled-skills/design-taste
+  Leonxlnx/taste-skill, MIT (Copyright 2026 Leonxlnx).
+
+crates/pantheon-exec/bundled-skills/strix-pentest
+  usestrix/strix, Apache-2.0 (Copyright 2025 OmniSecure Inc).
+
+crates/pantheon-exec/bundled-skills/brainstorming
+crates/pantheon-exec/bundled-skills/test-driven-development
+crates/pantheon-exec/bundled-skills/writing-plans
+crates/pantheon-exec/bundled-skills/finishing-a-development-branch
+  obra/superpowers, MIT (Copyright 2025 Jesse Vincent).
+
+A bundled skill that states no license does not get one guessed for it.

@@ -5,7 +5,7 @@ Single source of truth is the markdown tree. Regenerate after edits:
 
     python3 web/build.py
 
-Pages marked internal (developer/tui.md, developer/decisions/) are
+Pages marked internal (developer/tui.md) are
 deliberately skipped: they ship in the repo, not on the site.
 """
 import html

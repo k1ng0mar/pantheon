@@ -21,15 +21,10 @@ Single-context projects keep it simple:
 
 ```
 /GLOSSARY.md
-/docs/developer/decisions/<NNNN-topic>.md
 ```
 
-Pantheon's ADR path is `docs/developer/decisions/` with zero-padded
-four-digit numbers (see the existing `0001`, `0002`). Do not invent a new
-ADR location for this skill; use the repo's.
-
-A glossary gets created the first time a term is resolved, an ADR the first
-time a hard-to-reverse decision happens. Do not pre-create the files.
+A glossary gets created the first time a term is resolved. Do not pre-create
+the file.
 
 ## During the session
 
@@ -63,9 +58,13 @@ is where the ambiguity came from.
 A glossary defines terms. It is not a spec, a scratch pad, or a bin for
 implementation decisions.
 
-### Offer ADRs sparingly
+### Record a decision where the code lives
 
-An ADR gets offered when all three are true:
+Pantheon keeps no ADR directory. A decision that is hard to reverse goes in
+the doc comment of the module, type or function it constrains, with the
+alternative it rejected.
+
+Offer one when all three are true:
 
 1. **Hard to reverse**: the cost of changing your mind later is meaningful.
 2. **Surprising without context**: a future reader will wonder why this was
@@ -73,9 +72,9 @@ An ADR gets offered when all three are true:
 3. **Debated**: there was a real alternative, and the reasons survived one
    serious objection.
 
-An ADR writes down the decision, the context, and the alternatives
-considered. It does not write down the implementation. Decisions with no
-date are suspicions, not decisions.
+It writes down the decision, the context, and the alternatives considered. It
+does not write down the implementation. Decisions with no date are
+suspicions, not decisions.
 
 ## Operating rules
 

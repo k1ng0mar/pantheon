@@ -141,7 +141,8 @@ The dashboard has a Design page, read-only: `GET /api/design` lists every studio
 on this machine with its artboards, the newest version behind each, the last gate
 verdict and how many artboards still need a run, and `GET /api/design/studios/:id`
 adds the versions behind each artboard. A POST to either falls through to the
-existing 404, so a studio cannot be changed from the dashboard.
+existing 404, so a studio cannot be changed from the dashboard. The page's own
+JavaScript has no browser test in this repository; the routes under it do.
 
 An artboard's state is mechanical, and only about the gate:
 

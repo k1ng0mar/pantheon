@@ -52,10 +52,6 @@ Rules that keep the architecture honest:
 2. Add model definitions and adapter tests
 3. Keep the agent loop on ModelTurn/ModelEvent only
 
-## Decisions
-
-Known deviations are recorded in `decisions/0001-workspace-restructure.md`. Review it before architectural changes.
-
 ## See also
 
 - [Architecture](architecture.md): system design, crate map, locked decisions

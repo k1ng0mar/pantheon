@@ -1458,7 +1458,7 @@ pub mod ident {
     //! `is_slug` lives at the bottom crate for a reason: `pantheon-storage`
     //! validates collaborator/agent names in its tables, and depending on
     //! `pantheon-agent` from storage would risk a
-    //! `capability -> tools -> exec -> storage` back-edge (docs/developer/decisions/0001 §3).
+    //! `capability -> tools -> exec -> storage` back-edge.
     //! one canonical check, no drift: `AgentProfile::is_slug` delegates here.
 
     /// a name that appears in table headers, memory namespaces, and artifact

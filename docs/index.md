@@ -44,7 +44,6 @@ Everyday users, professionals and small teams, developers, and researchers or bu
 | [Architecture](developer/architecture.md) | How the system is put together |
 | [Contributing](developer/contributing.md) | How to add code or docs |
 | [TUI states](developer/tui.md) | Terminal interface spec (internal) |
-| [Decisions](developer/decisions/) | Past design decisions (internal) |
 
 ## The idea behind it
 

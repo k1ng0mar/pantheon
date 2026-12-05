@@ -117,6 +117,10 @@ integration is also a network trust boundary: review what the server can do,
 keep approvals for actions that need them, and note that Composio's own
 `beforeExecute`/`afterExecute` SDK hooks do not run on the MCP route.
 
+Pantheon's tests do not exercise Composio's OAuth sign-in: that leg needs your
+Composio account and a real browser. The header and session-endpoint paths use
+the same MCP transport as any other server, so they test like one.
+
 ## Watching them run
 
 - `pantheon mcp list` - declared servers, transports, approval state.

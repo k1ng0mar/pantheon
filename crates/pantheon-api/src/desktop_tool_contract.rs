@@ -56,8 +56,8 @@ pub struct DesktopTool {
 /// tools the desktop may currently expose to an agent.
 ///
 /// adding a name here is an API change: it needs the native pantheon tool
-/// contract it maps to, or an explicit desktop UI adapter justification in
-/// `docs/developer/desktop-tool-ownership.md`.
+/// contract it maps to, or a comment on the entry saying why a desktop UI
+/// adapter owns it instead.
 pub const DESKTOP_TOOLS: &[DesktopTool] = &[
     desktop("list_projects", DesktopToolDomain::Project),
     desktop("list_tasks", DesktopToolDomain::Task),
