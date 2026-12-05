@@ -493,6 +493,14 @@ url = &quot;http://localhost:8080/mcp&quot;
 [mcp.servers.github.env]
 GITHUB_TOKEN = &quot;env:GITHUB_TOKEN&quot;
 
+# A remote server that signs in with MCP OAuth (see the MCP user guide):
+[mcp.servers.composio]
+transport = &quot;http&quot;
+url = &quot;https://connect.composio.dev/mcp&quot;
+auth = &quot;oauth&quot;                    # none (default) | oauth
+# scopes = [&quot;mcp:read&quot;]           # optional; empty uses the server&#x27;s defaults
+# client_id = &quot;...&quot;               # optional; absent permits dynamic registration
+
 [mcp.servers.codebase-memory]            # a codebase index is just a server, not special-cased
 transport = &quot;stdio&quot;
 command = &quot;codebase-mcp&quot;
