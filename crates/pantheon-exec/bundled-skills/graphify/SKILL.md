@@ -18,6 +18,23 @@ A reading list, a research corpus, a new codebase, or a mixed `/raw` folder
 re-reading everything. Not for Pantheon memory or session search, which
 already exist.
 
+## Do not clash with the codebase tools
+
+Pantheon's own `codebase.*` tools answer symbol-level questions about the
+current Rust checkout (search, callers, callees, overview) and are always the
+first call when changing code here. Graphify is for a mixed corpus,
+cross-language navigation, papers and images, and questions that should still
+be answerable weeks later. The tool names never collide (`mcp_graphify_*` on
+one side, `codebase.*` on the other), but the model should not be offered two
+overlapping answers about the same symbol's behavior without saying which one
+it read: `codebase.*` is the code truth; graphify's `INFERRED` edges are
+leads.
+
+Graphify is third-party MCP, projected as `McpUnclassified`, so each call
+parks for a human until the server is classified — that is deliberate, not an
+error. Its `graphify-out/` directory lands inside the corpus and should be
+gitignored so turn changes do not show the generated graph.
+
 ## Install once
 
 Requires Python and the upstream package (`pipx install graphifyy`, or

@@ -49,6 +49,19 @@ The approval is bound to three things: the server's name, the version it reports
 
 Secrets a server needs go in its `env` map as `"env:NAME"` references. They resolve from your vault (or environment) when the server launches and are never printed - `mcp list` and the dashboard only ever show variable *names*.
 
+## Supplementary sources and corpus graphs
+
+Agent Reach, Graphify and similar tools are ordinary third-party MCP or CLI
+integrations, not Pantheon's own memory or codebase tools. The existing
+`codebase.index`, `codebase.search`, `codebase.callers`, `codebase.callees`
+and `codebase.overview` tools remain the first choice for Rust symbol
+navigation: they read the current checkout with no third-party model involved.
+Graphify is for cross-language work and a mixed corpus of docs, papers and
+images; its graph is persistent, but every inferred edge must be treated as
+a lead rather than a code fact. It is not enabled by default, and its
+`graphify-out/` directory belongs in `.gitignore` so generated graphs do not
+appear in diffs or turn changes.
+
 ## Composio: the SaaS tool catalog
 
 Composio exposes Gmail, Slack, Notion, Linear, GitHub and hundreds of other
