@@ -261,6 +261,9 @@ headers = { &quot;x-api-key&quot; = &quot;env:COMPOSIO_API_KEY&quot; }
 <p class="my-3 leading-relaxed">integration is also a network trust boundary: review what the server can do,</p>
 <p class="my-3 leading-relaxed">keep approvals for actions that need them, and note that Composio&#x27;s own</p>
 <p class="my-3 leading-relaxed"><code>beforeExecute</code>/<code>afterExecute</code> SDK hooks do not run on the MCP route.</p>
+<p class="my-3 leading-relaxed">Pantheon&#x27;s tests do not exercise Composio&#x27;s OAuth sign-in: that leg needs your</p>
+<p class="my-3 leading-relaxed">Composio account and a real browser. The header and session-endpoint paths use</p>
+<p class="my-3 leading-relaxed">the same MCP transport as any other server, so they test like one.</p>
 <h2 id="watching-them-run" class="text-xl font-bold tracking-tight mt-10 mb-3">Watching them run</h2>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><code>pantheon mcp list</code> - declared servers, transports, approval state.</li>
