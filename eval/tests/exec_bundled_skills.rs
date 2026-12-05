@@ -89,6 +89,32 @@ fn user_edit_wins_over_reseed() {
 }
 
 #[test]
+fn superpowers_workflow_skills_parse_and_credit_upstream() {
+    for name in [
+        "brainstorming",
+        "test-driven-development",
+        "writing-plans",
+        "finishing-a-development-branch",
+    ] {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../crates/pantheon-exec/bundled-skills")
+                .join(name)
+                .join("SKILL.md"),
+        )
+        .unwrap_or_else(|e| panic!("{name}/SKILL.md missing: {e}"));
+        let skill = parse_skill(&text, Path::new("bundled")).unwrap_or_else(|e| {
+            panic!("{name}/SKILL.md must parse: {e}")
+        });
+        assert_eq!(skill.meta.name, name, "{name}: name matches its folder");
+        assert!(
+            text.contains("obra/superpowers (MIT)"),
+            "{name}: credits its upstream"
+        );
+    }
+}
+
+#[test]
 fn stamped_copy_round_trips_through_parse() {
     let t = data();
     seed_bundled_skills(t.path());
