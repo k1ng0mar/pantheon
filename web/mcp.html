@@ -205,6 +205,17 @@ pantheon mcp approve github
 </code></pre>
 <p class="my-3 leading-relaxed">The approval is bound to three things: the server&#x27;s name, the version it reports, and a hash of what would run (the binary and its script arguments for <code>stdio</code>, the endpoint URL for remote servers). Upgrade the server or change its arguments and the approval stops matching - you&#x27;re asked again. To see what&#x27;s declared and whether it&#x27;s approved: <code>pantheon mcp list</code>.</p>
 <p class="my-3 leading-relaxed">Secrets a server needs go in its <code>env</code> map as <code>&quot;env:NAME&quot;</code> references. They resolve from your vault (or environment) when the server launches and are never printed - <code>mcp list</code> and the dashboard only ever show variable *names*.</p>
+<h2 id="supplementary-sources-and-corpus-graphs" class="text-xl font-bold tracking-tight mt-10 mb-3">Supplementary sources and corpus graphs</h2>
+<p class="my-3 leading-relaxed">Agent Reach, Graphify and similar tools are ordinary third-party MCP or CLI</p>
+<p class="my-3 leading-relaxed">integrations, not Pantheon&#x27;s own memory or codebase tools. The existing</p>
+<p class="my-3 leading-relaxed"><code>codebase.index</code>, <code>codebase.search</code>, <code>codebase.callers</code>, <code>codebase.callees</code></p>
+<p class="my-3 leading-relaxed">and <code>codebase.overview</code> tools remain the first choice for Rust symbol</p>
+<p class="my-3 leading-relaxed">navigation: they read the current checkout with no third-party model involved.</p>
+<p class="my-3 leading-relaxed">Graphify is for cross-language work and a mixed corpus of docs, papers and</p>
+<p class="my-3 leading-relaxed">images; its graph is persistent, but every inferred edge must be treated as</p>
+<p class="my-3 leading-relaxed">a lead rather than a code fact. It is not enabled by default, and its</p>
+<p class="my-3 leading-relaxed"><code>graphify-out/</code> directory belongs in <code>.gitignore</code> so generated graphs do not</p>
+<p class="my-3 leading-relaxed">appear in diffs or turn changes.</p>
 <h2 id="composio-the-saas-tool-catalog" class="text-xl font-bold tracking-tight mt-10 mb-3">Composio: the SaaS tool catalog</h2>
 <p class="my-3 leading-relaxed">Composio exposes Gmail, Slack, Notion, Linear, GitHub and hundreds of other</p>
 <p class="my-3 leading-relaxed">apps through one remote MCP server. Pantheon&#x27;s existing MCP stack supports</p>
