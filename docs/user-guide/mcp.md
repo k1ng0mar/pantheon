@@ -49,6 +49,52 @@ The approval is bound to three things: the server's name, the version it reports
 
 Secrets a server needs go in its `env` map as `"env:NAME"` references. They resolve from your vault (or environment) when the server launches and are never printed - `mcp list` and the dashboard only ever show variable *names*.
 
+## Composio: the SaaS tool catalog
+
+Composio exposes Gmail, Slack, Notion, Linear, GitHub and hundreds of other
+apps through one remote MCP server. Pantheon's existing MCP stack supports
+both ways in: static API-key headers and MCP OAuth over streamable HTTP.
+
+**Composio Connect**, the shared server:
+
+```toml
+[mcp.servers.composio]
+transport = "http"
+url = "https://connect.composio.dev/mcp"
+auth = "oauth"
+```
+
+With `auth = "oauth"`, Pantheon discovers the server's protected-resource
+metadata, uses dynamic client registration when needed, and opens the Composio
+sign-in in a browser. Adding the server still requires the normal explicit
+`pantheon mcp approve composio`. An alternative for clients that cannot use
+OAuth is Composio's API-key header:
+
+```toml
+[mcp.servers.composio]
+transport = "http"
+url = "https://connect.composio.dev/mcp"
+headers = { "x-consumer-api-key" = "env:COMPOSIO_API_KEY" }
+```
+
+**A per-user session endpoint**, created with Composio's SDK or API, uses the
+session's own URL and its exported headers. Pantheon can consume those headers
+directly — no Composio SDK is needed in the agent runtime:
+
+```toml
+[mcp.servers.composio-session]
+transport = "http"
+url = "<session.mcp.url>"
+headers = { "x-api-key" = "env:COMPOSIO_API_KEY" }
+```
+
+Composio's meta-tools discover and execute app tools at runtime, so hundreds
+of tool definitions do not enter the agent's context. Their tools still pass
+through Pantheon's MCP approval and namespace machinery. A remote MCP
+integration is also a network trust boundary: review what the server can do,
+keep approvals for actions that need them, and note that Composio's own
+`beforeExecute`/`afterExecute` SDK hooks do not run on the MCP route.
+
 ## Watching them run
 
 - `pantheon mcp list` - declared servers, transports, approval state.
