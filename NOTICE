@@ -38,7 +38,7 @@ Fonts
 
 Bundled skills and plugins under crates/pantheon-exec/ that were written
 elsewhere name their origin in their SKILL.md frontmatter (`origin:`) and
-their upstream license in the first paragraph. These state one, read from
+their upstream license near the top of the file. These state one, read from
 the upstream LICENSE:
 
 crates/pantheon-exec/bundled-skills/agent-reach

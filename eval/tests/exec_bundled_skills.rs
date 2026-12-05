@@ -116,7 +116,7 @@ fn superpowers_workflow_skills_parse_and_credit_upstream() {
 #[test]
 fn external_tool_integrations_parse_and_credit_upstream() {
     for (name, upstream) in [
-        ("graphify", "Graphify-Labs/graphify (MIT)"),
+        ("graphify", "Graphify-Labs/graphify (Apache-2.0)"),
         ("design-taste", "Leonxlnx/taste-skill (MIT)"),
         ("strix-pentest", "usestrix/strix (Apache-2.0)"),
         ("agent-reach", "Panniantong/agent-reach (MIT)"),
