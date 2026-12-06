@@ -171,3 +171,14 @@ Answer every line yes.
 - [ ] None of the ten generic tells is present.
 
 When every line passes, stop. Do not add a section. Do not add a second animation. Do not add a third colour. Show the page.
+
+## Ideal State
+
+- The built page matches its written nine-line direction card, with largest type at least 5x body size, one accent under 5% of pixels, no 50/50 split, and exactly one element breaking the grid.
+- Every line of the Stop checklist passes, including body text at 4.5:1 contrast against its real background and a complete readable page under reduced motion.
+- One quadrant of the first screen stays empty, and exactly one signature move is present, with every other animation in the fast band or a 12px fade.
+
+## Anti-criteria
+
+- Never add a second signature move, a second accent hue, or a third colour after the checklist passes, and never use a purple or blue gradient hero, gradient text, or glass panels by default.
+- Never set type at 700 weight or heavier above 72px, and never split a layout 6+6.

@@ -83,3 +83,14 @@ Every file named in this skill lives under `references/` in this skill's directo
 ## Output compactness
 
 No raw page contents, search dumps, or tool transcripts in user-visible output. Condense to headline + evidence + link.
+
+## Ideal State
+
+- A full run delivers MARKETING_PLAN.md with the round-table dialogue first, then the structured plan, built from Intelligence briefs with source links, a scored STP and positioning, a 90-day channel plan, and KPIs with realistic starting targets.
+- Every claim about consumers, competitors, or markets traces to search or fetch evidence, with unknown facts marked [UNVERIFIED] or [ADD: ...].
+- Run artifacts are written to .marketing/ in the working folder, with delegation briefs, per-agent findings, and the final plan in their named places.
+
+## Anti-criteria
+
+- Never invent a product, a consumer fact, a competitor fact, or a market fact, and never let the CMO research or rewrite an agent's findings.
+- Never let Intelligence agents see each other's findings before reporting, and never let the Studio write copy from anything other than the approved messaging matrix.

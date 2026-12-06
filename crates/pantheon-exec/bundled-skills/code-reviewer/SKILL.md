@@ -221,3 +221,14 @@ runs it again.
   to throw away.
 - [verify.md](references/verify.md). How to prove a finding is real.
 - [report.md](references/report.md). The output format, with a worked example.
+
+## Ideal State
+
+- Every surviving finding has a written failure scenario with concrete trigger, path through the code, and wrong result, and every fixable finding is fixed one at a time with the project checks run after each fix and compared against the Phase 0 baseline.
+- The final report lists fixed and proven findings, needs-a-human items with reasons, and pre-existing baseline failures left untouched.
+- A re-sweep of the touched files and their direct callers produces no new verified finding, and the full checks match or beat the baseline.
+
+## Anti-criteria
+
+- Never batch fixes, change a test to make it pass, touch lockfiles, generated files, vendored code, or already-run migrations, and never report a finding count as the result.
+- Never fix what you cannot prove is broken, never refactor for taste, and never commit or push unless asked.

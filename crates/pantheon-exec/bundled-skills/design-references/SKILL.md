@@ -218,3 +218,14 @@ how often an agent task needs them.
   runtime: a component registry the agent can query, not just a page it reads.
 - DesignMD.ai (45) publishes design systems as Markdown, which is the same
   idea as this skill: references as text the agent can actually load.
+
+## Ideal State
+
+- Before writing a component, the brief is stated in one line and two or three references are named, actually opened, and recorded before the component is written.
+- A finished surface passes the anti-slop checklist, with named references, real-looking data including one awkward long value, and empty, loading, and error states looked at.
+- The reference used is named in the code, in a comment, or in a commit message, so a later reader can tell a decision from a habit.
+
+## Anti-criteria
+
+- Never copy a reference's brand color, logo, or name, never work from memory of what a site probably looks like, and never introduce a second button style into a project that already has a design system.
+- Never draw from five aesthetics at once, and never steal a palette or illustration set while calling it structure.

@@ -92,3 +92,14 @@ After approval, the next step is `writing-plans`, no other skill.
 | "I should explain the process first" | Ask the question. The process shows itself. |
 | "They said 'sounds good'" | Approval covers what you showed them. An unwritten doc isn't approved. |
 | "The spike works, I'll keep building on it" | Keeping it is a new request, back through the gate. |
+
+## Ideal State
+
+- A non-trivial request ends with a written design doc saved under docs/plans/<topic>-design.md, naming the approaches considered, the one picked, and why, before any product code is written.
+- The operator approves that design doc before building starts, and only what was shown is treated as approved.
+- Questions asked are only the ones that would change what gets built, asked one at a time, with the operator describing first before options are offered.
+
+## Anti-criteria
+
+- Never build product code, scaffold, install dependencies, or create a project before the design doc is approved, and never keep a throwaway spike as the build without a new request through the gate.
+- Never fill in a default the operator never heard, and never treat "sounds good" as approval for a doc that was never written.

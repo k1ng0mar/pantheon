@@ -105,3 +105,14 @@ cf kv namespaces list
 imports Cloudflare's official skills, and writes the `[cloudflare]`
 config section. `pantheon cloudflare status` reports what is present,
 authenticated, and enabled.
+
+## Ideal State
+
+- Every change starts from observed current state, states the exact record, type, content, and zone in the plan, and is verified by re-reading the changed state and comparing it against the plan.
+- Reads run without approval while creates, updates, deletes, and zone-level DNS, WAF, Access, token, or certificate operations park for a human with the exact command shown.
+- Any cf command not already verified is found with `cf cli search` and its flags checked with `--help` before it runs.
+
+## Anti-criteria
+
+- Never set CLOUDFLARE_API_TOKEN in a command line, read or print the token, or guess a cf command shape instead of searching first.
+- Never write a DNS record without first seeing its current value, and never use wrangler for general Cloudflare operations outside a Worker project build.

@@ -48,3 +48,14 @@ Inside a repo, these rules govern prose you author: new files, rewritten section
 ## Verification
 
 To check a file for AI tells, run the slop-check.py checker on it. Locate the script first (search_files for slop-check); its path is not fixed. When the checker is not on the box, fall back to grepping the target for banned vocabulary plus em dashes, curly quotes, and the ellipsis character, and fix each hit in prose. Code blocks, commands, paths, and identifiers are exempt.
+
+## Ideal State
+
+- Prose written for Umar passes slop-check.py, or the grep fallback for banned vocabulary, em dashes, curly quotes, and the ellipsis character, with every hit in prose fixed.
+- Every sentence carries a fact, a number, or a concrete example, and any word that can be cut without losing meaning is cut.
+- Untouched repo files keep their existing style; only text authored in the run follows these rules.
+
+## Anti-criteria
+
+- Never use an em dash, curly quote, ellipsis character, or any banned vocabulary word in prose you author, and never recite these rules back or announce compliance.
+- Never exempt a user-facing string in code, demo data, or UI microcopy from the same check applied to docs and READMEs.

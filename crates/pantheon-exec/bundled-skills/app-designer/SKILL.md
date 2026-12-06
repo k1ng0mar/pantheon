@@ -319,3 +319,14 @@ scores per round, what changed between rounds, and what you could not verify
 (real-device feel, motion timing, fonts on a non-Mac machine). Say if the
 brief was self-authored. For a redesign, add the before/after, the keep list
 with each item checked off, and the decisions the user needs to make.
+
+## Ideal State
+
+- DIRECTION.md records the brief, the winning direction of three genuinely different directions, why the other two lost, and the category default refused, before screens are built.
+- Every screen is rendered at 3x with shoot.mjs, the slop scan exits with no FAILs, every warn is answered, and at least two critique rounds are recorded in CRITIQUE.md.
+- The finished set includes the core screen in a realistic mid-use state, a detail screen, a second core-loop screen, the signature storyboard, the core screen in dark mode, and the app icon.
+
+## Anti-criteria
+
+- Never commit to a direction without rendering three, never repeat a row of the history file, and never use emoji as icons, grey placeholder boxes, or a greeting header.
+- Never put Liquid Glass on content cards, and never grade your own work and call it done without a fresh critic.

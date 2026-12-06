@@ -42,3 +42,14 @@ get around paywalls.
    items to fill the digest.
 5. This skill watches. It does not contact companies, post, or take a
    position.
+
+## Ideal State
+
+- Each scheduled digest covers its stated date range, lists the watchlist entries checked, and gives per item headline, source, publication date, URL, and one line on why it matters, or states nothing new.
+- No item is reported twice, because every reported item is checked against the seen file first.
+- An entry quiet for a month is reported as quiet instead of being padded with thin items.
+
+## Anti-criteria
+
+- Never report an item twice, never date an item by when the search ran instead of its source publication date, and never present a rumor or single anonymous source as confirmed.
+- Never scrape a site, get around a paywall, contact a company, post, or take a position as part of watching.

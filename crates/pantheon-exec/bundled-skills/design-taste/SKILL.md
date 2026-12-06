@@ -69,3 +69,14 @@ An empty folder can be a static artboard. An existing React, Vue, Svelte,
 Astro or Tailwind project keeps its stack. Next.js stays a static export.
 The photographs, tokens and checks are a kit to import, not a generator to
 adopt as an agent of its own.
+
+## Ideal State
+
+- A finished company or product page is checked over HTTP at desktop, tablet, and phone widths for overflow, empty visuals, contrast drops, misaligned columns, placeholder text, and slow-network image gaps, with no fixable FAIL left after at most three rounds.
+- The page uses plain copy with no invented numbers, awards, metrics, or testimonials, real credited photographs, and one design system across all sections.
+- The page kind is named before building, with one section per screen, equal left and right content edges, a hero entrance, and one or two dealt moments.
+
+## Anti-criteria
+
+- Never pass a stand-in photograph off as the client's own room, staff, or product, and never invent a dashboard screenshot, street number, award, metric, or testimonial.
+- Never run the page through a second HTML pipeline, and never call it finished with a fixable FAIL left.

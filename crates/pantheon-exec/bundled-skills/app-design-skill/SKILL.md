@@ -322,3 +322,14 @@ zero UX glitches. One glitchy frame means the flow is not done.
 | [references/performance.md](references/performance.md) | Jank, slow TTI, big bundles, memory leaks, profiling method |
 | [references/image-assets.md](references/image-assets.md) | Generating illustrations/icons/hero art with image models |
 | [references/simulator-loop.md](references/simulator-loop.md) | Final verification checklist + device matrix |
+
+## Ideal State
+
+- A finished screen is verified running in the browser, simulator, or emulator in light and dark, with safe areas, long content, empty, loading, and error states checked.
+- The full flow is screen-recorded end to end and scrubbed frame by frame with zero glitch or wrong-color frames and sustained 60 fps on a release build on the slowest supported device.
+- The per-screen definition of done checklist is complete, including navigation answered for push, modal, sheet, overlay, and replace, and tap targets of at least 44pt with contrast passing in both themes.
+
+## Anti-criteria
+
+- Never declare a screen finished from code review alone, and never ship a purple or indigo gradient CTA, glassmorphism on every card, or emoji as iconography without a stated brand reason.
+- Never rebuild a native control unless you can match its behavior exactly, and never hard-code a color when a semantic token exists.

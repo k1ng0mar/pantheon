@@ -171,3 +171,14 @@ Read these as you need them:
 - `references/walkthrough.md`: how the test rig was designed, step by step, from concept to code.
 - `references/3d.md`: the optional 3D mode: groups and poses, live layers, convex parts and their rules, materials, free groups, hinge chains, painter's order, static clutter around a turntable, shaders that follow the turn, the orbit audit, browser checks, performance and limits.
 - `references/publish.md`: sharing a finished figure in the community gallery with `scripts/publish.mjs`, only when the user asks; nothing is pushed for them.
+
+## Ideal State
+
+- A finished figure builds with `node build.mjs` to a standalone page that opens in the browser, with at least 40 parts for a Figure and every readout, motion, and caption driven by the same model.
+- `node build.mjs --audit` ends `audit passed` and the line check prints `line ends: 0`, with 4x close-ups checked in both themes.
+- At 1x the figure reads as one clear machine, and at 4x every region still has a real part to find, with no bare face or empty corner.
+
+## Anti-criteria
+
+- Never draw a pipe or cable through another solid, and never fix an interlock with a key bias or a stand-in shape that silences the audit.
+- Never copy a reference image as the object, and never use stacked plates, floating slabs, or labelled boxes in place of a real machine.

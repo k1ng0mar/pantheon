@@ -65,3 +65,12 @@ Use `anti-ai-writing` for sentence level rules. This skill covers visible tells 
 Check each section you write or build. If a tell is present, remove it or defend it in one line. Do not add a tell while fixing another.
 
 Umar called this a 20 point list. The list he sent contains 19 items.
+
+## Ideal State
+
+- Every section of prose, UI copy, or design deliverable is checked against the list before shipping, and each tell present is removed or defended in one line.
+- A shipped page or screenshot contains none of the 19 listed tells unless a deliberate exception is stated in one line.
+
+## Anti-criteria
+
+- Never add a tell while fixing another, and never invent statistics or claims to fill copy.

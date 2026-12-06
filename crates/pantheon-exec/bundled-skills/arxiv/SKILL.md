@@ -58,3 +58,14 @@ syntax; your job is to judge the results and never claim more than you read.
    "arXiv preprint" when that is what it is.
 5. No results does not mean the paper does not exist. Broaden the terms
    first.
+
+## Ideal State
+
+- Every paper cited is given as arXiv:YYMM.NNNNN with title and authors, and every claim about its contents comes from the abstract or a PDF actually read.
+- Searches run through the arxiv-search helper and shortlisted papers are fetched with arxiv-fetch, with max_results raised only on purpose.
+- A search with no results is broadened with new terms instead of being reported as proof that the paper does not exist.
+
+## Anti-criteria
+
+- Never hand-build API URLs, loop the helper fast, or present a preprint as peer-reviewed work or an arXiv id as a DOI.
+- Never claim more about a paper than the abstract or the PDF you opened actually says.

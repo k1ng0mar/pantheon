@@ -54,3 +54,14 @@ to be content from other places. Mark whether the data came from a public API,
 an authenticated browser or a transcript, and name failovers that changed the
 answer. Platform policy and API changes can make any channel fail; report that
 honestly rather than substituting guesses.
+
+## Ideal State
+
+- A run returns the source URL, platform, and retrieval time for every item reported, and states whether the data came from a public API, an authenticated browser, or a transcript.
+- A failed or unavailable channel is reported as failed, with the channel named, instead of a guessed substitute answer.
+- Read-only work stays read-only: nothing is posted, liked, commented on, messaged, followed, or changed on any platform.
+
+## Anti-criteria
+
+- Never post, like, comment, message, follow, or mutate an account, and never reuse an authenticated session to read a source the operator did not explicitly authorize.
+- Never copy or leak a session, cookies, tokens, or downloaded credentials into chat or logs.

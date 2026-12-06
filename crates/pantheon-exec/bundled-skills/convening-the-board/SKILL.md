@@ -115,3 +115,14 @@ Every file named in this skill (`.json` and `.md` roles and formats) lives under
 ## Output compactness
 
 Never paste raw page contents, search dumps, or tool transcripts into the user-visible result. Condense findings to headline + evidence + link before showing them.
+
+## Ideal State
+
+- A full run delivers BOARD.md with dialogue, structured report, experiment specs, pre-mortems, and a decision record, with every claim in .board/EVIDENCE.md carrying claim, source, confidence, and reporter.
+- Every validator verdict is PURSUE, PURSUE WITH CHANGES, or KILL with scores and evidence, and at least one dissent is recorded per phase.
+- Each lab experiment has numeric pass and kill thresholds, and each prototype is runnable or says plainly that it is a spec.
+
+## Anti-criteria
+
+- Never fabricate a fact, never let personas see each other's output before reporting, and never invent a constraint that is not in the founder brief.
+- Never re-litigate a kill unless its review trigger fired, and never let the Chairperson research, argue a side, or edit an agent's verdict.
