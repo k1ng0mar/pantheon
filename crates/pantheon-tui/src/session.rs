@@ -13088,13 +13088,16 @@ fn tui_loop(
                         }
                         KeyCode::Enter => {
                             if let Some(row) = state.take_model_selection() {
+                                // The row already carries the live
+                                // context limit the provider reported
+                                // for this model, if it reported one.
                                 apply_model_switch(
                                     state,
                                     &session,
                                     &row.provider_id,
                                     &row.provider_label,
                                     &row.model_id,
-                                    true,
+                                    row.ctx.map(|c| c as u64),
                                 );
                             }
                         }
@@ -14866,13 +14869,28 @@ fn parse_model_args(rest: &str, current_provider: &str) -> Option<(String, Strin
     }
 }
 
+/// Context limit for one model from the provider's own live `/models`
+/// list. None when the provider has no key on file, the fetch fails, or
+/// the model is not in the live list. Callers treat None as "unknown",
+/// never as "no window". One bounded request, the same kind the picker
+/// already makes on Enter.
+fn live_model_context_limit(provider: &str, model: &str) -> Option<u64> {
+    let data_dir = crate::terminal::data_dir();
+    let live_provider = live::find(&data_dir, provider)?;
+    let models = live_provider.models(&data_dir).ok()?;
+    models
+        .into_iter()
+        .find(|m| m.id == model)
+        .and_then(|m| m.context_limit)
+}
+
 fn apply_model_switch(
     state: &mut TuiState,
     session: &Arc<Session>,
     provider: &str,
     provider_label: &str,
     model: &str,
-    from_picker: bool,
+    live_context_limit: Option<u64>,
 ) {
     // `custom:<name>` is config sugar; the runtime and the key env want the
     // canonical id.
@@ -14882,26 +14900,20 @@ fn apply_model_switch(
         state.add_status(format!("/model: {e}"));
         return;
     }
-    // A declared-models provider can still serve more than it lists, but a
-    // typo should not cost a full turn to discover. Only for typed forms:
-    // a picker choice came from the provider's own live list, so Pantheon
-    // just offered it — warning it is not in the static catalog would be
-    // contradicting itself (complaint 26).
-    if !from_picker {
-        if let Some(p) = pantheon_providers::catalog::provider(provider) {
-            let declared: Vec<&str> = p.models.iter().map(|m| m.model.as_str()).collect();
-            if !declared.is_empty() && !declared.contains(&model) {
-                state.add_status(format!(
-                    "warning: {model} is not in {provider}'s declared models ({})",
-                    declared.join(", ")
-                ));
-            }
-        }
-    }
     state.model = format!("{provider}/{model}");
     let meta = pantheon_providers::catalog::model_meta(provider, model);
-    match meta.context_limit {
-        Some(limit) => state.tokens_max = limit,
+    // The catalog is metadata only, never a whitelist: it lists the
+    // context limit, tools, vision and reasoning of the models it knows,
+    // and new models ship constantly, so an id it never heard of is not
+    // a typo and is never warned about here. A typo fails at the
+    // provider with a real error, which is cheaper than warning on
+    // every new model (complaint 27). The window comes from the catalog
+    // when known, else from the provider's own live `/models` answer
+    // when the caller had one; only when neither reports a limit is
+    // the window unknown.
+    let context_limit = meta.context_limit.map(|c| c as u64).or(live_context_limit);
+    match context_limit {
+        Some(limit) => state.tokens_max = limit.min(u32::MAX as u64) as u32,
         None => {
             // tokens_max stays 0 ("unknown") and, unlike before, the
             // user is told what that means: no transcript fitting
@@ -16438,7 +16450,22 @@ fn handle_slash_inner(
             return;
         };
         let label = provider_display(&provider);
-        apply_model_switch(state, session, &provider, &label, &model, false);
+        // The catalog is metadata, not a whitelist: a model it never
+        // heard of (a new release) still switches. When the catalog has
+        // no context limit for it, ask the provider's own `/models`
+        // list before saying the window is unknown — one bounded
+        // request, only in the case where the answer changes the
+        // outcome. No key on file or a failed fetch means unknown,
+        // not "no window".
+        let live_limit = if pantheon_providers::catalog::model_meta(&provider, &model)
+            .context_limit
+            .is_some()
+        {
+            None
+        } else {
+            live_model_context_limit(&provider, &model)
+        };
+        apply_model_switch(state, session, &provider, &label, &model, live_limit);
         return;
     }
     if cmd == "/reasoning" {
@@ -19987,8 +20014,11 @@ mod slash_dispatch_tests {
     /// A real runtime session over a scratch data dir: `handle_slash`
     /// needs a `Session` (supervisor, budget, secrets), so these tests
     /// drive the same entry the Enter key drives, not a copy of a
-    /// handler. No network, no provider calls: every command here
-    /// resolves locally. The scratch dir is per-test; the live
+    /// handler. No network, no provider calls, with one exception:
+    /// a typed `/model` to a model the catalog has no limit for
+    /// consults the provider's live `/models` list when a key is on
+    /// file; with no key on file it resolves locally like everything
+    /// else. The scratch dir is per-test; the live
     /// `PANTHEON_DATA_DIR` is never touched by these paths.
     fn fixture(name: &str) -> (TuiState, Arc<Session>, std::sync::mpsc::Sender<TuiEvent>) {
         let dir =
@@ -20054,10 +20084,10 @@ mod slash_dispatch_tests {
     }
 
     #[test]
-    fn typed_model_switch_is_session_only_and_warns_on_undeclared() {
-        // openai is a static catalog provider with declared models, so the
-        // warning can fire here; llm-router is a user custom provider and
-        // is not in the test catalog at all
+    fn typed_model_switch_is_session_only_and_never_warns_on_undeclared() {
+        // openai is a static catalog provider with declared models; a
+        // model it never heard of is a new release, not a typo, so the
+        // catalog is metadata only and never a whitelist (complaint 27).
         let (mut s, sess, tx) = fixture("model-typed");
         let lines = run(&mut s, &sess, &tx, "/model openai testers");
         assert!(
@@ -20070,29 +20100,73 @@ mod slash_dispatch_tests {
             !lines.iter().any(|l| l.contains("saved as your default")),
             "typed /model must never claim a save: {lines:?}"
         );
-        // a typed model the catalog does not declare is a possible typo:
-        // the warning stays for typed forms
         let all = all_lines(&s);
         assert!(
+            !all.iter()
+                .any(|l| l.contains("is not in openai's declared models")),
+            "typed /model must never warn from the static catalog: {all:?}"
+        );
+        // No key on file here, so no live list is available and the
+        // window is genuinely unknown: the fitting warning still fires.
+        assert!(
             all.iter()
-                .any(|l| l.contains("warning: testers is not in openai's declared models")),
-            "typed /model must warn on an undeclared model: {all:?}"
+                .any(|l| l.contains("warning: no known context window for openai/testers")),
+            "unknown model with no live limit must still warn about fitting: {all:?}"
         );
     }
 
     #[test]
-    fn picker_model_switch_skips_the_undeclared_warning() {
+    fn picker_model_switch_uses_the_live_context_limit() {
+        // A model the static catalog never heard of, present in the
+        // provider's live list with a limit: no declared-models
+        // warning, no fitting warning, and the live limit is used.
         let (mut s, sess, _tx) = fixture("model-picker");
-        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "testers", true);
+        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "testers", Some(200_000));
         let all = all_lines(&s);
         assert!(
-            !all.iter().any(|l| l.contains("is not in openai's declared models")),
-            "a picker choice came from the provider's own live list, so the catalog warning must not fire: {all:?}"
+            !all.iter()
+                .any(|l| l.contains("is not in openai's declared models")),
+            "a live-listed model must not get the catalog warning: {all:?}"
         );
+        assert!(
+            !all.iter().any(|l| l.contains("no known context window")),
+            "a live-reported limit must not get the fitting warning: {all:?}"
+        );
+        assert_eq!(s.tokens_max, 200_000, "live limit was not used: {all:?}");
         assert!(
             all.iter()
                 .any(|l| l.contains("for this session; the default model is unchanged")),
             "picker /model is session-only too: {all:?}"
+        );
+    }
+
+    #[test]
+    fn known_catalog_model_keeps_its_metadata() {
+        let (mut s, sess, _tx) = fixture("model-known");
+        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "gpt-4o", None);
+        let all = all_lines(&s);
+        assert_eq!(s.tokens_max, 128_000, "catalog limit was not used: {all:?}");
+        assert!(
+            !all.iter().any(|l| l.contains("no known context window")),
+            "a catalog-known model must not warn about fitting: {all:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_model_with_no_live_limit_still_warns_about_fitting() {
+        let (mut s, sess, _tx) = fixture("model-unknown");
+        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "testers", None);
+        let all = all_lines(&s);
+        assert_eq!(s.tokens_max, 0, "unknown window must leave tokens_max at 0");
+        assert!(
+            all.iter()
+                .any(|l| l.contains("warning: no known context window for openai/testers")),
+            "unknown model with no live limit must warn about fitting: {all:?}"
+        );
+        assert!(
+            !all.iter()
+                .any(|l| l.contains("is not in openai's declared models")),
+            "even with no live data, the catalog must never warn: {all:?}"
         );
     }
 
