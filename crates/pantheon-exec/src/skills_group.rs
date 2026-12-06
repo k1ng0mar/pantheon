@@ -871,6 +871,13 @@ pub mod skills {
         Omp,
         /// ~/.claude/skills (user-level Claude skills)
         ClaudeUser,
+        /// ~/.config/opencode/skills or <cwd>/.opencode/skills
+        /// (OpenCode native skills, opencode.ai/docs/skills)
+        OpenCode,
+        /// ~/.cline/skills, <cwd>/.cline/skills or
+        /// <cwd>/.clinerules/skills (Cline native skills,
+        /// docs.cline.bot/customization/skills)
+        Cline,
         /// Some other directory the user pointed us at
         External,
     }
@@ -886,6 +893,8 @@ pub mod skills {
                 SkillSource::Codex => "codex",
                 SkillSource::Omp => "omp",
                 SkillSource::ClaudeUser => "claude-user",
+                SkillSource::OpenCode => "opencode",
+                SkillSource::Cline => "cline",
                 SkillSource::External => "external",
             }
         }
@@ -1021,6 +1030,23 @@ pub mod skills {
                 SkillSource::Omp,
             ),
             (home.join(".claude").join("skills"), SkillSource::ClaudeUser),
+            (
+                project_root.join(".opencode").join("skills"),
+                SkillSource::OpenCode,
+            ),
+            (
+                home.join(".config").join("opencode").join("skills"),
+                SkillSource::OpenCode,
+            ),
+            (
+                project_root.join(".cline").join("skills"),
+                SkillSource::Cline,
+            ),
+            (
+                project_root.join(".clinerules").join("skills"),
+                SkillSource::Cline,
+            ),
+            (home.join(".cline").join("skills"), SkillSource::Cline),
         ]);
         roots
     }
@@ -2166,6 +2192,74 @@ pub mod skills {
             let issues = check_anatomy(body);
             assert_eq!(issues.len(), 1, "{issues:?}");
             assert_eq!(issues[0].section, "Ideal State");
+        }
+
+        fn write_skill(dir: &Path, name: &str) {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(
+                dir.join(name).join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: Test skill {name}.\n---\nBody of {name}.\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn opencode_and_cline_roots_are_discovered_with_their_tags() {
+            let d = tempfile::tempdir().unwrap();
+            let home = d.path().join("home");
+            let project = d.path().join("proj");
+            let data = d.path().join("data");
+            write_skill(&project.join(".opencode").join("skills"), "proj-oc");
+            write_skill(
+                &home.join(".config").join("opencode").join("skills"),
+                "oc-global",
+            );
+            write_skill(&project.join(".cline").join("skills"), "proj-cline");
+            write_skill(&project.join(".clinerules").join("skills"), "legacy-cline");
+            write_skill(&home.join(".cline").join("skills"), "cline-global");
+            // A Pantheon skill with the same name beats a third-party one.
+            write_skill(&data.join("skills"), "shared");
+            write_skill(
+                &home.join(".config").join("opencode").join("skills"),
+                "shared",
+            );
+
+            let scan = scan_skills_with_home(&data, &project, &[], &home);
+            let by_name = |n: &str| {
+                scan.loaded
+                    .iter()
+                    .find(|s| s.meta.name == n)
+                    .unwrap_or_else(|| panic!("{n} missing: {:?}", scan.loaded))
+            };
+            assert_eq!(by_name("proj-oc").meta.origin, "opencode");
+            assert_eq!(by_name("oc-global").meta.origin, "opencode");
+            assert_eq!(by_name("proj-cline").meta.origin, "cline");
+            assert_eq!(by_name("legacy-cline").meta.origin, "cline");
+            assert_eq!(by_name("cline-global").meta.origin, "cline");
+            assert!(
+                by_name("shared").path.starts_with(data.join("skills")),
+                "Pantheon must win the name collision: {:?}",
+                by_name("shared").path
+            );
+            assert!(scan
+                .rejected
+                .iter()
+                .any(|r| r.path.ends_with("shared/SKILL.md") && r.reason.contains("duplicate")));
+        }
+
+        #[test]
+        fn missing_opencode_and_cline_roots_are_skipped_silently() {
+            let d = tempfile::tempdir().unwrap();
+            let scan = scan_skills_with_home(
+                &d.path().join("data"),
+                &d.path().join("proj"),
+                &[],
+                &d.path().join("home"),
+            );
+            assert!(scan.loaded.is_empty(), "{:?}", scan.loaded);
+            assert!(scan.rejected.is_empty(), "{:?}", scan.rejected);
         }
 
         #[test]
