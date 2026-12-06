@@ -2622,8 +2622,10 @@ pub mod gitundo {
     //!   tree as a patch. The patch is what gets reversed on restore.
     //! - `restore` reverses the stored patch (`git apply -R`), which moves
     //!   the working tree back to the state the snapshot captured. If the
-    //!   reverse-apply is impossible (files have diverged), it falls back to
-    //!   checking the snapshot commit's tree straight out over the working dir.
+    //!   reverse-apply is impossible (files have diverged), restore refuses:
+    //!   there is no checkout/clean fallback, because checking a tree out
+    //!   over the working dir would silently overwrite hand edits and
+    //!   delete hand-added untracked files.
     //!
     //! This complements `safewrite`: use it when a task touches many files
     //! and you want "undo everything since the last checkpoint" without
@@ -2662,8 +2664,8 @@ pub mod gitundo {
         pub undo_id: String,
         /// How many files were affected by the snapshot.
         pub restored_files: usize,
-        /// True when the patch reversed cleanly; false when the git-checkout
-        /// fallback was used instead.
+        /// True when the patch reversed cleanly. Always true on success:
+        /// a diverged tree refuses instead of falling back to checkout.
         pub via_patch: bool,
     }
 
@@ -2742,17 +2744,21 @@ pub mod gitundo {
             // commit to the snapshot commit. On restore, `git apply` moves the
             // tree to match the snapshot: it re-adds deleted files, removes
             // added ones, and reverts modifications.
+            //
+            // Raw diff bytes, untrimmed: trimming the trailing newline
+            // corrupts the patch (`git apply` rejects it) and the fast path
+            // would never work.
             let patch_name = format!("{id}.patch");
             let patch_path = self.state_dir.join(&patch_name);
-            let diff = self.git("diff", &[head_sha.as_str(), snap_sha.as_str(), "--"])?;
-            std::fs::write(&patch_path, diff.as_bytes()).map_err(|e| {
+            let diff = self.git_bytes("diff", &[head_sha.as_str(), snap_sha.as_str(), "--"])?;
+            std::fs::write(&patch_path, &diff).map_err(|e| {
                 err(
                     "UNDO_WRITE",
                     format!("write undo patch: {e}"),
                     "check disk space and permissions",
                 )
             })?;
-            let patch_hash = crate::sandbox_group::safewrite::fnv1a_hex(diff.as_bytes());
+            let patch_hash = crate::sandbox_group::safewrite::fnv1a_hex(&diff);
             let changed = self.git(
                 "diff",
                 &["--name-only", head_sha.as_str(), snap_sha.as_str(), "--"],
@@ -2778,16 +2784,11 @@ pub mod gitundo {
 
         /// Restore the working tree to a previous undo point.
         ///
-        /// A stored patch only reverts cleanly when the tree still matches
-        /// the base it was diffed against; in general a later batch has
-        /// diverged, so the reliable restore is a faithful snapshot check:
-        /// unstage everything, check the snapshot's tree out over the
-        /// working dir (which reverts modifications and re-adds deleted
-        /// files), then prune files that exist now but not in the snapshot.
-        ///
-        /// The stored patch is still applied first, when it can: it is a
-        /// cheaper fast path for the common "one edit, one undo" case and it
-        /// leaves the index untouched.
+        /// The stored patch only reverses cleanly when the tree still matches
+        /// the base it was diffed against. When it does not, restore refuses
+        /// and leaves the tree exactly as it is: the old fallback (check the
+        /// snapshot tree out over the working dir, then `clean -fd`) would
+        /// overwrite hand edits and delete hand-added untracked files.
         pub fn restore(&self, point: &UndoPoint) -> Result<UndoRestore, PantheonError> {
             let patch_full = self.state_dir.join(&point.patch_path);
             let raw = std::fs::read(&patch_full).map_err(|e| {
@@ -2822,37 +2823,15 @@ pub mod gitundo {
                     via_patch: true,
                 });
             }
-
-            // General path: check the snapshot's tree out over the working
-            // dir and prune anything not in it. `reset --mixed` first so
-            // post-batch additions become untracked (cleanable) rather than
-            // staged, then `checkout -f` overwrites tracked content and
-            // restores deleted files, then `clean -fd` removes the rest.
-            let reset = self.git_raw("reset", &["--mixed", point.head_sha.as_str()]);
-            if !reset.success {
-                return Err(err(
-                    "UNDO_FAIL",
-                    format!("undo restore: git reset failed: {}", reset.stderr),
-                    "inspect the repo state manually; delete the corrupt undo point",
-                ));
-            }
-            let co = self.git_raw("checkout", &["-f", point.ref_name.as_str(), "--", "."]);
-            if !co.success {
-                return Err(err(
-                    "UNDO_FAIL",
-                    format!(
-                        "undo restore failed: patch apply and git checkout both failed: {}",
-                        co.stderr
-                    ),
-                    "inspect the repo state manually; delete the corrupt undo point",
-                ));
-            }
-            let _ = self.git_raw("clean", &["-fdq", "--", "."]);
-            Ok(UndoRestore {
-                undo_id: point.id.clone(),
-                restored_files: point.changed_files.len(),
-                via_patch: false,
-            })
+            Err(err(
+                "UNDO_FAIL",
+                format!(
+                    "undo restore refused: the working tree diverged from undo point {}; \
+                     the stored patch no longer applies cleanly",
+                    point.id
+                ),
+                "merge the hand edits by hand, or take a fresh snapshot and restore from that",
+            ))
         }
 
         /// List all stored undo points, newest first.
@@ -2911,6 +2890,13 @@ pub mod gitundo {
 
         /// Run a git subcommand, returning trimmed stdout. Fails hard.
         fn git(&self, head: &str, rest: &[&str]) -> Result<String, PantheonError> {
+            Ok(String::from_utf8_lossy(&self.git_bytes(head, rest)?)
+                .trim()
+                .to_string())
+        }
+
+        /// Run a git subcommand, returning raw stdout bytes. Fails hard.
+        fn git_bytes(&self, head: &str, rest: &[&str]) -> Result<Vec<u8>, PantheonError> {
             let out = Command::new("git")
                 .current_dir(&self.repo_dir)
                 .arg(head)
@@ -2933,7 +2919,7 @@ pub mod gitundo {
                     "inspect the repo; the working tree may be in an unexpected state",
                 ));
             }
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            Ok(out.stdout)
         }
 
         /// Run a git subcommand without hard-failing; return success + stderr.
@@ -2980,6 +2966,76 @@ pub mod gitundo {
             return None;
         }
         Some(PathBuf::from(root))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn git(repo: &Path, args: &[&str]) {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        /// Repo with one committed file, then a dirty (uncommitted) change
+        /// on top: the state a snapshot is taken to preserve.
+        fn dirty_repo(tmp: &Path) -> (PathBuf, GitUndo) {
+            let repo = tmp.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(&repo, &["config", "user.name", "test"]);
+            git(&repo, &["config", "user.email", "test@example.com"]);
+            std::fs::write(repo.join("a.txt"), b"one\n").unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-qm", "base"]);
+            std::fs::write(repo.join("a.txt"), b"dirty\n").unwrap();
+            let undo = GitUndo::new(tmp.join("state"), repo.clone()).unwrap();
+            (repo, undo)
+        }
+
+        #[test]
+        fn restore_reapplies_the_snapshot_patch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, undo) = dirty_repo(tmp.path());
+            let point = undo.snapshot("before batch").unwrap();
+            assert_eq!(point.changed_files, vec!["a.txt".to_string()]);
+
+            // Batch reverts the file to HEAD content; restore brings the
+            // dirty snapshot state back.
+            std::fs::write(repo.join("a.txt"), b"one\n").unwrap();
+            let res = undo.restore(&point).unwrap();
+            assert!(res.via_patch);
+            assert_eq!(std::fs::read(repo.join("a.txt")).unwrap(), b"dirty\n");
+        }
+
+        #[test]
+        fn restore_refuses_a_diverged_tree_and_keeps_hand_edits() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, undo) = dirty_repo(tmp.path());
+            let point = undo.snapshot("before batch").unwrap();
+
+            // Hand edit on the same line the patch touches, plus a
+            // hand-added untracked file: the old checkout -f + clean -fd
+            // fallback would have overwritten the first and deleted the second.
+            std::fs::write(repo.join("a.txt"), b"hand\n").unwrap();
+            std::fs::write(repo.join("hand.txt"), b"hand added\n").unwrap();
+            let err = undo.restore(&point).unwrap_err();
+            assert_eq!(err.code, "UNDO_FAIL");
+            assert_eq!(std::fs::read(repo.join("a.txt")).unwrap(), b"hand\n");
+            assert!(repo.join("hand.txt").exists());
+            assert_eq!(
+                std::fs::read(repo.join("hand.txt")).unwrap(),
+                b"hand added\n"
+            );
+        }
     }
 }
 pub mod worktree {

@@ -4698,18 +4698,6 @@ pub mod safewrite {
             "",
         )
     }
-    /// Startup recovery could not undo a torn apply. The begin stays open and
-    /// the next start retries, so the guidance is about the underlying IO fault.
-    fn recover_err(cause: String) -> PantheonError {
-        PantheonError::new(
-        "SAFE_RECOVER",
-        Layer::Execution,
-        false,
-        cause,
-        "free disk space or fix permissions on the checkpoint and target, then restart pantheon",
-        "",
-    )
-    }
     pub fn fnv1a_hex(data: &[u8]) -> String {
         let mut h: u64 = 0xcbf29ce484222325;
         for b in data {
@@ -4887,7 +4875,16 @@ pub mod safewrite {
         pub path: PathBuf,
         pub existed: bool,
         pub hash: String,
+        /// Content-addressed object name: the pre-image hash, stored under
+        /// `checkpoints/objects/<hash>`. Pre-change manifests kept per
+        /// checkpoint blob names (`blob_0`); those still resolve from the
+        /// checkpoint dir, see [`SafeWriter::resolve_blob`].
         pub blob: String,
+        /// Hash the file was expected to have after the apply this checkpoint
+        /// protects, recorded before publishing. A standalone checkpoint has
+        /// none: any later change is a hand edit as far as restore knows.
+        #[serde(default)]
+        pub after_hash: Option<String>,
     }
     /// Checkpoint manifest: pre-images + ledger anchor + hash-chain link.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4939,8 +4936,17 @@ pub mod safewrite {
         prev_hash: String,
         hash: String,
     }
-    /// Workspace-scoped safe writer. Layout under state_dir:
-    /// checkpoints/<id>/manifest.json + blobs/, staging/<id>/, safewrite.jsonl.
+    /// Workspace-scoped safe writer. Layout under state_dir: a content-
+    /// addressed shadow store plus a per-task ledger.
+    ///
+    /// - `checkpoints/<id>/manifest.json`: one manifest per checkpoint,
+    ///   hash-chained to the previous checkpoint.
+    /// - `checkpoints/objects/<hash>`: pre-image blobs, keyed by their own
+    ///   content hash, shared across checkpoints. This is the shadow repo:
+    ///   objects live under the Pantheon state dir, never inside the user's
+    ///   own `.git`, and identical content is stored once.
+    /// - `staging/<id>/`, `safewrite.jsonl`: staged batches and the
+    ///   hash-chained journal of every mutation step.
     ///
     /// When a workspace root is set (via [`SafeWriter::with_workspace_root`]),
     /// every target path is confined with `crate::confine` before any read or
@@ -4950,6 +4956,7 @@ pub mod safewrite {
     pub struct SafeWriter {
         state_dir: PathBuf,
         checkpoints_dir: PathBuf,
+        objects_dir: PathBuf,
         staging_dir: PathBuf,
         journal: PathBuf,
         workspace_root: Option<PathBuf>,
@@ -4958,6 +4965,7 @@ pub mod safewrite {
         pub fn new(state_dir: PathBuf) -> Result<Self, PantheonError> {
             let w = Self {
                 checkpoints_dir: state_dir.join("checkpoints"),
+                objects_dir: state_dir.join("checkpoints").join("objects"),
                 staging_dir: state_dir.join("staging"),
                 journal: state_dir.join("safewrite.jsonl"),
                 state_dir,
@@ -4965,6 +4973,8 @@ pub mod safewrite {
             };
             std::fs::create_dir_all(&w.checkpoints_dir)
                 .map_err(|e| serr("SAFE_MKDIR", format!("checkpoints dir: {e}")))?;
+            std::fs::create_dir_all(&w.objects_dir)
+                .map_err(|e| serr("SAFE_MKDIR", format!("checkpoint objects dir: {e}")))?;
             std::fs::create_dir_all(&w.staging_dir)
                 .map_err(|e| serr("SAFE_MKDIR", format!("staging dir: {e}")))?;
             w.recover()?;
@@ -5090,6 +5100,9 @@ pub mod safewrite {
             Ok(())
         }
         /// Snapshot pre-images for paths, anchoring ledger_seq in the manifest.
+        /// Pre-images go into the content-addressed shadow store
+        /// (`checkpoints/objects/<hash>`), shared across checkpoints, never
+        /// into the user's repo.
         pub fn checkpoint(
             &self,
             paths: &[PathBuf],
@@ -5098,10 +5111,10 @@ pub mod safewrite {
             let paths = self.confine_all(paths)?;
             let id = format!("ckpt_{}", uniq());
             let dir = self.checkpoints_dir.join(&id);
-            std::fs::create_dir_all(dir.join("blobs"))
+            std::fs::create_dir_all(&dir)
                 .map_err(|e| serr("SAFE_MKDIR", format!("checkpoint dir: {e}")))?;
             let mut files = vec![];
-            for (i, p) in paths.iter().enumerate() {
+            for p in paths.iter() {
                 // Read once and hash those bytes. Fingerprinting one read and storing
                 // a second `unwrap_or_default()`ed read records a changed or vanished
                 // file as existing with an empty pre-image, and a rollback then writes
@@ -5130,14 +5143,19 @@ pub mod safewrite {
                         ))
                     }
                 };
-                let name = format!("blob_{i}");
-                std::fs::write(dir.join("blobs").join(&name), &blob)
-                    .map_err(|e| serr("SAFE_WRITE", format!("checkpoint blob: {e}")))?;
+                // Content-addressed: identical bytes share one object,
+                // including the empty object for a file that did not exist.
+                let object = self.objects_dir.join(&fp.hash);
+                if !object.exists() {
+                    std::fs::write(&object, &blob)
+                        .map_err(|e| serr("SAFE_WRITE", format!("checkpoint object: {e}")))?;
+                }
                 files.push(CheckpointFile {
                     path: p.clone(),
                     existed: fp.existed,
-                    hash: fp.hash,
-                    blob: name,
+                    hash: fp.hash.clone(),
+                    blob: fp.hash,
+                    after_hash: None,
                 });
             }
             let prev = self.list_checkpoint_ids()?.pop();
@@ -5161,6 +5179,37 @@ pub mod safewrite {
             let paths_vec: Vec<PathBuf> = cp.files.iter().map(|f| f.path.clone()).collect();
             self.journal_append("checkpoint", &id, None, ledger_seq, paths_vec)?;
             Ok(cp)
+        }
+        /// Read a checkpoint pre-image. New checkpoints store it under its
+        /// content hash in the shadow objects dir; older ones kept a
+        /// per-checkpoint `blobs/` dir, which still resolves here so
+        /// checkpoints taken before this change stay restorable.
+        fn resolve_blob(&self, id: &str, f: &CheckpointFile) -> Result<Vec<u8>, PantheonError> {
+            let object = self.objects_dir.join(&f.blob);
+            if object.exists() {
+                return std::fs::read(&object)
+                    .map_err(|e| serr("SAFE_READ", format!("checkpoint blob {}: {e}", f.blob)));
+            }
+            std::fs::read(self.checkpoints_dir.join(id).join("blobs").join(&f.blob))
+                .map_err(|e| serr("SAFE_READ", format!("checkpoint blob {}: {e}", f.blob)))
+        }
+        /// Record the hashes an apply is about to publish, so restore can
+        /// tell the apply's own output apart from a later hand edit. Runs
+        /// before any file is published; the manifest rewrite is atomic.
+        fn record_after_hashes(
+            &self,
+            id: &str,
+            after: &[(PathBuf, String)],
+        ) -> Result<(), PantheonError> {
+            let mut cp = self.read_manifest(id)?;
+            for (path, hash) in after {
+                if let Some(f) = cp.files.iter_mut().find(|f| f.path == *path) {
+                    f.after_hash = Some(hash.clone());
+                }
+            }
+            let raw = serde_json::to_string_pretty(&cp)
+                .map_err(|e| serr("SAFE_MANIFEST", e.to_string()))?;
+            atomic_write(&self.checkpoint_path(id), raw.as_bytes())
         }
         /// Stage a batch without touching targets. Captures expected_hash baselines.
         pub fn stage_edits(&self, edits: Vec<FileEdit>) -> Result<StagedBatch, PantheonError> {
@@ -5251,6 +5300,12 @@ pub mod safewrite {
                 }
             }
             let cp = self.checkpoint(&paths, ledger_seq)?;
+            let after: Vec<(PathBuf, String)> = batch
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), f.staged_hash.clone()))
+                .collect();
+            self.record_after_hashes(&cp.id, &after)?;
             self.journal_append(
                 "begin",
                 stage_id,
@@ -5321,6 +5376,11 @@ pub mod safewrite {
             }
             let paths: Vec<PathBuf> = edits.iter().map(|e| e.path.clone()).collect();
             let cp = self.checkpoint(&paths, ledger_seq)?;
+            let after: Vec<(PathBuf, String)> = edits
+                .iter()
+                .map(|e| (e.path.clone(), fnv1a_hex(&e.new_content)))
+                .collect();
+            self.record_after_hashes(&cp.id, &after)?;
             self.journal_append(
                 "begin",
                 "direct",
@@ -5378,15 +5438,21 @@ pub mod safewrite {
             }
         }
         /// Restore one checkpoint's pre-images (atomic per file).
+        ///
+        /// Three-way: a file restores only when its current content is the
+        /// pre-image (untouched since the checkpoint) or the recorded
+        /// after-image (the apply's own output). Anything else is a hand edit
+        /// made after the checkpoint, and restore refuses the whole
+        /// checkpoint rather than overwriting it. Every file is checked
+        /// before any file is written, so a refusal leaves the tree as it was.
         pub fn restore_checkpoint(&self, id: &str) -> Result<Vec<PathBuf>, PantheonError> {
             let cp = self.read_manifest(id)?;
-            let dir = self.checkpoints_dir.join(id);
-            let mut restored = vec![];
             let confined =
                 self.confine_all(&cp.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>())?;
+            let mut planned: Vec<(PathBuf, Vec<u8>, bool)> = vec![];
+            let mut diverged: Vec<String> = vec![];
             for (f, target) in cp.files.iter().zip(confined) {
-                let blob = std::fs::read(dir.join("blobs").join(&f.blob))
-                    .map_err(|e| serr("SAFE_READ", format!("checkpoint blob {}: {e}", f.blob)))?;
+                let blob = self.resolve_blob(id, f)?;
                 // A pre-image that does not match its recorded hash is not
                 // the file the checkpoint saw (truncated, tampered or a
                 // pre-fix empty capture): refuse rather than overwrite.
@@ -5400,7 +5466,44 @@ pub mod safewrite {
                         ),
                     ));
                 }
-                if f.existed {
+                let cur = fingerprint_of(&target)?;
+                let at_pre = cur.existed == f.existed && (!f.existed || cur.hash == f.hash);
+                let at_after = match &f.after_hash {
+                    Some(after) => cur.existed && cur.hash == *after,
+                    None => false,
+                };
+                if !at_pre && !at_after {
+                    diverged.push(format!(
+                        "{} (on-disk {}, checkpoint pre-image {})",
+                        target.display(),
+                        if cur.existed {
+                            cur.hash.clone()
+                        } else {
+                            "absent".into()
+                        },
+                        f.hash,
+                    ));
+                    continue;
+                }
+                planned.push((target, blob, f.existed));
+            }
+            if !diverged.is_empty() {
+                return Err(PantheonError::new(
+                    "SAFE_DIVERGED",
+                    Layer::Execution,
+                    false,
+                    format!(
+                        "checkpoint {id} refuses to restore: files changed by hand since \
+                         the checkpoint: {}",
+                        diverged.join("; ")
+                    ),
+                    "merge the hand edits by hand, or re-checkpoint the current files first",
+                    "",
+                ));
+            }
+            let mut restored = vec![];
+            for (target, blob, existed) in planned {
+                if existed {
                     atomic_write(&target, &blob)?;
                 } else if target.exists() {
                     std::fs::remove_file(&target).map_err(|e| {
@@ -5495,35 +5598,133 @@ pub mod safewrite {
                 let Some(cp) = &b.checkpoint else {
                     continue;
                 };
-                let dir = self.checkpoints_dir.join(cp);
-                let raw = std::fs::read_to_string(dir.join("manifest.json")).map_err(|e| {
-                    recover_err(format!("checkpoint {cp} for torn apply {}: {e}", b.id))
-                })?;
-                let cpdata: Checkpoint = serde_json::from_str(&raw).map_err(|e| {
-                    recover_err(format!("checkpoint {cp} for torn apply {}: {e}", b.id))
-                })?;
-                // A partial restore must not be journaled as recovered: the
-                // begin stays open and the next start retries it.
-                for f in &cpdata.files {
-                    let blob = std::fs::read(dir.join("blobs").join(&f.blob)).map_err(|e| {
-                        recover_err(format!("checkpoint {cp} blob {}: {e}", f.blob))
-                    })?;
-                    if f.existed {
-                        atomic_write(&f.path, &blob).map_err(|e| {
-                            recover_err(format!("restore {}: {e}", f.path.display()))
-                        })?;
-                    } else if f.path.exists() {
-                        std::fs::remove_file(&f.path).map_err(|e| {
-                            recover_err(format!("remove {}: {e}", f.path.display()))
-                        })?;
-                    }
-                }
+                // Restore through the same three-way check as an explicit
+                // rollback: a torn apply is this writer's own half-applied
+                // batch, so current content is the pre-image or the recorded
+                // after-image, and anything else is a hand edit. On refusal
+                // the begin stays open and the next start retries it.
+                self.restore_checkpoint(cp)?;
                 recovered.push(cp.clone());
             }
             for id in &recovered {
                 self.journal_append("recover", id, Some(id.clone()), -1, vec![])?;
             }
             Ok(recovered)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn writer(tmp: &Path) -> SafeWriter {
+            SafeWriter::new(tmp.join("state")).expect("SafeWriter::new")
+        }
+
+        fn edit(path: &Path, content: &str) -> FileEdit {
+            FileEdit {
+                path: path.to_path_buf(),
+                new_content: content.as_bytes().to_vec(),
+                expected_hash: None,
+            }
+        }
+
+        #[test]
+        fn checkpoint_blobs_are_content_addressed_in_the_shadow_store() {
+            let tmp = tempfile::tempdir().unwrap();
+            let work = tmp.path().join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let file = work.join("a.txt");
+            std::fs::write(&file, b"hello").unwrap();
+            let w = writer(tmp.path());
+
+            let cp = w.checkpoint(&[file.clone()], 1).unwrap();
+            let hash = fnv1a_hex(b"hello");
+            assert_eq!(cp.files[0].blob, hash);
+            assert_eq!(cp.files[0].hash, hash);
+            // Object lives under the state dir, never in the work tree.
+            assert!(tmp
+                .path()
+                .join("state/checkpoints/objects")
+                .join(&hash)
+                .exists());
+            assert!(!work.join(".git").exists());
+            assert!(!tmp
+                .path()
+                .join("state/checkpoints")
+                .join(&cp.id)
+                .join("blobs")
+                .exists());
+            // Identical content in a second checkpoint shares the one object.
+            let cp2 = w.checkpoint(&[file.clone()], 2).unwrap();
+            assert_eq!(cp2.files[0].blob, hash);
+            let objects: Vec<_> = std::fs::read_dir(tmp.path().join("state/checkpoints/objects"))
+                .unwrap()
+                .collect();
+            assert_eq!(objects.len(), 1);
+        }
+
+        #[test]
+        fn restore_refuses_a_hand_edit_after_the_checkpoint() {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("a.txt");
+            std::fs::write(&file, b"v1").unwrap();
+            let w = writer(tmp.path());
+            let receipt = w.apply_edits(vec![edit(&file, "v2")], 1).unwrap();
+
+            std::fs::write(&file, b"hand edit").unwrap();
+            let err = w.restore_checkpoint(&receipt.checkpoint_id).unwrap_err();
+            assert_eq!(err.code, "SAFE_DIVERGED");
+            assert_eq!(std::fs::read(&file).unwrap(), b"hand edit");
+        }
+
+        #[test]
+        fn restore_succeeds_when_current_matches_after_hash() {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("a.txt");
+            std::fs::write(&file, b"v1").unwrap();
+            let w = writer(tmp.path());
+            let receipt = w.apply_edits(vec![edit(&file, "v2")], 1).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"v2");
+
+            let restored = w.restore_checkpoint(&receipt.checkpoint_id).unwrap();
+            assert_eq!(restored, vec![file.clone()]);
+            assert_eq!(std::fs::read(&file).unwrap(), b"v1");
+        }
+
+        #[test]
+        fn restore_succeeds_when_nothing_changed_and_removes_created_files() {
+            let tmp = tempfile::tempdir().unwrap();
+            let kept = tmp.path().join("kept.txt");
+            let made = tmp.path().join("made.txt");
+            std::fs::write(&kept, b"keep me").unwrap();
+            let w = writer(tmp.path());
+            let receipt = w
+                .apply_edits(vec![edit(&kept, "keep me v2"), edit(&made, "new")], 1)
+                .unwrap();
+            assert!(made.exists());
+
+            // Undo the apply, then restore the same checkpoint again: the
+            // files are already at their pre-images, so this is a no-op.
+            w.restore_checkpoint(&receipt.checkpoint_id).unwrap();
+            assert_eq!(std::fs::read(&kept).unwrap(), b"keep me");
+            assert!(!made.exists());
+            w.restore_checkpoint(&receipt.checkpoint_id).unwrap();
+            assert_eq!(std::fs::read(&kept).unwrap(), b"keep me");
+        }
+
+        #[test]
+        fn restore_of_a_standalone_checkpoint_refuses_any_later_change() {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("a.txt");
+            std::fs::write(&file, b"v1").unwrap();
+            let w = writer(tmp.path());
+            let cp = w.checkpoint(&[file.clone()], 1).unwrap();
+
+            std::fs::write(&file, b"v2").unwrap();
+            let err = w.restore_checkpoint(&cp.id).unwrap_err();
+            assert_eq!(err.code, "SAFE_DIVERGED");
+            assert_eq!(std::fs::read(&file).unwrap(), b"v2");
         }
     }
 }

@@ -2675,7 +2675,7 @@ pub mod gitundo_tools {
         reg.register(
         mk(
             "gitundo.restore",
-            "Restore the working tree to a previous git undo point. Tries the stored patch first, falls back to a snapshot checkout. Refuses a corrupt patch.",
+            "Restore the working tree to a previous git undo point. Reverses the stored patch; refuses when the tree has diverged, and never overwrites hand edits or deletes untracked files.",
             serde_json::json!({
                 "undo_id": {"type":"string","description":"Undo point id to restore"},
                 "repo_dir": {"type":"string"},
