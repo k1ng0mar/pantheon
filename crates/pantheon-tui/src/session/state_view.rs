@@ -22,18 +22,20 @@ use ratatui::{
     Frame,
 };
 
-use super::state::{Hint, Interaction, Notice, Outcome, Priority};
+use super::state::{Hint, Interaction, InteractionKind, Notice, Outcome, Priority};
 use super::theme::Theme;
 use super::TuiState;
 
 /// Most rows the strip may take. The transcript keeps everything else.
-pub const MAX_ROWS: u16 = 7;
+/// Eight is the approval list at its tallest: headline + two detail rows
+/// + four options + the hint row.
+pub const MAX_ROWS: u16 = 8;
 
 /// How many rows the strip needs this frame. The layout reserves exactly this
 /// many, from the same rows [`render`] draws, so the composer cannot be pushed
 /// off screen by a longer message.
 pub fn height(state: &TuiState) -> u16 {
-    rows(state).len().min(MAX_ROWS as usize) as u16
+    rows(state, 0).len().min(MAX_ROWS as usize) as u16
 }
 
 /// Draw the strip into `area` (one row per row; extra rows are ignored).
@@ -41,7 +43,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &TuiState) {
     if area.height == 0 || area.width < 24 {
         return;
     }
-    for (i, row) in rows(state)
+    for (i, row) in rows(state, area.width as usize)
         .into_iter()
         .take(area.height as usize)
         .enumerate()
@@ -78,7 +80,7 @@ enum Row {
     },
 }
 
-fn rows(state: &TuiState) -> Vec<Row> {
+fn rows(state: &TuiState, width: usize) -> Vec<Row> {
     let th = &state.theme;
     let center = &state.activity;
     let now = super::bg::now_ms();
@@ -90,6 +92,9 @@ fn rows(state: &TuiState) -> Vec<Row> {
         for line in interaction.detail.iter().take(2) {
             out.push(Row::Text(detail_row(th, interaction, line)));
         }
+        // The approval decision is a list, not key letters: the option
+        // rows sit between the detail and the hint, in the same rail.
+        out.extend(approval_option_rows(state, th, interaction, width));
         out.push(Row::Text(hint_row(th, interaction)));
     } else if let Some(settled) = center.settled_recent() {
         out.push(Row::Text(settled_row(th, settled)));
@@ -128,6 +133,83 @@ fn detail_row(th: &Theme, interaction: &Interaction, text: &str) -> Line<'static
         gutter(interaction.priority(), th),
         Span::styled(format!("   {text}"), Style::default().fg(th.body)),
     ])
+}
+
+/// Approval option rows: the vertical list the operator answers with.
+/// At most four visible; past that the window follows the selection and
+/// a scrollbar rides the right edge. The selection lives in the
+/// ListState on `TuiState`, so the keys and this render read one source.
+fn approval_option_rows(
+    state: &TuiState,
+    th: &Theme,
+    interaction: &Interaction,
+    width: usize,
+) -> Vec<Row> {
+    if interaction.kind != InteractionKind::Approval {
+        return Vec::new();
+    }
+    let options = super::approval_options(state);
+    if options.is_empty() {
+        return Vec::new();
+    }
+    let sel = state
+        .approval_list
+        .selected()
+        .unwrap_or(0)
+        .min(options.len() - 1);
+    let start = super::approval_list_window_start(sel, options.len());
+    let visible = super::APPROVAL_LIST_VISIBLE;
+    let end = (start + visible).min(options.len());
+    let overflow = options.len() > visible;
+    let thumb_h = if overflow {
+        (visible * visible / options.len()).max(1)
+    } else {
+        0
+    };
+    let thumb_pos = if overflow && options.len() > visible {
+        start * (visible - thumb_h) / (options.len() - visible)
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    for (i, opt) in options.iter().enumerate().take(end).skip(start) {
+        let win_row = i - start;
+        let selected = i == sel;
+        let mut spans = vec![gutter(interaction.priority(), th)];
+        if selected {
+            spans.push(Span::styled(
+                " ▸ ",
+                Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                opt.label,
+                Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled("   ", Style::default()));
+            spans.push(Span::styled(opt.label, Style::default().fg(th.dim)));
+        }
+        if !opt.hint.is_empty() {
+            spans.push(Span::styled(
+                format!(" — {}", opt.hint),
+                Style::default().fg(th.dim),
+            ));
+        }
+        if overflow && width >= 24 {
+            // Scrollbar on the right edge, only when the list overflows:
+            // track │, thumb █ over the visible window.
+            let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+            let pad = width.saturating_sub(used + 1);
+            spans.push(Span::raw(" ".repeat(pad)));
+            let thumb = win_row >= thumb_pos && win_row < thumb_pos + thumb_h;
+            spans.push(Span::styled(
+                if thumb { "█" } else { "│" },
+                Style::default().fg(th.dim),
+            ));
+        }
+        out.push(Row::Text(Line::from(spans)));
+    }
+    out
 }
 
 /// Hint row: exactly the keys the handler accepts for this kind.
@@ -389,7 +471,7 @@ mod tests {
     }
 
     fn text(state: &TuiState) -> String {
-        rows(state)
+        rows(state, 80)
             .into_iter()
             .map(|row| match row {
                 Row::Text(line) => line
@@ -423,13 +505,41 @@ mod tests {
         let drawn = text(&state);
         assert!(drawn.contains("Awaiting approval · shell"), "{drawn}");
         assert!(drawn.contains("cargo test"), "target missing: {drawn}");
-        assert!(drawn.contains("[y] once"), "{drawn}");
-        assert!(drawn.contains("[s] session"), "{drawn}");
-        assert!(drawn.contains("[a] always"), "{drawn}");
-        assert!(drawn.contains("[d] deny"), "{drawn}");
-        assert!(drawn.contains("[t] trust"), "{drawn}");
-        assert!(drawn.contains("[esc] cancel"), "{drawn}");
-        assert_eq!(height(&state), 4, "headline, detail, detail, hints");
+        // A list, not key letters: four rows visible, the fifth windowed out.
+        assert!(drawn.contains("Allow once"), "{drawn}");
+        assert!(drawn.contains("Allow for session"), "{drawn}");
+        assert!(drawn.contains("Always allow"), "{drawn}");
+        assert!(drawn.contains("Trust this tool"), "{drawn}");
+        assert!(!drawn.contains("Deny"), "fifth row must scroll: {drawn}");
+        assert!(drawn.contains("Run this tool call once"), "{drawn}");
+        assert!(drawn.contains("Auto-approve Execute until exit"), "{drawn}");
+        assert!(drawn.contains("[↑↓] move"), "{drawn}");
+        assert!(drawn.contains("[enter] confirm"), "{drawn}");
+        assert!(drawn.contains("[esc] deny"), "{drawn}");
+        assert!(!drawn.contains("[y] once"), "no key letters: {drawn}");
+        assert!(!drawn.contains("[d] deny"), "no key letters: {drawn}");
+        assert!(drawn.contains('█'), "overflow needs a scrollbar: {drawn}");
+        assert_eq!(height(&state), 8, "headline, 2 detail, 4 options, hints");
+    }
+
+    #[test]
+    fn approval_list_scrolls_to_the_last_row() {
+        let mut state = state();
+        state.ready = false;
+        state.pending_approval = Some((
+            "s1".to_string(),
+            "call-1:shell:{\"command\":\"cargo test\"}".to_string(),
+        ));
+        state.sync_activity();
+        state.approval_list.select(Some(4));
+        let drawn = text(&state);
+        assert!(drawn.contains("Deny"), "{drawn}");
+        assert!(drawn.contains("Skip and tell the model why"), "{drawn}");
+        assert!(
+            !drawn.contains("Allow once"),
+            "first row scrolled out: {drawn}"
+        );
+        assert_eq!(height(&state), 8, "window stays four rows");
     }
 
     #[test]
@@ -547,7 +657,7 @@ mod tests {
         state.tokens_max = 100;
         state.tokens_used = 90;
         state.sync_activity();
-        let rows = rows(&state);
+        let rows = rows(&state, 80);
         assert_eq!(rows.len(), 1, "one notice row");
         match &rows[0] {
             Row::Meter { label, ratio, .. } => {

@@ -22,7 +22,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, ListState, Paragraph},
     DefaultTerminal, Frame,
 };
 
@@ -1639,7 +1639,10 @@ pub enum BlockKind {
         tool: String,
         sentence: String,
         target: String,
-        decision: Option<bool>,
+        /// raw tool args, kept so the pending card can render aligned
+        /// key:value params instead of the raw JSON.
+        args: String,
+        decision: Option<ApprovalDecision>,
     },
     /// completion claims the finished turn could not back with a probe
     /// (see [`verify_gate`]): a test/build/deploy claim with no such command
@@ -1693,6 +1696,29 @@ pub enum BlockKind {
     Compression {
         status: CompressionStatus,
     },
+}
+
+/// What the operator picked on an approval card. The resolved line names
+/// the scope, so `allowed once` and `allowed for session` never collapse
+/// into one bare `approved`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Once,
+    Session,
+    Always,
+    Denied,
+}
+
+impl ApprovalDecision {
+    /// the resolved one-line marker's verb phrase for this decision.
+    pub fn resolved_phrase(self) -> &'static str {
+        match self {
+            ApprovalDecision::Once => "allowed once",
+            ApprovalDecision::Session => "allowed for session",
+            ApprovalDecision::Always => "always allowed",
+            ApprovalDecision::Denied => "denied",
+        }
+    }
 }
 
 /// One `/compress` run, in place: running, then exactly one outcome.
@@ -2152,6 +2178,10 @@ pub struct TuiState {
     /// set when a run parks on approval: (run_id, scope/call_id). drives the
     /// permission card; cleared by grant/deny.
     pub pending_approval: Option<(String, String)>,
+    /// selection in the approval list above the composer, backed by
+    /// ListState like the slash palette's own selection. reset to the
+    /// first row whenever a new approval parks.
+    pub approval_list: ListState,
     /// set when a run parks on a UI approval card: (run_id, ui_id, call_id).
     /// cleared by `Session::submit_ui_action`.
     pub pending_ui_approval: Option<(String, String, String)>,
@@ -2475,6 +2505,11 @@ impl Default for TuiState {
             status_line: String::from("ready"),
             is_inputting: false,
             pending_approval: None,
+            approval_list: {
+                let mut s = ListState::default();
+                s.select(Some(0));
+                s
+            },
             pending_ui_approval: None,
             secrets_form: None,
             form_fill: None,
@@ -2823,6 +2858,193 @@ fn parse_scope(scope: &str) -> Option<(&str, &str, &str)> {
     Some((call_id, tool, args))
 }
 
+/// One row of the approval list: what it does, and the muted scope hint
+/// beside it. The list replaces the old `[y] once [s] session [a] always
+/// [d] deny [t] trust` key letters: same decisions, room to explain the
+/// blast radius of each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOption {
+    pub label: &'static str,
+    pub hint: String,
+    pub choice: ApprovalChoice,
+}
+
+/// What the operator picked in the approval list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalChoice {
+    Once,
+    Session,
+    Always,
+    Trust,
+    Deny,
+}
+
+/// The approval list for the pending approval, in order. Trust stays: it
+/// opens the existing trust-scope pick for the tool, it is not dropped.
+pub fn approval_options(state: &TuiState) -> Vec<ApprovalOption> {
+    let tool = state
+        .pending_approval
+        .as_ref()
+        .and_then(|(_, scope)| parse_scope(scope))
+        .map(|(_, t, _)| activity::tool_display_name(t))
+        .unwrap_or_else(|| "this tool".to_string());
+    vec![
+        ApprovalOption {
+            label: "Allow once",
+            hint: "Run this tool call once".to_string(),
+            choice: ApprovalChoice::Once,
+        },
+        ApprovalOption {
+            label: "Allow for session",
+            hint: format!("Auto-approve {tool} until exit"),
+            choice: ApprovalChoice::Session,
+        },
+        ApprovalOption {
+            label: "Always allow",
+            hint: "Save rule to workspace permissions".to_string(),
+            choice: ApprovalChoice::Always,
+        },
+        ApprovalOption {
+            label: "Trust this tool",
+            hint: "Pick a scope: this session or always".to_string(),
+            choice: ApprovalChoice::Trust,
+        },
+        ApprovalOption {
+            label: "Deny",
+            hint: "Skip and tell the model why".to_string(),
+            choice: ApprovalChoice::Deny,
+        },
+    ]
+}
+
+/// At most four approval rows are visible at once; the list scrolls past
+/// that, with a scrollbar on the strip. The window is a pure function of
+/// the selection, so the strip can render it without owning an offset.
+pub const APPROVAL_LIST_VISIBLE: usize = 4;
+
+/// First visible row of the approval list for `selected`.
+pub fn approval_list_window_start(selected: usize, len: usize) -> usize {
+    if len <= APPROVAL_LIST_VISIBLE {
+        return 0;
+    }
+    selected
+        .saturating_sub(APPROVAL_LIST_VISIBLE - 1)
+        .min(len - APPROVAL_LIST_VISIBLE)
+}
+
+/// Move the approval selection one row, clamped, never wrapping: the list
+/// is short and the ends are real decisions.
+pub fn move_approval_selection(state: &mut TuiState, delta: i32) {
+    let n = approval_options(state).len();
+    if n == 0 {
+        return;
+    }
+    let cur = state.approval_list.selected().unwrap_or(0);
+    let next = (cur as i32 + delta).clamp(0, n as i32 - 1) as usize;
+    state.approval_list.select(Some(next));
+}
+
+/// Settle the pending approval with the list choice the operator picked.
+/// Grant (once / session / always) records the scope, resolves the card
+/// to the single resolved line, and resumes the parked turn; deny
+/// cancels the run and drains any queued message; trust opens the
+/// existing trust-scope pick and leaves the approval parked.
+fn decide_approval(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    choice: ApprovalChoice,
+) {
+    match choice {
+        ApprovalChoice::Trust => {
+            let tool = state
+                .pending_approval
+                .as_ref()
+                .and_then(|(_, scope)| parse_scope(scope))
+                .map(|(_, tool, _)| tool.to_string());
+            if let Some(tool) = tool {
+                state.trust_choice = Some(tool);
+                state.status_line = "trust this tool: [s] this session · [a] always".into();
+            }
+        }
+        ApprovalChoice::Deny => {
+            if let Some((run, scope)) = state.pending_approval.take() {
+                if settle_approval_card(state, &session.supervisor, &run, &scope, false).is_ok() {
+                    let tool = parse_scope(&scope).map(|(_, t, _)| t.to_string());
+                    if let Some(tool) = tool.as_deref() {
+                        let _ = state.activity.settle(
+                            state::InteractionKind::Approval,
+                            &format!("tool:{tool}"),
+                            state::Outcome::Denied,
+                            bg::now_ms(),
+                        );
+                    }
+                    state.resolve_approval_block_for(
+                        tool.as_deref(),
+                        Some(ApprovalDecision::Denied),
+                    );
+                    state.status_line = "denied".into();
+                    state.ready = true;
+                    state.active_run = None;
+                    // Deny cancels the parked run, like Esc deny: without
+                    // this a deny could start a new turn while the parked
+                    // worker was still cleaning up.
+                    session.cancel_current_run(&run, "user denied approval");
+                    // Deny ends the parked turn without a TurnComplete
+                    // event, so drain here.
+                    drain_queued_message(state, session, tx);
+                }
+                // On error the card stays pending: never cancel a run
+                // whose denial never landed.
+            }
+        }
+        ApprovalChoice::Once | ApprovalChoice::Session | ApprovalChoice::Always => {
+            // How far this answer reaches. Every choice is bound to this
+            // exact invocation: the tool and these argument bytes.
+            let (invocation, decision) = match choice {
+                ApprovalChoice::Once => (
+                    pantheon_api::approval::InvocationChoice::Once,
+                    ApprovalDecision::Once,
+                ),
+                ApprovalChoice::Session => (
+                    pantheon_api::approval::InvocationChoice::Session,
+                    ApprovalDecision::Session,
+                ),
+                _ => (
+                    pantheon_api::approval::InvocationChoice::Always,
+                    ApprovalDecision::Always,
+                ),
+            };
+            if let Some((run, scope)) = state.pending_approval.take() {
+                if settle_approval_card(state, &session.supervisor, &run, &scope, true).is_ok() {
+                    // The ledger grant settles this parked call; this
+                    // records what the answer covers beyond it.
+                    session.remember_scope_choice(&scope, invocation);
+                    let tool = parse_scope(&scope).map(|(_, t, _)| t.to_string());
+                    if let Some(tool) = tool.as_deref() {
+                        // Record the answer on the activity surface: the
+                        // prompt clears, one calm line says what was decided.
+                        let _ = state.activity.settle(
+                            state::InteractionKind::Approval,
+                            &format!("tool:{tool}"),
+                            state::Outcome::Granted,
+                            bg::now_ms(),
+                        );
+                    }
+                    state.resolve_approval_block_for(tool.as_deref(), Some(decision));
+                    state.status_line = format!("granted ({}); resuming", invocation.as_str());
+                    // Resume: chat_turn with empty message rebuilds from
+                    // the ledger and continues the loop.
+                    resume_parked_turn(state, session, tx, &run);
+                }
+                // On error the card stays pending with the failure on the
+                // status line (see settle_approval_card): never resume a
+                // still-parked run.
+            }
+        }
+    }
+}
+
 /// settle one approval card through the supervisor. on error the card stays
 /// pending with the failure on the status line so the operator can retry
 /// instead of staring at a still-parked run.
@@ -2934,6 +3156,125 @@ mod approval_card_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn approval_options_name_the_scope_of_each_choice() {
+        let mut state = TuiState::new("test-session".to_string(), "test-model".to_string(), 0);
+        state.pending_approval = Some((
+            "run-x".to_string(),
+            "call_1:image:{\"name\":\"capability-test-apple\",\"size\":\"square\"}".to_string(),
+        ));
+        let options = approval_options(&state);
+        let labels: Vec<&str> = options.iter().map(|o| o.label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Allow once",
+                "Allow for session",
+                "Always allow",
+                "Trust this tool",
+                "Deny",
+            ]
+        );
+        assert_eq!(options[0].hint, "Run this tool call once");
+        assert_eq!(options[1].hint, "Auto-approve Image until exit");
+        assert_eq!(options[2].hint, "Save rule to workspace permissions");
+        assert_eq!(options[4].hint, "Skip and tell the model why");
+        assert_eq!(options[4].choice, ApprovalChoice::Deny);
+    }
+
+    #[test]
+    fn approval_list_shows_four_and_scrolls_for_the_fifth() {
+        assert_eq!(approval_list_window_start(0, 5), 0);
+        assert_eq!(approval_list_window_start(3, 5), 0);
+        assert_eq!(approval_list_window_start(4, 5), 1);
+        assert_eq!(approval_list_window_start(0, 4), 0);
+        assert_eq!(approval_list_window_start(2, 3), 0);
+    }
+
+    #[test]
+    fn approval_selection_moves_and_clamps_at_the_ends() {
+        let mut state = TuiState::new("test-session".to_string(), "test-model".to_string(), 0);
+        state.pending_approval = Some((
+            "run-x".to_string(),
+            "call_1:shell:{\"command\":\"echo hi\"}".to_string(),
+        ));
+        assert_eq!(state.approval_list.selected(), Some(0));
+        move_approval_selection(&mut state, -1);
+        assert_eq!(state.approval_list.selected(), Some(0));
+        move_approval_selection(&mut state, 1);
+        assert_eq!(state.approval_list.selected(), Some(1));
+        move_approval_selection(&mut state, 10);
+        assert_eq!(state.approval_list.selected(), Some(4));
+        move_approval_selection(&mut state, -10);
+        assert_eq!(state.approval_list.selected(), Some(0));
+    }
+
+    #[test]
+    fn approval_params_pull_the_human_keys_not_the_json() {
+        assert_eq!(
+            approval_params(
+                "image",
+                "{\"name\":\"capability-test-apple\",\"size\":\"square\",\"prompt\":\"a blue square\"}"
+            ),
+            vec![
+                ("name".to_string(), "capability-test-apple".to_string()),
+                ("size".to_string(), "square".to_string()),
+                ("prompt".to_string(), "a blue square".to_string()),
+            ]
+        );
+        assert_eq!(
+            approval_params("shell", "{\"command\":\"cargo test -- --nocapture\"}"),
+            vec![(
+                "command".to_string(),
+                "cargo test -- --nocapture".to_string()
+            )]
+        );
+        assert!(
+            approval_params("weird_tool", "{\"opaque\":true}").is_empty(),
+            "unknown args stay off the card instead of dumping JSON"
+        );
+    }
+
+    #[test]
+    fn parking_an_approval_hides_only_its_queued_row() {
+        let mut blocks = vec![
+            TranscriptBlock {
+                kind: BlockKind::ToolCall {
+                    name: "shell".to_string(),
+                    args: "{\"command\":\"echo hi\"}".to_string(),
+                    ok: None,
+                    call_id: "call_1".to_string(),
+                    started: None,
+                    duration: None,
+                    error: None,
+                    tokens: None,
+                    expanded: false,
+                    output: Vec::new(),
+                },
+            },
+            TranscriptBlock {
+                kind: BlockKind::ToolCall {
+                    name: "shell".to_string(),
+                    args: "{\"command\":\"echo hi\"}".to_string(),
+                    ok: Some(true),
+                    call_id: "call_0".to_string(),
+                    started: Some(std::time::Instant::now()),
+                    duration: None,
+                    error: None,
+                    tokens: None,
+                    expanded: false,
+                    output: Vec::new(),
+                },
+            },
+        ];
+        remove_queued_card(&mut blocks, "shell", "{\"command\":\"echo hi\"}");
+        assert_eq!(blocks.len(), 1, "only the queued card goes");
+        assert!(matches!(
+            &blocks[0].kind,
+            BlockKind::ToolCall { call_id, .. } if call_id == "call_0"
+        ));
+    }
 }
 
 /// plain-language rendering of a pending tool call for the approval card:
@@ -2949,6 +3290,32 @@ fn json_string_field(args: &str, key: &str) -> Option<String> {
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
+}
+
+/// Aligned key:value params for the pending approval card, pulled from
+/// the tool's raw args JSON. Well-known keys map to the one-liner a human
+/// would write for the call (`name`, `url`, `path`, `command`, `type`,
+/// `size`, `prompt`); anything else shows nothing, so the card never
+/// falls back to dumping the raw JSON. At most five rows.
+fn approval_params(tool: &str, args: &str) -> Vec<(String, String)> {
+    let keys: &[&str] = match tool {
+        "shell" => &["command"],
+        "read_file" | "write_file" => &["path"],
+        _ => &["name", "url", "path", "command", "type", "size", "prompt"],
+    };
+    let mut out = Vec::new();
+    for key in keys {
+        if let Some(v) = json_string_field(args, key) {
+            let v = v.trim();
+            if !v.is_empty() {
+                out.push((key.to_string(), v.to_string()));
+            }
+        }
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    out
 }
 
 fn describe_tool_action(tool: &str, args: &str) -> (String, String) {
@@ -3026,6 +3393,11 @@ impl TuiState {
             status_line: String::from("ready"),
             is_inputting: false,
             pending_approval: None,
+            approval_list: {
+                let mut s = ListState::default();
+                s.select(Some(0));
+                s
+            },
             pending_ui_approval: None,
             secrets_form: None,
             form_fill: None,
@@ -3772,6 +4144,26 @@ fn event_run_id(ev: &RuntimeErrorEvent) -> Option<&str> {
     }
 }
 
+/// drop the still-queued tool card for a call that just parked on
+/// approval, newest first. the approval card replaces it while the
+/// decision is pending; a grant re-creates the card at ToolStarted,
+/// so nothing is lost.
+fn remove_queued_card(blocks: &mut Vec<TranscriptBlock>, tool: &str, args: &str) {
+    if let Some(pos) = blocks.iter().rposition(|block| {
+        matches!(
+            &block.kind,
+            BlockKind::ToolCall {
+                name: pending_name,
+                args: pending_args,
+                started: None,
+                ..
+            } if pending_name == tool && pending_args == args
+        )
+    }) {
+        blocks.remove(pos);
+    }
+}
+
 /// find the pending (unstarted) tool card for a `ToolStarted` event, newest
 /// first. two identical concurrent calls announce two pending cards; the
 /// start that arrives next belongs to the most recently announced one. an
@@ -4244,16 +4636,27 @@ impl TuiState {
                 // background runs were filtered above, so this is always
                 // the visible session.
                 let (tool, sentence, target) = self.park_approval(run_id, scope);
+                // The call's Queued row leaves the transcript while the
+                // card is up: one call, one card, no duplicate JSON row
+                // above it. Grant re-creates the card at ToolStarted.
+                if let Some((_, parked_tool, parked_args)) = parse_scope(scope) {
+                    remove_queued_card(&mut self.blocks, parked_tool, parked_args);
+                }
+                let args = parse_scope(scope)
+                    .map(|(_, _, a)| a.to_string())
+                    .unwrap_or_default();
                 self.blocks.push(TranscriptBlock {
                     kind: BlockKind::Approval {
                         tool,
                         sentence,
                         target,
+                        args,
                         decision: None,
                     },
                 });
                 self.scroll_to_bottom();
                 self.pending_approval = Some((run_id.clone(), scope.clone()));
+                self.approval_list.select(Some(0));
                 self.status_line = "permission required".into();
             }
             // sibling decision, resolved elsewhere (another client, a
@@ -4262,13 +4665,15 @@ impl TuiState {
             RuntimeErrorEvent::ApprovalGranted { run_id, .. } => {
                 self.approvals.remove(run_id);
                 self.tabs.set_approval(run_id, false);
-                self.resolve_approval_block(Some(true));
+                // A grant that arrived elsewhere carries no scope word;
+                // once is the narrowest honest reading.
+                self.resolve_approval_block(Some(ApprovalDecision::Once));
                 self.pending_approval = None;
             }
             RuntimeErrorEvent::ApprovalDenied { run_id, .. } => {
                 self.approvals.remove(run_id);
                 self.tabs.set_approval(run_id, false);
-                self.resolve_approval_block(Some(false));
+                self.resolve_approval_block(Some(ApprovalDecision::Denied));
                 self.pending_approval = None;
             }
             // ask_user parked the run: same decision pattern as approval,
@@ -4477,8 +4882,8 @@ impl TuiState {
     }
 
     /// collapse the newest still-pending approval card to its resolved marker
-    /// (`● approved` / `● denied`)
-    fn resolve_approval_block(&mut self, decision: Option<bool>) {
+    /// (`✓ image · allowed once` / `✕ image · denied`)
+    fn resolve_approval_block(&mut self, decision: Option<ApprovalDecision>) {
         self.resolve_approval_block_for(None, decision);
     }
 
@@ -4486,7 +4891,11 @@ impl TuiState {
     /// tool name, the newest pending card FOR THAT TOOL collapses - resolving
     /// purely by recency collapsed the wrong card when two runs (parallel/
     /// background) had pending cards. no tool name -> newest pending, as before.
-    fn resolve_approval_block_for(&mut self, tool: Option<&str>, decision: Option<bool>) {
+    fn resolve_approval_block_for(
+        &mut self,
+        tool: Option<&str>,
+        decision: Option<ApprovalDecision>,
+    ) {
         if let Some(block) = self.blocks.iter_mut().rev().find(|b| match &b.kind {
             BlockKind::Approval {
                 tool: t,
@@ -5867,10 +6276,12 @@ fn switch_to_run(state: &mut TuiState, session: &Arc<Session>, id: &str, verb: &
                         tool: tool.clone(),
                         sentence,
                         target,
+                        args: args.clone(),
                         decision: None,
                     },
                 });
                 state.pending_approval = Some((id.to_string(), scope.clone()));
+                state.approval_list.select(Some(0));
             }
             None => state.pending_approval = None,
         }
@@ -8319,6 +8730,17 @@ fn render_shortcuts(f: &mut Frame, area: Rect, state: &TuiState) {
 /// fallback row so the two can't drift.
 const COMPOSER_PLACEHOLDER: &str = "Ask anything, 'Fix broken tests'";
 
+/// The placeholder the composer shows when the draft is empty. While an
+/// approval is pending the composer is paused, so it says why instead of
+/// inviting a message that would only queue behind the decision.
+fn composer_placeholder(state: &TuiState) -> &'static str {
+    if state.pending_approval.is_some() || state.pending_ui_approval.is_some() {
+        "Approval pending..."
+    } else {
+        COMPOSER_PLACEHOLDER
+    }
+}
+
 /// Draw the input box at the bottom.
 /// The composer text with its cursor marker, no chrome. Shared by the
 /// bottom input row and the splash's centered input so both always show
@@ -8371,7 +8793,7 @@ fn composer_line_spans(
     // the raw draft instead.
     if state.input.is_empty() && first {
         spans.push(Span::styled(
-            COMPOSER_PLACEHOLDER,
+            composer_placeholder(state),
             Style::default().fg(th.dim).add_modifier(Modifier::ITALIC),
         ));
         if state.is_inputting {
@@ -8471,7 +8893,7 @@ fn bordered_row(
 fn composer_prompt_spans(state: &TuiState, th: &theme::Theme, max_w: usize) -> Vec<Span<'static>> {
     if state.input.is_empty() {
         let mut spans = vec![Span::styled(
-            COMPOSER_PLACEHOLDER,
+            composer_placeholder(state),
             Style::default().fg(th.dim).add_modifier(Modifier::ITALIC),
         )];
         if state.is_inputting {
@@ -10677,54 +11099,81 @@ fn render_block(
             tool,
             sentence,
             target,
+            args,
             decision,
         } => {
             // Prose-first rule: agent-proposed destructive actions are asked in
             // prose in the transcript and answered in prose in the composer. This
             // gate card is only for capability-gated tools, and it renders inline in
             // transcript flow - never as a modal over it.
-            // Resolved cards collapse to a dim one-line marker; the pending card is
-            // the amber surface, and the tool intent above stays calm.
+            // Resolved cards collapse to a dim one-line marker naming the
+            // scope picked; the pending card is the amber surface, one
+            // unified card with a continuous rail and aligned key:value
+            // params, and the tool intent above stays calm. The list the
+            // operator actually answers lives in the activity strip above
+            // the composer; this card is the durable record of it.
             match decision {
-                Some(true) => lines.push(Line::from(vec![
-                    Span::styled(
-                        "✓ Granted",
-                        Style::default().fg(th.success).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" · {tool}"), Style::default().fg(th.dim)),
-                ])),
-                Some(false) => lines.push(Line::from(vec![
-                    Span::styled(
-                        "✕ Denied",
-                        Style::default().fg(th.failure).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" · {tool}"), Style::default().fg(th.dim)),
-                ])),
+                Some(d) => {
+                    let (glyph, colour) = match d {
+                        ApprovalDecision::Denied => ("✕", th.failure),
+                        _ => ("✓", th.success),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            glyph,
+                            Style::default().fg(colour).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" {tool} · {}", d.resolved_phrase()),
+                            Style::default().fg(th.dim),
+                        ),
+                    ]))
+                }
                 None => {
-                    // The decision itself lives in the activity strip above the
-                    // composer: one surface, always visible, with its key
-                    // contract drawn from the interaction. The transcript keeps
-                    // a calm reference where the call happened instead of a
-                    // second copy of the same prompt.
-                    lines.push(Line::from(vec![Span::styled(
-                        format!("⚠ Permission required · {tool}"),
-                        Style::default().fg(th.warning).add_modifier(Modifier::BOLD),
-                    )]));
-                    for sline in sentence.lines().take(2) {
-                        lines.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(sline.to_string(), Style::default().fg(th.body)),
-                        ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("┃ ", Style::default().fg(th.warning)),
+                        Span::styled(
+                            format!("Approval required · {tool}"),
+                            Style::default().fg(th.warning).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    let params = approval_params(tool, args);
+                    if params.is_empty() {
+                        // No mappable params: the sentence is the card,
+                        // never the raw args JSON.
+                        for sline in sentence.lines().take(2) {
+                            lines.push(Line::from(vec![
+                                Span::styled("┃ ", Style::default().fg(th.warning)),
+                                Span::styled(sline.to_string(), Style::default().fg(th.body)),
+                            ]));
+                        }
+                    } else {
+                        // Aligned key:value rows, values wrapped under the
+                        // value column so the rail never breaks.
+                        let key_w = params
+                            .iter()
+                            .map(|(k, _)| k.chars().count())
+                            .max()
+                            .unwrap_or(0);
+                        let width = (term_width as usize).saturating_sub(2 + key_w + 2).max(8);
+                        for (key, value) in &params {
+                            let pad = " ".repeat(key_w.saturating_sub(key.chars().count()));
+                            let chunks = wrap_words(value, width);
+                            for (i, chunk) in chunks.iter().enumerate() {
+                                let head = if i == 0 {
+                                    format!("{key}:{pad} ")
+                                } else {
+                                    format!("{}  ", " ".repeat(key_w))
+                                };
+                                lines.push(Line::from(vec![
+                                    Span::styled("┃ ", Style::default().fg(th.warning)),
+                                    Span::styled(head, Style::default().fg(th.dim)),
+                                    Span::styled(chunk.clone(), Style::default().fg(th.body)),
+                                ]));
+                            }
+                        }
                     }
-                    let target = target.trim();
-                    if !target.is_empty() {
-                        let room = (term_width as usize).saturating_sub(6).max(8);
-                        let shown: String = target.chars().take(room).collect();
-                        lines.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(shown, Style::default().fg(th.dim)),
-                        ]));
-                    }
+                    let _ = target;
                 }
             }
         }
@@ -15154,7 +15603,7 @@ fn tui_loop(
                 }
                 // n/N walk the last search's hits from the transcript, but
                 // only on an empty idle composer: with text present `n` is
-                // just a letter, and an approval card uses it to deny.
+                // just a letter, and an approval card owns its keys.
                 if key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N'))
                     && state.input.is_empty()
@@ -15174,6 +15623,53 @@ fn tui_loop(
                     state.tick();
                     terminal.draw(|f| render(state, f))?;
                     continue;
+                }
+                // Approval list owns Up/Down/j/k/Enter while it is up: the
+                // prompt is the only focused surface, so arrows move the
+                // list instead of scrolling history and Enter confirms
+                // instead of sending a draft. Esc still denies through its
+                // own arm below. Trust pick open means the trust keys own
+                // this turn instead.
+                if state.pending_approval.is_some() && state.trust_choice.is_none() {
+                    match key.code {
+                        KeyCode::Up if key.modifiers.is_empty() => {
+                            move_approval_selection(state, -1);
+                            state.tick();
+                            terminal.draw(|f| render(state, f))?;
+                            continue;
+                        }
+                        KeyCode::Down if key.modifiers.is_empty() => {
+                            move_approval_selection(state, 1);
+                            state.tick();
+                            terminal.draw(|f| render(state, f))?;
+                            continue;
+                        }
+                        KeyCode::Char('k') | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                            move_approval_selection(
+                                state,
+                                if key.code == KeyCode::Char('k') {
+                                    -1
+                                } else {
+                                    1
+                                },
+                            );
+                            state.tick();
+                            terminal.draw(|f| render(state, f))?;
+                            continue;
+                        }
+                        KeyCode::Enter => {
+                            let choice = approval_options(state)
+                                .get(state.approval_list.selected().unwrap_or(0))
+                                .map(|o| o.choice);
+                            if let Some(choice) = choice {
+                                decide_approval(state, &session, tx, choice);
+                            }
+                            state.tick();
+                            terminal.draw(|f| render(state, f))?;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 match key.code {
                     KeyCode::Char(c) => {
@@ -15210,126 +15706,10 @@ fn tui_loop(
                             terminal.draw(|f| render(state, f))?;
                             continue;
                         } else if state.pending_approval.is_some() {
-                            // Approval card: a approve, d deny, t trust scope,
-                            // Esc deny. (y/n kept as aliases.)
-                            match c {
-                                't' | 'T' => {
-                                    let tool = state
-                                        .pending_approval
-                                        .as_ref()
-                                        .and_then(|(_, scope)| parse_scope(scope))
-                                        .map(|(_, tool, _)| tool.to_string());
-                                    if let Some(tool) = tool {
-                                        state.trust_choice = Some(tool);
-                                        state.status_line =
-                                            "trust this tool: [s] this session · [a] always".into();
-                                    }
-                                }
-                                'y' | 'Y' | 's' | 'S' | 'a' | 'A' => {
-                                    if let Some((run, scope)) = state.pending_approval.take() {
-                                        // How far this answer reaches. Every
-                                        // choice is bound to this exact
-                                        // invocation: the tool and these
-                                        // argument bytes.
-                                        let choice = match c {
-                                            'y' | 'Y' => {
-                                                pantheon_api::approval::InvocationChoice::Once
-                                            }
-                                            's' | 'S' => {
-                                                pantheon_api::approval::InvocationChoice::Session
-                                            }
-                                            _ => pantheon_api::approval::InvocationChoice::Always,
-                                        };
-                                        if settle_approval_card(
-                                            state,
-                                            &session.supervisor,
-                                            &run,
-                                            &scope,
-                                            true,
-                                        )
-                                        .is_ok()
-                                        {
-                                            // The ledger grant settles this
-                                            // parked call; this records what
-                                            // the answer covers beyond it.
-                                            session.remember_scope_choice(&scope, choice);
-
-                                            let tool =
-                                                parse_scope(&scope).map(|(_, t, _)| t.to_string());
-                                            if let Some(tool) = tool.as_deref() {
-                                                // Record the answer on the
-                                                // activity surface: the prompt
-                                                // clears, one calm line says
-                                                // what was decided.
-                                                let _ = state.activity.settle(
-                                                    state::InteractionKind::Approval,
-                                                    &format!("tool:{tool}"),
-                                                    state::Outcome::Granted,
-                                                    bg::now_ms(),
-                                                );
-                                            }
-                                            state.resolve_approval_block_for(
-                                                tool.as_deref(),
-                                                Some(true),
-                                            );
-                                            state.status_line =
-                                                format!("granted ({}); resuming", choice.as_str());
-                                            // Resume: chat_turn with empty
-                                            // message rebuilds from the ledger
-                                            // and continues the loop.
-                                            resume_parked_turn(state, &session, tx, &run);
-                                        }
-                                        // On error the card stays pending
-                                        // with the failure on the status
-                                        // line (see settle_approval_card):
-                                        // never resume a still-parked run.
-                                    }
-                                }
-                                'd' | 'D' | 'n' | 'N' => {
-                                    if let Some((run, scope)) = state.pending_approval.take() {
-                                        if settle_approval_card(
-                                            state,
-                                            &session.supervisor,
-                                            &run,
-                                            &scope,
-                                            false,
-                                        )
-                                        .is_ok()
-                                        {
-                                            let tool =
-                                                parse_scope(&scope).map(|(_, t, _)| t.to_string());
-                                            if let Some(tool) = tool.as_deref() {
-                                                let _ = state.activity.settle(
-                                                    state::InteractionKind::Approval,
-                                                    &format!("tool:{tool}"),
-                                                    state::Outcome::Denied,
-                                                    bg::now_ms(),
-                                                );
-                                            }
-                                            state.resolve_approval_block_for(
-                                                tool.as_deref(),
-                                                Some(false),
-                                            );
-                                            state.status_line = "denied".into();
-                                            state.ready = true;
-                                            state.active_run = None;
-                                            // Deny cancels the parked run, like
-                                            // Esc deny: without this a d-deny
-                                            // could start a new turn while the
-                                            // parked worker was still cleaning up.
-                                            session
-                                                .cancel_current_run(&run, "user denied approval");
-                                            // Deny ends the parked turn without a
-                                            // TurnComplete event, so drain here.
-                                            drain_queued_message(state, &session, tx);
-                                        }
-                                        // On error the card stays pending:
-                                        // never cancel a run whose denial
-                                        // never landed.
-                                    }
-                                }
-                                _ => {}
-                            }
+                            // Approval list owns the decision now: Up/Down
+                            // move, Enter confirms, Esc denies. Typed keys
+                            // do nothing while it is up, so a stray `d` can
+                            // never deny a call the operator never chose.
                         } else if state.pending_ui_approval.is_some() {
                             // UI approval card: a approve, d deny.
                             // (y/n kept as aliases, mirroring the approval card.)
@@ -15514,7 +15894,10 @@ fn tui_loop(
                                 .is_ok()
                                 {
                                     let tool = parse_scope(&scope).map(|(_, t, _)| t.to_string());
-                                    state.resolve_approval_block_for(tool.as_deref(), Some(false));
+                                    state.resolve_approval_block_for(
+                                        tool.as_deref(),
+                                        Some(ApprovalDecision::Denied),
+                                    );
                                     session.cancel_current_run(
                                         &run,
                                         "user pressed esc during approval",
@@ -16210,8 +16593,10 @@ fn export_transcript(blocks: &[TranscriptBlock], session_id: &str, format: &str)
                     "{tool}: {sentence} [{}]",
                     match decision {
                         None => "pending",
-                        Some(true) => "approved",
-                        Some(false) => "denied",
+                        Some(ApprovalDecision::Once) => "allowed once",
+                        Some(ApprovalDecision::Session) => "allowed for session",
+                        Some(ApprovalDecision::Always) => "always allowed",
+                        Some(ApprovalDecision::Denied) => "denied",
                     }
                 ),
             ),
@@ -20320,6 +20705,7 @@ mod picker_render_tests {
                 tool: "shell".to_string(),
                 sentence: "Run this command?".to_string(),
                 target: "rm x".to_string(),
+                args: "{\"command\":\"rm x\"}".to_string(),
                 decision: None,
             },
         };
@@ -20335,8 +20721,104 @@ mod picker_render_tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Permission required"), "got: {text}");
+        assert!(text.contains("Approval required · shell"), "got: {text}");
+        assert!(text.contains("command: rm x"), "got: {text}");
+        assert!(
+            text.contains('┃'),
+            "the rail must run the whole card: {text}"
+        );
+        assert!(
+            !text.contains("{\"command\""),
+            "no raw JSON on the card: {text}"
+        );
         assert!(lines.len() > 1, "card must be transcript lines: {text}");
+    }
+
+    #[test]
+    fn approval_card_params_wrap_under_the_value_column() {
+        let th = theme::Theme::pantheon();
+        let mut img = crate::richtext::ImagePaintState::new();
+        let mut ctx = BlockRenderCtx {
+            th: &th,
+            img: &mut img,
+            term_width: 40,
+            live_tokens: 0,
+            agent_label: "Pantheon",
+        };
+        let block = TranscriptBlock {
+            kind: BlockKind::Approval {
+                tool: "image".to_string(),
+                sentence: "image wants to run:".to_string(),
+                target: String::new(),
+                args: "{\"name\":\"capability-test-apple\",\"size\":\"square\",\"prompt\":\"a simple test card with the word TEST centered\"}".to_string(),
+                decision: None,
+            },
+        };
+        let mut lines: Vec<Line> = Vec::new();
+        render_block(&mut lines, &block, false, false, &mut ctx);
+        let text = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("name:   capability-test-apple"),
+            "got: {text}"
+        );
+        assert!(text.contains("prompt: a simple test card"), "got: {text}");
+        assert!(text.contains("TEST centered"), "wrapped value kept: {text}");
+        for line in lines.iter() {
+            let first = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
+            assert_eq!(first, "┃ ", "every card line carries the rail: {text}");
+        }
+    }
+
+    #[test]
+    fn approval_card_resolves_to_one_scoped_line() {
+        let th = theme::Theme::pantheon();
+        let mut img = crate::richtext::ImagePaintState::new();
+        let mut ctx = BlockRenderCtx {
+            th: &th,
+            img: &mut img,
+            term_width: 84,
+            live_tokens: 0,
+            agent_label: "Pantheon",
+        };
+        for (decision, want) in [
+            (ApprovalDecision::Once, "✓ image · allowed once"),
+            (ApprovalDecision::Session, "✓ image · allowed for session"),
+            (ApprovalDecision::Always, "✓ image · always allowed"),
+            (ApprovalDecision::Denied, "✕ image · denied"),
+        ] {
+            let block = TranscriptBlock {
+                kind: BlockKind::Approval {
+                    tool: "image".to_string(),
+                    sentence: "image wants to run:".to_string(),
+                    target: String::new(),
+                    args: "{}".to_string(),
+                    decision: Some(decision),
+                },
+            };
+            let mut lines: Vec<Line> = Vec::new();
+            render_block(&mut lines, &block, false, false, &mut ctx);
+            let text = lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(lines.len(), 1, "one resolved line: {text}");
+            assert!(text.contains(want), "got: {text}");
+        }
     }
 
     #[test]
@@ -21099,13 +21581,14 @@ mod streaming_response_tests {
                 tool: tool.into(),
                 sentence: "run it".into(),
                 target: "x".into(),
+                args: "{}".into(),
                 decision: None,
             },
         };
         state.blocks.push(card("shell"));
         state.blocks.push(card("read_file"));
-        state.resolve_approval_block_for(Some("shell"), Some(false));
-        let decisions: Vec<Option<bool>> = state
+        state.resolve_approval_block_for(Some("shell"), Some(ApprovalDecision::Denied));
+        let decisions: Vec<Option<ApprovalDecision>> = state
             .blocks
             .iter()
             .map(|b| match &b.kind {
@@ -21115,7 +21598,7 @@ mod streaming_response_tests {
             .collect();
         assert_eq!(
             decisions,
-            vec![Some(false), None],
+            vec![Some(ApprovalDecision::Denied), None],
             "the older shell card, not the newest card, must resolve"
         );
     }

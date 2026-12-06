@@ -356,13 +356,12 @@ impl Interaction {
     /// the handler all read one of these; adding a key means adding it here.
     pub fn hints(&self) -> Vec<Hint> {
         match self.kind {
+            // The approval list owns the decision: arrows move, Enter
+            // confirms, Esc denies. No key letters any more.
             InteractionKind::Approval => vec![
-                Hint::new("y", "once"),
-                Hint::new("s", "session"),
-                Hint::new("a", "always"),
-                Hint::new("d", "deny"),
-                Hint::new("t", "trust…"),
-                Hint::new("esc", "cancel"),
+                Hint::new("↑↓", "move"),
+                Hint::new("enter", "confirm"),
+                Hint::new("esc", "deny"),
             ],
             InteractionKind::Confirmation => vec![
                 Hint::new("a", "yes"),
