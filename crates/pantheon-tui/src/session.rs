@@ -9250,13 +9250,21 @@ fn render_command_result(
     let announce_color = if failed { th.failure } else { th.success };
     for raw in body.iter().take(MAX_LINES) {
         if let Some(text) = raw.trim_start().strip_prefix(ANNOUNCE_MARK) {
-            lines.push(Line::from(vec![
-                Span::styled("  └ ", Style::default().fg(announce_color)),
-                Span::styled(
-                    clip_to_width(text.trim(), width.saturating_sub(4)),
-                    Style::default().fg(announce_color),
-                ),
-            ]));
+            // An announce is a sentence, not a label:value row, so it wraps
+            // instead of clipping: at phone widths clip_to_width cut it
+            // mid-word ("saved as your defa…"). Continuation lines indent
+            // to align under the text after "└ ".
+            let avail = width.saturating_sub(4);
+            for (i, chunk) in wrap_announce_text(text.trim(), avail)
+                .into_iter()
+                .enumerate()
+            {
+                let prefix = if i == 0 { "  └ " } else { "    " };
+                lines.push(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(announce_color)),
+                    Span::styled(chunk, Style::default().fg(announce_color)),
+                ]));
+            }
         }
     }
     let mut last_blank = true; // no blank line right under the echo
@@ -9356,6 +9364,59 @@ fn command_line_is_error(line: &str) -> bool {
         || line.starts_with("error:")
         || line.starts_with("Error:")
         || line.starts_with("failed")
+}
+
+/// Word-wrap an announce sentence to `avail` columns. Unlike
+/// `clip_to_width`, nothing is lost: a single word longer than the width
+/// is split into width-sized pieces first, so no emitted line is over-wide.
+fn wrap_announce_text(text: &str, avail: usize) -> Vec<String> {
+    let avail = avail.max(1);
+    let mut words: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let mut rest = word;
+        while rest.chars().map(crate::markdown::char_width).sum::<usize>() > avail {
+            let mut head = String::new();
+            let mut head_w = 0usize;
+            let mut cut = 0usize;
+            for c in rest.chars() {
+                let w = crate::markdown::char_width(c);
+                if head_w + w > avail {
+                    break;
+                }
+                head.push(c);
+                head_w += w;
+                cut += c.len_utf8();
+            }
+            if cut == 0 {
+                break;
+            }
+            words.push(head);
+            rest = &rest[cut..];
+        }
+        if !rest.is_empty() {
+            words.push(rest.to_string());
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut used = 0usize;
+    for word in &words {
+        let w: usize = word.chars().map(crate::markdown::char_width).sum();
+        if used > 0 && used + 1 + w > avail {
+            out.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        if used > 0 {
+            line.push(' ');
+            used += 1;
+        }
+        line.push_str(word);
+        used += w;
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line);
+    }
+    out
 }
 
 /// Clip a line to the width with an ellipsis. Values are cut, never wrapped:
@@ -13033,6 +13094,7 @@ fn tui_loop(
                                     &row.provider_id,
                                     &row.provider_label,
                                     &row.model_id,
+                                    true,
                                 );
                             }
                         }
@@ -14810,6 +14872,7 @@ fn apply_model_switch(
     provider: &str,
     provider_label: &str,
     model: &str,
+    from_picker: bool,
 ) {
     // `custom:<name>` is config sugar; the runtime and the key env want the
     // canonical id.
@@ -14820,14 +14883,19 @@ fn apply_model_switch(
         return;
     }
     // A declared-models provider can still serve more than it lists, but a
-    // typo should not cost a full turn to discover.
-    if let Some(p) = pantheon_providers::catalog::provider(provider) {
-        let declared: Vec<&str> = p.models.iter().map(|m| m.model.as_str()).collect();
-        if !declared.is_empty() && !declared.contains(&model) {
-            state.add_status(format!(
-                "warning: {model} is not in {provider}'s declared models ({})",
-                declared.join(", ")
-            ));
+    // typo should not cost a full turn to discover. Only for typed forms:
+    // a picker choice came from the provider's own live list, so Pantheon
+    // just offered it — warning it is not in the static catalog would be
+    // contradicting itself (complaint 26).
+    if !from_picker {
+        if let Some(p) = pantheon_providers::catalog::provider(provider) {
+            let declared: Vec<&str> = p.models.iter().map(|m| m.model.as_str()).collect();
+            if !declared.is_empty() && !declared.contains(&model) {
+                state.add_status(format!(
+                    "warning: {model} is not in {provider}'s declared models ({})",
+                    declared.join(", ")
+                ));
+            }
         }
     }
     state.model = format!("{provider}/{model}");
@@ -14861,21 +14929,18 @@ fn apply_model_switch(
         // one.
         state.add_status("this switch applies to the next turn".into());
     }
-    // `/model` saves as the default for new sessions, Claude-style: the
-    // switch lands live in this session and `[model]` is rewritten so the
-    // next session starts on it. A failed save is said plainly instead of
-    // claiming the default changed.
-    match persist_model_choice(&crate::terminal::data_dir(), provider, model) {
-        Ok(()) => state.announce_command(
-            "/model",
-            format!(
-                "Set model to {provider_label} · {model} and saved as your default for new sessions"
-            ),
+    // `/model` is session-only: switching within a session does not save
+    // it as the default model. The default is written only by
+    // `pantheon model` (and `pantheon agent model`), which is the one place
+    // config changes. `persist_model_choice` stays for an explicit save
+    // command; nothing calls it from a picker or a typed /model any more.
+    let _ = persist_model_choice;
+    state.announce_command(
+        "/model",
+        format!(
+            "Set model to {provider_label} · {model} for this session; the default model is unchanged"
         ),
-        Err(e) => state.add_status(format!(
-            "Set model to {provider_label} · {model} for this session; saving it failed: {e}"
-        )),
-    }
+    );
     // Key warning against the *resolved* key env var, not only a catalog row's
     // explicit `key_env`: the default `PANTHEON_KEY_<ID>` and custom-provider keys get
     // the same warning before the first 401. `<data_dir>/.env` counts as set - the
@@ -16373,7 +16438,7 @@ fn handle_slash_inner(
             return;
         };
         let label = provider_display(&provider);
-        apply_model_switch(state, session, &provider, &label, &model);
+        apply_model_switch(state, session, &provider, &label, &model, false);
         return;
     }
     if cmd == "/reasoning" {
@@ -19973,6 +20038,64 @@ mod slash_dispatch_tests {
         cmd_lines(state)
     }
 
+    /// Every status line and command-result line a switch produced, in
+    /// order, so warning tests can see the warnings that sit under the
+    /// announce instead of only the last block.
+    fn all_lines(state: &TuiState) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for block in &state.blocks {
+            match &block.kind {
+                BlockKind::Status(text) => out.push(text.clone()),
+                BlockKind::Command { lines, .. } => out.extend(lines.iter().cloned()),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn typed_model_switch_is_session_only_and_warns_on_undeclared() {
+        // openai is a static catalog provider with declared models, so the
+        // warning can fire here; llm-router is a user custom provider and
+        // is not in the test catalog at all
+        let (mut s, sess, tx) = fixture("model-typed");
+        let lines = run(&mut s, &sess, &tx, "/model openai testers");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("for this session; the default model is unchanged")),
+            "typed /model must say session-only: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("saved as your default")),
+            "typed /model must never claim a save: {lines:?}"
+        );
+        // a typed model the catalog does not declare is a possible typo:
+        // the warning stays for typed forms
+        let all = all_lines(&s);
+        assert!(
+            all.iter()
+                .any(|l| l.contains("warning: testers is not in openai's declared models")),
+            "typed /model must warn on an undeclared model: {all:?}"
+        );
+    }
+
+    #[test]
+    fn picker_model_switch_skips_the_undeclared_warning() {
+        let (mut s, sess, _tx) = fixture("model-picker");
+        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "testers", true);
+        let all = all_lines(&s);
+        assert!(
+            !all.iter().any(|l| l.contains("is not in openai's declared models")),
+            "a picker choice came from the provider's own live list, so the catalog warning must not fire: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|l| l.contains("for this session; the default model is unchanged")),
+            "picker /model is session-only too: {all:?}"
+        );
+    }
+
     #[test]
     fn temp_command_requests_relaunch_and_shutdown() {
         let (mut s, sess, tx) = fixture("temp");
@@ -21029,6 +21152,59 @@ mod palette_tests {
         let mut report: Vec<Line> = Vec::new();
         render_command_result(&mut report, &["theme: light".to_string()], false, &th, 100);
         assert!(report.iter().all(|l| !l.spans[0].content.contains('└')));
+    }
+
+    #[test]
+    fn announcement_wraps_instead_of_clipping_at_phone_width() {
+        let th = crate::session::theme::Theme::pantheon();
+        let mut lines: Vec<Line> = Vec::new();
+        render_command_result(
+            &mut lines,
+            &[format!(
+                "{ANNOUNCE_MARK} Set model to LLM Router · testers and saved as your default for new sessions"
+            )],
+            false,
+            &th,
+            40,
+        );
+        // join lines with a space and normalise whitespace: the gutter and
+        // the continuation indent are layout, not part of the sentence
+        let text: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("saved as your default for new sessions"),
+            "full announce must survive at 40 cols, got: {text:?}"
+        );
+        assert!(
+            !text.contains('…'),
+            "announce must wrap, never clip with an ellipsis: {text:?}"
+        );
+        assert!(
+            lines.len() > 1,
+            "long announce must take more than one line at 40 cols: {lines:?}"
+        );
+        assert_eq!(lines[0].spans[0].content.as_ref(), "  └ ");
+        // continuation lines indent to align under the text after "└ "
+        for line in lines.iter().skip(1) {
+            assert_eq!(line.spans[0].content.as_ref(), "    ");
+            assert_eq!(line.spans[1].style.fg, Some(th.success));
+        }
+        // no line runs past the command-result width (term_width - 4)
+        for line in &lines {
+            let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+            assert!(w <= 36, "line over-wide at 40 cols: {line:?}");
+        }
     }
 }
 
