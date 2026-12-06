@@ -4431,6 +4431,7 @@ pub mod supervisor {
                     enabled: true,
                     sandbox: crate::plugins::PluginSandbox::default(),
                     provider: None,
+                    source: None,
                 },
                 location: PluginLocation::User,
                 root: root.to_path_buf(),

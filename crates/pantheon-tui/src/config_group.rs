@@ -10224,9 +10224,18 @@ pub mod plugins_verb {
                 "bundled with Pantheon".to_string()
             }
             Toggle::ManifestFlag | Toggle::ApprovalGated => {
-                match discovered.as_ref().and_then(|p| p.manifest.sha.clone()) {
-                    Some(sha) => format!("catalog ({sha})"),
-                    None => "local directory".to_string(),
+                match discovered.as_ref().and_then(|p| p.manifest.source.clone()) {
+                    Some(source) if source == "catalog" => {
+                        match discovered.as_ref().and_then(|p| p.manifest.sha.clone()) {
+                            Some(sha) => format!("catalog ({sha})"),
+                            None => "catalog".to_string(),
+                        }
+                    }
+                    Some(source) => source,
+                    None => match discovered.as_ref().and_then(|p| p.manifest.sha.clone()) {
+                        Some(sha) => format!("catalog ({sha})"),
+                        None => "local directory".to_string(),
+                    },
                 }
             }
         };
@@ -10440,6 +10449,21 @@ pub mod plugins_verb {
                 failed += 1;
                 continue;
             }
+            if installed.is_some_and(|p| {
+                p.manifest
+                    .source
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("github:"))
+            }) {
+                match pantheon_exec::plugins::update_github(target, data_dir) {
+                    Ok(msg) => println!("{msg}"),
+                    Err(e) => {
+                        eprintln!("plugins update: '{target}': {e}");
+                        failed += 1;
+                    }
+                }
+                continue;
+            }
             if installed.is_some_and(|p| p.manifest.sha.is_none()) {
                 eprintln!(
                     "plugins update: '{target}' did not come from the catalog; update it in its own repository"
@@ -10462,14 +10486,15 @@ pub mod plugins_verb {
 
     fn plugins_help() {
         eprintln!(
-            "usage: pantheon plugins <list|info|install|update|uninstall|approve|revoke|enable|disable> ..."
+            "usage: pantheon plugins <list|info|install|update|uninstall|remove|approve|revoke|enable|disable> ..."
         );
         eprintln!("  (no subcommand)      interactive toggle screen (TTY) or list (piped)");
         eprintln!("  list [<term>...]     bundled + third-party plugins, kind/version/status");
         eprintln!("  info <name>          one plugin: source, path, tools, approval");
-        eprintln!("  install <name>       install a plugin from the catalog by name");
-        eprintln!("  update <name>|--all  re-install a catalog plugin at the catalog's sha");
+        eprintln!("  install <name|owner/repo|url>  install from the catalog by name, or straight from GitHub");
+        eprintln!("  update <name>|--all  re-install a catalog or GitHub plugin at its latest pin");
         eprintln!("  uninstall <name>     remove a third-party plugin and its config entry");
+        eprintln!("  remove <name>        same as uninstall");
         eprintln!("  approve <name> [--yes]  approve third-party code to run");
         eprintln!("  revoke <name>        drop a recorded approval");
         eprintln!("  enable <name>        enable a plugin");
@@ -10479,6 +10504,23 @@ pub mod plugins_verb {
         eprintln!("third-party tool plugins run only after `approve`;");
         eprintln!("third-party hook plugins are approval-gated");
         eprintln!("(`pantheon extensions approve <name>`).");
+    }
+
+    /// Which installer an `install` argument goes to. Pure, so the rule is
+    /// tested without a data dir or a network call. Catalog names never
+    /// contain `/`; a slash or an https URL means a GitHub address.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum InstallKind {
+        Catalog,
+        Github,
+    }
+
+    pub(crate) fn classify_install(arg: &str) -> InstallKind {
+        if arg.contains('/') || arg.starts_with("https://") {
+            InstallKind::Github
+        } else {
+            InstallKind::Catalog
+        }
     }
 
     /// Entry point called from the verb dispatch in `terminal::run`.
@@ -10516,7 +10558,7 @@ pub mod plugins_verb {
             }
             Some("install") => {
                 if args.len() < 4 {
-                    eprintln!("usage: pantheon plugins install <name>");
+                    eprintln!("usage: pantheon plugins install <name|owner/repo|url>");
                     eprintln!(
                         "catalog plugins: {}",
                         pantheon_exec::plugins::catalog_names().join(", ")
@@ -10525,7 +10567,13 @@ pub mod plugins_verb {
                 }
                 let name = &args[3];
                 let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                if let Err(e) = pantheon_exec::plugins::install_catalog(name, &dd, &project_root) {
+                let result = match classify_install(name) {
+                    InstallKind::Github => pantheon_exec::plugins::install_github(name, &dd),
+                    InstallKind::Catalog => {
+                        pantheon_exec::plugins::install_catalog(name, &dd, &project_root)
+                    }
+                };
+                if let Err(e) = result {
                     eprintln!("plugins install: {e}");
                     std::process::exit(1);
                 }
@@ -10554,13 +10602,15 @@ pub mod plugins_verb {
                     std::process::exit(2);
                 }
             },
-            Some("uninstall") => match args.get(3).filter(|a| !a.starts_with("--")) {
-                Some(name) => cmd_uninstall(&dd, name),
-                None => {
-                    eprintln!("usage: pantheon plugins uninstall <name>");
-                    std::process::exit(2);
+            Some("uninstall") | Some("remove") => {
+                match args.get(3).filter(|a| !a.starts_with("--")) {
+                    Some(name) => cmd_uninstall(&dd, name),
+                    None => {
+                        eprintln!("usage: pantheon plugins uninstall <name>");
+                        std::process::exit(2);
+                    }
                 }
-            },
+            }
             Some("update") => {
                 let all = args.iter().any(|a| a == "--all");
                 let name = args
@@ -10684,6 +10734,28 @@ pub mod plugins_verb {
             let rows = collect_rows(&dd);
             let row = rows.iter().find(|r| r.name == "acme-tool").unwrap();
             assert!(!row.enabled);
+        }
+
+        #[test]
+        fn install_goes_to_github_for_a_slug_or_url_and_catalog_for_a_name() {
+            assert_eq!(classify_install("octo/my-plugin"), InstallKind::Github);
+            assert_eq!(
+                classify_install("https://github.com/octo/my-plugin"),
+                InstallKind::Github
+            );
+            assert_eq!(classify_install("my-plugin"), InstallKind::Catalog);
+            assert_eq!(classify_install("web-search-plus"), InstallKind::Catalog);
+        }
+
+        #[test]
+        fn list_with_zero_third_party_plugins_has_no_third_party_rows() {
+            let dd = scratch_data_dir("empty-list");
+            // A fresh data dir lists the bundled registry only; nothing
+            // third-party appears, and a search term matches nothing.
+            let rows = collect_rows(&dd);
+            assert!(rows.iter().all(|r| r.bundled));
+            assert!(rows.iter().all(|r| r.name != "ghost"));
+            assert!(matching(rows, &["ghost".to_string()]).is_empty());
         }
 
         #[test]

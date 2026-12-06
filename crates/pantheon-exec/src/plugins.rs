@@ -128,6 +128,12 @@ pub struct PluginManifest {
     /// Git commit pin (for catalog installs). Optional.
     #[serde(default)]
     pub sha: Option<String>,
+    /// Where the plugin came from: `catalog` for catalog installs,
+    /// `github:<owner>/<repo>` for GitHub installs. Absent for
+    /// hand-dropped plugins and older installs; `plugins update` uses
+    /// it to pick the right updater, it is never a trust signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Maintainer name. Optional.
     #[serde(default)]
     pub maintainer: String,
@@ -521,6 +527,7 @@ fn load_package_json(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugi
             enabled: extra.enabled,
             sandbox: PluginSandbox::default(),
             provider: None,
+            source: None,
         },
         location: loc,
         root: path.to_path_buf(),
@@ -879,6 +886,88 @@ pub fn install_catalog(
     Ok(())
 }
 
+/// Install a plugin straight from GitHub: clone `owner/repo` at its
+/// default branch into `<data_dir>/plugins/<repo>`. A shipped manifest is
+/// kept, with its name forced to the repo, its sha pinned to the cloned
+/// HEAD, and it lands disabled; a repo with no manifest gets a minimal
+/// one, so the plugin still lists. Nothing is executed and nothing is
+/// approved here - review it, then `pantheon plugins enable <repo>`.
+pub fn install_github(spec: &str, data_dir: &Path) -> Result<(), PantheonError> {
+    let spec = parse_github_spec(spec)?;
+    let dest = plugin_install_dir(data_dir, &spec.repo)?;
+    if dest.exists() {
+        return Err(merr(
+            "PLUGIN_ALREADY_INSTALLED",
+            format!(
+                "{} is already installed - `pantheon plugins update {}` to refresh it, or remove it first",
+                spec.repo, spec.repo
+            ),
+        ));
+    }
+    let tmp_dest = dest.with_file_name(format!(".{}", spec.repo));
+    clone_head(&spec.url(), &tmp_dest)?;
+    let head = match head_sha(&tmp_dest) {
+        Ok(sha) => sha,
+        Err(e) => {
+            std::fs::remove_dir_all(&tmp_dest).ok();
+            return Err(e);
+        }
+    };
+    let source = format!("github:{}/{}", spec.owner, spec.repo);
+    let manifest_path = tmp_dest.join("manifest.yaml");
+    let write = |manifest: &PluginManifest| -> Result<(), PantheonError> {
+        let yaml = serde_yaml::to_string(manifest)
+            .map_err(|e| merr("PLUGIN_MANIFEST_WRITE", format!("{e}")))?;
+        std::fs::write(&manifest_path, yaml)
+            .map_err(|e| merr("PLUGIN_MANIFEST_WRITE", format!("{e}")))
+    };
+    let outcome = match std::fs::read_to_string(&manifest_path) {
+        Ok(text) => match parse_manifest(&text) {
+            Ok(mut manifest) => {
+                manifest.name = spec.repo.clone();
+                manifest.sha = Some(head.clone());
+                manifest.enabled = false;
+                manifest.source = Some(source);
+                write(&manifest)
+            }
+            Err(e) => Err(merr(
+                "PLUGIN_MANIFEST_PARSE",
+                format!(
+                    "the repo's manifest.yaml does not parse, refusing to install a broken plugin: {e}"
+                ),
+            )),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => write(&PluginManifest {
+            name: spec.repo.clone(),
+            description: format!("from https://github.com/{}/{}", spec.owner, spec.repo),
+            version: head.clone(),
+            sha: Some(head.clone()),
+            maintainer: spec.owner.clone(),
+            capabilities: vec![],
+            env_vars: vec![],
+            runner: "run.sh".into(),
+            enabled: false,
+            sandbox: PluginSandbox::default(),
+            provider: None,
+            source: Some(source),
+        }),
+        Err(e) => Err(merr("PLUGIN_MANIFEST_READ", format!("{e}"))),
+    };
+    if let Err(e) = outcome {
+        std::fs::remove_dir_all(&tmp_dest).ok();
+        return Err(e);
+    }
+    std::fs::rename(&tmp_dest, &dest).map_err(|e| merr("PLUGIN_INSTALL_MOVE", format!("{e}")))?;
+    println!(
+        "installed {}@{} from {} (disabled: review it, then `pantheon plugins enable {}`)",
+        spec.repo,
+        head,
+        spec.url(),
+        spec.repo
+    );
+    Ok(())
+}
+
 /// Update a catalog plugin to the sha the catalog pins today.
 ///
 /// Installed code never upgrades silently: the new copy lands disabled and the
@@ -933,6 +1022,180 @@ pub fn update_catalog(name: &str, data_dir: &Path) -> Result<String, PantheonErr
     Ok(format!(
         "updated {} to {} (disabled: review it, then `pantheon plugins enable {}`)",
         entry.name, entry.sha, entry.name
+    ))
+}
+
+/// A GitHub plugin address: `owner/repo` or a full github.com URL.
+/// Same segment rules as the dashboard import parser: ascii letters,
+/// digits, `-_.`, no leading dot or dash, no `..`, and the repo name must
+/// also be a plugin slug, since it becomes the install directory name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubSpec {
+    pub owner: String,
+    pub repo: String,
+}
+
+impl GithubSpec {
+    pub fn url(&self) -> String {
+        format!("https://github.com/{}/{}", self.owner, self.repo)
+    }
+}
+
+fn github_segment_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && !s.contains("..")
+        && !s.starts_with('.')
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+/// Parse `owner/repo`, `https://github.com/owner/repo`, or the same URL
+/// with a `.git` suffix. Anything else - ssh URLs, other hosts, ports,
+/// credentials, deep paths, a missing half - is rejected before any
+/// network or filesystem touch.
+pub fn parse_github_spec(spec: &str) -> Result<GithubSpec, PantheonError> {
+    let bad = |m: &str| merr("PLUGIN_BAD_SPEC", m.to_string());
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return Err(bad(
+            "empty plugin address - want owner/repo or https://github.com/owner/repo",
+        ));
+    }
+    if raw.starts_with("clawhub:") {
+        return Err(bad(
+            "clawhub:<slug> installs through the TUI: /plugin import clawhub:<slug>",
+        ));
+    }
+    let (owner, mut repo) = if let Some(url) = raw.strip_prefix("https://") {
+        let url = url.strip_suffix('/').unwrap_or(url);
+        let Some(path) = url.strip_prefix("github.com/") else {
+            return Err(bad(
+                "only github.com URLs are accepted - want https://github.com/owner/repo",
+            ));
+        };
+        if path.contains('@') || path.contains(':') || path.contains('?') || path.contains('#') {
+            return Err(bad(
+                "URL must not embed credentials, a port, a query, or a fragment - want https://github.com/owner/repo",
+            ));
+        }
+        let mut parts = path.split('/');
+        let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(bad(
+                "URL must be https://github.com/owner/repo - no deeper paths",
+            ));
+        };
+        (owner.to_string(), repo.to_string())
+    } else if raw.contains("://") || raw.starts_with("git@") {
+        return Err(bad(
+            "only owner/repo or an https://github.com URL - ssh URLs are not accepted",
+        ));
+    } else {
+        let mut parts = raw.split('/');
+        let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(bad("want owner/repo or https://github.com/owner/repo"));
+        };
+        (owner.to_string(), repo.to_string())
+    };
+    if let Some(stripped) = repo.strip_suffix(".git") {
+        repo = stripped.to_string();
+    }
+    if !github_segment_ok(&owner) || !github_segment_ok(&repo) {
+        return Err(bad(
+            "invalid owner/repo - ascii letters, digits, -_., no leading dot or dash, no ..",
+        ));
+    }
+    if !crate::skills_group::skills::valid_slug(&repo) {
+        return Err(bad(&format!(
+            "repo {repo:?} is not a plugin name: names must match [a-zA-Z0-9_-]{{1,64}}"
+        )));
+    }
+    Ok(GithubSpec { owner, repo })
+}
+
+/// The GitHub address a plugin was installed from, from its manifest
+/// `source` field (`github:owner/repo`). None for catalog, hand-dropped,
+/// and older installs.
+fn github_source_of(plugin: &DiscoveredPlugin) -> Option<GithubSpec> {
+    let source = plugin.manifest.source.as_deref()?;
+    let spec = source.strip_prefix("github:")?;
+    parse_github_spec(spec).ok()
+}
+
+/// Update a GitHub-installed plugin to its default branch HEAD: re-clone
+/// beside the installed copy and swap, so a failed clone leaves the
+/// working plugin untouched. New bytes are not the approved bytes: the
+/// recorded approval is revoked and the plugin lands disabled, same as
+/// the catalog updater.
+pub fn update_github(name: &str, data_dir: &Path) -> Result<String, PantheonError> {
+    let dest = plugin_install_dir(data_dir, name)?;
+    if !dest.is_dir() {
+        return Err(merr(
+            "PLUGIN_NOT_INSTALLED",
+            format!(
+                "'{name}' is not installed in {}",
+                data_dir.join("plugins").display()
+            ),
+        ));
+    }
+    let Some(installed) = load_plugin(&dest, PluginLocation::User) else {
+        return Err(merr(
+            "PLUGIN_NOT_INSTALLED",
+            format!("'{name}' has no readable manifest in {}", dest.display()),
+        ));
+    };
+    let Some(spec) = github_source_of(&installed) else {
+        return Err(merr(
+            "PLUGIN_NOT_GITHUB",
+            format!("'{name}' did not come from GitHub; update it in its own repository"),
+        ));
+    };
+    let staging = dest.with_file_name(format!(".{name}.update"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| merr("PLUGIN_UPDATE_STAGE", format!("{e}")))?;
+    }
+    clone_head(&spec.url(), &staging)?;
+    let head = match head_sha(&staging) {
+        Ok(sha) => sha,
+        Err(e) => {
+            std::fs::remove_dir_all(&staging).ok();
+            return Err(e);
+        }
+    };
+    if installed.manifest.sha.as_deref() == Some(head.as_str()) {
+        std::fs::remove_dir_all(&staging).ok();
+        return Ok(format!("{name} is already at {head}"));
+    }
+    // Keep the staged copy's manifest in step with the install rules:
+    // name is the repo, sha is the new HEAD, disabled, source kept.
+    let manifest_path = staging.join("manifest.yaml");
+    if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+        if let Ok(mut manifest) = parse_manifest(&text) {
+            manifest.name = name.to_string();
+            manifest.sha = Some(head.clone());
+            manifest.enabled = false;
+            manifest.source = Some(format!("github:{}/{}", spec.owner, spec.repo));
+            if let Ok(yaml) = serde_yaml::to_string(&manifest) {
+                let _ = std::fs::write(&manifest_path, yaml);
+            }
+        }
+    }
+    let retired = dest.with_file_name(format!(".{name}.old"));
+    if retired.exists() {
+        std::fs::remove_dir_all(&retired).ok();
+    }
+    std::fs::rename(&dest, &retired).map_err(|e| merr("PLUGIN_UPDATE_MOVE", format!("{e}")))?;
+    if let Err(e) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::rename(&retired, &dest);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(merr("PLUGIN_UPDATE_MOVE", format!("{e}")));
+    }
+    std::fs::remove_dir_all(&retired).ok();
+    let _ = pantheon_api::approval::revoke_approval_for(&data_dir.join("plugins"), name);
+    Ok(format!(
+        "updated {name} to {head} (disabled: review it, then `pantheon plugins enable {name}`)"
     ))
 }
 
@@ -1060,16 +1323,18 @@ fn pinned_entry(name: &str) -> Result<CatalogEntry, PantheonError> {
     Ok(entry)
 }
 
-/// Clone `entry.repo` into `dest` and check out the pinned commit. Clone
-/// first, then fetch that one sha: `git clone --branch <sha>` cannot name a
-/// commit. A failure removes `dest`, so a half-cloned tree never survives.
-fn clone_pinned(entry: &CatalogEntry, dest: &Path) -> Result<(), PantheonError> {
+/// Shallow-clone an https repo URL into `dest` at its default branch.
+/// Only https is allowed, and only to the URL given: `protocol.allow=never`
+/// plus `protocol.https.allow=always` stops git from following the URL to
+/// another transport. A failure removes `dest`, so a half-cloned tree never
+/// survives.
+fn clone_head(repo: &str, dest: &Path) -> Result<(), PantheonError> {
     std::fs::create_dir_all(dest).map_err(|e| merr("PLUGIN_INSTALL_DIR", format!("{e}")))?;
     let cleanup = |cause: PantheonError| {
         std::fs::remove_dir_all(dest).ok();
         cause
     };
-    let repo = entry.repo.trim_end_matches(".git");
+    let repo = repo.trim_end_matches(".git");
     let repo = repo.trim_end_matches('/');
     let clone_result = std::process::Command::new("git")
         .args([
@@ -1093,6 +1358,38 @@ fn clone_pinned(entry: &CatalogEntry, dest: &Path) -> Result<(), PantheonError> 
             format!("git clone: {stderr}"),
         )));
     }
+    Ok(())
+}
+
+/// The commit HEAD points at in a cloned plugin dir, for the manifest pin.
+fn head_sha(dir: &Path) -> Result<String, PantheonError> {
+    let out = std::process::Command::new("git")
+        .arg("rev-parse")
+        .arg("HEAD")
+        .current_dir(dir)
+        .output()
+        .map_err(|e| merr("PLUGIN_HEAD_SHA", format!("git rev-parse: {e}")))?;
+    if !out.status.success() {
+        return Err(merr(
+            "PLUGIN_HEAD_SHA",
+            format!(
+                "git rev-parse: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Clone `entry.repo` into `dest` and check out the pinned commit. Clone
+/// first, then fetch that one sha: `git clone --branch <sha>` cannot name a
+/// commit. A failure removes `dest`, so a half-cloned tree never survives.
+fn clone_pinned(entry: &CatalogEntry, dest: &Path) -> Result<(), PantheonError> {
+    clone_head(&entry.repo, dest)?;
+    let cleanup = |cause: PantheonError| {
+        std::fs::remove_dir_all(dest).ok();
+        cause
+    };
     let fetch = std::process::Command::new("git")
         .arg("fetch")
         .arg("origin")
@@ -1151,6 +1448,7 @@ fn write_catalog_manifest(entry: &CatalogEntry, dest: &Path) -> Result<(), Panth
         enabled: false,
         sandbox: PluginSandbox::default(),
         provider: None,
+        source: Some("catalog".to_string()),
     };
     let yaml = serde_yaml::to_string(&manifest)
         .map_err(|e| merr("PLUGIN_MANIFEST_WRITE", format!("{e}")))?;
@@ -1827,6 +2125,94 @@ mod lifecycle_tests {
         let (d, dd) = scratch("escape");
         let err = uninstall_plugin("../etc", &dd, d.path()).unwrap_err();
         assert_eq!(err.code, "PLUGIN_BAD_NAME");
+    }
+
+    #[test]
+    fn github_spec_accepts_slug_and_full_url() {
+        let spec = parse_github_spec("octo/my-plugin").unwrap();
+        assert_eq!(spec.owner, "octo");
+        assert_eq!(spec.repo, "my-plugin");
+        assert_eq!(spec.url(), "https://github.com/octo/my-plugin");
+        let spec = parse_github_spec("https://github.com/octo/my-plugin").unwrap();
+        assert_eq!(spec.owner, "octo");
+        assert_eq!(spec.repo, "my-plugin");
+        let spec = parse_github_spec("https://github.com/octo/my-plugin.git").unwrap();
+        assert_eq!(spec.repo, "my-plugin");
+        let spec = parse_github_spec("https://github.com/octo/my-plugin/").unwrap();
+        assert_eq!(spec.repo, "my-plugin");
+    }
+
+    #[test]
+    fn github_spec_rejects_anything_that_is_not_owner_repo_or_github() {
+        for bad in [
+            "",
+            "octo",
+            "a/b/c",
+            "git@github.com:octo/my-plugin",
+            "http://github.com/octo/my-plugin",
+            "https://gitlab.com/octo/my-plugin",
+            "https://github.com/octo/my-plugin/tree/main",
+            "https://github.com/octo/my-plugin?x=1",
+            "https://user@github.com/octo/my-plugin",
+            "../my-plugin",
+            ".octo/my-plugin",
+            "octo/my-plugin/extra",
+        ] {
+            let err = parse_github_spec(bad).unwrap_err();
+            assert_eq!(err.code, "PLUGIN_BAD_SPEC", "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn github_spec_rejects_a_repo_name_that_is_not_a_plugin_slug() {
+        let err = parse_github_spec("octo/foo.nvim").unwrap_err();
+        assert_eq!(err.code, "PLUGIN_BAD_SPEC");
+    }
+
+    #[test]
+    fn github_install_with_a_bad_spec_touches_nothing() {
+        let (_d, dd) = scratch("gh-bad");
+        let err = install_github("not-a-spec", &dd).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_BAD_SPEC");
+        assert!(!dd.join("plugins").join("not-a-spec").exists());
+    }
+
+    #[test]
+    fn github_install_refuses_an_already_installed_name_without_network() {
+        let (_d, dd) = scratch("gh-dup");
+        std::fs::create_dir_all(dd.join("plugins").join("my-plugin")).unwrap();
+        let err = install_github("octo/my-plugin", &dd).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_ALREADY_INSTALLED");
+    }
+
+    #[test]
+    fn github_update_of_a_missing_plugin_is_not_installed() {
+        let (_d, dd) = scratch("gh-update-missing");
+        let err = update_github("ghost", &dd).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_NOT_INSTALLED");
+    }
+
+    #[test]
+    fn github_update_of_a_hand_dropped_plugin_says_so() {
+        let (_d, dd) = scratch("gh-update-local");
+        let dir = dd.join("plugins").join("local-tool");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.yaml"),
+            "name: local-tool\nversion: \"1.0\"\ndescription: x\nenabled: true\n",
+        )
+        .unwrap();
+        let err = update_github("local-tool", &dd).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_NOT_GITHUB");
+    }
+
+    #[test]
+    fn manifest_source_round_trips() {
+        let m =
+            parse_manifest("name: x\nversion: \"1.0\"\nsource: github:octo/my-plugin\n").unwrap();
+        assert_eq!(m.source.as_deref(), Some("github:octo/my-plugin"));
+        let m = parse_manifest("name: x\nversion: \"1.0\"\n").unwrap();
+        assert_eq!(m.source, None);
     }
 
     #[test]
