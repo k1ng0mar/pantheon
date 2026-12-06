@@ -122,12 +122,49 @@ pub mod setup {
     pub struct CustomProviderSpec {
         /// Table name under `[custom_providers]` (the wizard uses "custom").
         pub name: String,
+        /// Display name the composer shows. The wizard asks for it and
+        /// refuses to finish without one: a custom endpoint with no name
+        /// used to fall back to "Custom endpoint (custom)", which is
+        /// indistinguishable once there are two of them.
+        pub label: String,
         /// Full base URL, no trailing slash.
         pub base_url: String,
         /// Wire format: `openai` or `anthropic`.
         pub api_mode: String,
         /// Env var holding the API key. Never the key itself.
         pub key_env: Option<String>,
+    }
+
+    /// Persist one wizard-collected custom endpoint row into an in-memory
+    /// config. The wizard only adds a row; existing rows are preserved, and
+    /// models the operator already named on this endpoint are kept, so a
+    /// re-pick doesn't empty its model list (mirrors `upsert_custom_row`,
+    /// which the wizard cannot use: it would write the file before the
+    /// review screen). An empty label stores `None`, never `Some("")`.
+    pub(crate) fn insert_custom_row(cfg: &mut Config, spec: &CustomProviderSpec) {
+        let models = cfg
+            .custom_providers
+            .get(&spec.name)
+            .map(|s| s.models.clone())
+            .unwrap_or_default();
+        let label = {
+            let trimmed = spec.label.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        cfg.custom_providers.insert(
+            spec.name.clone(),
+            crate::config::CustomProviderSection {
+                label,
+                base_url: spec.base_url.clone(),
+                api_mode: spec.api_mode.clone(),
+                key_env: spec.key_env.clone(),
+                models,
+            },
+        );
     }
 
     /// Run the wizard. `stdin` is only touched for missing answers.
@@ -519,24 +556,8 @@ pub mod setup {
         cfg.tools = fresh.tools;
         cfg.skill_deps = fresh.skill_deps;
         // The wizard only adds a custom endpoint row; existing rows are preserved.
-        // Models the operator named on this endpoint are kept, mirroring
-        // `upsert_custom_row`, so a re-pick doesn't empty its model list.
         if let Some(spec) = &answers.custom_provider {
-            let models = cfg
-                .custom_providers
-                .get(&spec.name)
-                .map(|s| s.models.clone())
-                .unwrap_or_default();
-            cfg.custom_providers.insert(
-                spec.name.clone(),
-                crate::config::CustomProviderSection {
-                    label: None,
-                    base_url: spec.base_url.clone(),
-                    api_mode: spec.api_mode.clone(),
-                    key_env: spec.key_env.clone(),
-                    models,
-                },
-            );
+            insert_custom_row(&mut cfg, spec);
         }
 
         // Review before writing: the sections this run actually changes, on one
@@ -1664,7 +1685,7 @@ pub mod setup_wizard {
                     .clone()
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| custom_key_env(&spec.base_url));
-                (derived, "Custom endpoint".to_string())
+                (derived, spec.label.clone())
             }
             _ => {
                 let meta = pantheon_providers::catalog::provider(provider);
@@ -2281,6 +2302,7 @@ pub mod setup_wizard {
                 .to_string();
                 let spec = CustomProviderSpec {
                     name: id.to_string(),
+                    label: format!("{id} (override)"),
                     base_url: url,
                     api_mode,
                     key_env: None,
@@ -2378,8 +2400,8 @@ pub mod setup_wizard {
         }
     }
 
-    /// The Custom endpoint flow: base URL, wire format, then the key value
-    /// on the next screen. Registered through the same path
+    /// The Custom endpoint flow: base URL, wire format, display name, then
+    /// the key value on the next screen. Registered through the same path
     /// `pantheon provider add` uses, so a custom endpoint set up in the
     /// wizard is a real catalog entry and not a string only this wizard
     /// remembers.
@@ -2428,10 +2450,27 @@ pub mod setup_wizard {
         // No key-env prompt: the handle derives from the host and the value
         // is collected on the key screen.
         let key_env: Option<String> = None;
+        // Display name. Required, not derived: two custom endpoints would
+        // both have been "Custom endpoint (custom)" / "custom-2", which is
+        // exactly the indistinguishable case the composer shows. An empty
+        // answer re-prompts; esc goes back to the provider list.
+        let label = loop {
+            let typed = crate::prompt::text_with(
+                Chrome::part("Agent")
+                    .answer("endpoint", url.clone())
+                    .answer("id", name.clone())
+                    .status("a display name is required - this is what the composer shows"),
+                "e.g. My Cerebras",
+            )?;
+            let typed = typed.trim().to_string();
+            if !typed.is_empty() {
+                break typed;
+            }
+        };
         pantheon_providers::catalog::register_custom_provider(
             pantheon_providers::catalog::ProviderMeta {
                 id: name.clone(),
-                label: format!("Custom endpoint ({name})"),
+                label: label.clone(),
                 base_url: url.clone(),
                 api_mode,
                 base_env: String::new(),
@@ -2453,6 +2492,7 @@ pub mod setup_wizard {
         );
         let spec = CustomProviderSpec {
             name: name.clone(),
+            label,
             base_url: url,
             api_mode: match api_mode {
                 pantheon_providers::catalog::ApiMode::Anthropic => "anthropic".to_string(),
@@ -3400,6 +3440,44 @@ pub mod setup_wizard {
                 provider_tier(&provider("openrouter", "OPENROUTER_API_KEY", false)),
                 None
             );
+        }
+
+        /// Complaint 4: a custom endpoint's display name must survive
+        /// setup, so after a restart the composer still shows the name the
+        /// wizard asked for instead of "custom" or "Custom endpoint
+        /// (custom)". A re-pick keeps the models already named, and an
+        /// empty label stores None, never Some("").
+        #[test]
+        fn custom_row_persists_the_display_name_and_keeps_models() {
+            use crate::setup_group::setup::{insert_custom_row, CustomProviderSpec};
+            use pantheon_api::config::CustomModel;
+            let mut cfg = crate::config::Config::default();
+            let spec = CustomProviderSpec {
+                name: "custom".to_string(),
+                label: "My Cerebras".to_string(),
+                base_url: "https://api.cerebras.ai/v1".to_string(),
+                api_mode: "openai".to_string(),
+                key_env: None,
+            };
+            insert_custom_row(&mut cfg, &spec);
+            let row = cfg.custom_providers.get("custom").expect("row stored");
+            assert_eq!(row.label.as_deref(), Some("My Cerebras"));
+            assert_eq!(row.base_url, "https://api.cerebras.ai/v1");
+            let mut named = row.clone();
+            named.models = vec![CustomModel {
+                id: "gpt-oss-120b".to_string(),
+                ..Default::default()
+            }];
+            cfg.custom_providers.insert("custom".to_string(), named);
+            let blank = CustomProviderSpec {
+                label: "  ".to_string(),
+                ..spec.clone()
+            };
+            insert_custom_row(&mut cfg, &blank);
+            let row = cfg.custom_providers.get("custom").expect("row kept");
+            assert_eq!(row.label, None);
+            assert_eq!(row.models.len(), 1);
+            assert_eq!(row.models[0].id, "gpt-oss-120b");
         }
     }
 }
