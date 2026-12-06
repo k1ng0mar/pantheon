@@ -312,7 +312,8 @@ fn bundled_plugin_kind_tokens_round_trip() {
 /// `enabled: true` hook without it errors on every fire, and the tool
 /// gate fail-closes to Deny - so the plugin denies every tool call
 /// out of the box. (planning-with-files shipped exactly that way:
-/// 287 lines of standalone handlers, no register.)
+/// 287 lines of standalone handlers, no register. It has since gained
+/// a register(ctx) wiring those handlers, and ships enabled again.)
 #[test]
 fn default_on_hook_plugins_define_register() {
     for entry in bundled_plugins() {
@@ -337,15 +338,36 @@ fn default_on_hook_plugins_define_register() {
             info.name
         );
     }
-    // The regression itself, named: planning-with-files must not be
-    // default-on until it gains register(ctx).
+    // The regression itself, named: planning-with-files once shipped
+    // default-on with no register(ctx) and errored on every fire, so
+    // it was parked at enabled:false. It now defines register(ctx) and
+    // ships enabled again; if the wiring is ever lost, this must fail
+    // rather than silently parking it again.
     let pwf = bundled_plugin_infos()
         .into_iter()
         .find(|p| p.name == "planning-with-files")
         .expect("planning-with-files stays in the registry");
     assert!(
-        !pwf.enabled,
-        "planning-with-files must ship enabled:false until it gains register(ctx)"
+        pwf.enabled,
+        "planning-with-files defines register(ctx) and must ship enabled:true"
+    );
+    let pwf_init = bundled_plugins()
+        .into_iter()
+        .find(|e| {
+            parse_bundled_info(&e)
+                .map(|i| i.name == "planning-with-files")
+                .unwrap_or(false)
+        })
+        .and_then(|e| {
+            e.files
+                .iter()
+                .find(|f| f.path == "__init__.py")
+                .map(|f| f.content)
+        })
+        .unwrap_or("");
+    assert!(
+        pwf_init.contains("def register("),
+        "planning-with-files ships enabled:true so its __init__.py must define register(ctx)"
     );
 }
 

@@ -145,7 +145,7 @@ def get_plan_status(plan_dir: Path) -> str:
 # Hook handlers
 # ---------------------------------------------------------------------------
 
-def handle_pre_llm_call(input_data: dict) -> dict:
+def handle_pre_llm_call(**kwargs) -> dict:
     """Inject plan context before LLM call."""
     project_root = find_project_root()
     plan_dir = get_plan_dir(project_root)
@@ -169,14 +169,16 @@ Update progress.md after completing phases. Keep task_plan.md current."""
     return {"context": context}
 
 
-def handle_pre_tool_call(input_data: dict) -> dict:
+def handle_pre_tool_call(**kwargs) -> dict:
     """Check plan exists before tool call."""
     project_root = find_project_root()
     plan_dir = get_plan_dir(project_root)
 
     if not check_plan_exists(plan_dir):
         # Only remind for complex tasks (multiple tool calls)
-        tool_name = input_data.get("tool_name", "")
+        # The runner passes the tool name as `tool`; the standalone
+        # stdin path used `tool_name`, so accept both.
+        tool_name = kwargs.get("tool", "") or kwargs.get("tool_name", "")
         if tool_name in ["Bash", "Write", "Edit"]:
             return {
                 "context": "[Planning] No task_plan.md found. Consider creating one for complex tasks."
@@ -185,7 +187,7 @@ def handle_pre_tool_call(input_data: dict) -> dict:
     return {}
 
 
-def handle_post_tool_call(input_data: dict) -> dict:
+def handle_post_tool_call(**kwargs) -> dict:
     """Remind to update progress after tool call."""
     project_root = find_project_root()
     plan_dir = get_plan_dir(project_root)
@@ -200,7 +202,7 @@ def handle_post_tool_call(input_data: dict) -> dict:
     }
 
 
-def handle_on_session_start(input_data: dict) -> dict:
+def handle_on_session_start(**kwargs) -> dict:
     """Restore plan state on session start."""
     project_root = find_project_root()
     plan_dir = get_plan_dir(project_root)
@@ -223,7 +225,7 @@ Resume work from the Next Step in task_plan.md."""
     return {"context": context}
 
 
-def handle_on_session_end(input_data: dict) -> dict:
+def handle_on_session_end(**kwargs) -> dict:
     """Validate completion status on session end."""
     project_root = find_project_root()
     plan_dir = get_plan_dir(project_root)
@@ -243,6 +245,23 @@ def handle_on_session_end(input_data: dict) -> dict:
         }
 
     return {}
+
+
+# ---------------------------------------------------------------------------
+# Plugin entry point
+# ---------------------------------------------------------------------------
+
+def register(ctx):
+    """Register the five lifecycle hooks with the plugin runner.
+
+    The runner calls each handler with flat keyword arguments, so the
+    handlers take **kwargs and read what they need from them.
+    """
+    ctx.register_hook("pre_llm_call", handle_pre_llm_call)
+    ctx.register_hook("pre_tool_call", handle_pre_tool_call)
+    ctx.register_hook("post_tool_call", handle_post_tool_call)
+    ctx.register_hook("on_session_start", handle_on_session_start)
+    ctx.register_hook("on_session_end", handle_on_session_end)
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +293,7 @@ def main():
         sys.exit(0)
 
     try:
-        output = handler(input_data)
+        output = handler(**input_data)
     except Exception:
         # Fail open: never break a turn
         sys.exit(0)
