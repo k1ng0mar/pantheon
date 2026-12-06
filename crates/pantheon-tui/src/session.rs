@@ -100,10 +100,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/remember [TEXT]", "Remember a fact for later"),
     ("/goal [TEXT]", "Show or set the session goal"),
+    (
+        "/goal start [TEXT]",
+        "Set a goal and start it, or resume a paused goal",
+    ),
     ("/goal clear", "Clear the session goal"),
     ("/goal cancel", "Cancel the session goal"),
     ("/goal pause", "Pause the session goal"),
-    ("/goal resume", "Resume a paused goal"),
+    ("/goal stop", "Stop the session goal"),
     ("/goal iterations N", "Set how many attempts the goal gets"),
     ("/goal criteria", "List the goal's success criteria"),
     (
@@ -1071,10 +1075,11 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
     (
         "/goal",
         &[
+            "start",
             "clear",
             "cancel",
             "pause",
-            "resume",
+            "stop",
             "iterations",
             "criteria",
         ],
@@ -2033,7 +2038,7 @@ pub struct ActiveGoal {
     pub max_iterations: u32,
     /// paused by `/goal pause`: kept stored, criteria intact, but
     /// not sent to the model and not consuming iterations until
-    /// `/goal resume`. Mirrors the runtime `Goal.paused`.
+    /// `/goal start` resumes it. Mirrors the runtime `Goal.paused`.
     pub paused: bool,
     /// ideal-state criteria mirrored from the runtime goal; each carries its
     /// probe and (once met) the evidence that met it
@@ -12315,13 +12320,13 @@ fn do_recurrences_at(state: &mut TuiState, path: &std::path::Path, cmd: &str) {
 }
 
 /// Show the active goal: text, pause state, iterations, criteria.
-/// Shared by bare `/goal` and `/goal status` / `/goal show`.
+/// Shared by bare `/goal` only: there is no `/goal status` verb.
 fn show_goal(state: &mut TuiState) {
     match state.goal.clone() {
         Some(g) => {
             state.add_status(format!("goal: {}", g.text));
             if g.paused {
-                state.add_status("status: paused - /goal resume to continue".into());
+                state.add_status("status: paused - /goal start to continue".into());
             }
             state.add_status(format!(
                 "iterations: {}/{}",
@@ -12359,22 +12364,54 @@ fn do_goal(
     tx: &std::sync::mpsc::Sender<TuiEvent>,
 ) {
     let arg = cmd.strip_prefix("/goal").map(str::trim).unwrap_or("");
-    if arg.is_empty() || arg == "status" || arg == "show" {
+    if arg.is_empty() {
         show_goal(state);
         return;
     }
-    // `/goal -- <text>` sets the goal verbatim: even text that reads as
-    // a verb (`pause`, `clear`) is the objective, never the command.
-    let arg = match arg.strip_prefix("--").map(str::trim) {
-        Some(text) => {
-            if text.is_empty() {
-                state.add_status("usage: /goal -- <text>".into());
-                return;
-            }
-            return set_goal_and_kick_off(state, session, tx, text);
+    // Verbs Umar listed, and only these: bare `/goal` shows status,
+    // `start` sets or resumes, `clear` / `cancel` / `stop` end it,
+    // `pause` pauses it. `criteria` and `iterations` predate the
+    // loop rework and stay. Anything else that reads as a verb -
+    // `gate`, `draft`, `resume`, `status`, `show`, `continue`,
+    // `unpause`, `--` - is rejected as unknown, never set as goal
+    // text: a goal literally named "gate" is not a goal.
+    let first = arg.split(char::is_whitespace).next().unwrap_or("");
+    if matches!(
+        first,
+        "gate" | "draft" | "resume" | "status" | "show" | "continue" | "unpause" | "--"
+    ) {
+        state.add_status(
+            "unknown /goal verb - use /goal, /goal start, /goal clear, /goal pause, /goal stop, /goal cancel"
+                .into(),
+        );
+        return;
+    }
+    // `/goal start <text>` sets the goal and kicks off at once.
+    // Bare `/goal start` resumes a paused goal.
+    if arg == "start" || arg.starts_with("start ") {
+        let rest = arg.strip_prefix("start").map(str::trim).unwrap_or("");
+        if !rest.is_empty() {
+            return set_goal_and_kick_off(state, session, tx, rest);
         }
-        None => arg,
-    };
+        let paused = state.goal.as_ref().is_some_and(|g| g.paused);
+        if state.goal.is_some() && !paused {
+            state.add_status("goal is already active - /goal <text> to replace it".into());
+            return;
+        }
+        match state.goal.as_mut() {
+            Some(g) => {
+                g.paused = false;
+                let text = g.text.clone();
+                session.set_goal_paused(false);
+                state.announce(format!("Resumed the goal: {text}"));
+                kick_off_goal(state, session, tx, &text);
+            }
+            None => {
+                state.add_status("no paused goal to resume - /goal start <text> to set one".into())
+            }
+        }
+        return;
+    }
     if arg == "clear" {
         state.goal = None;
         session.set_goal(None);
@@ -12393,13 +12430,25 @@ fn do_goal(
         }
         return;
     }
+    // `/goal stop` ends the goal, like clear, with its own
+    // confirmation: it never sets a goal literally named "stop".
+    if arg == "stop" {
+        match state.goal.take() {
+            Some(g) => {
+                session.set_goal(None);
+                state.announce(format!("Stopped the goal: {}", g.text));
+            }
+            None => state.add_status("no active goal - nothing to stop".into()),
+        }
+        return;
+    }
     // `/goal pause` keeps the goal stored, criteria intact, and stops
-    // it reaching the model until `/goal resume`. It never sets a goal
+    // it reaching the model until `/goal start`. It never sets a goal
     // literally named "pause".
     if arg == "pause" {
         let already = state.goal.as_ref().is_some_and(|g| g.paused);
         if already {
-            state.add_status("goal is already paused - /goal resume to continue".into());
+            state.add_status("goal is already paused - /goal start to continue".into());
             return;
         }
         match state.goal.as_mut() {
@@ -12411,24 +12460,6 @@ fn do_goal(
                 state.announce(format!(
                     "Paused the goal: {text} ({used}/{max} iterations used)"
                 ));
-            }
-            None => state.add_status("no active goal - /goal <text> first".into()),
-        }
-        return;
-    }
-    if arg == "resume" || arg == "continue" || arg == "unpause" {
-        let paused = state.goal.as_ref().is_some_and(|g| g.paused);
-        if state.goal.is_some() && !paused {
-            state.add_status("goal is not paused".into());
-            return;
-        }
-        match state.goal.as_mut() {
-            Some(g) => {
-                g.paused = false;
-                let text = g.text.clone();
-                session.set_goal_paused(false);
-                state.announce(format!("Resumed the goal: {text}"));
-                kick_off_goal(state, session, tx, &text);
             }
             None => state.add_status("no active goal - /goal <text> first".into()),
         }
@@ -13464,7 +13495,7 @@ fn maybe_continue_after_turn(
                 }
                 session.set_goal_paused(true);
                 state.add_status(
-                    "goal iteration budget exhausted - paused; /goal iterations N to raise it, /goal resume to keep going"
+                    "goal iteration budget exhausted - paused; /goal iterations N to raise it, /goal start to keep going"
                         .into(),
                 );
             } else {
@@ -13490,7 +13521,7 @@ fn maybe_continue_after_turn(
                 g.paused = true;
             }
             session.set_goal_paused(true);
-            state.add_status("goal blocked - paused; /goal resume to keep going".into());
+            state.add_status("goal blocked - paused; /goal start to keep going".into());
         }
         pantheon_runtime::session::GoalVerdict::Wait => {
             state.add_status(
@@ -25014,7 +25045,7 @@ mod goal_criteria_dispatch_tests {
     }
 
     #[test]
-    fn pause_keeps_the_goal_stored_and_resume_brings_it_back() {
+    fn pause_keeps_the_goal_stored_and_start_brings_it_back() {
         let (mut s, sess, tx) = fixture("pause");
         run(&mut s, &sess, &tx, "/goal say hi");
         run(
@@ -25048,10 +25079,10 @@ mod goal_criteria_dispatch_tests {
         assert!(s.goal_refusal().is_none());
         let text = run(&mut s, &sess, &tx, "/goal");
         assert!(text.contains("paused"), "status must show paused: {text}");
-        // Pausing twice says so; resuming unpauses both sides.
+        // Pausing twice says so; starting resumes both sides.
         let text = run(&mut s, &sess, &tx, "/goal pause");
         assert!(text.contains("already paused"), "{text}");
-        let text = run(&mut s, &sess, &tx, "/goal resume");
+        let text = run(&mut s, &sess, &tx, "/goal start");
         assert!(text.contains("Resumed the goal"), "{text}");
         assert!(!s.goal.as_ref().unwrap().paused);
         assert!(!sess.goal().unwrap().paused);
@@ -25090,34 +25121,81 @@ mod goal_criteria_dispatch_tests {
     }
 
     #[test]
-    fn goal_status_show_continue_unpause_are_aliases() {
-        let (mut s, sess, tx) = fixture("aliases");
+    fn unlisted_verbs_are_rejected_not_set_as_goal_text() {
+        // Umar's list is exactly: /goal, /goal start, clear, pause,
+        // stop, cancel (plus pre-existing criteria and iterations).
+        // gate and draft were never asked for; resume, status, show,
+        // continue, unpause and -- were not asked for either. None of
+        // them may become a goal literally named after the verb.
+        let (mut s, sess, tx) = fixture("unlisted");
         run(&mut s, &sess, &tx, "/goal ship the feature");
-        let bare = run(&mut s, &sess, &tx, "/goal");
-        assert_eq!(run(&mut s, &sess, &tx, "/goal status"), bare);
-        assert_eq!(run(&mut s, &sess, &tx, "/goal show"), bare);
-        run(&mut s, &sess, &tx, "/goal pause");
-        let text = run(&mut s, &sess, &tx, "/goal continue");
-        assert!(text.contains("Resumed the goal"), "{text}");
-        assert!(!s.goal.as_ref().unwrap().paused);
-        run(&mut s, &sess, &tx, "/goal pause");
-        let text = run(&mut s, &sess, &tx, "/goal unpause");
-        assert!(text.contains("Resumed the goal"), "{text}");
+        for cmd in [
+            "/goal gate add cargo test",
+            "/goal draft ship it",
+            "/goal resume",
+            "/goal status",
+            "/goal show",
+            "/goal continue",
+            "/goal unpause",
+            "/goal -- pause",
+        ] {
+            let text = run(&mut s, &sess, &tx, cmd);
+            assert!(text.contains("unknown /goal verb"), "{cmd}: {text}");
+            assert_eq!(
+                s.goal.as_ref().unwrap().text,
+                "ship the feature",
+                "{cmd} must not replace the goal"
+            );
+        }
         assert!(!s.goal.as_ref().unwrap().paused);
     }
 
     #[test]
-    fn goal_dashdash_sets_verbatim_even_for_verbs() {
+    fn start_sets_a_goal_and_start_alone_resumes_a_paused_one() {
+        let (mut s, sess, tx) = fixture("start");
+        let text = run(&mut s, &sess, &tx, "/goal start ship the feature");
+        assert!(text.contains("Set the goal"), "{text}");
+        assert_eq!(s.goal.as_ref().unwrap().text, "ship the feature");
+        run(&mut s, &sess, &tx, "/goal pause");
+        assert!(s.goal.as_ref().unwrap().paused);
+        let text = run(&mut s, &sess, &tx, "/goal start");
+        assert!(text.contains("Resumed the goal"), "{text}");
+        assert!(!s.goal.as_ref().unwrap().paused);
+        assert!(!sess.goal().unwrap().paused);
+    }
+
+    #[test]
+    fn start_with_no_goal_and_stop_with_no_goal_say_so() {
+        let (mut s, sess, tx) = fixture("start-none");
+        let text = run(&mut s, &sess, &tx, "/goal start");
+        assert!(text.contains("no paused goal"), "{text}");
+        assert!(s.goal.is_none());
+        let text = run(&mut s, &sess, &tx, "/goal stop");
+        assert!(text.contains("no active goal"), "{text}");
+    }
+
+    #[test]
+    fn stop_ends_the_goal_like_clear_and_cancel() {
+        let (mut s, sess, tx) = fixture("stop");
+        run(&mut s, &sess, &tx, "/goal say hi");
+        let text = run(&mut s, &sess, &tx, "/goal stop");
+        assert!(text.contains("Stopped the goal"), "{text}");
+        assert!(s.goal.is_none(), "stop must clear the TUI goal");
+        assert!(sess.goal().is_none(), "stop must clear the runtime goal");
+        // Cancel is the same as clear.
+        run(&mut s, &sess, &tx, "/goal say hi");
+        let text = run(&mut s, &sess, &tx, "/goal cancel");
+        assert!(text.contains("Cancelled the goal"), "{text}");
+        assert!(s.goal.is_none());
+        assert!(sess.goal().is_none());
+    }
+
+    #[test]
+    fn goal_dashdash_is_rejected_not_verbatim() {
         let (mut s, sess, tx) = fixture("verbatim");
-        run(&mut s, &sess, &tx, "/goal -- pause");
-        assert_eq!(s.goal.as_ref().unwrap().text, "pause");
-        assert!(
-            !s.goal.as_ref().unwrap().paused,
-            "verbatim 'pause' is a goal, not the verb"
-        );
-        assert_eq!(sess.goal().unwrap().objective, "pause");
-        let text = run(&mut s, &sess, &tx, "/goal --");
-        assert!(text.contains("usage: /goal -- <text>"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/goal -- pause");
+        assert!(text.contains("unknown /goal verb"), "{text}");
+        assert!(s.goal.is_none(), "no goal may be set by --");
     }
 
     #[test]
@@ -25196,15 +25274,15 @@ mod goal_criteria_dispatch_tests {
     }
 
     #[test]
-    fn pause_and_resume_with_no_goal_say_so() {
+    fn pause_and_start_with_no_goal_say_so() {
         let (mut s, sess, tx) = fixture("pause-none");
         let text = run(&mut s, &sess, &tx, "/goal pause");
         assert!(text.contains("no active goal"), "{text}");
-        let text = run(&mut s, &sess, &tx, "/goal resume");
-        assert!(text.contains("no active goal"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/goal start");
+        assert!(text.contains("no paused goal"), "{text}");
         run(&mut s, &sess, &tx, "/goal say hi");
-        let text = run(&mut s, &sess, &tx, "/goal resume");
-        assert!(text.contains("not paused"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/goal start");
+        assert!(text.contains("already active"), "{text}");
     }
 
     #[test]
@@ -25216,7 +25294,7 @@ mod goal_criteria_dispatch_tests {
     }
 
     #[test]
-    fn cancel_pause_and_resume_are_offered_as_goal_verbs() {
+    fn cancel_pause_and_start_are_offered_as_goal_verbs() {
         // Palette rows are keyed by usage form: typing the verb must
         // reach /goal, and Tab completion must offer all three.
         let p = super::PaletteState {
@@ -25231,9 +25309,10 @@ mod goal_criteria_dispatch_tests {
         );
         let verbs = super::arg_completion_candidates("/goal", None);
         for verb in [
+            "start",
             "cancel",
             "pause",
-            "resume",
+            "stop",
             "clear",
             "iterations",
             "criteria",

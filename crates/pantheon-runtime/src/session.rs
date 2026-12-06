@@ -3596,9 +3596,8 @@ impl Session {
     /// calls this on `TurnComplete`; the runtime decides from the goal,
     /// the judge, and the ledger's unfinished calls.
     pub fn goal_continuation(&self, run_id: &str) -> Option<GoalContinuation> {
-        // Gates run before the judge: no goal gate store exists (the
-        // verify gate is TUI claim-checking, `GateVerdict` is tool
-        // gating), so there is nothing to consult yet.
+        // No goal gates exist: the goal loop judges on the goal,
+        // its criteria, and the ledger's unfinished calls.
         let goal = self.goal();
         let active_goal = goal.as_ref().filter(|g| !g.paused);
         let entries = self.supervisor.replay(run_id).unwrap_or_default();

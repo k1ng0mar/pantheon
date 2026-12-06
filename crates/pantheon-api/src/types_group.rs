@@ -2353,7 +2353,7 @@ pub mod goal {
         pub objective: String,
         pub criteria: Vec<GoalCriterion>,
         /// paused by `/goal pause`: kept stored, criteria intact, but
-        /// never sent to the model until `/goal resume`. A paused goal
+        /// never sent to the model until `/goal start` resumes it. A paused goal
         /// is not an active one for prompt or planner purposes.
         pub paused: bool,
     }
