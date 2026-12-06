@@ -124,12 +124,6 @@ pub mod checks {
                 title: "skill tree parses",
                 run: check_skills,
             },
-            CheckDef {
-                id: "tools.skill_anatomy",
-                subsystem: Subsystem::Tools,
-                title: "skill intent anatomy",
-                run: check_skill_anatomy,
-            },
             // -- security -------------------------------------------------
             CheckDef {
                 id: "security.secrets_allowlist",
@@ -1279,51 +1273,6 @@ pub mod checks {
         .with_details(detail)]
     }
 
-    /// The intent contract (Ideal State + Anti-criteria) is authoring
-    /// guidance, not a runtime gate: every legacy and bundled skill that
-    /// predates it would fail. Reported at Info so it is visible in
-    /// `pantheon doctor` without making an install read as degraded.
-    fn check_skill_anatomy(ctx: &DoctorCtx) -> Vec<Finding> {
-        let project_root = std::env::current_dir().unwrap_or_else(|_| ctx.data_dir.clone());
-        let scan = pantheon_exec::skills::scan_skills_ext_noseed(
-            &ctx.data_dir,
-            &project_root,
-            &extra_skill_roots(),
-        );
-        let mut flagged: Vec<String> = Vec::new();
-        for skill in &scan.loaded {
-            let issues = pantheon_exec::skills::anatomy_issues(skill);
-            if issues.is_empty() {
-                continue;
-            }
-            let problems = issues
-                .iter()
-                .map(|i| format!("{}: {}", i.section, i.problem))
-                .collect::<Vec<_>>()
-                .join("; ");
-            flagged.push(format!("{}: {problems}", skill.meta.name));
-        }
-        if flagged.is_empty() {
-            return vec![Finding::passed(
-                "tools.skill_anatomy",
-                Subsystem::Tools,
-                format!("{} skill(s) carry intent anatomy", scan.loaded.len()),
-            )];
-        }
-        vec![Finding::failed(
-            "tools.skill_anatomy",
-            Subsystem::Tools,
-            Severity::Info,
-            format!(
-                "{} skill(s) missing `## Ideal State` or `## Anti-criteria`",
-                flagged.len()
-            ),
-            "the model runs these skills without an explicit done/never contract",
-            "add `## Ideal State` (two testable outcomes) and `## Anti-criteria` to each SKILL.md",
-        )
-        .with_details(flagged.join("\n"))]
-    }
-
     // -- security --------------------------------------------------------
 
     fn check_secrets_allowlist(ctx: &DoctorCtx) -> Vec<Finding> {
@@ -1496,7 +1445,47 @@ pub mod checks {
         }
     }
 
-    fn check_exec_sandbox(_ctx: &DoctorCtx) -> Vec<Finding> {
+    fn check_exec_sandbox(ctx: &DoctorCtx) -> Vec<Finding> {
+        // The operator's chosen backend + profile, from `[sandbox]`.
+        // Absent or unknown reads as the defaults (bubblewrap /
+        // workspace): a typo must never silently widen what runs.
+        let (backend, profile) = pantheon_api::config::Config::load(&ctx.data_dir)
+            .ok()
+            .and_then(|c| c.sandbox)
+            .map(|sandbox| {
+                (
+                    sandbox
+                        .backend
+                        .as_deref()
+                        .and_then(pantheon_exec::sandbox::TerminalBackend::parse)
+                        .unwrap_or_default(),
+                    sandbox
+                        .profile
+                        .as_deref()
+                        .and_then(pantheon_exec::sandbox::TerminalProfile::parse)
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        let configured = format!(
+            "configured terminal backend {} / profile {}",
+            backend.as_str(),
+            profile.as_str()
+        );
+        // Direct backend, chosen in setup: no sandbox is expected, so a
+        // missing or broken bwrap is not a failure. It is still reported,
+        // because running without isolation is a choice the operator
+        // should see every time doctor runs.
+        if backend == pantheon_exec::sandbox::TerminalBackend::Direct {
+            return vec![Finding::passed(
+                "security.exec_sandbox",
+                Subsystem::Security,
+                "direct terminal backend selected: commands run without isolation (operator choice)",
+            )
+            .with_details(format!(
+                "{configured}; bwrap is not consulted under this backend"
+            ))];
+        }
         // No namespace backend exists outside Linux: `unshare`/`bwrap` are Linux
         // mechanisms, so "install bubblewrap" is wrong advice on macOS and Windows (audit
         // F3).
@@ -1517,7 +1506,7 @@ pub mod checks {
             )
             .with_details(format!(
                 "platform: {}; the High boundary needs bubblewrap/user namespaces, \
-                 which are Linux-only",
+                 which are Linux-only. {configured}",
                 std::env::consts::OS
             ))];
         }
@@ -1533,7 +1522,8 @@ pub mod checks {
                 "bwrap not found on PATH - the shell tool's High sandbox fails closed without it",
                 "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of contained",
                 "install bubblewrap (e.g. `apt install bubblewrap`), or set PANTHEON_SANDBOX_FALLBACK=allow to opt into the direct-spawn fallback",
-            )];
+            )
+            .with_details(configured.clone())];
         }
         // Present is not usable: the High profile requires a user namespace,
         // and Ubuntu's AppArmor refuses unprivileged ones by default, so
@@ -1553,14 +1543,16 @@ pub mod checks {
                      kernel.apparmor_restrict_unprivileged_userns=1; allow it (sudo sysctl \
                      kernel.apparmor_restrict_unprivileged_userns=0, or an AppArmor profile), \
                      or set PANTHEON_SANDBOX_FALLBACK=allow to opt into the direct-spawn fallback",
-                )];
+                )
+                .with_details(configured.clone())];
             }
         }
         vec![Finding::passed(
             "security.exec_sandbox",
             Subsystem::Security,
             "bwrap present and the user namespace it needs is permitted",
-        )]
+        )
+        .with_details(configured)]
     }
 
     // -- coding ------------------------------------------------------------
@@ -2142,7 +2134,7 @@ pub mod checks {
                     def.id
                 );
             }
-            assert_eq!(seen.len(), 27);
+            assert_eq!(seen.len(), 26);
         }
 
         // -- check verdicts -------------------------------------------------
@@ -2290,25 +2282,14 @@ pub mod checks {
             assert_eq!(f[0].status, CheckStatus::Passed);
         }
 
-        /// `check_skills` scans the project root (not the data dir), so what it
-        /// finds depends on the checkout. The invariant worth pinning is the
-        /// verdict shape: exactly one finding under a stable id, and a broken
-        /// skill is a Warning rather than an Error - a malformed third-party
-        /// SKILL.md must not make the installation read as unhealthy.
+        /// Anatomy is authoring guidance, not install health: it lives in
+        /// `/skills lint`, not in doctor. Doctor must not list it at all.
         #[test]
-        fn skill_anatomy_is_informational_and_stable() {
-            let dir = temp_dir("skill-anatomy");
-            write_config(&dir, "[model]\nprovider = \"x\"\nmodel = \"y\"\n");
-            let f = check_skill_anatomy(&ctx_in(&dir));
-            assert_eq!(f.len(), 1, "{f:?}");
-            assert_eq!(f[0].id, "tools.skill_anatomy");
-            if f[0].status == CheckStatus::Failed {
-                assert_eq!(
-                    f[0].severity,
-                    Severity::Info,
-                    "authoring guidance must not degrade install health"
-                );
-            }
+        fn doctor_has_no_skill_anatomy_check() {
+            assert!(
+                !all_checks().iter().any(|c| c.id == "tools.skill_anatomy"),
+                "anatomy left doctor for /skills lint"
+            );
         }
 
         #[test]
@@ -2361,6 +2342,29 @@ pub mod checks {
             std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
             let f = check_data_dir_permissions(&ctx_in(&dir));
             assert!(matches!(f[0].status, CheckStatus::Passed));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exec_sandbox_reports_the_configured_backend_and_profile() {
+            let dir = temp_dir("sandbox-config");
+            let mut cfg = pantheon_api::config::Config::default();
+            cfg.sandbox = Some(pantheon_api::config::SandboxSection {
+                backend: Some("direct".into()),
+                profile: Some("workspace".into()),
+            });
+            cfg.save(&dir).expect("seed config saves");
+            let f = check_exec_sandbox(&ctx_in(&dir));
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].id, "security.exec_sandbox");
+            assert!(
+                matches!(f[0].status, CheckStatus::Passed),
+                "direct backend is an operator choice, not a failure: {:?}",
+                f[0].status
+            );
+            let details = f[0].details.clone().unwrap_or_default();
+            assert!(details.contains("backend direct"), "{details}");
+            assert!(details.contains("profile workspace"), "{details}");
             let _ = std::fs::remove_dir_all(&dir);
         }
 

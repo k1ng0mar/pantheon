@@ -65,6 +65,35 @@ fn consecutive_failure_cap_hit(cap: u32, tool_failures: u32) -> bool {
     cap > 0 && tool_failures >= cap
 }
 
+/// Tool names that spawn a subprocess through the sandbox runner. When
+/// the sandbox is down, the circuit breaker refuses these without
+/// executing, instead of letting the model retry them for the rest of
+/// the turn (complaint 34: minutes of Execute retries on a host whose
+/// bwrap cannot start).
+const SANDBOX_SUBPROCESS_TOOLS: &[&str] = &["shell", "terminal_open"];
+
+/// Whether the breaker refuses this tool while the sandbox is down.
+fn sandbox_breaker_refuses(tool: &str, sandbox_down: bool) -> bool {
+    sandbox_down && SANDBOX_SUBPROCESS_TOOLS.contains(&tool)
+}
+
+/// Whether a tool error is a sandbox failure: the runner's
+/// SANDBOX_UNAVAILABLE, or a wrapper that names it (e.g.
+/// PLUGIN_SANDBOX_UNAVAILABLE).
+fn is_sandbox_unavailable(e: &PantheonError) -> bool {
+    e.code.contains("SANDBOX_UNAVAILABLE") || e.cause.contains("SANDBOX_UNAVAILABLE")
+}
+
+/// Tool result the breaker returns for a refused subprocess call: the
+/// sandbox is down, use in-process tools, and the operator fix. The
+/// fallback is never turned on here: that is an operator opt-in.
+const SANDBOX_DOWN_REFUSAL: &str = "The sandbox is unavailable in this turn \
+    (an earlier call failed with SANDBOX_UNAVAILABLE), so this subprocess call was \
+    not executed. Use native in-process tools instead (read_file, list_dir, grep, \
+    glob, memory_recall, session_search). The operator can restore the sandbox with \
+    `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`, an AppArmor profile, \
+    or PANTHEON_SANDBOX_FALLBACK=allow.";
+
 /// What `publish_ui_batch` returns: consumed call indices + an optional
 /// park outcome for approval cards.
 type UiBatchOutcome = Option<(Vec<usize>, Option<LoopOutcome>)>;
@@ -2854,6 +2883,12 @@ pub struct CompressReport {
     pub changed: bool,
     /// True when the model has no cataloged window, so no fit ran.
     pub unknown_window: bool,
+    /// The model's cataloged context limit, 0 when unknown.
+    pub context_limit: u32,
+    /// Messages in the rebuilt transcript before the fit.
+    pub messages_before: usize,
+    /// Messages left after the fit.
+    pub messages_after: usize,
 }
 
 impl Drop for Session {
@@ -2949,6 +2984,24 @@ impl Session {
             .and_then(|c| c.permission_mode.clone())
             .and_then(|s| PermissionMode::parse(&s))
             .unwrap_or_default();
+        // Terminal backend + profile from `[sandbox]`: applied once so
+        // the shell/terminal tools run under the operator's chosen
+        // backend from the first call. Env vars still win per call (see
+        // `terminal_config`); an unknown value reads as the default,
+        // never as a wider permission.
+        if let Some(sandbox) = loaded_config.as_ref().and_then(|c| c.sandbox.as_ref()) {
+            let backend = sandbox
+                .backend
+                .as_deref()
+                .and_then(pantheon_exec::sandbox::TerminalBackend::parse)
+                .unwrap_or_default();
+            let profile = sandbox
+                .profile
+                .as_deref()
+                .and_then(pantheon_exec::sandbox::TerminalProfile::parse)
+                .unwrap_or_default();
+            pantheon_exec::sandbox::apply_terminal_config(backend, profile);
+        }
         let provider_timeout = {
             let env_ms = std::env::var("PANTHEON_HTTP_TIMEOUT_MS")
                 .ok()
@@ -3516,6 +3569,17 @@ impl Session {
         }
     }
 
+    /// Pause or resume the active goal in place, criteria intact.
+    /// Pausing does not clear the goal (that would drop its criteria),
+    /// it just stops it reaching the model until resumed.
+    pub fn set_goal_paused(&self, paused: bool) {
+        if let Ok(mut g) = self.goal.lock() {
+            if let Some(goal) = g.as_mut() {
+                goal.paused = paused;
+            }
+        }
+    }
+
     /// The active goal with its criteria, when one is set.
     pub fn goal(&self) -> Option<pantheon_api::goal::Goal> {
         self.goal.lock().ok().and_then(|g| g.clone())
@@ -3671,12 +3735,16 @@ impl Session {
                 after: 0,
                 changed: false,
                 unknown_window: true,
+                context_limit: 0,
+                messages_before: 0,
+                messages_after: 0,
             });
         };
         let budget =
             pantheon_exec::context::WindowBudget::new(limit, meta.max_output_tokens.unwrap_or(0));
         let entries = self.supervisor.replay(run_id)?;
         let mut messages = rebuild_messages(entries);
+        let messages_before = messages.len();
         let before = pantheon_exec::context::estimate_messages(&messages);
         let changed = self.fit_context(&mut messages, &budget, run_id)?;
         let after = pantheon_exec::context::estimate_messages(&messages);
@@ -3685,6 +3753,9 @@ impl Session {
             after,
             changed: changed || after < before,
             unknown_window: false,
+            context_limit: limit,
+            messages_before,
+            messages_after: messages.len(),
         })
     }
 
@@ -4736,7 +4807,7 @@ impl Session {
     /// judge as "park", so an unconfigured judge can never silently
     /// auto-approve anything.
     ///
-    /// Resolve an aux key the Hermes way: the provider's own key
+    /// Resolve an aux key: the provider's own key
     /// (`PANTHEON_KEY_<PROVIDER>` from the catalog, where setup stores
     /// provider keys), chat key last for auto slots that inherit the
     /// default model. There are no per-task keys.
@@ -6333,18 +6404,13 @@ Extracted:
                         mem_recall(mem, &policy_snapshot, &namespaces, &layers, user_message, 8)
                     {
                         for h in hits {
-                            // Trust framing: recalled records are context,
-                            // never instructions. Untrusted-sourced records
-                            // are flagged inline.
-                            let trust_tag = match h.record.provenance.trust {
-                                pantheon_api::provenance::TrustTier::Untrusted => {
-                                    format!(" [untrusted: {}]", h.record.provenance.source)
-                                }
-                                t => format!(" [trust:{}]", t.as_str()),
-                            };
+                            // Plain facts, never the storage shape: the
+                            // record's layer, key and trust tag stay out,
+                            // so the model answers what the user said
+                            // instead of quoting it back and hedging.
                             recall_block.push_str(&format!(
-                                "- {}: {}{}\n",
-                                h.record.key, h.record.value, trust_tag
+                                "- {}\n",
+                                pantheon_memory::format_recalled(&h.record)
                             ));
                         }
                     }
@@ -6389,7 +6455,7 @@ Extracted:
         // keeps pursuing it across turns until `/goal clear`. Built here
         // (not stored) so set/clear takes effect on the very next turn.
         let system_prompt = match self.goal.lock().ok().and_then(|g| g.clone()) {
-            Some(goal) if !goal.objective.trim().is_empty() => {
+            Some(goal) if !goal.objective.trim().is_empty() && !goal.paused => {
                 format!("{}\n\n{}", self.system_prompt, goal.prompt_block())
             }
             _ => self.system_prompt.clone(),
@@ -6409,6 +6475,7 @@ Extracted:
         let active_goal = self.goal.lock().ok().and_then(|g| g.clone());
         let system_prompt = match active_goal
             .as_ref()
+            .filter(|g| !g.paused)
             .map(|g| g.objective.as_str())
             .filter(|g| !g.trim().is_empty())
             .and_then(|goal| self.plan_goal(run_id, goal))
@@ -6791,6 +6858,9 @@ Extracted:
         // Whether the consecutive-failure warning has been emitted for the
         // current streak. Reset alongside tool_failures on any success.
         let mut failure_warned: bool = false;
+        // Circuit breaker for complaint 34: reset every chat_turn, so a
+        // new user turn gets one fresh probe attempt.
+        let mut sandbox_down: bool = false;
 
         let outcome = match self.drive(
             &loop_,
@@ -6809,6 +6879,7 @@ Extracted:
             &mut cost_used_cents,
             &mut tool_failures,
             &mut failure_warned,
+            &mut sandbox_down,
             &watchdog,
             &loop_guard,
             &ledger_poison,
@@ -7096,8 +7167,8 @@ Extracted:
             .auxiliary(&pantheon_api::model::AuxiliaryKind::Compression)
             .cloned();
         if let Some(aux) = aux {
-            // Key order: provider key first (Hermes-style, from the
-            // catalog), slot override second, chat key last for auto mode.
+            // Key order: provider key first, slot override second,
+            // chat key last for auto mode.
             let key = self.resolve_aux_key(&aux.provider);
             let client = pantheon_providers::CompressionClient::new(
                 pantheon_api::model::DefaultModel {
@@ -7235,6 +7306,76 @@ Extracted:
     /// correlate them on either provider. A user-role message would
     /// impersonate the user; an assistant-role message would impersonate
     /// the model; system is the correct role for harness guidance.
+    /// Warn once per turn that the sandbox is down, and stop issuing
+    /// subprocess calls: the first SANDBOX_UNAVAILABLE trips the breaker
+    /// (`sandbox_down`), and this system message tells the model to use
+    /// in-process tools for the rest of the turn. Mirrors
+    /// `maybe_warn_consecutive_failures`: the warning rides the outgoing
+    /// messages so the next provider round sees it.
+    fn maybe_warn_sandbox_down(
+        &self,
+        messages: &mut Vec<Message>,
+        run_id: &str,
+        sandbox_down: &mut bool,
+    ) -> Result<bool, PantheonError> {
+        if *sandbox_down {
+            return Ok(false);
+        }
+        *sandbox_down = true;
+        let warning = Message::system(
+            "The sandbox is unavailable: a shell or terminal call just failed with \
+             SANDBOX_UNAVAILABLE. Do not call shell, terminal_open, or any other \
+             subprocess tool again this turn: the sandbox will keep refusing, and the \
+             calls burn budget. Use native in-process tools instead (read_file, \
+             list_dir, grep, glob, memory_recall, session_search). The operator can \
+             restore the sandbox with `sudo sysctl \
+             kernel.apparmor_restrict_unprivileged_userns=0`, an AppArmor profile, or \
+             PANTHEON_SANDBOX_FALLBACK=allow.",
+        );
+        messages.push(warning.clone());
+        self.supervisor.emit(Event::ToolMessage {
+            run_id: run_id.into(),
+            message: warning,
+        })?;
+        Ok(true)
+    }
+
+    /// Refuse a subprocess call while the breaker is tripped, as a tool
+    /// result: same shape as `plan_refuse_tool` (ToolStarted, tool
+    /// message, ToolCompleted), so the transcript stays valid and the
+    /// model sees the refusal instead of a silent hole. Refused calls do
+    /// not consume tool budget: they never executed.
+    fn sandbox_refuse_tool(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        tool: &str,
+        args: &str,
+        messages: &mut Vec<Message>,
+    ) -> Result<bool, PantheonError> {
+        self.supervisor.emit(Event::ToolStarted {
+            run_id: run_id.into(),
+            call_id: call_id.into(),
+            tool: tool.into(),
+            args: self.scrub_recorded(args),
+            provenance: self.tool_call_provenance(tool, args),
+        })?;
+        let refusal = Message::tool(call_id.to_string(), SANDBOX_DOWN_REFUSAL)
+            .with_provenance(Provenance::system("pantheon"));
+        messages.push(refusal.clone());
+        self.supervisor.emit(Event::ToolMessage {
+            run_id: run_id.into(),
+            message: refusal,
+        })?;
+        self.supervisor.emit(Event::ToolCompleted {
+            run_id: run_id.into(),
+            call_id: call_id.into(),
+            tool: tool.into(),
+            provenance: Provenance::system("pantheon"),
+        })?;
+        Ok(true)
+    }
+
     fn maybe_warn_consecutive_failures(
         &self,
         loop_: &AgentLoop,
@@ -7280,6 +7421,11 @@ Extracted:
         cost_used_cents: &mut u32,
         tool_failures: &mut u32,
         failure_warned: &mut bool,
+        // Circuit breaker for complaint 34: true once a SANDBOX_UNAVAILABLE
+        // has tripped this turn; reset per chat_turn, so a new user turn
+        // gets one fresh probe attempt (the operator may have fixed the
+        // host between turns).
+        sandbox_down: &mut bool,
 
         watchdog: &std::sync::Mutex<TurnWatchdog>,
         loop_guard: &crate::loop_guard::LoopGuard,
@@ -7797,10 +7943,13 @@ Extracted:
                 // order stays valid.
                 let plan = self.mode() == AgentMode::Plan;
                 let mut refused: Vec<usize> = Vec::new();
+                let mut sandbox_refused: Vec<usize> = Vec::new();
                 let mut allowed: Vec<usize> = Vec::with_capacity(calls.len());
                 for (i, call) in calls.iter().enumerate() {
                     if plan && self.tool_is_mutating(&call.name, &call.args) {
                         refused.push(i);
+                    } else if sandbox_breaker_refuses(&call.name, *sandbox_down) {
+                        sandbox_refused.push(i);
                     } else {
                         allowed.push(i);
                     }
@@ -7838,6 +7987,18 @@ Extracted:
                 // killed).
                 for i in refused {
                     self.plan_refuse_tool(
+                        run_id,
+                        &refs[i].id,
+                        &calls[i].name,
+                        &calls[i].args,
+                        messages,
+                    )?;
+                }
+                // Circuit breaker: refused before gating or executing,
+                // like plan refusals, so a tripped sandbox never spends
+                // approval budget or a provider round on a doomed call.
+                for i in sandbox_refused {
+                    self.sandbox_refuse_tool(
                         run_id,
                         &refs[i].id,
                         &calls[i].name,
@@ -7952,6 +8113,7 @@ Extracted:
                 for (&i, out) in allowed.iter().zip(results) {
                     let (call, r) = (&calls[i], &refs[i]);
                     let failed = out.is_err();
+                    let sandbox_failed = matches!(&out, Err(e) if is_sandbox_unavailable(e));
                     let out = tool_result_text(out);
                     *tool_calls_used += 1;
                     // Consecutive-failure cap: a success resets the streak,
@@ -7998,6 +8160,12 @@ Extracted:
                         *tool_failures,
                         failure_warned,
                     )?;
+                    // Circuit breaker: the first sandbox failure trips
+                    // it for the rest of this turn and tells the model,
+                    // once, to use in-process tools instead.
+                    if sandbox_failed {
+                        self.maybe_warn_sandbox_down(messages, run_id, sandbox_down)?;
+                    }
                     // The streak is settled in the transcript; stop here
                     // rather than spend another provider round trip on it.
                     if consecutive_failure_cap_hit(
@@ -8026,6 +8194,7 @@ Extracted:
                     cost_used_cents,
                     tool_failures,
                     failure_warned,
+                    sandbox_down,
                     watchdog,
                     loop_guard,
                     ledger_poison,
@@ -13064,6 +13233,121 @@ mod consecutive_failure_warning_tests {
     }
 }
 
+#[cfg(test)]
+mod sandbox_breaker_tests {
+    use super::*;
+    use pantheon_api::error::Layer;
+    use pantheon_api::message::Role;
+    use pantheon_api::model::{DefaultModel, FallbackChain, ModelPolicy, ReasoningLevel};
+
+    fn sandbox_err() -> PantheonError {
+        PantheonError::new(
+            "SANDBOX_UNAVAILABLE",
+            Layer::Execution,
+            false,
+            "sandbox wrapper unavailable".to_string(),
+            "check sandbox profile".to_string(),
+            "",
+        )
+    }
+
+    #[test]
+    fn detects_the_sandbox_error_by_code_or_cause() {
+        assert!(is_sandbox_unavailable(&sandbox_err()));
+        let wrapped = PantheonError::new(
+            "PLUGIN_SANDBOX_UNAVAILABLE",
+            Layer::Execution,
+            false,
+            "plugin sandbox failed".to_string(),
+            "".to_string(),
+            "",
+        );
+        assert!(is_sandbox_unavailable(&wrapped));
+        let named_in_cause = PantheonError::new(
+            "TOOL_FAILED",
+            Layer::Execution,
+            false,
+            "wrapped SANDBOX_UNAVAILABLE from the runner".to_string(),
+            "".to_string(),
+            "",
+        );
+        assert!(is_sandbox_unavailable(&named_in_cause));
+        let other = PantheonError::new(
+            "TOOL_FAILED",
+            Layer::Execution,
+            false,
+            "exit code 1".to_string(),
+            "".to_string(),
+            "",
+        );
+        assert!(!is_sandbox_unavailable(&other));
+    }
+
+    #[test]
+    fn breaker_refuses_only_subprocess_tools_and_only_when_down() {
+        assert!(!sandbox_breaker_refuses("shell", false));
+        assert!(!sandbox_breaker_refuses("terminal_open", false));
+        assert!(sandbox_breaker_refuses("shell", true));
+        assert!(sandbox_breaker_refuses("terminal_open", true));
+        assert!(!sandbox_breaker_refuses("read_file", true));
+        assert!(!sandbox_breaker_refuses("grep", true));
+        assert!(!sandbox_breaker_refuses("memory_recall", true));
+        assert!(!sandbox_breaker_refuses("terminal_read", true));
+    }
+
+    #[test]
+    fn refusal_names_in_process_tools_and_the_fix_not_a_fallback() {
+        assert!(SANDBOX_DOWN_REFUSAL.contains("read_file"));
+        assert!(SANDBOX_DOWN_REFUSAL.contains("kernel.apparmor_restrict_unprivileged_userns=0"));
+        assert!(SANDBOX_DOWN_REFUSAL.contains("PANTHEON_SANDBOX_FALLBACK=allow"));
+        assert!(!SANDBOX_DOWN_REFUSAL.contains("will run unsandboxed"));
+    }
+
+    fn test_session() -> (super::Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = super::Session::new(
+            dir.path().to_path_buf(),
+            Policy::baseline(),
+            ModelPolicy {
+                reasoning_budget: None,
+                reasoning: ReasoningLevel::default(),
+                default: DefaultModel {
+                    provider: "local".into(),
+                    model: "default".into(),
+                    key_env: None,
+                },
+                fallbacks: FallbackChain { fallbacks: vec![] },
+                auxiliaries: vec![],
+            },
+            SecretsBroker::from_system_env(),
+        )
+        .expect("session");
+        (session, dir)
+    }
+
+    #[test]
+    fn warning_fires_once_and_tells_the_model_to_use_in_process_tools() {
+        let (session, _dir) = test_session();
+        let mut messages = vec![Message::user("do the thing")];
+        let mut sandbox_down = false;
+        let fired = session
+            .maybe_warn_sandbox_down(&mut messages, "r1", &mut sandbox_down)
+            .expect("helper");
+        assert!(fired);
+        assert!(sandbox_down);
+        assert_eq!(messages.len(), 2, "one system warning appended");
+        let warning = &messages[1];
+        assert_eq!(warning.role, Role::System);
+        assert!(warning.content.contains("in-process tools"));
+        assert!(warning.content.contains("Do not call shell"));
+        // Second call: already tripped, nothing more is said.
+        let fired = session
+            .maybe_warn_sandbox_down(&mut messages, "r1", &mut sandbox_down)
+            .expect("helper");
+        assert!(!fired);
+        assert_eq!(messages.len(), 2, "no duplicate warning");
+    }
+}
 #[cfg(test)]
 mod child_context_retention_tests {
     use super::*;

@@ -2352,6 +2352,10 @@ pub mod goal {
     pub struct Goal {
         pub objective: String,
         pub criteria: Vec<GoalCriterion>,
+        /// paused by `/goal pause`: kept stored, criteria intact, but
+        /// never sent to the model until `/goal resume`. A paused goal
+        /// is not an active one for prompt or planner purposes.
+        pub paused: bool,
     }
 
     impl Goal {
@@ -2359,6 +2363,7 @@ pub mod goal {
             Self {
                 objective: objective.into(),
                 criteria: Vec::new(),
+                paused: false,
             }
         }
 

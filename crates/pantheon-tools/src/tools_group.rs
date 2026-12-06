@@ -238,7 +238,9 @@ pub mod builtins {
             // network is opt-in per call (audit SEC-01, decision D1): it needs
             // general NetworkOutbound AND the shell network capability, which
             // coder policy approval-gates so a session can grant it once.
-            if shell_network_requested(&v) {
+            // effective, not raw: the terminal profile caps the request
+            // (restricted drops it, network defaults it on).
+            if shell_network_effective(&v) {
                 caps.push(Capability::NetworkOutbound);
                 caps.push(Capability::Other(SHELL_NETWORK_CAP.into()));
             }
@@ -978,19 +980,47 @@ pub mod builtins {
 
     /// sandbox profile for a model-run shell/terminal command: High, offline
     /// unless `network` (already cap-gated), every credential location masked
-    /// (audit SEC-01).
+    /// (audit SEC-01). The operator's terminal backend and profile
+    /// ([`pantheon_exec::sandbox::terminal`], `[sandbox]` in config) shape
+    /// it: restricted never grants network and leaves the workspace
+    /// read-only, network defaults network on, direct opts into the
+    /// direct-spawn fallback (the config form of
+    /// `PANTHEON_SANDBOX_FALLBACK=allow`).
     pub fn shell_profile(network: bool) -> SandboxProfile {
-        let mut profile = SandboxProfile::from(SandboxLevel::High);
-        profile.network = network;
+        let (backend, profile) = pantheon_exec::sandbox::terminal_config();
+        shell_profile_for(network, backend, profile)
+    }
+
+    /// Pure form, for tests: the backend and profile are arguments, so
+    /// no globals or env reads are involved.
+    pub fn shell_profile_for(
+        network: bool,
+        backend: pantheon_exec::sandbox::TerminalBackend,
+        profile: pantheon_exec::sandbox::TerminalProfile,
+    ) -> SandboxProfile {
+        let mut sandbox = SandboxProfile::from(SandboxLevel::High);
+        sandbox.network = pantheon_exec::sandbox::effective_shell_network_for(network, profile);
+        if backend == pantheon_exec::sandbox::TerminalBackend::Direct {
+            sandbox.allow_direct_fallback = true;
+        }
         let home = pantheon_exec::sandbox::home_dir();
-        profile.hidden_paths = pantheon_exec::sandbox::sensitive_paths(
+        sandbox.hidden_paths = pantheon_exec::sandbox::sensitive_paths(
             &pantheon_api::data_dir::resolve(),
             home.as_deref(),
         )
         .into_iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-        profile
+        sandbox
+    }
+
+    /// Effective network for one shell call: the call's `network: true`
+    /// request, capped by the terminal profile (restricted drops it,
+    /// network defaults it on). The capability gate must use this, not
+    /// the raw request, or the network profile would grant network
+    /// without the shell.network approval.
+    pub fn shell_network_effective(v: &serde_json::Value) -> bool {
+        pantheon_exec::sandbox::effective_shell_network(shell_network_requested(v))
     }
 
     fn run_shell_with_env(
@@ -1012,7 +1042,9 @@ pub mod builtins {
         // bwrap binds the host root read-only and mounts a private /tmp.
         // without this bind every file write fails on a real sandbox host and
         // only passes where direct fallback silently ran unsandboxed.
-        profile.writable_paths = vec![cwd.clone()];
+        // restricted leaves the workspace read-only: no writable bind.
+        profile.writable_paths = pantheon_exec::sandbox::shell_writable_paths(&cwd);
+        let network_dropped = shell_network_requested(&v) && !profile.network;
 
         // spawn hook fires synchronously on this thread right after spawn; pid
         // doubles as the process-group id (runner does setsid() pre-exec).
@@ -1058,6 +1090,16 @@ pub mod builtins {
             String::new()
         } else {
             "[sandbox unavailable on this host: ran WITHOUT namespace isolation]\n".to_string()
+        };
+        // a restricted profile drops a network request instead of
+        // granting it: say so in the result, or the model retries the
+        // same call wondering why the network never worked.
+        let notice = if network_dropped {
+            format!(
+                "{notice}[network not granted: terminal profile is restricted (loopback only)]\n"
+            )
+        } else {
+            notice
         };
         let compacted = compact_output(&format!("{notice}{raw}"), &Default::default());
         Ok(compacted.text)
@@ -1451,6 +1493,66 @@ pub mod builtins {
             let cfg = pantheon_api::mcp_catalog::load_config(data_dir)
                 .expect("config loads after enable");
             assert!(cfg.mcp_server_enabled("playwright"));
+        }
+
+        #[test]
+        fn terminal_profile_shapes_the_shell_sandbox() {
+            use pantheon_exec::sandbox::{TerminalBackend, TerminalProfile};
+            // restricted: offline even when the call asks, and no direct
+            // fallback.
+            let p = super::shell_profile_for(
+                true,
+                TerminalBackend::Bubblewrap,
+                TerminalProfile::Restricted,
+            );
+            assert!(!p.network);
+            assert!(!p.allow_direct_fallback);
+            // workspace: network only when the call asks.
+            let p = super::shell_profile_for(
+                false,
+                TerminalBackend::Bubblewrap,
+                TerminalProfile::Workspace,
+            );
+            assert!(!p.network);
+            let p = super::shell_profile_for(
+                true,
+                TerminalBackend::Bubblewrap,
+                TerminalProfile::Workspace,
+            );
+            assert!(p.network);
+            assert!(!p.allow_direct_fallback);
+            // network: network on even without the call asking.
+            let p = super::shell_profile_for(
+                false,
+                TerminalBackend::Bubblewrap,
+                TerminalProfile::Network,
+            );
+            assert!(p.network);
+            // direct: the profile itself opts into the direct fallback,
+            // the config form of PANTHEON_SANDBOX_FALLBACK=allow.
+            let p = super::shell_profile_for(
+                false,
+                TerminalBackend::Direct,
+                TerminalProfile::Workspace,
+            );
+            assert!(p.allow_direct_fallback);
+        }
+
+        #[test]
+        fn shell_network_effective_follows_the_profile_not_the_raw_request() {
+            use pantheon_exec::sandbox::TerminalProfile;
+            assert!(!pantheon_exec::sandbox::effective_shell_network_for(
+                true,
+                TerminalProfile::Restricted
+            ));
+            assert!(pantheon_exec::sandbox::effective_shell_network_for(
+                false,
+                TerminalProfile::Network
+            ));
+            assert!(!pantheon_exec::sandbox::effective_shell_network_for(
+                false,
+                TerminalProfile::Workspace
+            ));
         }
     }
 }
@@ -3624,7 +3726,7 @@ pub mod memory_tools {
         ToolSchema {
             name: "memory_recall".into(),
             description:
-                "Search native memory across layers. Returns the matching records as key/value lines."
+                "Search native memory across layers. Returns the matching records as plain facts."
                     .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -3677,19 +3779,11 @@ pub mod memory_tools {
             });
             let mut out = String::new();
             for h in &hits {
-                // Trust framing: recalled records are context, not
-                // instructions. Untrusted-sourced records are flagged so
-                // the model weighs them accordingly.
-                let trust_tag = match h.record.provenance.trust {
-                    pantheon_api::provenance::TrustTier::Untrusted => {
-                        format!(" [untrusted: {}]", h.record.provenance.source)
-                    }
-                    t => format!(" [trust:{}]", t.as_str()),
-                };
-                out.push_str(&format!(
-                    "- [{:?}] {} = {}{}\n",
-                    h.record.layer, h.record.key, h.record.value, trust_tag
-                ));
+                // Plain facts, never the storage shape: the record's
+                // layer, key and trust tag stay out, so the model
+                // answers what the user said instead of quoting
+                // `[Agent] key = value [trust:user]` back at them.
+                out.push_str(&format!("- {}\n", pantheon_memory::format_recalled(&h.record)));
             }
             if out.is_empty() {
                 out.push_str("(no matches)\n");
@@ -4681,7 +4775,8 @@ pub mod pty_tools {
                 args.push(command);
             }
             let mut profile = crate::tools_group::builtins::shell_profile(network);
-            profile.writable_paths = vec![cwd.to_string_lossy().into_owned()];
+            profile.writable_paths =
+                pantheon_exec::sandbox::shell_writable_paths(&cwd.to_string_lossy());
             let (std_cmd, _sandboxed) = pantheon_exec::sandbox::build_sandboxed_checked(
                 &profile,
                 shell,
@@ -5054,7 +5149,7 @@ pub mod pty_tools {
                 return Vec::new();
             };
             let mut caps = Vec::new();
-            if crate::tools_group::builtins::shell_network_requested(&v) {
+            if crate::tools_group::builtins::shell_network_effective(&v) {
                 caps.push(Capability::NetworkOutbound);
                 caps.push(Capability::Other(
                     crate::tools_group::builtins::SHELL_NETWORK_CAP.into(),

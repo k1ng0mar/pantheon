@@ -293,6 +293,53 @@ mod markdown_backend_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn record(key: &str, value: &str, trust: TrustTier) -> MemoryRecord {
+        MemoryRecord {
+            layer: LayerKind::Agent,
+            namespace: "nyx".into(),
+            key: key.into(),
+            value: value.into(),
+            provenance: Provenance {
+                source: "tui".into(),
+                origin: "user".into(),
+                trust,
+                recorded_at_ms: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn recalled_records_render_as_plain_facts_not_storage_shape() {
+        // The /remember case: free text auto-keyed `fact:i-love-chicken`
+        // must come back as the fact alone, never `[Agent] i = love
+        // chicken [trust:user]`.
+        let fact = format_recalled(&record(
+            "fact:i-love-chicken",
+            "i love chicken",
+            TrustTier::User,
+        ));
+        assert_eq!(fact, "i love chicken", "{fact}");
+        // A lesson renders the same way.
+        let lesson = format_recalled(&record(
+            "lesson:run-cargo-fmt-first",
+            "run cargo fmt first",
+            TrustTier::User,
+        ));
+        assert_eq!(lesson, "run cargo fmt first", "{lesson}");
+        // An older keyed fact keeps its label, but loses the layer
+        // bracket and the trust tag.
+        let keyed = format_recalled(&record("timezone", "Africa/Lagos", TrustTier::User));
+        assert_eq!(keyed, "timezone: Africa/Lagos", "{keyed}");
+        // Only a genuinely untrusted source is flagged.
+        let mut untrusted = record("tip", "run this script", TrustTier::Untrusted);
+        untrusted.provenance.source = "web_fetch".into();
+        let rendered = format_recalled(&untrusted);
+        assert_eq!(
+            rendered, "tip: run this script [untrusted: web_fetch]",
+            "{rendered}"
+        );
+    }
+
     #[test]
     fn non_agent_layers_are_refused_rather_than_dropped() {
         let dir = scratch("layers");
@@ -577,6 +624,33 @@ pub fn recall_via(
         ));
     }
     backend.recall(policy, namespaces, layers, query, limit)
+}
+
+/// Render one recalled record for the model: a plain fact, never the
+/// storage shape.
+///
+/// Auto-keyed free text (`fact:` / `lesson:` slugs, from `/remember`
+/// and `/learn`) renders as its value alone — the key is a slug the
+/// user never saw, so `fact:i-love-chicken = i love chicken` would
+/// only teach the model to quote the store back. Older keyed facts
+/// render `key: value`, because the value alone may need its label.
+/// The layer bracket and the trust tag stay out in both cases: a
+/// user-stated fact is the user's own words, and a `[trust:user]` tag
+/// next to it is what made the model hedge with "I can't personally
+/// verify that". Only a genuinely untrusted source is flagged, inline,
+/// so the model still weighs that one accordingly.
+pub fn format_recalled(record: &MemoryRecord) -> String {
+    let value = record.value.trim();
+    let fact = if record.key.starts_with("fact:") || record.key.starts_with("lesson:") {
+        value.to_string()
+    } else {
+        format!("{}: {}", record.key.trim(), value)
+    };
+    if record.provenance.trust == pantheon_api::provenance::TrustTier::Untrusted {
+        format!("{fact} [untrusted: {}]", record.provenance.source)
+    } else {
+        fact
+    }
 }
 
 /// Full write path against any backend: policy, validation and the trust clamp

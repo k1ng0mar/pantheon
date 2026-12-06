@@ -12,6 +12,7 @@ pub mod enforce;
 pub mod kernel;
 pub mod level;
 pub mod runner;
+pub mod terminal;
 
 pub use enforce::{capability_label, enforce, Enforcement};
 pub use kernel::kernel_layer_available;
@@ -22,6 +23,11 @@ pub use level::{profile_for, ExecutionBoundary, SandboxProfile};
 pub use runner::{
     build_sandboxed, build_sandboxed_checked, run_sandboxed, run_sandboxed_with_env,
     run_sandboxed_with_spawn_hook_and_env, SandboxResult,
+};
+pub use terminal::{
+    apply_terminal_config, effective_shell_network, effective_shell_network_for, probe_bubblewrap,
+    shell_writable_paths, shell_writable_paths_for, terminal_config, BubblewrapProbe,
+    TerminalBackend, TerminalProfile,
 };
 
 use pantheon_api::capability::Capability;

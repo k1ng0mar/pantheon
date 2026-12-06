@@ -1998,6 +1998,23 @@ pub struct RuntimeSection {
     pub queue_mode: QueueMode,
 }
 
+/// `[sandbox]`: the terminal backend and profile for model-run
+/// shell/terminal commands (see `pantheon_exec::sandbox::terminal`).
+/// Absent = bubblewrap / workspace. `backend` is `bubblewrap` (fail
+/// closed when bwrap cannot start) or `direct` (explicit operator
+/// opt-in to run commands on the host without isolation). `profile` is
+/// `restricted` (read-only, loopback only), `workspace` (writable,
+/// loopback only) or `network` (writable, host network). Unknown
+/// values read as the defaults, never as a wider permission: a typo
+/// must not silently widen what runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
 fn default_max_concurrent_turns() -> u32 {
     4
 }
@@ -2434,6 +2451,9 @@ pub struct Config {
     /// `[runtime]`: concurrency limits for live turns (see [`RuntimeSection`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeSection>,
+    /// `[sandbox]`: terminal backend and profile (see [`SandboxSection`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxSection>,
     /// `[delegation]`: curated routes for `delegate` (see [`DelegationSection`]).
     /// absent = no routes: `delegate` works as before, a `route` argument refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
