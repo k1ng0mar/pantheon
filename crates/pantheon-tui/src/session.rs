@@ -252,7 +252,10 @@ const COMMANDS: &[(&str, &str)] = &[
 /// key hints for the end of `/help`. not commands - the palette mustn't offer them.
 const KEY_HINTS: &[(&str, &str)] = &[
     ("Enter", "send the message"),
-    ("/", "command palette (type to filter, Enter runs)"),
+    (
+        "/",
+        "command palette (type to filter, Enter completes, Enter again runs)",
+    ),
     ("Esc", "stop typing; a second Esc interrupts"),
     ("?", "shortcuts: every key the app binds"),
     ("Ctrl+P", "plan mode: think first, change nothing"),
@@ -542,10 +545,22 @@ fn squash(s: &str) -> String {
         .collect()
 }
 
+/// What one Enter does in the palette: complete the selected
+/// command into the composer (palette stays open), run it, or
+/// nothing (a path). See `PaletteState::enter_action`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PaletteEnter {
+    Run(String),
+    Complete(String),
+    None,
+}
+
 /// `/` palette: filter by name/description, Up/Down, Enter, Esc, Tab to
-/// insert. A suggestion list, not a mode: while its filter still names a
-/// command it takes the keys, and otherwise the typed text goes back to the
-/// composer so ordinary typing never gets stuck behind it.
+/// insert. Enter is two-stage: the first press completes the selected
+/// command into the composer, the second runs it. A suggestion list,
+/// not a mode: while its filter still names a command it takes the
+/// keys, and otherwise the typed text goes back to the composer so
+/// ordinary typing never gets stuck behind it.
 #[derive(Debug, Default)]
 pub struct PaletteState {
     /// filter text, no leading `/`
@@ -647,6 +662,32 @@ impl PaletteState {
             // the unknown-command path. A typed path never does: `/tmp/x.jpg`
             // is a message, not a command whose name happens to miss.
             .or_else(|| is_slash_command(&typed).then_some(typed))
+    }
+
+    /// What one Enter does in the palette: two stages, not one.
+    ///
+    /// First Enter completes the selected row's bare name into the
+    /// composer and keeps the palette open, so `/mo` becomes
+    /// `/model` in the box with the list still showing. A second
+    /// Enter, with the completed name already typed, runs it. A
+    /// usage form, an exact command name, or a typo with no match
+    /// is already complete, so its first Enter runs. A path runs
+    /// nothing, as before.
+    pub fn enter_action(input: &str, matches: &[(String, String)], sel: usize) -> PaletteEnter {
+        let typed = format!("/{}", input.trim());
+        match Self::enter_choice(input, matches, sel) {
+            None => PaletteEnter::None,
+            Some(cmd) if cmd == typed => PaletteEnter::Run(cmd),
+            Some(cmd) => match matches.get(sel) {
+                Some((name, _)) => PaletteEnter::Complete(
+                    name.split_whitespace()
+                        .next()
+                        .unwrap_or(name.as_str())
+                        .to_string(),
+                ),
+                None => PaletteEnter::Run(cmd),
+            },
+        }
     }
 
     pub fn move_sel(&mut self, n: isize) {
@@ -5618,9 +5659,11 @@ fn render_main(state: &mut TuiState, f: &mut Frame) {
     if state.arg_complete.is_some() {
         render_arg_complete(f, f.area(), state);
     }
-    if state.palette.is_some() {
-        render_palette(f, f.area(), state);
-    }
+    // The palette is not an overlay any more: it docks into the
+    // composer, drawn by render_input_block (main view) and
+    // render_splash (fresh session) into the height render_left /
+    // render_splash reserved for it. Nothing floats over the
+    // transcript.
 }
 
 /// `/plugins` with no arguments: a navigable panel over the merged installed
@@ -6169,16 +6212,26 @@ pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
 ///
 /// The first line carries the name, later lines repeat only the padding, so a
 /// wrapped description reads as one paragraph under the shared name column.
-fn palette_lines(name: &str, desc: &str, name_w: usize, desc_w: usize) -> Vec<(String, String)> {
+/// The first two cells are the selection gutter: `› ` on the selected row,
+/// two spaces otherwise, so the description column never moves when the
+/// selection does.
+fn palette_lines(
+    name: &str,
+    desc: &str,
+    name_w: usize,
+    desc_w: usize,
+    selected: bool,
+) -> Vec<(String, String)> {
     let cells: usize = name.chars().map(crate::markdown::char_width).sum();
     let pad = " ".repeat(name_w.saturating_sub(cells));
     let indent = " ".repeat(name_w + 2);
+    let gutter = if selected { "› " } else { "  " };
     wrap_words(desc, desc_w)
         .into_iter()
         .enumerate()
         .map(|(i, chunk)| {
             if i == 0 {
-                (format!("  {name}{pad}  "), chunk)
+                (format!("{gutter}{name}{pad}  "), chunk)
             } else {
                 (format!("  {indent}"), chunk)
             }
@@ -6214,30 +6267,33 @@ fn window_start(sizes: &[usize], sel: usize, rows: usize) -> usize {
     start
 }
 
-/// The `/` command palette: a centered popup listing at most six commands,
-/// the description wrapped under the shared name column, the whole block of
-/// the selected command highlighted and always inside the window. The popup
-/// shrinks to what it draws instead of covering half the screen; the title
-/// names the group and the keys. With nothing to suggest it does not draw at
-/// all.
-fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
-    let Some(p) = state.palette.as_ref() else {
-        return;
-    };
-    let th = &state.theme;
+/// At most twelve docked list lines at once: six commands at one line
+/// each, fewer when descriptions wrap. The transcript keeps the rest
+/// of the screen; the window packs complete blocks, so a short
+/// terminal shows fewer commands rather than a half-cut one.
+const PALETTE_MAX_LIST_LINES: usize = 12;
+
+/// One docked palette window: the filtered rows, the blocks actually
+/// drawn, and how many lines they take. Computed from the palette
+/// state and a line budget, so the layout that reserves the height
+/// and the renderer that draws into it always agree: the same
+/// inputs give the same window, and drawing into an area exactly
+/// `used` lines tall reproduces it.
+struct PaletteDock {
+    shown: Vec<usize>,
+    blocks: Vec<Vec<(String, String)>>,
+    used: usize,
+}
+
+fn palette_dock(state: &TuiState, width: u16, max_list_lines: usize) -> Option<PaletteDock> {
+    let p = state.palette.as_ref()?;
     let items = p.filtered();
-    if items.is_empty() {
-        // Nothing to suggest: no popup at all. The palette closes itself on
-        // the same keystroke, and an empty box would only stand in front of
-        // the message being typed.
-        return;
+    if items.is_empty() || max_list_lines == 0 {
+        return None;
     }
-    // Width from the terminal, so a description wraps instead of being cut:
-    // 44 cells is the narrow end of readable, 88 the wide end.
-    let popup_w = area.width.saturating_sub(8).clamp(44, 88).min(area.width);
-    let text_w = popup_w.saturating_sub(2) as usize; // inside the border
-                                                     // One name column for the whole list, capped so a long name cannot push
-                                                     // every description off the row.
+    // One name column for the whole list, capped so a long name cannot push
+    // every description off the row. The description column starts after
+    // the two-cell selection gutter, the name, and a two-cell gap.
     let name_w = items
         .iter()
         .map(|(name, _)| name.chars().map(crate::markdown::char_width).sum::<usize>())
@@ -6245,21 +6301,17 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         .unwrap_or(0)
         .min(14);
     let desc_x = 2 + name_w + 2;
-    let desc_w = text_w.saturating_sub(desc_x).max(12);
+    let desc_w = (width as usize).saturating_sub(desc_x).max(12);
     let blocks: Vec<Vec<(String, String)>> = items
         .iter()
-        .map(|(name, desc)| palette_lines(name, desc, name_w, desc_w))
+        .enumerate()
+        .map(|(i, (name, desc))| palette_lines(name, desc, name_w, desc_w, i == p.sel))
         .collect();
     let sizes: Vec<usize> = blocks.iter().map(Vec::len).collect();
-    // Height from the rows actually drawn: the typed line, the blank under
-    // it, the command blocks and the border. Capped at half the screen so
-    // the transcript stays visible behind the popup.
-    let cap = ((area.height / 2).max(8)).min(area.height);
-    let body_cap = usize::from(cap.saturating_sub(4));
     // window_start fills upward from the selection to use the row budget;
     // the command cap means it must start no earlier than five blocks back.
-    let start =
-        window_start(&sizes, p.sel, body_cap).max(p.sel.saturating_sub(PALETTE_MAX_COMMANDS - 1));
+    let start = window_start(&sizes, p.sel, max_list_lines)
+        .max(p.sel.saturating_sub(PALETTE_MAX_COMMANDS - 1));
     let mut shown: Vec<usize> = Vec::new();
     let mut used = 0usize;
     let end = blocks.len().min(start + PALETTE_MAX_COMMANDS);
@@ -6267,43 +6319,76 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
         let size = *size;
         // Keep the first block even when it alone fills the window: the
         // selection must never disappear from the palette.
-        if !shown.is_empty() && used + size > body_cap {
+        if !shown.is_empty() && used + size > max_list_lines {
             break;
         }
         used += size;
         shown.push(i);
     }
-    let height = (used as u16 + 4).min(cap);
-    let x = area.x + (area.width.saturating_sub(popup_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 3;
-    let popup = Rect::new(x, y, popup_w, height);
-    f.render_widget(Clear, popup);
-    let mut lines: Vec<Line> = Vec::with_capacity(used + 2);
-    lines.push(Line::from(vec![
-        Span::styled(
-            "/",
-            Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(p.input.clone(), Style::default().fg(th.primary)),
-        Span::styled("▌", Style::default().fg(th.primary)),
-    ]));
-    lines.push(Line::from(""));
-    for i in shown {
-        let block = &blocks[i];
-        // The whole block of the selected command is reversed, so a wrapped
-        // description cannot read as a second row.
-        let row_style = if i == p.sel {
-            Style::default().add_modifier(Modifier::REVERSED)
+    if shown.is_empty() {
+        return None;
+    }
+    Some(PaletteDock {
+        shown,
+        blocks,
+        used,
+    })
+}
+
+/// Extra rows the docked palette needs above the closed composer:
+/// one divider hairline plus the list rows. Zero when the palette
+/// is closed or empty. The budget caps the list at twelve lines
+/// and at half the body, so the transcript never vanishes under it.
+fn docked_palette_extra(
+    state: &TuiState,
+    width: u16,
+    body_h: u16,
+    activity_h: u16,
+    base_h: u16,
+) -> u16 {
+    if state.palette.is_none() {
+        return 0;
+    }
+    let available = body_h.saturating_sub(base_h + activity_h + 1) as usize;
+    let budget = available
+        .min(PALETTE_MAX_LIST_LINES)
+        .min((body_h / 2) as usize);
+    match palette_dock(state, width, budget) {
+        Some(dock) => 1 + dock.used as u16,
+        None => 0,
+    }
+}
+
+/// The `/` command palette, docked: plain list rows drawn into the
+/// area the composer reserved for them, directly under the prompt
+/// line. No popup, no border, no title, no duplicate input line —
+/// the composer's own prompt line is the filter, so typing `/`
+/// straight into the prompt is what opens it. Unselected rows sit
+/// in dim with a two-space indent; the selected row is the theme
+/// primary with a `›` in the left gutter, no background fill — the
+/// old REVERSED wash is gone. Descriptions wrap inside the
+/// description column, continuation lines aligned under the first
+/// word. A list that cannot fit draws complete blocks only, the
+/// selected block always in view.
+fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
+    let Some(dock) = palette_dock(state, area.width, area.height as usize) else {
+        return;
+    };
+    let Some(p) = state.palette.as_ref() else {
+        return;
+    };
+    let th = &state.theme;
+    let mut lines: Vec<Line> = Vec::with_capacity(dock.used);
+    for i in &dock.shown {
+        let block = &dock.blocks[*i];
+        let selected = *i == p.sel;
+        let head_style = if selected {
+            Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
+            Style::default().fg(th.dim)
         };
-        let head_style = if i == p.sel {
-            row_style.fg(th.primary).add_modifier(Modifier::BOLD)
-        } else {
+        let tail_style = if selected {
             Style::default().fg(th.primary)
-        };
-        let tail_style = if i == p.sel {
-            row_style.fg(th.dim)
         } else {
             Style::default().fg(th.dim)
         };
@@ -6314,24 +6399,7 @@ fn render_palette(f: &mut Frame, area: Rect, state: &TuiState) {
             ]));
         }
     }
-    // The header names the group the selected command belongs to, read from
-    // the same table `/help all` uses: the palette teaches the shape of the
-    // product while it filters, instead of showing ninety peers.
-    let group = items
-        .get(p.sel)
-        .map(|(name, _)| command_group(name.as_str()))
-        .unwrap_or("commands");
-    let body = Paragraph::new(lines).block(
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(format!(
-                " {group} ({}/{} · Enter run · Esc dismiss) ",
-                (p.sel + 1).min(items.len()),
-                items.len()
-            ))
-            .border_style(Style::default().fg(th.primary)),
-    );
-    f.render_widget(body, popup);
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 /// Subtle column divider: a 1-cell column with a slightly lighter
@@ -6396,11 +6464,15 @@ fn render_left(state: &mut TuiState, f: &mut Frame, area: Rect) {
     };
     // A form fill takes one extra row above the composer for its prompt
     // (`form [n/total] ... pick 1-N ... [default]`).
-    let input_h = (if state.form_fill.is_some() { 6 } else { 5 }) + chips;
+    let base_h = (if state.form_fill.is_some() { 6 } else { 5 }) + chips;
     // The activity strip reserves exactly the rows `state_view` draws, directly
     // above the composer: an approval, a question or a running step is always
     // in view, and generated text can never push it away.
-    let activity_h = state_view::height(state).min(area.height.saturating_sub(input_h + 1));
+    let activity_h = state_view::height(state).min(area.height.saturating_sub(base_h + 1));
+    // The docked palette grows the composer from the bottom edge: one
+    // divider hairline plus the list rows, so the transcript above
+    // shrinks by exactly that much instead of being covered by a popup.
+    let input_h = base_h + docked_palette_extra(state, area.width, area.height, activity_h, base_h);
     if state.rewind_offer.is_some() {
         let [transcript_area, rewind_area, activity_area, input_area] = Layout::vertical([
             Constraint::Min(1),
@@ -7678,7 +7750,7 @@ fn composer_variant_spans(state: &TuiState, th: &theme::Theme, max_w: usize) -> 
     spans
 }
 
-/// Provider row inside the unified composer box: `Provider: <provider>:
+/// Provider row inside the splash composer box: `Provider: <provider>:
 /// <model> • <effort> • <Build|Plan>`, with the effort element omitted
 /// when off. Reuses `composer_variant_spans` (profile · provider:
 /// model · effort) and appends the mode word. This row lives INSIDE
@@ -7731,27 +7803,28 @@ fn resolve_context_warn_pct(cfg: Option<&crate::config::Config>) -> f64 {
 /// ESTIMATE, marked with `~` (`~107 tok`); once `Usage` lands,
 /// `turn_estimate` is 0 and the same element shows the FINAL number
 /// with no `~`. The estimate is never presented as a final number.
-fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> Vec<Span<'static>> {
-    // ONE threshold, shared with the sidebar meter (`build_agent_view_lines`):
-    // `[tui] context_warn_pct`, 80 by default.
-    let mut left: Vec<Span<'static>> = Vec::new();
-    left.extend(composer_provider_spans(state, th, budget));
-    // Permission posture rides next to Build/Plan: Shift+Tab cycles it, so
-    // leaving it invisible made a safety toggle silent. The words come from
-    // `pantheon_api::ui_copy` - the one vocabulary every surface reads - and
-    // amber marks the mode that stops asking.
-    let perm_style = match state.permission_mode {
+/// Style for one permission mode on a composer row. The words come
+/// from `pantheon_api::ui_copy` - the one vocabulary every surface
+/// reads - and amber marks the mode that stops asking.
+fn permission_style(mode: PermissionMode, th: &theme::Theme) -> Style {
+    match mode {
         PermissionMode::Ask => Style::default().fg(th.dim),
         PermissionMode::Smart => Style::default().fg(th.emphasis),
         PermissionMode::AllowAll => Style::default().fg(th.warning),
-    };
-    let perm = pantheon_api::ui_copy::permission(state.permission_mode).label;
-    left.push(Span::styled(format!(" · {perm}"), perm_style));
+    }
+}
+
+/// Live state that rides on a composer row: what the agent is doing,
+/// the active goal, running subagents, the context warning. Shared
+/// by the splash box's provider row and the docked footer's left
+/// side, so the two composers never drift apart.
+fn composer_live_extras(state: &TuiState, th: &theme::Theme) -> Vec<Span<'static>> {
+    let mut extras: Vec<Span<'static>> = Vec::new();
     // What the agent is doing right now, in the words the tool supplies
     // ("Reading src/main.rs"), so a live turn says more than "In progress".
     // Only while a turn runs; idle rows stay quiet.
     if !state.ready && !state.activity_status.is_empty() {
-        left.push(Span::styled(
+        extras.push(Span::styled(
             format!(" · {}", state.activity_status),
             Style::default().fg(th.body),
         ));
@@ -7762,14 +7835,14 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
     if let Some(g) = state.goal.as_ref() {
         let left_n = g.max_iterations.saturating_sub(g.iterations_used);
         let exhausted = left_n == 0;
-        left.push(Span::styled(
+        extras.push(Span::styled(
             format!(" · goal {}/{}", g.iterations_used, g.max_iterations),
             Style::default().fg(if exhausted { th.failure } else { th.emphasis }),
         ));
         if !g.criteria.is_empty() {
             let met = g.criteria.iter().filter(|c| c.met()).count();
             let total = g.criteria.len();
-            left.push(Span::styled(
+            extras.push(Span::styled(
                 format!(" criteria {met}/{total}"),
                 Style::default().fg(if met == total { th.primary } else { th.body }),
             ));
@@ -7787,7 +7860,7 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
         } else {
             shown
         };
-        left.push(Span::styled(
+        extras.push(Span::styled(
             format!(
                 " • {agents} agent{} · {tail}",
                 if agents == 1 { "" } else { "s" }
@@ -7796,14 +7869,14 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
         ));
     }
     // NOTE: the live token count does NOT live here any more. It
-    // moved to the line directly below the composer box
+    // moved to the line directly below the composer
     // (`composer_token_line`, rendered by `render_input_block`), so
-    // the provider row inside the box never duplicates it.
+    // a provider row never duplicates it.
     if state.tokens_max > 0 {
         let live = state.tokens_used + state.turn_estimate;
         let pct = 100.0 * live as f64 / state.tokens_max as f64;
         if pct >= state.context_warn_pct {
-            left.push(Span::styled(
+            extras.push(Span::styled(
                 if pct > 100.0 {
                     format!(" • ctx {pct:.0}% over limit")
                 } else {
@@ -7813,6 +7886,22 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
             ));
         }
     }
+    extras
+}
+
+fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> Vec<Span<'static>> {
+    // ONE threshold, shared with the sidebar meter (`build_agent_view_lines`):
+    // `[tui] context_warn_pct`, 80 by default.
+    let mut left: Vec<Span<'static>> = Vec::new();
+    left.extend(composer_provider_spans(state, th, budget));
+    // Permission posture rides next to Build/Plan: Shift+Tab cycles it, so
+    // leaving it invisible made a safety toggle silent.
+    let perm = pantheon_api::ui_copy::permission(state.permission_mode).label;
+    left.push(Span::styled(
+        format!(" · {perm}"),
+        permission_style(state.permission_mode, th),
+    ));
+    left.extend(composer_live_extras(state, th));
     let left_w = Line::from(left.clone()).width();
     let right = "? Commands";
     if left_w + 3 + right.chars().count() > budget {
@@ -7838,6 +7927,86 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
         left.push(Span::styled(right, Style::default().fg(th.dim)));
         left
     }
+}
+
+/// Footer line of the docked composer: identity left, mode and
+/// palette counter right. The left side is the same
+/// `composer_variant_spans` the box used (profile · provider:
+/// model · effort, with no `Provider:` prefix) plus the live
+/// extras; the right side carries the palette counter while
+/// filtering (`2/45`, selection over the filtered matches, the way
+/// the old palette title counted it), then Build/Plan and the
+/// permission label grouped with it. The right side never sheds:
+/// a long left side clips instead, so the mode and the counter
+/// stay visible. `budget` is the full footer width in cells.
+fn composer_footer_spans(
+    state: &TuiState,
+    th: &theme::Theme,
+    budget: usize,
+    palette: Option<(usize, usize)>,
+) -> Vec<Span<'static>> {
+    let mut left: Vec<Span<'static>> = Vec::new();
+    left.extend(composer_variant_spans(state, th, budget));
+    left.extend(composer_live_extras(state, th));
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some((sel, total)) = palette {
+        right.push(Span::styled(
+            format!("{}/{} · ", sel + 1, total),
+            Style::default().fg(th.dim),
+        ));
+    }
+    right.push(Span::styled(
+        if state.plan_mode { "Plan" } else { "Build" },
+        Style::default().fg(th.body),
+    ));
+    let perm = pantheon_api::ui_copy::permission(state.permission_mode).label;
+    right.push(Span::styled(
+        format!(" · {perm}"),
+        permission_style(state.permission_mode, th),
+    ));
+    let right_w = Line::from(right.clone()).width();
+    if right_w >= budget {
+        // Cramped terminal: the mode and counter are the footer, the
+        // identity is what gives way.
+        let mut out: Vec<Span<'static>> = Vec::new();
+        let mut used = 0usize;
+        for sp in right {
+            if used >= budget {
+                break;
+            }
+            let take = budget - used;
+            let text: String = sp.content.chars().take(take).collect();
+            used += text.chars().count();
+            out.push(Span::styled(text, sp.style));
+        }
+        return out;
+    }
+    let left_w = Line::from(left.clone()).width();
+    if left_w + right_w > budget {
+        // Clip the identity to the space the right side leaves; the
+        // mode and counter never disappear under a long model name.
+        let keep = budget - right_w;
+        let mut out: Vec<Span<'static>> = Vec::new();
+        let mut used = 0usize;
+        for sp in left {
+            if used >= keep {
+                break;
+            }
+            let take = keep - used;
+            let text: String = sp.content.chars().take(take).collect();
+            used += text.chars().count();
+            out.push(Span::styled(text, sp.style));
+        }
+        if used < keep {
+            out.push(Span::raw(" ".repeat(keep - used)));
+        }
+        out.extend(right);
+        return out;
+    }
+    let gap = budget.saturating_sub(left_w + right_w);
+    left.push(Span::raw(" ".repeat(gap)));
+    left.extend(right);
+    left
 }
 
 /// Token line directly below the composer box, part of the composer
@@ -7899,15 +8068,18 @@ fn last_unverified(state: &TuiState) -> usize {
         .unwrap_or(0)
 }
 
-/// Input block at the foot of the left column, base design: ONE
-/// unified bordered box, exactly 4 rows (top border, prompt row,
-/// provider row, bottom border), plus the token line directly below
-/// the box when tokens are nonzero. The provider line lives INSIDE
-/// the box, below the input. There is no separate footer row beneath it. The prompt row reuses `bordered_row`'s language from the
-/// splash `render_composer_box`, not a second border implementation;
-/// the box is full-width here, not centred at 64 cols. Below 4 rows
-/// (cramped terminal) it falls back to the prompt line alone so the
-/// draft is never clipped away.
+/// Input block at the foot of the left column, docked design:
+/// edge-to-edge hairlines, no box, no side borders. Top hairline,
+/// prompt row, divider hairline plus the docked palette list while
+/// it is open, bottom hairline, then the footer row (identity left,
+/// Build/Plan and the palette counter right). The palette list is
+/// drawn from the same `palette_dock` the layout used to reserve
+/// the height, so the rows on screen are exactly the rows the
+/// layout counted. The token line rides directly below the footer
+/// when tokens are nonzero. The form-fill prompt row and the
+/// file chips still sit above the hairlines, as before. Below 4
+/// rows (cramped terminal) it falls back to the prompt line alone
+/// so the draft is never clipped away.
 fn render_input_block(f: &mut Frame, area: Rect, state: &TuiState) {
     let th = &state.theme;
     if area.height == 0 || area.width == 0 {
@@ -7921,9 +8093,9 @@ fn render_input_block(f: &mut Frame, area: Rect, state: &TuiState) {
     // Form-fill prompt row: `status_line` holds the current field's
     // prompt (or the last validation error) while filling, and it
     // was never rendered anywhere, so the prompt was invisible.
-    // Rendered above the box when the layout reserved the row (see
-    // `render_left`); in cramped areas the old layout wins and the
-    // row is dropped rather than shrinking the box. Other
+    // Rendered above the composer when the layout reserved the row
+    // (see `render_left`); in cramped areas the old layout wins and
+    // the row is dropped rather than shrinking the composer. Other
     // `status_line` writes (working/ready/denied) stay internal
     // state: their user-visible surface is the transcript's Status
     // blocks and decision cards.
@@ -7940,9 +8112,10 @@ fn render_input_block(f: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         0
     };
-    // Chips for the files named in the draft, one row directly above the box.
-    // Drawn only when the area can spare the row: a cramped terminal keeps
-    // the box and drops the chips, exactly as it drops the form row.
+    // Chips for the files named in the draft, one row directly above the
+    // composer. Drawn only when the area can spare the row: a cramped
+    // terminal keeps the composer and drops the chips, exactly as it
+    // drops the form row.
     let mut chip_row: u16 = 0;
     if !state.composer_files.is_empty() && area.height > form_row + 4 {
         f.render_widget(
@@ -7951,54 +8124,78 @@ fn render_input_block(f: &mut Frame, area: Rect, state: &TuiState) {
         );
         chip_row = 1;
     }
-    let box_y = area.y + form_row + chip_row;
-    let box_h = area.height - form_row - chip_row;
-    if box_h < 4 || w < 8 {
+    let comp_y = area.y + form_row + chip_row;
+    let comp_h = area.height - form_row - chip_row;
+    if comp_h < 4 || w < 8 {
         f.render_widget(
             Paragraph::new(Line::from(prompt)),
-            Rect::new(area.x, box_y, area.width, 1),
+            Rect::new(area.x, comp_y, area.width, 1),
         );
         return;
     }
+    // The palette window the layout reserved: `render_left` set
+    // `input_h = base_h + extra` with `extra = 1 + used`, and
+    // `comp_h` here is `base_h - form_row - chip_row + extra = 6 +
+    // used`, so the list budget is exactly `comp_h - 6`. The layout
+    // already capped it at twelve lines and half the body; drawing
+    // the same window again reproduces the same rows, so the list
+    // never overflows the reserved area or leaves a gap under it.
+    let budget = comp_h.saturating_sub(6) as usize;
+    let dock = palette_dock(state, area.width, budget);
+    let list_h = dock.as_ref().map(|d| d.used as u16).unwrap_or(0);
+    let palette_count = state.palette.as_ref().and_then(|p| {
+        let items = p.filtered();
+        if items.is_empty() {
+            None
+        } else {
+            Some((p.sel.min(items.len() - 1), items.len()))
+        }
+    });
     let dim = Style::default().fg(th.dim);
-    let accent = Style::default().fg(th.input_accent);
-    let inner = w - 2;
-    let rows = vec![
-        Line::from(vec![
-            Span::styled("╭", dim),
-            Span::styled("─".repeat(inner), dim),
-            Span::styled("╮", dim),
-        ]),
-        bordered_row(
-            Span::styled("│", accent),
-            prompt,
-            inner,
-            Span::styled("│", dim),
-        ),
-        bordered_row(
-            Span::styled("│", accent),
-            composer_provider_row(state, th, inner),
-            inner,
-            Span::styled("│", dim),
-        ),
-        Line::from(vec![
-            Span::styled("╰", dim),
-            Span::styled("─".repeat(inner), dim),
-            Span::styled("╯", dim),
-        ]),
-    ];
+    let hairline = Line::from(Span::styled("─".repeat(w), dim));
+    // Rows: top hairline, prompt, divider hairline, the list rows,
+    // bottom hairline, footer. The list rows are blank placeholders
+    // here and painted over by `render_palette` below, so the
+    // bottom hairline and footer land at the right offsets.
+    let mut rows: Vec<Line> = Vec::with_capacity(5 + list_h as usize);
+    rows.push(hairline.clone());
+    rows.push(Line::from(prompt));
+    if dock.is_some() {
+        rows.push(hairline.clone());
+        for _ in 0..list_h {
+            rows.push(Line::from(""));
+        }
+    }
+    rows.push(hairline.clone());
+    rows.push(Line::from(composer_footer_spans(
+        state,
+        th,
+        w,
+        palette_count,
+    )));
+    let list_row: u16 = if dock.is_some() { 3 } else { 0 };
+    let composer_rows = rows.len() as u16;
     f.render_widget(
         Paragraph::new(rows),
-        Rect::new(area.x, box_y, area.width, 4),
+        Rect::new(area.x, comp_y, area.width, composer_rows),
     );
-    // Token line directly below the box, when nonzero. It needs a
-    // 5th row, which `render_left` reserves; in a cramped area (<5
-    // rows) it is simply not shown rather than shrinking the box.
-    if box_h >= 5 {
+    if dock.is_some() {
+        render_palette(
+            f,
+            Rect::new(area.x, comp_y + list_row, area.width, list_h),
+            state,
+        );
+    }
+    // Token line directly below the footer, when nonzero. It needs
+    // a 5th row, which `render_left` reserves; in a cramped area
+    // (<5 rows) it is simply not shown rather than shrinking the
+    // composer. With the palette open it sits one row below the
+    // bottom hairline, after the list.
+    if comp_h >= 5 + list_h {
         if let Some(line) = composer_token_line(state, th) {
             f.render_widget(
                 Paragraph::new(line),
-                Rect::new(area.x, box_y + 4, area.width, 1),
+                Rect::new(area.x, comp_y + composer_rows, area.width, 1),
             );
         }
     }
@@ -8248,11 +8445,23 @@ fn render_splash(f: &mut Frame, area: Rect, state: &TuiState) {
 
     // The input zone's height decides how much room the artwork has: the lockup
     // is sized from what is left after the composer, so a short terminal shrinks
-    // it instead of pushing the composer off screen.
+    // it instead of pushing the composer off screen. While the palette is
+    // open the zone grows by the docked list rows, so the list sits
+    // directly under the composer box and the artwork shrinks by
+    // exactly that much instead of being covered by a popup. The
+    // reflect card owns the keyboard while proposals are pending,
+    // so no palette rows are reserved then.
+    let box_w = 64.min(w.saturating_sub(8)).max(20) as u16;
+    let splash_dock = if state.pending_reflect.is_none() {
+        palette_dock(state, box_w, PALETTE_MAX_LIST_LINES.min(h / 2))
+    } else {
+        None
+    };
+    let palette_rows = splash_dock.as_ref().map(|d| d.used as u16).unwrap_or(0);
     let zone_rows: usize = if state.pending_reflect.is_some() {
         9
     } else {
-        5
+        5 + palette_rows as usize
     };
     let artwork = crate::logo::splash(w, h, zone_rows, state.elapsed.as_secs_f64(), th.heading);
     let mut head: Vec<Line> = Vec::new();
@@ -8294,7 +8503,6 @@ fn render_splash(f: &mut Frame, area: Rect, state: &TuiState) {
     // Input zone: centered composer box (or the reflect card while
     // proposals are pending - it owns the keyboard then, like the
     // bottom row does), plus the dim key hint under it.
-    let box_w = 64.min(w.saturating_sub(8)).max(20) as u16;
     let top_pad = h.saturating_sub(head.len() + zone_rows + 1) / 2;
 
     let mut lines: Vec<Line> = vec![Line::from(""); top_pad];
@@ -8319,16 +8527,24 @@ fn render_splash(f: &mut Frame, area: Rect, state: &TuiState) {
             Rect::new(box_x, zone_y, box_w, 4.min(area.height)),
             state,
         );
-        // Dim key hint under the box, right-aligned to its edge. It names the
+        // The docked palette list directly under the box, drawn from
+        // the same window the zone reserved above, so the rows on
+        // screen are the rows counted there. The box's bottom border
+        // is the divider here, so no extra hairline is drawn.
+        if splash_dock.is_some() {
+            render_palette(f, Rect::new(box_x, zone_y + 4, box_w, palette_rows), state);
+        }
+        // Dim key hint under the box (and under the palette list
+        // while it is open), right-aligned to its edge. It names the
         // keys that actually do what it says: Shift+Tab cycles the permission
         // mode, and plan mode is Ctrl+P (a bare Tab belongs to the composer).
         let hint = "Ctrl+P plan · Shift+Tab permissions · / commands";
         let hint_w = (hint.chars().count() as u16).min(box_w);
         let hint_x = box_x + box_w.saturating_sub(hint_w);
-        if zone_y + 4 < area.y + area.height {
+        if zone_y + 4 + palette_rows < area.y + area.height {
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(hint, Style::default().fg(th.dim)))),
-                Rect::new(hint_x, zone_y + 4, hint_w, 1),
+                Rect::new(hint_x, zone_y + 4 + palette_rows, hint_w, 1),
             );
         }
     }
@@ -13289,14 +13505,25 @@ fn tui_loop(
                 }
                 if state.palette.is_some() {
                     // The `/` command palette suggests over what was typed:
-                    // Up/Down move, Enter runs the selected command, Tab
-                    // inserts it into the composer, Esc dismisses, and text
-                    // that cannot name a command goes back to the composer
-                    // below instead of being filtered on.
+                    // Up/Down move, Enter completes the selected command
+                    // and a second Enter runs it, Tab inserts it into the
+                    // composer, Esc dismisses, and text that cannot name a
+                    // command goes back to the composer below instead of
+                    // being filtered on.
                     let mut run_cmd: Option<String> = None;
                     let mut insert_cmd: Option<String> = None;
                     let mut esc_typed: Option<String> = None;
+                    let mut sync_text: Option<String> = None;
                     if let Some(p) = state.palette.as_mut() {
+                        // Mirror the filter into the composer while the
+                        // palette owns the keys, so the prompt line shows
+                        // what was typed: the docked palette has no search
+                        // box of its own. Only when the composer is empty
+                        // or already holds the old filter, so a paste that
+                        // landed in the composer mid-filter is never
+                        // overwritten with it.
+                        let mirror =
+                            state.input.is_empty() || state.input == format!("/{}", p.input);
                         match key.code {
                             // Esc dismisses the list and keeps what was
                             // typed: the popup never owned the composer's
@@ -13306,9 +13533,39 @@ fn tui_loop(
                                 state.palette = None;
                             }
                             KeyCode::Enter => {
-                                run_cmd =
-                                    PaletteState::enter_choice(&p.input, &p.filtered(), p.sel);
-                                state.palette = None;
+                                match PaletteState::enter_action(&p.input, &p.filtered(), p.sel) {
+                                    PaletteEnter::Run(cmd) => {
+                                        run_cmd = Some(cmd);
+                                        state.palette = None;
+                                    }
+                                    PaletteEnter::Complete(bare) => {
+                                        // First Enter: the completed name
+                                        // lands in the filter and the
+                                        // composer, and the palette stays
+                                        // open on it. The selection
+                                        // re-points at the completed row in
+                                        // the re-filtered list, so the
+                                        // second Enter runs exactly what
+                                        // the box shows.
+                                        p.input = bare.trim_start_matches('/').to_string();
+                                        let again = p.filtered();
+                                        p.sel = again
+                                            .iter()
+                                            .position(|(n, _)| {
+                                                n.split_whitespace()
+                                                    .next()
+                                                    .unwrap_or(n.as_str())
+                                                    .eq_ignore_ascii_case(&bare)
+                                            })
+                                            .unwrap_or(0);
+                                        if mirror {
+                                            sync_text = Some(format!("/{}", p.input));
+                                        }
+                                    }
+                                    PaletteEnter::None => {
+                                        state.palette = None;
+                                    }
+                                }
                             }
                             // Tab completes instead of executing: the pick lands
                             // in the composer so arguments can be typed, and a
@@ -13340,14 +13597,24 @@ fn tui_loop(
                                 } else {
                                     p.input.pop();
                                     p.sel = 0;
+                                    if mirror {
+                                        sync_text = Some(format!("/{}", p.input));
+                                    }
                                 }
                             }
                             KeyCode::Char(c) => {
                                 p.input.push(c);
                                 p.sel = 0;
+                                if mirror {
+                                    sync_text = Some(format!("/{}", p.input));
+                                }
                             }
                             _ => {}
                         }
+                    }
+                    if let Some(text) = sync_text {
+                        state.set_composer_text(text);
+                        state.is_inputting = true;
                     }
                     if let Some(typed) = esc_typed {
                         if !typed.is_empty() && state.input.is_empty() {
@@ -17588,24 +17855,30 @@ mod picker_render_tests {
     #[test]
     fn token_line_below_box_increments_live_and_settles_on_usage() {
         // Prior usage: 100 tokens. Deltas bump the estimate (~4 chars
-        // per token), so the token line BELOW the composer box must
+        // per token), so the token line BELOW the composer footer must
         // tick up with a `~` estimate marker; the provider's Usage
         // event then snaps it to the final number with no marker.
-        // The provider row inside the box must carry no token count.
+        // The footer row must carry no token count.
         let mut s = test_state();
         s.tokens_max = 256_000;
         let lines = |s: &TuiState| render_to_string(render_input_block, s);
         let provider_row = |s: &TuiState| {
             let ls = lines(s);
             ls.iter()
-                .find(|l| l.contains("Provider:"))
+                .find(|l| l.contains("Build"))
                 .cloned()
                 .unwrap_or_default()
         };
         let token_line = |s: &TuiState| {
             let ls = lines(s);
-            let bottom = ls.iter().position(|l| l.contains('╰')).expect("box bottom");
-            ls.get(bottom + 1).cloned().unwrap_or_default()
+            // The bottom hairline is the last all-─ line; the footer
+            // rides below it, and the token line rides below the
+            // footer, so it is two rows under the hairline.
+            let bottom = ls
+                .iter()
+                .rposition(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '─'))
+                .expect("bottom hairline");
+            ls.get(bottom + 2).cloned().unwrap_or_default()
         };
         assert!(!lines(&s).join("\n").contains("tok"), "idle must stay base");
         s.session_tokens = 100;
@@ -17747,8 +18020,8 @@ mod picker_render_tests {
                 "{name} missing profile-name label:\n{text}"
             );
             assert!(
-                text.contains("Provider:"),
-                "{name} missing composer provider row:\n{text}"
+                text.contains("Test-model"),
+                "{name} missing composer identity in the footer:\n{text}"
             );
             assert!(
                 text.contains("Yes, go ahead"),
@@ -17772,10 +18045,11 @@ mod picker_render_tests {
     }
 
     #[test]
-    fn frame_ends_with_the_composer_box_no_footer_below_it() {
+    fn frame_ends_with_the_composer_footer_no_line_below_it() {
         // Baseline shape: the last non-blank frame line is the
-        // composer's bottom border. A separate footer row, a status
-        // line, or an alert strip below the box fails this.
+        // composer's footer (identity left, Build right), with the
+        // bottom hairline directly above it. A status line or an
+        // alert strip below the footer fails this.
         for (w, h) in [(80u16, 24u16), (120, 30), (180, 40)] {
             let lines = snapshot_frame(w, h);
             let last = lines
@@ -17783,14 +18057,20 @@ mod picker_render_tests {
                 .rposition(|l| !l.trim().is_empty())
                 .expect("frame must not be blank");
             assert!(
-                lines[last].contains('╰'),
-                "{w}x{h}: last non-blank line must be the composer bottom border, got {:?}:\n{}",
+                lines[last].contains("Build"),
+                "{w}x{h}: last non-blank line must be the composer footer, got {:?}:\n{}",
                 lines[last],
                 lines.join("\n")
             );
             assert!(
-                lines.iter().filter(|l| l.contains("Provider:")).count() == 1,
-                "{w}x{h}: provider row must appear exactly once (inside the box):\n{}",
+                lines[last - 1].trim().chars().all(|c| c == '─'),
+                "{w}x{h}: bottom hairline must sit directly above the footer, got {:?}:\n{}",
+                lines[last - 1],
+                lines.join("\n")
+            );
+            assert!(
+                lines.iter().filter(|l| l.contains("Test-model")).count() == 1,
+                "{w}x{h}: composer identity must appear exactly once (in the footer):\n{}",
                 lines.join("\n")
             );
         }
@@ -17843,8 +18123,8 @@ mod picker_render_tests {
             .rposition(|l| !l.trim().is_empty())
             .expect("frame must not be blank");
         assert!(
-            lines[last].contains('╰'),
-            "frame must still end with the composer box:\n{text}"
+            lines[last].contains("Build"),
+            "frame must still end with the composer footer:\n{text}"
         );
     }
 
@@ -17896,14 +18176,13 @@ mod picker_render_tests {
             .iter()
             .position(|l| l.contains("rewind turn 2"))
             .expect("rewind line missing");
-        let top = lines
-            .iter()
-            .position(|l| l.contains('╭'))
-            .expect("composer top");
-        assert_eq!(
-            top,
-            rewind + 1,
-            "rewind line must sit directly above the composer box:\n{text}"
+        // The composer opens with its top hairline, an all-─ row,
+        // directly under the rewind line.
+        let top = rewind + 1;
+        assert!(
+            !lines[top].trim().is_empty() && lines[top].trim().chars().all(|c| c == '─'),
+            "rewind line must sit directly above the composer top hairline, got {:?}:\n{text}",
+            lines[top]
         );
     }
 
@@ -17936,41 +18215,49 @@ mod picker_render_tests {
     }
 
     #[test]
-    fn unified_composer_carries_provider_row_inside_box() {
+    fn unified_composer_carries_identity_in_footer() {
         let mut s = test_state();
         s.effort = Some("off".to_string());
         let lines = render_to_string(render_input_block, &s);
         let text = lines.join("\n");
         assert!(
-            text.contains("Provider:"),
-            "composer missing provider: {text}"
+            text.contains("Test-model"),
+            "composer missing identity: {text}"
         );
-        assert!(text.contains("? Commands"), "composer missing hint: {text}");
-        let provider_row = lines
+        // The old "? Commands" hint is gone with the box: the footer
+        // carries identity and mode only.
+        assert!(!text.contains("? Commands"), "hint must be gone: {text}");
+        let footer = lines
             .iter()
-            .find(|l| l.contains("Provider:"))
-            .expect("provider row");
+            .find(|l| l.contains("Build"))
+            .expect("footer row");
         assert!(
-            !provider_row.contains("off"),
-            "effort off must be hidden, not rendered: {provider_row}"
+            footer.contains("Test-model"),
+            "identity must ride the footer: {footer}"
         );
-        // The provider row sits INSIDE the box: between the top and
-        // bottom borders, not on a separate footer line below it.
+        assert!(
+            !footer.contains("off"),
+            "effort off must be hidden, not rendered: {footer}"
+        );
+        // The footer sits directly under the bottom hairline, which
+        // sits under the prompt: hairline, prompt, hairline, footer.
         let top = lines
             .iter()
-            .position(|l| l.contains('╭'))
-            .expect("top border");
-        let provider = lines
-            .iter()
-            .position(|l| l.contains("Provider:"))
-            .expect("provider row");
+            .position(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '─'))
+            .expect("top hairline");
         let bottom = lines
             .iter()
-            .position(|l| l.contains('╰'))
-            .expect("bottom border");
-        assert!(
-            top < provider && provider < bottom,
-            "provider row must be inside the composer box: {text}"
+            .rposition(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '─'))
+            .expect("bottom hairline");
+        let footer_i = lines
+            .iter()
+            .position(|l| l.contains("Build"))
+            .expect("footer");
+        assert_eq!(top, 0, "composer must open with the top hairline: {text}");
+        assert_eq!(bottom, 2, "bottom hairline must follow the prompt: {text}");
+        assert_eq!(
+            footer_i, 3,
+            "footer must sit directly under the bottom hairline: {text}"
         );
     }
 
@@ -18214,14 +18501,18 @@ mod picker_render_tests {
         // that the provider segment is the provider, not the model.
         let mut s = test_state();
         s.model = "exoseed/auto".to_string();
+        // The main-view footer drops the `Provider:` prefix the old
+        // box row carried, but the provider: model identity itself
+        // is the same spans. The footer is the row carrying the mode
+        // word, whatever the model happens to be.
         let provider_row = |s: &TuiState| {
             render_to_string(render_input_block, s)
                 .into_iter()
-                .find(|l| l.contains("Provider:"))
+                .find(|l| l.contains("Build") || l.contains("Plan"))
                 .unwrap_or_default()
         };
         assert!(
-            provider_row(&s).contains("Provider: ExoSeed: Auto"),
+            provider_row(&s).contains("ExoSeed: Auto"),
             "splash-time row wrong: {}",
             provider_row(&s)
         );
@@ -18254,7 +18545,7 @@ mod picker_render_tests {
         });
         assert_eq!(s.model, "exoseed/auto");
         assert!(
-            provider_row(&s).contains("Provider: ExoSeed: Auto"),
+            provider_row(&s).contains("ExoSeed: Auto"),
             "fallback lost the provider: {}",
             provider_row(&s)
         );
@@ -18269,7 +18560,7 @@ mod picker_render_tests {
         assert_eq!(s.model, "openai/gpt-4o");
         let row = provider_row(&s);
         assert!(
-            row.contains(": Gpt-4o") && !row.contains("Provider: Gpt-4o"),
+            row.contains("OpenAI: Gpt-4o") && !row.trim_start().starts_with("Gpt-4o"),
             "switch row wrong (provider must not be the model): {row}"
         );
         // Splash and transcript composer rows agree: both use the
@@ -18351,32 +18642,34 @@ mod picker_render_tests {
     }
 
     #[test]
-    fn base_composer_is_bordered() {
+    fn base_composer_is_hairline_framed() {
         let s = test_state();
         let lines = render_to_string(render_input_block, &s);
         let text = lines.join("\n");
+        // No box any more: edge-to-edge hairlines frame the
+        // composer, no side borders or corners.
         assert!(
-            text.contains('╭') && text.contains('╰'),
-            "composer not bordered: {text}"
+            !text.contains('╭') && !text.contains('╰') && !text.contains('│'),
+            "composer must not draw a box: {text}"
         );
-        // Exactly 4 rows: top border, prompt, provider row, bottom
-        // border. A separate footer row would be a fifth.
+        // Exactly 4 rows: top hairline, prompt, bottom hairline,
+        // footer. A separate status row would be a fifth.
         let top = lines
             .iter()
-            .position(|l| l.contains('╭'))
-            .expect("top border");
+            .position(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '─'))
+            .expect("top hairline");
         let bottom = lines
             .iter()
-            .position(|l| l.contains('╰'))
-            .expect("bottom border");
-        assert_eq!(bottom - top, 3, "composer must be exactly 4 rows: {text}");
-        // Content rows run the full box width: their right border
-        // lands under the top border's corner, not one column short.
-        for row in [&lines[top + 1], &lines[top + 2]] {
+            .rposition(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c == '─'))
+            .expect("bottom hairline");
+        assert_eq!(top, 0, "composer must open with the top hairline: {text}");
+        assert_eq!(bottom - top, 2, "composer must be exactly 4 rows: {text}");
+        // Hairlines run the full width, edge to edge.
+        for row in [&lines[top], &lines[bottom]] {
             assert_eq!(
-                row.chars().last(),
-                Some('│'),
-                "content row must end flush with the border: {row:?} in {text}"
+                row.trim().chars().count(),
+                84,
+                "hairline must span the full width: {row:?} in {text}"
             );
         }
     }
@@ -19965,10 +20258,13 @@ mod palette_tests {
     }
 
     #[test]
-    fn every_palette_line_fits_the_popup() {
+    fn every_palette_line_fits_the_docked_list() {
         let items = palette("").filtered();
         for width in [44u16, 60, 88] {
-            let text_w = width.saturating_sub(2) as usize;
+            // Docked, so the list is the full area width: no popup
+            // border to subtract, and the two-cell selection gutter
+            // takes the border's old place in the description offset.
+            let text_w = width as usize;
             let name_w = items
                 .iter()
                 .map(|(n, _)| n.chars().map(crate::markdown::char_width).sum::<usize>())
@@ -19978,7 +20274,7 @@ mod palette_tests {
             let desc_x = 2 + name_w + 2;
             let desc_w = text_w.saturating_sub(desc_x).max(12);
             for (name, desc) in &items {
-                let block = palette_lines(name, desc, name_w, desc_w);
+                let block = palette_lines(name, desc, name_w, desc_w, false);
                 assert!(!block.is_empty(), "{name} drew nothing");
                 for (i, (head, tail)) in block.iter().enumerate() {
                     let cells: usize = head.chars().map(crate::markdown::char_width).sum();
@@ -19989,7 +20285,7 @@ mod palette_tests {
                     let tail_cells: usize = tail.chars().map(crate::markdown::char_width).sum();
                     assert!(
                         desc_x + tail_cells <= text_w || !tail.contains(' '),
-                        "{name} overflows a {width}-cell popup: {head}{tail}"
+                        "{name} overflows a {width}-cell docked list: {head}{tail}"
                     );
                 }
             }
@@ -20001,7 +20297,7 @@ mod palette_tests {
         let desc = "steer folds text into the running turn; followup queues the newest \
                     (replacing); collect merges a burst into one turn; interrupt cancels \
                     and runs this next";
-        let block = palette_lines("/queue", desc, 6, 20);
+        let block = palette_lines("/queue", desc, 6, 20, false);
         assert!(block.len() > 2, "must wrap: {block:?}");
         // the name is drawn once, and every later line keeps the indent
         assert_eq!(
@@ -20022,27 +20318,17 @@ mod palette_tests {
         }
     }
 
-    /// Drawn palette rows for a state: the terminal text and the cells the
-    /// popup actually occupies. Shared by the scroll and sizing tests.
+    /// Drawn palette rows for a state: the terminal text and the rect
+    /// the docked list actually occupies. Shared by the scroll and
+    /// sizing tests. The list is docked, not a popup: it starts at
+    /// row 0 of the area it is given and runs to its last non-blank
+    /// row, with no box around it.
     fn drawn_palette(state: &TuiState, w: u16, h: u16) -> (Vec<String>, ratatui::layout::Rect) {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| render_palette(f, f.area(), state)).unwrap();
         let buf = term.backend().buffer().clone();
-        let boxes: Vec<_> = (0..buf.area.width)
-            .flat_map(|x| (0..buf.area.height).map(move |y| (x, y)))
-            .filter(|&(x, y)| buf[(x, y)].symbol() == "╭")
-            .collect();
-        let boxed = boxes.first().map(|&(x, y)| {
-            let bottom = (y..buf.area.height)
-                .find(|&yy| buf[(x, yy)].symbol() == "╰")
-                .unwrap_or(y);
-            let right = (x..buf.area.width)
-                .find(|&xx| buf[(xx, y)].symbol() == "╮")
-                .unwrap_or(x);
-            ratatui::layout::Rect::new(x, y, right - x + 1, bottom - y + 1)
-        });
         let lines: Vec<String> = (0..buf.area.height)
             .map(|y| {
                 (0..buf.area.width)
@@ -20050,7 +20336,12 @@ mod palette_tests {
                     .collect::<String>()
             })
             .collect();
-        (lines, boxed.expect("palette box"))
+        let used = lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map(|i| i + 1)
+            .unwrap_or(0) as u16;
+        (lines, ratatui::layout::Rect::new(0, 0, w, used))
     }
 
     #[test]
@@ -20063,27 +20354,36 @@ mod palette_tests {
             sel: 30,
             skills: Vec::new(),
         });
-        let (lines, popup) = drawn_palette(&state, 100, 40);
+        let (lines, list) = drawn_palette(&state, 100, 40);
+        assert_eq!(list.y, 0, "docked list starts at the top of its area");
         assert!(
-            popup.height < 20,
-            "popup covered half the screen: {popup:?}"
+            list.height <= PALETTE_MAX_LIST_LINES as u16,
+            "list covered half the screen: {list:?}"
         );
         let selected = rows[30].0.clone();
         let y = lines
             .iter()
             .position(|l| l.contains(selected.as_str()))
             .unwrap_or_else(|| panic!("the selected row is not drawn:\n{}", lines.join("\n")));
-        // the whole block of the selection is reversed, not only its name
+        // The selected row is typographic, not a wash: a `›` in the
+        // left gutter and a bold name, with nothing REVERSED anywhere.
+        assert!(
+            lines[y].starts_with("› "),
+            "the selected row carries no › gutter:\n{}",
+            lines.join("\n")
+        );
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
         term.draw(|f| render_palette(f, f.area(), &state)).unwrap();
         let buf = term.backend().buffer().clone();
-        let reversed = (0..buf.area.width)
-            .filter(|x| buf[(*x, y as u16)].modifier.contains(Modifier::REVERSED))
+        let bold = (0..buf.area.width)
+            .filter(|x| buf[(*x, y as u16)].modifier.contains(Modifier::BOLD))
             .count();
-        assert!(
-            reversed > selected.len(),
-            "the selected block must be reversed: {selected}"
-        );
+        assert!(bold > 0, "the selected row must be bold: {selected}");
+        let reversed = (0..buf.area.width)
+            .flat_map(|x| (0..buf.area.height).map(move |y| (x, y)))
+            .filter(|&(x, y)| buf[(x, y)].modifier.contains(Modifier::REVERSED))
+            .count();
+        assert_eq!(reversed, 0, "no row may use the old REVERSED wash");
     }
 
     #[test]
@@ -20095,7 +20395,7 @@ mod palette_tests {
             sel: 0,
             skills: Vec::new(),
         });
-        let (lines, popup) = drawn_palette(&state, 100, 40);
+        let (lines, list) = drawn_palette(&state, 100, 40);
         let names = all
             .iter()
             .filter(|(name, _)| lines.iter().any(|l| l.contains(name.as_str())))
@@ -20110,12 +20410,142 @@ mod palette_tests {
             "expected four to six commands, got {names}:\n{}",
             lines.join("\n")
         );
-        assert!(popup.height < 20, "popup too tall: {popup:?}");
-        // A filter that narrows to two rows draws a short popup, not a
-        // half-screen box with a big empty body.
+        assert!(
+            list.height <= PALETTE_MAX_LIST_LINES as u16,
+            "list too tall: {list:?}"
+        );
+        // A filter that narrows to two rows draws a short list, not a
+        // half-screen block with a big empty body.
         state.palette.as_mut().unwrap().input = "agents".to_string();
         let (_, narrow) = drawn_palette(&state, 100, 40);
-        assert!(narrow.height < popup.height, "{narrow:?} after {popup:?}");
+        assert!(narrow.height < list.height, "{narrow:?} after {list:?}");
+    }
+
+    /// Draw the docked composer into text lines at one size.
+    fn draw_input_block(state: &TuiState, w: u16, h: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render_input_block(f, f.area(), state))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn enter_completes_before_it_runs() {
+        // `/mo` is a prefix of the selected `/model`: first Enter
+        // completes, it does not run.
+        let mo = palette("mo").filtered();
+        assert_eq!(
+            super::PaletteState::enter_action("mo", &mo, 0),
+            super::PaletteEnter::Complete("/model".to_string())
+        );
+        // The completed name in the box is already complete: the
+        // second Enter runs it.
+        let model = palette("model").filtered();
+        assert_eq!(
+            super::PaletteState::enter_action("model", &model, 0),
+            super::PaletteEnter::Run("/model".to_string())
+        );
+        // A usage form runs on the first Enter: there is nothing to
+        // complete, the verb is already typed.
+        let clear = palette("goal clear").filtered();
+        assert_eq!(
+            super::PaletteState::enter_action("goal clear", &clear, 0),
+            super::PaletteEnter::Run("/goal clear".to_string())
+        );
+        // A typo matches nothing, so it is already complete too: it
+        // runs and reaches the unknown-command path.
+        let other = palette("zzz").filtered();
+        assert_eq!(
+            super::PaletteState::enter_action("zzz", &other, 0),
+            super::PaletteEnter::Run("/zzz".to_string())
+        );
+        // A path runs nothing, as before.
+        assert_eq!(
+            super::PaletteState::enter_action("tmp/1ED.jpg", &[], 0),
+            super::PaletteEnter::None
+        );
+        // The empty browse list completes to the first row instead
+        // of running it unseen.
+        let all = palette("").filtered();
+        let first = all[0]
+            .0
+            .split_whitespace()
+            .next()
+            .unwrap_or(all[0].0.as_str())
+            .to_string();
+        assert_eq!(
+            super::PaletteState::enter_action("", &all, 0),
+            super::PaletteEnter::Complete(first)
+        );
+    }
+
+    #[test]
+    fn first_enter_fills_the_composer_and_keeps_the_palette_open() {
+        // The state after the first Enter on `/mo`: the composer
+        // holds `/model` and the palette is still open on it, so
+        // the user sees what was completed before pressing Enter
+        // again to run it.
+        let mut state = TuiState::new("test-session".into(), "test/test".into(), 0);
+        state.set_composer_text("/model".to_string());
+        state.is_inputting = true;
+        state.palette = Some(PaletteState {
+            input: "model".to_string(),
+            sel: 0,
+            skills: Vec::new(),
+        });
+        let lines = draw_input_block(&state, 84, 24);
+        let text = lines.join("\n");
+        // The prompt line is the completed command, not the placeholder.
+        assert!(
+            lines[1].contains("/model"),
+            "prompt must show the completed command:\n{text}"
+        );
+        // The list is still there, with the completed row selected.
+        // (The prompt line also contains `/model`; the list row is
+        // the one carrying the gutter.)
+        let selected = lines
+            .iter()
+            .find(|l| l.starts_with("› ") && l.contains("/model"))
+            .expect("completed row must still be listed");
+        assert!(
+            selected.starts_with("› "),
+            "completed row must carry the › gutter:\n{text}"
+        );
+        // The counter counts the completed filter, not the old prefix.
+        assert!(
+            text.contains("1/"),
+            "footer must count the completed filter:\n{text}"
+        );
+        // And the prompt mirrors the filter while typing, not only
+        // after completion: `/mo` in the box while the list filters.
+        let mut typing = TuiState::new("test-session".into(), "test/test".into(), 0);
+        typing.set_composer_text("/mo".to_string());
+        typing.is_inputting = true;
+        typing.palette = Some(PaletteState {
+            input: "mo".to_string(),
+            sel: 0,
+            skills: Vec::new(),
+        });
+        let typed = draw_input_block(&typing, 84, 24);
+        assert!(
+            typed[1].contains("/mo"),
+            "prompt must mirror the filter while typing:\n{}",
+            typed.join("\n")
+        );
+        assert!(
+            !typed[1].contains("Ask anything"),
+            "placeholder must not cover the filter:\n{}",
+            typed.join("\n")
+        );
     }
 
     #[test]
@@ -20127,14 +20557,17 @@ mod palette_tests {
             sel: rows.len() - 1,
             skills: Vec::new(),
         });
-        let (lines, popup) = drawn_palette(&state, 60, 24);
+        let (lines, list) = drawn_palette(&state, 60, 24);
         let selected = rows.last().unwrap().0.clone();
         assert!(
             lines.iter().any(|l| l.contains(selected.as_str())),
             "last command missing on a 24-row terminal:\n{}",
             lines.join("\n")
         );
-        assert!(popup.height <= 12, "popup too tall: {popup:?}");
+        assert!(
+            list.height <= PALETTE_MAX_LIST_LINES as u16,
+            "list too tall: {list:?}"
+        );
     }
 
     #[test]
