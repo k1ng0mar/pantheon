@@ -54,3 +54,11 @@ surveyed or a route time as guaranteed.
   specific chain name may not.
 - If Nominatim rate-limits (429 or 403), stop and report it. Do not
   retry in a loop.
+
+## Ideal State
+- Each geocode, reverse, nearby, route, or timezone call returns compact JSON with name, lat, and lon, plus distance and duration for routes, from the `geocode` skill entry.
+- Results are presented as approximate, never as surveyed coordinates or guaranteed route times, and an ambiguous place name gets a disambiguation question rather than a guess.
+- Nominatim is queried at most once per second with a real User-Agent identifying Pantheon, and an address is geocoded once and its coordinates reused.
+
+## Anti-criteria
+- Never bulk-geocode or hammer the public Nominatim/OSRM/GeoNames servers, and never retry in a loop after a 429 or 403; stop and report it.

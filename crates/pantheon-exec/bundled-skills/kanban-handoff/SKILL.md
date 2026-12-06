@@ -61,3 +61,11 @@ builder could have answered in writing, the handoff failed.
 - If the work diverged from the spec, say so in the handoff and say why.
   Divergence found in review is a trust problem; divergence declared in
   the handoff is a decision the checker can evaluate.
+
+## Ideal State
+- The handoff file is generated from the `new-handoff` helper and every section is filled, with "none" written where there is genuinely nothing, and written the day the work finishes.
+- A checker can verify every claim from the handoff alone: file paths for what changed, exact commands and behaviors for how to verify, one line of spec compliance per requirement, and declared gaps and divergence.
+- The handoff covers exactly one task and lives with the task, not in a chat thread.
+
+## Anti-criteria
+- Never write a handoff mid-task as a status update, never leave a section empty by omission, and never bundle multiple tasks into one handoff.

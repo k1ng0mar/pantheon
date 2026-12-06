@@ -75,3 +75,10 @@ saves the next agent an hour.
 - Editing the plan to match what happened instead of recording that it
   diverged. Divergence is information.
 - Maintaining the files for a task small enough to hold in one context.
+## Ideal State
+- For multi-step work, `task_plan.md`, `findings.md`, and `progress.md` live where the work lives, updated after each phase, after any discovery, and continuously for the session log, so a different agent can continue without asking questions.
+- Resuming work starts by reading all three planning files and running `git diff --stat` to catch code changes the plan does not know about.
+- Every error is logged to `progress.md` with what was tried and what happened, and no identical failure is retried a third time.
+
+## Anti-criteria
+- Never edit the plan to match what happened instead of recording that it diverged, and never maintain planning files for a task small enough to hold in one context.

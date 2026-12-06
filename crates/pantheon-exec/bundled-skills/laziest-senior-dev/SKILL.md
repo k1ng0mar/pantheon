@@ -56,3 +56,11 @@ behind. Not a suite; one test that would fail if the logic broke.
 
 End with what you skipped and what you did not check, and the risk the operator
 should know about. A shortcut is fine; a silent shortcut is not.
+
+## Ideal State
+- The change touches the first ladder rung that holds, after the code it touches has been read and the flow it joins traced, and the reply ends with what was skipped, what was not checked, and the risk the operator should know.
+- Any logic with a branch, a loop, a parser, money, or security leaves one small test behind that would fail if the logic broke.
+- Validation at a trust boundary, error handling, secret handling, the capability gate, and `--json` on read verbs all survive the shortcut.
+
+## Anti-criteria
+- Never cut validation, error handling, secret handling, the capability gate, or `--json` on read verbs to make a change smaller, and never take a shortcut without reading the code it touches first.

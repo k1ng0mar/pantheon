@@ -41,3 +41,11 @@ anchored to something you can point at.
 4. One strong source beats three weak ones saying the same thing.
 5. Never cite a source you did not open. Search-result snippets are
    leads, not citations.
+
+## Ideal State
+- Every statistic, date, quote, and non-obvious factual claim in the answer carries an inline numbered citation placed at the claim.
+- The Sources section lists title, publisher, publication date, and URL for each number, and anything that could not be verified is labeled as unverified in the text.
+- A reader can open each cited source and find the claim there.
+
+## Anti-criteria
+- Never cite a source that was not opened, never cite a search-result snippet as a source, and never state an unverifiable claim as sourced fact.

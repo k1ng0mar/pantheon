@@ -44,3 +44,11 @@ file tools and pull those out. The reading is real; the judgment is yours.
   conflict. Do not resolve it silently.
 - Dates need the year. "March 15" in a 2024 contract is not March 15,
   2026.
+
+## Ideal State
+- Every obligation, deadline, and user task in the output carries a section or page citation pointing back into the document that was actually read.
+- Deadlines are listed in chronological order, each marked hard or target, with the year resolved, and anything the document does not say is listed as a gap rather than filled in.
+- A second reader with the same document can check each extracted item against its cited source line and find it there.
+
+## Anti-criteria
+- Never invent an obligation, deadline, or owner the document does not state, and never soften binding language ("shall", "must") into a target or aim.

@@ -52,3 +52,11 @@ so and stop rather than trying workarounds.
   the minimum needed for a decision.
 - Batch reads: prefer `list` plus one `read` per interesting message
   over dumping whole folders.
+
+## Ideal State
+- Before any mail operation, `himalaya` is on PATH and the account authenticates; if either fails, the skill stops and names which one failed and what fixes it.
+- Reads use `list` plus one `read` per interesting message, and any send, flag, move, or delete happens only after the user approved the exact message and exact action.
+- Every sent message was first shown to the user as a draft as text.
+
+## Anti-criteria
+- Never send, flag, move, or delete mail without the user's explicit approval for that exact message and action, and never paste full message bodies into other tools or logs.

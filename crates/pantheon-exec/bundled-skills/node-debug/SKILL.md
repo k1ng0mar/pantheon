@@ -57,3 +57,11 @@ the sandbox does not provide. This skill does not pretend otherwise.
 4. `--inspect` and `--inspect-brk` with a DevTools client are out of
    scope here. No live client exists in the sandbox. Do not start the
    process with `--inspect` and wait for a connection that never comes.
+
+## Ideal State
+- The failure is reproduced with a plain `node script.js` run and the full stack captured before any debugger session.
+- Every inspector interaction is scripted through stdin and read in passes, with `exec()` expressions kept side-effect free, and the session ends with root cause, fix, and a regression test result.
+- Memory issues are diagnosed from a heap snapshot taken with `--heapsnapshot-near-heap-limit` and a SIGUSR2 trigger, naming the retainer.
+
+## Anti-criteria
+- Never start `--inspect` or `--inspect-brk` and wait for a DevTools client that does not exist in the sandbox, and never trust step-debugger timing for async bugs.

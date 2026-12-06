@@ -86,3 +86,10 @@ suspicions, not decisions.
 - Grilling pairs naturally with this skill: the grilling finds the
   undecided branch, this skill records the decision. But the two are
   independent, and neither is required by the other.
+## Ideal State
+- Every term resolved during the session is written to GLOSSARY.md inline as soon as it is resolved, with the canonical term the user agreed to.
+- A hard-to-reverse decision is recorded in the doc comment of the module, type, or function it constrains, naming the decision, its context, and the rejected alternative.
+- A reader can check any claim about how the system works against the code and see whether the code agrees or contradicts it.
+
+## Anti-criteria
+- Never manufacture ambiguity to look thorough, and never let a term that conflicts with GLOSSARY.md pass unchallenged.

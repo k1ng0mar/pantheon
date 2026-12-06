@@ -39,3 +39,11 @@ Pitfalls:
 - Do not merge a file that declares `mod tests;` with a path attribute by script without updating the path in the same edit. The test module will be missing and cargo check fails.
 - Do not patch `PluginManifest` initializers by regex across eval tests. Use precise per file patches and re run `cargo check -p pantheon-eval --all-targets` before commit. Over broad patches broke eval tests twice.
 - Ignore `cargo check` exit code when the command is piped through `tail` or `head`. Rerun without the pipe to get the real exit code, the output is auto truncated anyway.
+
+## Ideal State
+- Every commit pushed after humanizing has a short one-line subject in the style the repo's own `git log --format=%s -40` shows, verified with `git show -s --format=%B HEAD` before push.
+- A multi-part change lands as a sequence of logical incremental commits, each with its own short subject, rather than one bulk squash.
+- A history rewrite keeps the code style untouched and the sole author intact, backed up with `git bundle` before the rewrite and verified after.
+
+## Anti-criteria
+- Never push a commit with an essay body or an AI-sounding conventional-plus-body message, and never reformat code as part of a message rewrite.

@@ -54,3 +54,11 @@ command that does it:
 - Do not claim an automation is running. Nothing you recommend has run yet.
 
 End with the one recommendation worth doing first, and why that one.
+
+## Ideal State
+- The recommendations name at most two items per category, each grounded in a manifest, README, workflow, or config that was actually read, with the Pantheon verb and command that does it.
+- The reply ends with the single recommendation worth doing first and why.
+- Nothing is installed, enabled, approved, or written during the pass; the repo is unchanged afterwards.
+
+## Anti-criteria
+- Never install, enable, approve, or write config on the strength of a recommendation, and never claim an automation is running when it has only been proposed.

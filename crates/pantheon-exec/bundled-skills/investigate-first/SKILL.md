@@ -15,3 +15,10 @@ Gather evidence before changing product code.
 - Stop exploration when evidence is sufficient to name cause or exact blocker.
 
 Report cause and proof. Make no fix unless task authorizes implementation.
+
+## Ideal State
+- The report names the cause with the evidence that supports it, hypotheses ranked by evidence and cheap falsification value, and the exact blocker if the cause could not be named.
+- No product code is edited until one credible mechanism explains the observed evidence, and the report separates observed symptom from inferred cause.
+
+## Anti-criteria
+- Never edit product code before the evidence names a cause, and never present an inferred cause as an observed fact.

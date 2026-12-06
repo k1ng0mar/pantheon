@@ -86,3 +86,10 @@ Decisions are the user's. Facts are yours.
   interrogation, not rigor.
 - Record what was decided and why. A decision with no recorded reason gets
   relitigated in a month.
+## Ideal State
+- The session ends only when the decision frontier is empty, with every round numbered and each question carrying a recommendation with reasoning.
+- Every decision and its reason is recorded, and no implementation starts until the user confirms shared understanding.
+- Any fact needed for a question is looked up from the environment rather than asked of the user.
+
+## Anti-criteria
+- Never act on the plan before the user confirms shared understanding, never treat silence as agreement, and never ask a question whose answer depends on a question still open in the same round.

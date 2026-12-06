@@ -97,3 +97,11 @@ graph fresh on code changes; docs and images want a manual semantic update.
 
 Never invent an edge. Keep the tool's cost figures visible, show the
 community's cohesion as raw numbers, and name any large-corpus HTML limits.
+
+## Ideal State
+- A built graph exists at `graphify-out/graph.json` for the named corpus, and every edge quoted from it carries its `EXTRACTED`, `INFERRED`, or `AMBIGUOUS` tag.
+- Query answers come only from the graph and its source citations; when the graph is thin the answer says so.
+- `graphify --help` succeeds before any pipeline runs, and the generated `graphify-out/` directory is gitignored so turn changes do not show the graph.
+
+## Anti-criteria
+- Never invent a graph edge or present an `INFERRED` connection as a fact, and never silently substitute another tool or install graphify automatically when it is missing.

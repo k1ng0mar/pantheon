@@ -88,3 +88,11 @@ them. Never `--force` on your own initiative.
 | "The merged-result failure is probably flaky" | A failing merged result stops everything. |
 | "The base branch is obviously main" | Confirm the fork point or ask. |
 | "The push was rejected — force-push will fix it" | The remote moved. Investigate; force-push only on explicit request. |
+
+## Ideal State
+- The full test suite is run on the tree being integrated and is green before the integration menu is presented, and re-run green on the merged result after a local merge.
+- The operator picks one of the presented options and the choice is executed exactly as chosen, with the branch and worktree kept for a PR and cleaned up only for a local merge or a confirmed discard.
+- A discarded branch is deleted only after the operator typed the exact word `discard` against a list of what will be removed.
+
+## Anti-criteria
+- Never merge, push, open a PR, force-push, or discard work on the operator's behalf without their explicit choice, and never `--force` a cleanup on your own initiative.

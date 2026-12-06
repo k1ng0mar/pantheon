@@ -91,3 +91,11 @@ Compared to general-purpose agents, Open Code Review achieves significantly high
 ## License
 
 Apache-2.0
+
+## Ideal State
+- A review run produces structured line-level comments for the exact diff or file set requested (`ocr review`, `--from/--to`, `--commit`, or `ocr scan`), and results saved with `--format json --output result.json` are valid JSON at that path.
+- Review rules are matched to each file's characteristics, and delegation mode hands the host agent the review with the scenario-tuned rules.
+- The tool runs with a configured provider and model, Git >= 2.41, and the Apache-2.0 licensed upstream install.
+
+## Anti-criteria
+- Never present review findings for files or lines that were not in the requested diff or scan scope, and never claim the benchmark precision or token savings without the underlying model and review scope that produced them.
