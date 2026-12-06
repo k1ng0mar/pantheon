@@ -9134,6 +9134,11 @@ fn title_transport(timeout_secs: u64) -> Box<dyn pantheon_providers::ChatTranspo
 /// System rows, so untrusted records cannot speak with the harness's voice.
 ///
 /// `transcript` is the rebuilt history, empty for a conversation's first
+/// turn. The system prompt is prepended on every turn, fresh from the
+/// caller (goal, persona, project instructions included), unless the
+/// transcript already starts with one; the ledger never carries a
+/// system row, so without this a resumed turn would run with no system
+/// prompt at all. Memory and extension context ride only the first
 /// turn. The user prompt is appended unconditionally: it is the only part
 /// of a turn that is never already present, and dropping it makes a resumed
 /// session re-answer the previous question.
@@ -9145,10 +9150,21 @@ pub fn assemble_turn(
     user_message: &str,
     images: &[ImagePart],
 ) -> Vec<Message> {
-    if transcript.is_empty() {
-        if !system_prompt.is_empty() {
-            transcript.push(Message::system(system_prompt));
-        }
+    // The system prompt is rebuilt fresh every turn (goal, persona,
+    // project instructions), so it must ride every turn, not only the
+    // first: a resumed transcript rebuilt from the ledger is non-empty,
+    // and no ledger event carries a system row, so gating on empty
+    // dropped it after turn one. Prepend it when the transcript does
+    // not already start with one, so it appears exactly once, first.
+    let first_turn = transcript.is_empty();
+    if !system_prompt.is_empty()
+        && !transcript
+            .first()
+            .is_some_and(|m| m.role == pantheon_api::message::Role::System)
+    {
+        transcript.insert(0, Message::system(system_prompt));
+    }
+    if first_turn {
         if !recall_block.is_empty() {
             // Memory arrives as a User row with Memory-tier provenance, not
             // as System. A System row with no provenance is authoritative by
@@ -13773,5 +13789,79 @@ mod agent_note_replay_tests {
             TranscriptItem::AgentNote { sender, .. } => assert_eq!(sender, "coder"),
             other => panic!("expected AgentNote, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod assemble_turn_tests {
+    use super::*;
+    use pantheon_api::message::Role;
+
+    fn prior_transcript() -> Vec<Message> {
+        vec![
+            Message::user("first question"),
+            Message::assistant("first answer"),
+        ]
+    }
+
+    /// A resumed turn must still carry the freshly built system prompt,
+    /// first and exactly once: the ledger never stores a system row, so
+    /// gating on an empty transcript dropped the goal (and persona and
+    /// project instructions) after turn one.
+    #[test]
+    fn non_empty_transcript_still_gets_the_system_row_first_exactly_once() {
+        let out = assemble_turn(
+            prior_transcript(),
+            "system prompt",
+            "",
+            "",
+            "second question",
+            &[],
+        );
+        assert_eq!(out.len(), 4, "system + 2 prior + user: {out:?}");
+        assert_eq!(out[0].role, Role::System);
+        assert_eq!(out[0].content, "system prompt");
+        assert_eq!(
+            out.iter().filter(|m| m.role == Role::System).count(),
+            1,
+            "system row must appear exactly once: {out:?}"
+        );
+        assert_eq!(out[1].content, "first question");
+        assert_eq!(out[2].content, "first answer");
+        assert_eq!(out[3].role, Role::User);
+        assert_eq!(out[3].content, "second question");
+    }
+
+    /// A transcript that already starts with a system row is not given
+    /// a second one.
+    #[test]
+    fn transcript_starting_with_system_is_not_duplicated() {
+        let mut transcript = vec![Message::system("old system")];
+        transcript.extend(prior_transcript());
+        let out = assemble_turn(transcript, "fresh system", "", "", "next", &[]);
+        assert_eq!(
+            out.iter().filter(|m| m.role == Role::System).count(),
+            1,
+            "must not duplicate the system row: {out:?}"
+        );
+        assert_eq!(out[0].content, "old system");
+    }
+
+    /// First turn keeps the old shape: system, recall, extension, user.
+    #[test]
+    fn first_turn_keeps_system_recall_extension_user_order() {
+        let out = assemble_turn(
+            Vec::new(),
+            "system prompt",
+            "recalled",
+            "hooked",
+            "hello",
+            &[],
+        );
+        assert_eq!(out.len(), 4, "system + recall + extension + user: {out:?}");
+        assert_eq!(out[0].role, Role::System);
+        assert!(out[1].content.contains("recalled"), "{}", out[1].content);
+        assert!(out[2].content.contains("hooked"), "{}", out[2].content);
+        assert_eq!(out[3].content, "hello");
     }
 }
