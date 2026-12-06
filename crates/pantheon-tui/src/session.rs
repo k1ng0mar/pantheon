@@ -5519,21 +5519,10 @@ pub fn render(state: &mut TuiState, f: &mut Frame) {
     render_main(state, f);
     if let Some(form) = &state.secrets_form {
         // Centered secure-form overlay, drawn last so it covers the
-        // transcript and composer. Lines come from the form itself and
-        // never contain the value.
-        let area = f.area();
-        let w = area.width.saturating_sub(8).clamp(40, 76);
-        let h = 10u16.min(area.height);
-        let x = area.x + area.width.saturating_sub(w) / 2;
-        let y = area.y + area.height.saturating_sub(h) / 2;
-        let overlay = Rect::new(x, y, w, h);
-        f.render_widget(Clear, overlay);
-        let lines: Vec<Line> = form.render_lines().into_iter().map(Line::from).collect();
-        f.render_widget(
-            Paragraph::new(Text::from(lines))
-                .block(Block::default().borders(Borders::ALL).title(" Secrets ")),
-            overlay,
-        );
+        // transcript and composer. The modal renderer owns the layout:
+        // wrapped description, focus markers, scope pills, keybind
+        // footer. Lines never contain the value, only its bullets.
+        crate::secrets_form::render_secret_modal(f, f.area(), form);
     }
     let _ = state.img.paint();
     if let Some(area) = state.img.preview_area {
@@ -6146,7 +6135,10 @@ fn render_arg_complete(f: &mut Frame, area: Rect, state: &TuiState) {
 /// Words are never cut, so a word wider than the line takes a line of its own
 /// and the caller clips that line. Measured with `markdown::char_width`, so CJK
 /// and emoji count the cells they occupy instead of as chars.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+/// Word-wrap `text` to `width` cells, keeping every word whole; a word
+/// wider than the line takes a line of its own, never cut. Shared by the
+/// palette and the secrets modal, which both wrap instead of clipping.
+pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();

@@ -75,18 +75,48 @@ pub mod secrets {
 pub mod secrets_form {
     //! secure secret entry form. plain data state machine so it's testable
     //! without a terminal; the session maps crossterm keys onto [`FormKey`]
-    //! and renders [`SecretsForm::render_lines`] into an overlay.
+    //! and renders [`render_secret_modal`] as an overlay.
     //!
     //! security contract, enforced here and nowhere else:
     //! * value only ever held as a [`pantheon_secrets::SecretValue`] (zeroizing,
     //!   `Debug` prints `***`)
     //! * [`MaskedInput::render`] shows one bullet per char, never the value;
-    //!   [`SecretsForm::render_lines`] never includes it
+    //!   [`SecretsForm::modal_lines`] never includes it
     //! * value never hits the transcript, status line, or a log - the session
     //!   submits it straight to [`pantheon_secrets::SecureFormStore`] and the
     //!   form drops it on close/cancel/submit
 
     use pantheon_secrets::{SecretScope, SecretValue};
+    use ratatui::layout::{Margin, Rect};
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+    use ratatui::Frame;
+
+    /// Modal chrome for the secrets overlay. Fixed colours, not theme
+    /// fields: `theme.rs` sanctions raw colours for modal widget chrome
+    /// (pickers and overlays), and the spec fixes this palette. Emerald
+    /// is strictly for the active border, the focus marker, and the
+    /// selected scope pill; off-white for user input; muted gray for
+    /// labels and descriptions; dim slate for placeholders, footer verbs,
+    /// and unselected pills.
+    pub const MODAL_BG: Color = Color::Rgb(17, 17, 21);
+    pub const MODAL_ACCENT: Color = Color::Rgb(52, 211, 153);
+    pub const MODAL_TEXT: Color = Color::Rgb(244, 244, 245);
+    pub const MODAL_MUTED: Color = Color::Rgb(161, 161, 170);
+    pub const MODAL_DIM: Color = Color::Rgb(113, 113, 122);
+    pub const MODAL_RULE: Color = Color::Rgb(63, 63, 70);
+    pub const MODAL_FAILURE: Color = Color::Rgb(248, 113, 113);
+
+    /// char-safe tail of `text`, at most `max` chars wide. long secrets
+    /// and names scroll so the cursor never overflows the right border.
+    pub fn visible_tail(text: &str, max: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= max {
+            return text.to_string();
+        }
+        chars[chars.len() - max..].iter().collect()
+    }
 
     /// one key in form terms; the session maps crossterm events onto this
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,43 +390,261 @@ pub mod secrets_form {
             self.step = FormStep::Value;
         }
 
-        /// overlay lines. value never appears: bullets only, and only its length
-        /// in bullet form
-        pub fn render_lines(&self) -> Vec<String> {
-            let mut lines = vec![
-                "Secure secret entry (values are never shown or recorded)".to_string(),
-                format!("Name (env var name): {}", self.name),
-                format!("Scope: {}  (Tab/Up/Down to change)", self.scope().as_str()),
-                format!("Value: {}", self.value.render()),
-            ];
-            match self.step {
-                FormStep::Name => lines.push("Type the secret name, Enter to continue.".to_string()),
-                FormStep::Scope => lines.push("Pick a scope, Enter to continue.".to_string()),
-                FormStep::Value => {
-                    lines.push("Type the secret (masked), Enter to save and verify.".to_string())
-                }
-                FormStep::Outcome => match &self.outcome {
-                    Some(SubmitOutcome::Verified) => {
-                        lines.push("Saved and verified. Enter to close.".to_string())
-                    }
-                    Some(SubmitOutcome::Failed(reason)) => lines.push(format!(
-                        "Saved, but verification failed: {reason}. Press r to retry (value cleared) or Enter to close."
-                    )),
-                    Some(SubmitOutcome::Unavailable(reason)) => {
-                        lines.push(format!("Saved. No verification available: {reason}. Enter to close."))
-                    }
-                    Some(SubmitOutcome::Error(reason)) => {
-                        lines.push(format!("Not saved: {reason}. Press r to retry or Enter to close."))
-                    }
-                    None => lines.push("Enter to close.".to_string()),
-                },
+        /// styled content lines for the modal, already wrapped to
+        /// `inner_width` (the width inside border + 2-col side padding).
+        /// the caller renders these into a `Block` inner area with
+        /// `Margin::new(2, 1)` for the padding, so no line here is wider
+        /// than `inner_width` cells. value never appears: bullets only.
+        ///
+        /// four-tier hierarchy: the accent is only the active border, the
+        /// `▸` focus marker, and the selected scope pill. input is
+        /// off-white, labels and the description are muted gray, and
+        /// placeholders, footer verbs, and unselected pills are dim.
+        /// the active field is unmistakable without reading any prose:
+        /// its label is bold accent and its row starts with `▸` and ends
+        /// with a block cursor `█`.
+        pub fn modal_lines(&self, inner_width: u16) -> Vec<Line<'static>> {
+            let w = inner_width.max(12) as usize;
+            let accent = Style::default()
+                .fg(MODAL_ACCENT)
+                .add_modifier(Modifier::BOLD);
+            let accent_plain = Style::default().fg(MODAL_ACCENT);
+            let muted = Style::default().fg(MODAL_MUTED);
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            // description, wrapped to the content width, never clipped
+            for chunk in crate::session::wrap_words(
+                "Values are masked and stored in the secrets broker, never in config.",
+                w,
+            ) {
+                lines.push(Line::from(Span::styled(chunk, muted)));
             }
-            lines.push(
-                "Esc cancels. The value is stored in the secrets broker, never in config."
-                    .to_string(),
-            );
+            lines.push(Line::from(""));
+            // NAME
+            let name_focused = self.step == FormStep::Name;
+            lines.push(Line::from(Span::styled(
+                "NAME".to_string(),
+                if name_focused { accent } else { muted },
+            )));
+            lines.push(input_row(name_focused, &self.name, "OPENAI_API_KEY", w));
+            lines.push(Line::from(""));
+            // SCOPE: inline radio pills over the real scopes, never the
+            // example's invented Global/Workspace
+            let scope_focused = self.step == FormStep::Scope;
+            lines.push(Line::from(Span::styled(
+                "SCOPE".to_string(),
+                if scope_focused { accent } else { muted },
+            )));
+            lines.extend(scope_rows(self, scope_focused, w));
+            lines.push(Line::from(""));
+            // VALUE, masked
+            let value_focused = self.step == FormStep::Value;
+            lines.push(Line::from(Span::styled(
+                "VALUE".to_string(),
+                if value_focused { accent } else { muted },
+            )));
+            lines.push(input_row(value_focused, &self.value.render(), "sk-...", w));
+            // outcome, only after submission: the value row above is empty
+            // by then (the value was consumed), so this line carries it
+            if self.step == FormStep::Outcome {
+                lines.push(Line::from(""));
+                let (msg, style) = match &self.outcome {
+                    Some(SubmitOutcome::Verified) => (
+                        "Saved and verified. Enter to close.".to_string(),
+                        accent_plain,
+                    ),
+                    Some(SubmitOutcome::Failed(reason)) => (
+                        format!(
+                            "Saved, but verification failed: {reason}. Press r to retry (value cleared) or Enter to close."
+                        ),
+                        Style::default().fg(MODAL_FAILURE),
+                    ),
+                    Some(SubmitOutcome::Unavailable(reason)) => (
+                        format!("Saved. No verification available: {reason}. Enter to close."),
+                        muted,
+                    ),
+                    Some(SubmitOutcome::Error(reason)) => (
+                        format!("Not saved: {reason}. Press r to retry or Enter to close."),
+                        Style::default().fg(MODAL_FAILURE),
+                    ),
+                    None => ("Enter to close.".to_string(), muted),
+                };
+                for chunk in crate::session::wrap_words(&msg, w) {
+                    lines.push(Line::from(Span::styled(chunk, style)));
+                }
+            }
+            lines.push(Line::from(""));
+            // divider, then the keybind footer: keys bold, verbs dim.
+            // the footer splits over two lines rather than clipping when
+            // the modal is narrow.
+            lines.push(Line::from(Span::styled(
+                "─".repeat(w),
+                Style::default().fg(MODAL_RULE),
+            )));
+            lines.extend(footer_lines(w));
             lines
         }
+
+        /// plain-text form of [`SecretsForm::modal_lines`] at a default
+        /// width, for callers and tests that need lines without a
+        /// terminal. the value never appears: bullets only.
+        pub fn render_lines(&self) -> Vec<String> {
+            self.modal_lines(52)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect()
+        }
+    }
+
+    /// one input row: `▸ <value>█` when focused, `  <value>` when not,
+    /// with a dim placeholder when empty and the cursor before it. the
+    /// shown value is tailed to fit, so a long secret never runs past
+    /// the right border.
+    fn input_row(focused: bool, shown: &str, placeholder: &str, width: usize) -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if focused {
+            spans.push(Span::styled(
+                "▸ ".to_string(),
+                Style::default().fg(MODAL_ACCENT),
+            ));
+        } else {
+            spans.push(Span::raw("  ".to_string()));
+        }
+        let room = width.saturating_sub(if focused { 3 } else { 2 });
+        if shown.is_empty() {
+            if focused {
+                spans.push(Span::styled(
+                    "█".to_string(),
+                    Style::default().fg(MODAL_ACCENT),
+                ));
+            }
+            spans.push(Span::styled(
+                format!(" {placeholder}"),
+                Style::default().fg(MODAL_DIM),
+            ));
+        } else {
+            spans.push(Span::styled(
+                visible_tail(shown, room),
+                Style::default().fg(MODAL_TEXT),
+            ));
+            if focused {
+                spans.push(Span::styled(
+                    "█".to_string(),
+                    Style::default().fg(MODAL_ACCENT),
+                ));
+            }
+        }
+        Line::from(spans)
+    }
+
+    /// scope as inline radio pills, wrapped over as many rows as the
+    /// width needs: `[● provider]  [○ mcp]  [○ browser_vault] …`.
+    /// the selected pill is bold accent, the rest are dim, and the
+    /// focused step prefixes the first row with `▸`.
+    fn scope_rows(form: &SecretsForm, focused: bool, width: usize) -> Vec<Line<'static>> {
+        let selected_style = Style::default()
+            .fg(MODAL_ACCENT)
+            .add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(MODAL_DIM);
+        let mut rows: Vec<Line<'static>> = Vec::new();
+        let mut current: Vec<Span<'static>> = vec![if focused {
+            Span::styled("▸ ".to_string(), Style::default().fg(MODAL_ACCENT))
+        } else {
+            Span::raw("  ".to_string())
+        }];
+        let mut used = 2usize;
+        for scope in SecretScope::all() {
+            let selected = *scope == form.scope();
+            let pill = format!("[{} {}]", if selected { "●" } else { "○" }, scope.as_str());
+            let pill_w = pill.chars().count();
+            if used > 2 && used + 2 + pill_w > width {
+                rows.push(Line::from(std::mem::take(&mut current)));
+                current = vec![Span::raw("  ".to_string())];
+                used = 2;
+            }
+            if used > 2 {
+                current.push(Span::raw("  ".to_string()));
+                used += 2;
+            }
+            current.push(Span::styled(
+                pill,
+                if selected { selected_style } else { dim },
+            ));
+            used += pill_w;
+        }
+        rows.push(Line::from(current));
+        rows
+    }
+
+    /// keybind footer: key names bold off-white, action verbs dim.
+    /// the three key groups pack onto as many lines as the width needs,
+    /// one line when it fits, rather than clipping when the modal is
+    /// narrow. a single group is at most 10 cells, so this always fits
+    /// the minimum content width.
+    fn footer_lines(width: usize) -> Vec<Line<'static>> {
+        let key = Style::default().fg(MODAL_TEXT).add_modifier(Modifier::BOLD);
+        let verb = Style::default().fg(MODAL_DIM);
+        let groups: [(&str, &str); 3] = [("Tab", " cycle"), ("Enter", " next"), ("Esc", " cancel")];
+        let mut rows: Vec<Line<'static>> = Vec::new();
+        let mut current: Vec<Span<'static>> = Vec::new();
+        let mut used = 0usize;
+        for (name, action) in groups {
+            let group_w = name.chars().count() + action.chars().count();
+            if !current.is_empty() && used + 3 + group_w > width {
+                rows.push(Line::from(std::mem::take(&mut current)));
+                used = 0;
+            }
+            if !current.is_empty() {
+                current.push(Span::styled("   ".to_string(), verb));
+                used += 3;
+            }
+            current.push(Span::styled(name.to_string(), key));
+            current.push(Span::styled(action.to_string(), verb));
+            used += group_w;
+        }
+        if !current.is_empty() {
+            rows.push(Line::from(current));
+        }
+        rows
+    }
+
+    /// draw the secrets overlay: centered with integer division, width
+    /// clamped 36..58 so narrow terminals wrap instead of clipping,
+    /// height from the lines actually drawn, background cleared so the
+    /// transcript never bleeds through. title is "Add Secret" per the
+    /// spec; the form is a new-secret entry even when prefilled for a
+    /// rotate, the name and scope are already set there.
+    pub fn render_secret_modal(f: &mut Frame, area: Rect, form: &SecretsForm) {
+        let modal_width = area.width.saturating_sub(4).clamp(36, 58).min(area.width);
+        let inner_width = modal_width.saturating_sub(6).max(12);
+        let lines = form.modal_lines(inner_width);
+        let height = (lines.len() as u16 + 4).min(area.height);
+        let x = area.x + area.width.saturating_sub(modal_width) / 2;
+        let y = area.y + area.height.saturating_sub(height) / 2;
+        let popup = Rect::new(x, y, modal_width, height);
+        f.render_widget(Clear, popup);
+        let block = Block::default()
+            .title(Line::from(vec![
+                Span::raw(" ".to_string()),
+                Span::styled(
+                    "Add Secret".to_string(),
+                    Style::default()
+                        .fg(MODAL_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" ".to_string()),
+            ]))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MODAL_ACCENT))
+            .style(Style::default().bg(MODAL_BG));
+        let content = block.inner(popup).inner(Margin::new(2, 1));
+        f.render_widget(block, popup);
+        f.render_widget(Paragraph::new(lines), content);
     }
 
     #[cfg(test)]
@@ -482,6 +730,169 @@ pub mod secrets_form {
                 form.on_key(FormKey::Char(c));
             }
             assert_eq!(form.name, "ABC");
+        }
+
+        /// plain text of the styled modal lines, for assertions that do
+        /// not need a terminal
+        fn modal_plain(form: &SecretsForm, width: u16) -> Vec<String> {
+            form.modal_lines(width)
+                .into_iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn modal_lines_never_exceed_the_content_width() {
+            let form = SecretsForm::new();
+            for width in [20u16, 30, 40, 52] {
+                for line in modal_plain(&form, width) {
+                    assert!(
+                        line.chars().count() <= width as usize,
+                        "width {width}: {line:?} overflows"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn modal_lines_wrap_the_description() {
+            let lines = modal_plain(&SecretsForm::new(), 20);
+            // the description is the first lines, wrapped, never clipped
+            assert!(lines[0].contains("Values are masked"));
+            assert!(
+                lines.iter().any(|l| l.contains("never in config.")),
+                "description must wrap, not clip: {lines:?}"
+            );
+            assert!(!lines.iter().any(|l| l.contains("never sh")));
+        }
+
+        #[test]
+        fn modal_lines_mark_only_the_active_field() {
+            let mut form = SecretsForm::new();
+            for c in "MY_KEY".chars() {
+                form.on_key(FormKey::Char(c));
+            }
+            // Name step: the name row carries ▸ and █, the scope row does not
+            let lines = modal_plain(&form, 52);
+            let name_row = lines.iter().find(|l| l.contains("MY_KEY")).unwrap();
+            assert!(name_row.starts_with("▸ ") && name_row.ends_with('█'));
+            assert!(!lines
+                .iter()
+                .any(|l| l.contains("[● provider]") && l.starts_with("▸ ")));
+            // Scope step: the marker moves to the pills
+            form.on_key(FormKey::Enter);
+            let lines = modal_plain(&form, 52);
+            let pill_row = lines.iter().find(|l| l.contains("[● provider]")).unwrap();
+            assert!(pill_row.starts_with("▸ "));
+            assert!(!lines
+                .iter()
+                .any(|l| l.contains("MY_KEY") && l.starts_with("▸ ")));
+            // Value step: the marker moves to the masked value row
+            form.on_key(FormKey::Enter);
+            for c in "abc".chars() {
+                form.on_key(FormKey::Char(c));
+            }
+            let lines = modal_plain(&form, 52);
+            let value_row = lines.iter().find(|l| l.contains("•••")).unwrap();
+            assert!(value_row.starts_with("▸ ") && value_row.ends_with('█'));
+        }
+
+        #[test]
+        fn modal_lines_show_the_real_scopes_as_pills() {
+            let lines = modal_plain(&SecretsForm::new(), 52);
+            let joined = lines.join("\n");
+            for pill in [
+                "[● provider]",
+                "[○ mcp]",
+                "[○ browser_vault]",
+                "[○ bot_token]",
+                "[○ custom]",
+            ] {
+                assert!(joined.contains(pill), "missing pill {pill}: {joined}");
+            }
+            assert!(!joined.contains("global"));
+            assert!(!joined.contains("workspace"));
+            // no inline keybind hint cluttering the scope row
+            assert!(!joined.contains("Tab/Up/Down"));
+        }
+
+        #[test]
+        fn modal_lines_tail_long_values_and_keep_the_cursor_visible() {
+            let mut form = SecretsForm::new();
+            for c in "K".chars() {
+                form.on_key(FormKey::Char(c));
+            }
+            form.on_key(FormKey::Enter);
+            form.on_key(FormKey::Enter);
+            for _ in 0..100 {
+                form.on_key(FormKey::Char('x'));
+            }
+            let lines = modal_plain(&form, 40);
+            for line in &lines {
+                assert!(line.chars().count() <= 40, "{line:?} overflows");
+            }
+            let value_row = lines.iter().find(|l| l.contains('•')).unwrap();
+            assert_eq!(value_row.chars().count(), 40);
+            assert!(value_row.ends_with('█'));
+            assert!(value_row.chars().all(|c| "•▸█ ".contains(c)));
+        }
+
+        #[test]
+        fn modal_lines_never_contain_the_value() {
+            let mut form = SecretsForm::new();
+            for c in "MY_KEY".chars() {
+                form.on_key(FormKey::Char(c));
+            }
+            form.on_key(FormKey::Enter);
+            form.on_key(FormKey::Enter);
+            for c in "do-not-show-me".chars() {
+                form.on_key(FormKey::Char(c));
+            }
+            let joined = modal_plain(&form, 52).join("\n");
+            assert!(!joined.contains("do-not-show-me"));
+            assert!(joined.contains('•'));
+        }
+
+        #[test]
+        fn modal_renders_centered_with_a_title_and_no_clipped_text() {
+            use ratatui::{backend::TestBackend, Terminal};
+            let mut form = SecretsForm::new();
+            for c in "MY_KEY".chars() {
+                form.on_key(FormKey::Char(c));
+            }
+            let mut term = Terminal::new(TestBackend::new(60, 30)).unwrap();
+            term.draw(|f| render_secret_modal(f, f.area(), &form))
+                .unwrap();
+            let buf = term.backend().buffer().clone();
+            let mut joined = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    joined.push_str(buf[(x, y)].symbol());
+                }
+                joined.push('\n');
+            }
+            assert!(joined.contains("Add Secret"), "missing title");
+            assert!(joined.contains("MY_KEY"), "missing typed name");
+            assert!(joined.contains("[● provider]"), "missing scope pill");
+            assert!(
+                joined.contains('╭') && joined.contains('╮'),
+                "missing rounded border"
+            );
+            // the description renders in full, never clipped mid-word
+            assert!(joined.contains("never in config."));
+            assert!(!joined.contains("never sh"));
+        }
+
+        #[test]
+        fn visible_tail_keeps_the_end_of_a_long_string() {
+            assert_eq!(visible_tail("abcdef", 10), "abcdef");
+            assert_eq!(visible_tail("abcdef", 3), "def");
+            assert_eq!(visible_tail("aéb✕d", 2), "✕d");
         }
     }
 }
