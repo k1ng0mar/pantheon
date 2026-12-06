@@ -7,47 +7,48 @@ prerequisites: ["himalaya installed by the setup wizard's Skill dependencies ste
 
 # Himalaya IMAP
 
-> Requires setup: the `himalaya` binary (installed by the setup wizard's Skill
-> dependencies step) and an account configured with IMAP/SMTP credentials.
-> This skill does nothing until `himalaya` is on PATH and an account
-> authenticates. Never claim mail access exists before testing.
+> Needs setup first: the `himalaya` binary, installed by the setup
+> wizard's Skill dependencies step, and an account configured with
+> IMAP/SMTP credentials. Until `himalaya` is on PATH and an account
+> authenticates, this skill does nothing. Never claim mail access exists
+> before testing it.
 
-Himalaya (github.com/soywod/himalaya) is a CLI mail client. Pantheon drives
-it through the shell: every mail operation here is one command, which keeps
-mail work auditable and out of long-lived sessions.
+Himalaya (github.com/soywod/himalaya) is a command-line mail client.
+Pantheon drives it through the shell, one command per mail operation,
+which keeps mail work auditable and out of long-lived sessions.
 
-## Tooling
+## Commands
 
-Assume the account is configured as `himalaya account configure`. Common
-operations (prefix every command with `himalaya`):
+Assume the account is set up with `himalaya account configure`. Prefix
+every command with `himalaya`:
 
 - `folders` - list folders.
 - `list -f INBOX -p 10` - newest 10 messages in INBOX.
 - `read <uid> -f INBOX` - read one message body.
 - `search -f INBOX "from:example.com"` - server-side search.
-- `write -s "subject" -t to@example.com -b "body"` - compose; use
+- `write -s "subject" -t to@example.com -b "body"` - compose. Add
   `--send` only when the user has explicitly approved the exact content.
-- `flag add seen <uid> -f INBOX`, `move <uid> archive -f INBOX` - mutation;
-  approval-gated, always.
+- `flag add seen <uid> -f INBOX`, `move <uid> archive -f INBOX` -
+  changes to mailbox state; approval-gated, always.
 
-If `himalaya` is missing or the account auth fails, stop. Say which one
-failed and what to do about it ("install himalaya", "check the app
-password"). Do not fall back to imagining mail.
+If `himalaya` is missing or the account fails to authenticate, stop.
+Say which one failed and what fixes it ("install himalaya", "check the
+app password"). Do not fall back to imagining mail.
 
 ## Auth
 
-Credentials live in Himalaya's own config, not in Pantheon transcripts or
-skill files. Prefer OAuth2 or app passwords per provider. If a provider
-blocks password auth (Gmail does without an app password), say so and stop
-rather than trying workarounds.
+Credentials live in Himalaya's own config, not in Pantheon transcripts
+or skill files. Prefer OAuth2 or app passwords per provider. If a
+provider blocks password auth, Gmail does without an app password, say
+so and stop rather than trying workarounds.
 
-## Operating rules
+## Rules
 
-- Read-only commands are free. Anything that changes mailbox state - send,
-  flag, move, delete - needs the user's explicit approval first, naming the
+- Reading is free. Anything that changes mailbox state, send, flag,
+  move, delete, needs the user's explicit approval first, naming the
   exact message and the exact action.
-- Drafts are produced as text and shown to the user before any `--send`.
-- Never paste full message bodies into other tools or logs. Quote only the
-  minimum needed for a decision.
-- Batch reads: prefer `list` + one `read` per interesting message over
-  dumping whole folders.
+- Drafts are shown to the user as text before any `--send`.
+- Never paste full message bodies into other tools or logs. Quote only
+  the minimum needed for a decision.
+- Batch reads: prefer `list` plus one `read` per interesting message
+  over dumping whole folders.
