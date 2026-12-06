@@ -1395,6 +1395,7 @@ mod route_tests {
                 agent: "researcher".to_string(),
                 child_run_id: Some("run-1-sub-1".to_string()),
                 call_id: Some("call_9_0".to_string()),
+                status: "ok".to_string(),
             })
             .expect("append AgentCompleted");
         let mut tool = Message::tool("call_9_0", "done");

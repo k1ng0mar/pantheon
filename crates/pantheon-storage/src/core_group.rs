@@ -357,6 +357,12 @@ pub mod ledger {
       action TEXT NOT NULL,
       detail TEXT NOT NULL DEFAULT '',
       ts_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS delegate_budgets (
+      root_run_id TEXT PRIMARY KEY,
+      used INTEGER NOT NULL,
+      max_delegations INTEGER NOT NULL,
+      updated_ms INTEGER NOT NULL
     );";
 
     /// One row of [`Ledger::list_runs`]:
@@ -976,6 +982,59 @@ pub mod ledger {
             let images = gens.iter().filter(|g| g.ok).map(|g| g.images).sum();
             let cost = gens.iter().filter_map(|g| g.cost_usd).sum();
             Ok((images, cost))
+        }
+
+        /// Persist one committed delegation against a root run's budget:
+        /// `(root_run_id, used, max)`. Upsert, never reset: `used` only
+        /// grows (a rollback never reaches this call - it happens before
+        /// commit), so a restarted tree resumes from what it already spent
+        /// instead of re-spending its full budget. See
+        /// [`Ledger::delegation_budgets`].
+        pub fn record_delegation_budget(
+            &self,
+            root_run_id: &str,
+            used: u64,
+            max_delegations: u32,
+        ) -> Result<(), PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.execute(
+                "INSERT INTO delegate_budgets (root_run_id, used, max_delegations, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(root_run_id) DO UPDATE SET used = excluded.used, max_delegations = excluded.max_delegations, updated_ms = excluded.updated_ms",
+                params![root_run_id, used as i64, max_delegations as i64, now_ms()],
+            )
+            .map_err(|e| err("LEDGER_DELEGATE_BUDGET", e.to_string()))?;
+            Ok(())
+        }
+
+        /// Every persisted delegation budget, as `(root_run_id, used, max)`.
+        /// Startup recovery restores these into the process-wide budget
+        /// store; an empty table means no tree ever persisted a delegation.
+        pub fn delegation_budgets(&self) -> Result<Vec<(String, u64, u32)>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let mut stmt = conn
+                .prepare("SELECT root_run_id, used, max_delegations FROM delegate_budgets")
+                .map_err(|e| err("LEDGER_DELEGATE_BUDGET", e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u32,
+                    ))
+                })
+                .map_err(|e| err("LEDGER_DELEGATE_BUDGET", e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| err("LEDGER_DELEGATE_BUDGET", e.to_string()))?);
+            }
+            Ok(out)
         }
 
         pub fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), PantheonError> {
@@ -3617,6 +3676,24 @@ pub mod ledger {
             let m = l.metrics("r1").expect("known run folds");
             assert_eq!(m.runs_started, 1);
             assert_eq!(m.runs_completed, 0);
+        }
+
+        #[test]
+        fn delegate_budgets_upsert_and_read_back() {
+            let l = Ledger::open_in_memory().expect("in-memory ledger");
+            assert!(l.delegation_budgets().expect("read").is_empty());
+            l.record_delegation_budget("root-a", 2, 5).expect("record");
+            l.record_delegation_budget("root-b", 1, 3).expect("record");
+            // Upsert: a later commit for the same root overwrites `used`,
+            // never adds a second row.
+            l.record_delegation_budget("root-a", 4, 5)
+                .expect("re-record");
+            let mut rows = l.delegation_budgets().expect("read back");
+            rows.sort();
+            assert_eq!(
+                rows,
+                vec![("root-a".to_string(), 4, 5), ("root-b".to_string(), 1, 3),]
+            );
         }
     }
 }

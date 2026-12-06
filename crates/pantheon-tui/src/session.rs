@@ -4717,6 +4717,7 @@ impl TuiState {
                 run_id,
                 call_id,
                 child_run_id,
+                ..
             } => {
                 // feed the activity timeline (dedupe collapses the engine +
                 // runtime double-announce), then the transcript's Swarm

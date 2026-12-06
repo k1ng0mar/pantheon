@@ -482,6 +482,32 @@ impl Supervisor {
             }
             _ => {}
         }
+        // Swarms whose process died mid-run still say "running" on disk:
+        // flip them to "interrupted" so they show the crash and can be
+        // resumed, instead of looking live forever.
+        let interrupted =
+            crate::swarm_persist::reconcile_interrupted_manifests(&self.inner.data_dir);
+        if !interrupted.is_empty() {
+            eprintln!(
+                "startup recovery: {} interrupted swarm(s): {}",
+                interrupted.len(),
+                interrupted.join(", ")
+            );
+        }
+        // Delegation budgets spent before the crash: restore the counters
+        // so a restarted tree cannot re-spend its full budget.
+        match self.restore_delegate_budgets() {
+            Ok(restored) if !restored.is_empty() => {
+                eprintln!(
+                    "startup recovery: restored {} delegation budget(s)",
+                    restored.len()
+                );
+            }
+            Err(e) => {
+                eprintln!("startup recovery: restore_delegate_budgets failed: {e}");
+            }
+            _ => {}
+        }
     }
     /// Shared handle to the session search index (for tool wiring).
     pub fn shared_search(&self) -> std::sync::Arc<pantheon_storage::search::SessionSearch> {
@@ -1548,6 +1574,34 @@ impl Supervisor {
     /// run ids, oldest first.
     pub fn settle_expired_runs(&self) -> Result<Vec<String>, PantheonError> {
         self.ledger().settle_expired_runs()
+    }
+
+    /// Persist one committed delegation against a root run's budget. See
+    /// [`Ledger::record_delegation_budget`](pantheon_storage::Ledger::record_delegation_budget).
+    pub fn record_delegation_budget(
+        &self,
+        root_run_id: &str,
+        used: u64,
+        max_delegations: u32,
+    ) -> Result<(), PantheonError> {
+        self.ledger()
+            .record_delegation_budget(root_run_id, used, max_delegations)
+    }
+
+    /// Restore every persisted delegation budget into the process-wide
+    /// store, so a restarted tree resumes from what it already spent.
+    /// Returns the restored root run ids. A row for a budget that already
+    /// exists in this process is skipped, never reset.
+    pub fn restore_delegate_budgets(&self) -> Result<Vec<String>, PantheonError> {
+        let rows = self.ledger().delegation_budgets()?;
+        let store = crate::delegate_budget::DelegateBudgetStore::global();
+        let mut restored = Vec::new();
+        for (root_run_id, used, max) in rows {
+            if store.restore(&root_run_id, used, max) {
+                restored.push(root_run_id);
+            }
+        }
+        Ok(restored)
     }
     pub fn ledger_list_runs(
         &self,

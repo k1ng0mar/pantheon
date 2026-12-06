@@ -527,7 +527,15 @@ pub fn list(app: &App, _req: &Request) -> Response {
     let manifests = pantheon_runtime::swarm_persist::load_all_manifests(&app.data_dir);
     let items: Vec<serde_json::Value> = manifests
         .into_iter()
-        .map(|m| serde_json::json!({"swarm_id": m.swarm_id, "id": m.swarm_id, "created_ms": m.created_ms}))
+        .map(|m| {
+            serde_json::json!({
+                "swarm_id": m.swarm_id,
+                "id": m.swarm_id,
+                "created_ms": m.created_ms,
+                "status": m.status,
+                "task": m.task,
+            })
+        })
         .collect();
     json_ok(serde_json::json!({"swarms": items}))
 }
@@ -580,7 +588,8 @@ pub fn transcript(app: &App, req: &Request) -> Response {
     }
 }
 
-/// `POST /api/swarm/<id>/retry`: start a new round on an incomplete swarm.
+/// `POST /api/swarm/<id>/retry`: start a new round on an incomplete swarm,
+/// or resume an interrupted one (crashed mid-run) from its ledger transcripts.
 pub fn retry(app: &App, id: &str, _req: &Request) -> Response {
     match app.swarm.retry(id) {
         Ok(view) => json_ok(serde_json::json!({

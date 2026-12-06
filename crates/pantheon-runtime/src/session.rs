@@ -1901,26 +1901,53 @@ impl pantheon_agent::SubagentSpawner for SessionSpawner {
         // working. Caps are enforced by the registry before the thread starts.
         let agent_owned = agent.clone();
         let task_owned = task.clone();
+        let child_run_thread = child_run.clone();
         let handle = self
             .registry
             .spawn_child("", &agent, depth, &task, move || {
-                let outcome = drive_child(&child_session, &child_run, &task_owned);
+                let outcome = drive_child(&child_session, &child_run_thread, &task_owned);
                 // One mapping for both wait strategies: the threaded path
                 // here and the blocking `run_delegate_child` the `delegate`
                 // tool uses.
-                map_child_outcome(
+                let result = map_child_outcome(
                     &model_policy,
                     &parent_run_id,
                     &agent_owned,
                     &task_owned,
-                    &child_run,
+                    &child_run_thread,
                     outcome,
                     &supervisor,
                     None,
-                )
+                );
+                // Settle record, mirroring the blocking path: the child
+                // already finished, so a failed emit must not fail the
+                // result the parent is about to read.
+                let _ = supervisor.emit(Event::AgentCompleted {
+                    run_id: parent_run_id.clone(),
+                    agent: agent_owned.clone(),
+                    child_run_id: Some(child_run_thread.clone()),
+                    call_id: None,
+                    status: if result.is_ok() {
+                        "ok".to_string()
+                    } else {
+                        "error".to_string()
+                    },
+                });
+                result
             })?;
         // The child is registered and running: the delegation counts.
         budget_guard.commit();
+        persist_delegation_budget(&self.supervisor, &child_run);
+        // Spawn record, mirroring the blocking path. Best-effort: the
+        // child is already running, so a failed emit must not fail the
+        // spawn or roll the budget back.
+        let _ = self.supervisor.emit(Event::AgentSpawned {
+            run_id: self.run_id.clone(),
+            agent,
+            child_run_id: Some(child_run),
+            call_id: None,
+            task,
+        });
         Ok(handle)
     }
 
@@ -2152,6 +2179,23 @@ pub fn register_subagent_tools(
 /// against the CHILD's run: the error names the child's run id, capability and
 /// scope, and grants are matched against the run that requested them, so the
 /// parent cannot grant the child's request.
+/// Persist one committed delegation against its root run's budget, so a
+/// restarted tree resumes from what it already spent instead of re-spending
+/// its full budget. Best-effort: a ledger write failure must never fail a
+/// spawn that already succeeded.
+fn persist_delegation_budget(supervisor: &Supervisor, child_run_id: &str) {
+    let store = crate::delegate_budget::DelegateBudgetStore::global();
+    if let Some(stats) = store.stats(child_run_id) {
+        if let Err(e) = supervisor.record_delegation_budget(
+            &stats.root_run_id,
+            stats.delegations_used,
+            stats.max_delegations,
+        ) {
+            log_warn!("delegate budget persist failed: {e}");
+        }
+    }
+}
+
 fn run_delegate_child(
     driver: &DelegateDriver,
     agent: &str,
@@ -2293,14 +2337,18 @@ fn run_delegate_child_routed(
     };
     // Observable through the existing run-status feed: the TUI subagent
     // display follows AgentSpawned / AgentCompleted on the parent run.
+    // The task rides along so a later resume can rebuild the child from
+    // the ledger instead of asking the parent to repeat it.
     driver.supervisor.emit(Event::AgentSpawned {
         run_id: driver.run_id.clone(),
         agent: agent.to_string(),
         child_run_id: Some(child_run.clone()),
         call_id: call_id.map(str::to_string),
+        task: full_task.clone(),
     })?;
     // The child is now observable: the delegation counts.
     budget_guard.commit();
+    persist_delegation_budget(&driver.supervisor, &child_run);
     let outcome = (driver.drive_child)(&child_session, &child_run, &full_task);
     let mut result = map_child_outcome(
         &driver.model_policy,
@@ -2330,6 +2378,11 @@ fn run_delegate_child_routed(
         agent: agent.to_string(),
         child_run_id: Some(child_run.clone()),
         call_id: call_id.map(str::to_string),
+        status: if result.is_ok() {
+            "ok".to_string()
+        } else {
+            "error".to_string()
+        },
     })?;
     if let Some(detail) = failed_detail {
         driver.supervisor.emit(Event::RunProgress {
@@ -7120,12 +7173,14 @@ Extracted:
             LoopOutcome::Delegated { agent } => {
                 // Engine-announced delegation: no child run id or tool
                 // call in hand on this path, so the link stays empty
-                // rather than guessed.
+                // rather than guessed. The delegation itself completed
+                // (the child ran through `run_delegate_child` above).
                 self.supervisor.emit(Event::AgentCompleted {
                     run_id: run_id.into(),
                     agent: agent.clone(),
                     child_run_id: None,
                     call_id: None,
+                    status: "ok".to_string(),
                 })?;
                 self.supervisor.complete(run_id)?;
             }
@@ -10867,6 +10922,57 @@ mod delegate_tool_tests {
             )
         });
         assert!(linked, "AgentCompleted carries the child run link");
+        // The spawn record carries the issued task (plus context) and the
+        // settle record carries the outcome, so a resume can rebuild the
+        // child from the ledger.
+        let spawned_task = entries.iter().find_map(|e| match &e.event {
+            Event::AgentSpawned { task, .. } => Some(task.clone()),
+            _ => None,
+        });
+        assert!(
+            spawned_task
+                .as_deref()
+                .is_some_and(|t| t.contains("summarize the logs") && t.contains("focus on errors")),
+            "AgentSpawned carries the issued task: {spawned_task:?}"
+        );
+        assert!(
+            entries.iter().any(|e| matches!(
+                &e.event,
+                Event::AgentCompleted { status, .. } if status == "ok"
+            )),
+            "AgentCompleted carries the ok settle status"
+        );
+    }
+
+    /// A delegation's committed budget survives the process: the ledger
+    /// row re-read into a fresh store (the restart simulation) resumes
+    /// from what was already spent instead of re-spending the full cap.
+    #[test]
+    fn delegation_budget_persists_and_restores_across_restart() {
+        let (session, dir) = test_session();
+        attach_parent_agent(&session, &dir);
+        let driver = stubbed_driver(&session, "run-budget-persist", success_stub);
+        run_delegate_child(&driver, "child", "do one thing", None, None, None).expect("delegate");
+        // Re-read the persisted row from disk, as a fresh process would.
+        let ledger =
+            pantheon_storage::Ledger::open(&dir.path().join("ledger.db")).expect("reopen ledger");
+        let rows = ledger.delegation_budgets().expect("read budgets");
+        assert_eq!(rows.len(), 1, "one root budget persisted: {rows:?}");
+        let (root, used, max) = rows.into_iter().next().expect("row");
+        assert_eq!(root, "run-budget-persist");
+        assert_eq!(used, 1);
+        // Fresh store, seeded only from the row: one slot spent, the rest
+        // still available, and the cap still enforced.
+        let store = crate::delegate_budget::DelegateBudgetStore::new();
+        assert!(store.restore(&root, used, max));
+        assert_eq!(store.delegations_used(&root), Some(1));
+        for i in 0..max - 1 {
+            store
+                .try_consume_delegation(&root, &format!("later-{i}"))
+                .expect("remaining slots")
+                .commit();
+        }
+        assert!(store.try_consume_delegation(&root, "one-too-many").is_err());
     }
 
     /// With the `[verify]` slot unconfigured (the default), a child's
@@ -11111,6 +11217,16 @@ mod delegate_tool_tests {
             assert!(
                 text.starts_with(&format!("tool error {want_code}:")),
                 "tool-error convention: {text}"
+            );
+            // The settle record says the child failed, even though the
+            // delegation itself was consumed and paid for.
+            let entries = session.supervisor.replay(&run_id).expect("replay");
+            assert!(
+                entries.iter().any(|e| matches!(
+                    &e.event,
+                    Event::AgentCompleted { status, .. } if status == "error"
+                )),
+                "AgentCompleted carries the error settle status (case {i})"
             );
         }
     }
@@ -14110,6 +14226,7 @@ mod child_context_retention_tests {
                     agent: "coder".to_string(),
                     child_run_id: Some("child-run".to_string()),
                     call_id: Some("call_delegate_1".to_string()),
+                    task: "fix the login bug".to_string(),
                 },
             ),
             entry(
@@ -14123,6 +14240,7 @@ mod child_context_retention_tests {
                     agent: "coder".to_string(),
                     child_run_id: Some("child-run".to_string()),
                     call_id: Some("call_delegate_1".to_string()),
+                    status: "ok".to_string(),
                 },
             ),
             entry(

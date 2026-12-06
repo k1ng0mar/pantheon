@@ -67,6 +67,14 @@ pub mod swarm {
         /// `"failed"`. `#[serde(default)]` so pre-status manifests still parse.
         #[serde(default)]
         pub status: String,
+        /// Whether a judge settles the swarm. Shared with the orchestrator
+        /// manifest so a CLI rewrite never drops it.
+        #[serde(default)]
+        pub judge: bool,
+        /// Whether this was a staged swarm. Shared so a CLI rewrite never
+        /// drops it; staged swarms are never resumed.
+        #[serde(default)]
+        pub staged: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +124,8 @@ pub mod swarm {
             delivery: rec.delivery.clone(),
             created_ms: rec.created_ms,
             status: rec.status.clone(),
+            judge: rec.judge,
+            staged: rec.staged,
         }
     }
 
@@ -138,6 +148,8 @@ pub mod swarm {
             delivery: m.delivery,
             created_ms: m.created_ms,
             status: m.status,
+            judge: m.judge,
+            staged: m.staged,
         }
     }
 
@@ -341,6 +353,8 @@ pub mod swarm {
             delivery: spec.delivery.clone(),
             created_ms,
             status: "running".to_string(),
+            judge: false,
+            staged: false,
         };
         write_swarm_manifest(data_dir, &rec)?;
 
@@ -662,8 +676,13 @@ pub mod swarm {
                 }
                 for s in &swarms {
                     println!(
-                        "{}  agents: {}  task: {}",
+                        "{}  status: {}  agents: {}  task: {}",
                         s.swarm_id,
+                        if s.status.is_empty() {
+                            "unknown"
+                        } else {
+                            &s.status
+                        },
                         s.agents.len(),
                         s.task.chars().take(80).collect::<String>()
                     );
@@ -688,6 +707,14 @@ pub mod swarm {
                     std::process::exit(1);
                 };
                 println!("SWARM {}", rec.swarm_id);
+                println!(
+                    "  status: {}",
+                    if rec.status.is_empty() {
+                        "unknown"
+                    } else {
+                        &rec.status
+                    }
+                );
                 println!("  task: {}", rec.task);
                 println!("  roles: {}", rec.roles.join(", "));
                 if let Some(d) = &rec.delivery {
@@ -761,6 +788,8 @@ pub mod swarm {
             delivery: None,
             created_ms: 0,
             status: String::new(),
+            judge: false,
+            staged: false,
         })
     }
 
@@ -842,10 +871,13 @@ pub mod swarm {
                 delivery: Some("telegram".to_string()),
                 created_ms: 42,
                 status: "complete".to_string(),
+                judge: true,
+                staged: false,
             };
             let shared = to_shared(&rec);
             assert_eq!(shared.created_ms, 42);
             assert_eq!(shared.delivery.as_deref(), Some("telegram"));
+            assert!(shared.judge, "judge flag must survive the bridge");
             let back = from_shared(shared);
             assert_eq!(back.created_ms, 42);
             assert_eq!(back.delivery.as_deref(), Some("telegram"));
@@ -1868,6 +1900,13 @@ pub mod swarm_view {
         pub agent: String,
         /// True once an `AgentCompleted` for this agent followed its spawn.
         pub done: bool,
+        /// The child run of the latest spawn, when the spawn recorded it.
+        pub child_run_id: Option<String>,
+        /// The task of the latest spawn, as issued.
+        pub task: String,
+        /// How the latest spawn settled: `"ok"` / `"error"`, empty while
+        /// still running (or on rows written before the field existed).
+        pub status: String,
     }
 
     /// Direct delegations of this run, in spawn order.
@@ -1878,19 +1917,31 @@ pub mod swarm_view {
         let mut out: Vec<Delegation> = Vec::new();
         for e in entries {
             match &e.event {
-                Event::AgentSpawned { agent, .. } => {
+                Event::AgentSpawned {
+                    agent,
+                    child_run_id,
+                    task,
+                    ..
+                } => {
                     if let Some(d) = out.iter_mut().find(|d| d.agent == *agent) {
                         d.done = false;
+                        d.child_run_id = child_run_id.clone();
+                        d.task = task.clone();
+                        d.status = String::new();
                     } else {
                         out.push(Delegation {
                             agent: agent.clone(),
                             done: false,
+                            child_run_id: child_run_id.clone(),
+                            task: task.clone(),
+                            status: String::new(),
                         });
                     }
                 }
-                Event::AgentCompleted { agent, .. } => {
+                Event::AgentCompleted { agent, status, .. } => {
                     if let Some(d) = out.iter_mut().find(|d| d.agent == *agent) {
                         d.done = true;
+                        d.status = status.clone();
                     }
                 }
                 _ => {}
@@ -1901,9 +1952,9 @@ pub mod swarm_view {
 
     /// Render the delegation tree as plain text, one node per line.
     ///
-    /// The ledger carries no child run ids and no parent links, so only the
-    /// root and its direct delegations are rendered; deeper nesting is not
-    /// shown because it is not durably recorded.
+    /// The ledger carries the child run id, task, and settle status per
+    /// delegation, so each node shows its child run; deeper nesting is not
+    /// shown because only this run's direct delegations are rendered.
     pub fn render_swarm(entries: &[LedgerEntry], run_id: &str) -> String {
         let dels = delegations(entries);
         if dels.is_empty() {
@@ -1918,8 +1969,23 @@ pub mod swarm_view {
         for (i, d) in dels.iter().enumerate().take(MAX_DELEGATIONS) {
             let last = i + 1 == dels.len().min(MAX_DELEGATIONS);
             let branch = if last { "└─" } else { "├─" };
-            let status = if d.done { "done" } else { "running" };
-            lines.push(format!("{branch} {} ({status})", d.agent));
+            let status = match d.status.as_str() {
+                "ok" => "done",
+                "error" => "failed",
+                _ => {
+                    if d.done {
+                        "done"
+                    } else {
+                        "running"
+                    }
+                }
+            };
+            let child = d
+                .child_run_id
+                .as_deref()
+                .map(|c| format!(" {}", pantheon_api::ids::short(c)))
+                .unwrap_or_default();
+            lines.push(format!("{branch} {} ({status}){child}", d.agent));
         }
         if dels.len() > MAX_DELEGATIONS {
             lines.push(format!(

@@ -313,6 +313,11 @@ pub mod events {
             /// parent transcript.
             #[serde(default)]
             call_id: Option<String>,
+            /// The task handed to the child, as issued (context included):
+            /// the durable child prompt a resume rebuilds from. Empty on
+            /// rows written before this field existed.
+            #[serde(default)]
+            task: String,
         },
         AgentMessage {
             run_id: String,
@@ -327,6 +332,11 @@ pub mod events {
             /// See [`Event::AgentSpawned`]: the delegating parent tool call.
             #[serde(default)]
             call_id: Option<String>,
+            /// How the child settled: `"ok"` when it answered, `"error"`
+            /// when it failed or was stopped. Empty on rows written before
+            /// this field existed (settle status unknown).
+            #[serde(default)]
+            status: String,
         },
         MemoryProposed {
             run_id: String,
@@ -750,11 +760,13 @@ pub mod events {
                     agent,
                     child_run_id,
                     call_id,
+                    task,
                 } => Event::AgentSpawned {
                     run_id: run_id.to_string(),
                     agent,
                     child_run_id,
                     call_id,
+                    task,
                 },
                 Event::AgentMessage { run_id: _, agent } => Event::AgentMessage {
                     run_id: run_id.to_string(),
@@ -765,11 +777,13 @@ pub mod events {
                     agent,
                     child_run_id,
                     call_id,
+                    status,
                 } => Event::AgentCompleted {
                     run_id: run_id.to_string(),
                     agent,
                     child_run_id,
                     call_id,
+                    status,
                 },
                 Event::MemoryProposed { run_id: _ } => Event::MemoryProposed {
                     run_id: run_id.to_string(),
@@ -1007,6 +1021,7 @@ pub mod events {
                 agent: "child".into(),
                 child_run_id: Some("kid".into()),
                 call_id: Some("call_1".into()),
+                status: "ok".into(),
             }
             .with_run_id("parent");
             match e {
@@ -1014,11 +1029,13 @@ pub mod events {
                     run_id,
                     child_run_id,
                     call_id,
+                    status,
                     ..
                 } => {
                     assert_eq!(run_id, "parent");
                     assert_eq!(child_run_id.as_deref(), Some("kid"));
                     assert_eq!(call_id.as_deref(), Some("call_1"));
+                    assert_eq!(status, "ok");
                 }
                 other => panic!("unexpected event: {other:?}"),
             }

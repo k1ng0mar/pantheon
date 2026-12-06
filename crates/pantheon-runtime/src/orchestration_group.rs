@@ -125,11 +125,16 @@ pub mod delegate_budget {
     //! observability via [`DelegateBudgetStore::stats`]; enforcement always reads the
     //! root's [`RunBudget`].
     //!
-    //! The counter lives in process memory, not the ledger's `runs` table. A
-    //! delegation tree cannot survive a restart - child sessions run on live threads -
-    //! so a persisted counter would have no cross-restart meaning. Atomicity is a CAS
-    //! loop on an [`AtomicU64`], which concurrent delegates cannot overshoot; doing the
-    //! same through SQLite would serialize every delegate call on the ledger lock.
+    //! The counter lives in process memory while a tree is live, not the
+    //! ledger's `runs` table - atomicity is a CAS loop on an [`AtomicU64`],
+    //! which concurrent delegates cannot overshoot; doing the same through
+    //! SQLite would serialize every delegate call on the ledger lock. But
+    //! every committed consumption is also persisted per root run
+    //! (`delegate_budgets` in the ledger, see
+    //! [`DelegateBudgetStore::restore`]): a restarted tree cannot re-spend
+    //! its full budget, because startup recovery restores the counter
+    //! before any new delegation. The in-memory counter is the live truth;
+    //! the ledger row is the crash-proof copy of it.
 
     use std::collections::HashMap;
     use std::fmt;
@@ -152,6 +157,16 @@ pub mod delegate_budget {
             Self {
                 max_delegations,
                 delegations_used: AtomicU64::new(0),
+            }
+        }
+
+        /// A budget restored from the ledger: `used` slots already spent
+        /// before the restart. `used` is capped at `max` - a row written
+        /// under a larger cap must not resurrect spent budget.
+        fn restored(max_delegations: u32, used: u64) -> Self {
+            Self {
+                max_delegations,
+                delegations_used: AtomicU64::new(used.min(max_delegations as u64)),
             }
         }
 
@@ -317,6 +332,24 @@ pub mod delegate_budget {
                 return false;
             }
             budgets.insert(root_run_id, RunBudget::new(max_delegations));
+            true
+        }
+
+        /// Restore one root budget from its persisted ledger row, as read
+        /// by startup recovery. Insert-if-absent, like
+        /// [`DelegateBudgetStore::ensure_budget`]: a live budget (already
+        /// consuming in this process) is never clobbered by a stale row,
+        /// and a second restore of the same row is a no-op. Returns `true`
+        /// when the row was installed, `false` when a budget already existed.
+        pub fn restore(&self, root_run_id: &str, used: u64, max_delegations: u32) -> bool {
+            let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+            if budgets.contains_key(root_run_id) {
+                return false;
+            }
+            budgets.insert(
+                root_run_id.to_string(),
+                RunBudget::restored(max_delegations, used),
+            );
             true
         }
 
@@ -684,6 +717,34 @@ pub mod delegate_budget {
             assert_eq!(a, b);
             // Leave it clean for other tests in this binary.
             DelegateBudgetStore::global().clear();
+        }
+
+        /// A restarted tree resumes from its persisted row instead of
+        /// re-spending the full budget: a fresh store seeded with
+        /// (root, used 2, max 3) allows exactly one more delegation.
+        /// Re-restoring the same row, or re-ensuring, never resets it.
+        #[test]
+        fn restore_resumes_from_persisted_used() {
+            let store = DelegateBudgetStore::new();
+            assert!(store.restore("root", 2, 3));
+            assert!(!store.restore("root", 0, 3));
+            assert!(!store.ensure_budget("root", 3));
+            assert_eq!(store.delegations_used("root"), Some(2));
+            store
+                .try_consume_delegation("root", "c1")
+                .expect("one slot left")
+                .commit();
+            assert_eq!(store.delegations_used("root"), Some(3));
+            assert!(store.try_consume_delegation("root", "c2").is_err());
+        }
+
+        /// A row written under a larger cap cannot resurrect spent budget.
+        #[test]
+        fn restore_caps_used_at_max() {
+            let store = DelegateBudgetStore::new();
+            assert!(store.restore("root", 9, 3));
+            assert_eq!(store.delegations_used("root"), Some(3));
+            assert!(store.try_consume_delegation("root", "c1").is_err());
         }
     }
 }
@@ -1277,6 +1338,11 @@ pub mod swarm_exec {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
+    /// How much of a dead agent's ledger transcript rides into its resume
+    /// task: the tail, enough to pick up where it stopped without bloating
+    /// the replacement's prompt.
+    const RESUME_TRANSCRIPT_CHARS: usize = 4000;
+
     /// Unix milliseconds for manifest ordering.
     /// Globally unique swarm id from the shared typed generator, so a restart
     /// cannot reuse a name and overwrite the previous run's manifest.
@@ -1856,6 +1922,8 @@ pub mod swarm_exec {
                     SwarmStatus::Incomplete if all_failed => "failed".to_string(),
                     SwarmStatus::Incomplete => "partial".to_string(),
                 },
+                judge: rec.judge_enabled,
+                staged: rec.staged.is_some(),
             })
         }
 
@@ -2767,12 +2835,220 @@ pub mod swarm_exec {
             })
         }
 
+        /// Resume an `interrupted` swarm: the process died mid-run and
+        /// startup reconciliation flipped its manifest from `"running"`.
+        /// Rebuilds the record from the manifest alone (the in-memory
+        /// record is gone with the old process): agents that had already
+        /// settled keep their outcome, and every interrupted agent is
+        /// re-spawned with its ledger transcript appended to the task, so
+        /// it continues from where it stopped instead of redoing the work.
+        /// Staged swarms are refused - the manifest holds no plan to
+        /// rebuild from.
+        pub fn resume_interrupted(&self, swarm_id: &str) -> Result<SwarmStatusView, SwarmError> {
+            let Some(data_dir) = self.data_dir.clone() else {
+                return Err(SwarmError::not_found(swarm_id));
+            };
+            let manifest = crate::swarm_persist::read_manifest(&data_dir, swarm_id)
+                .ok_or_else(|| SwarmError::not_found(swarm_id))?;
+            if manifest.status != "interrupted" {
+                return Err(SwarmError::bad_request(
+                    "SWARM_RESUME_REFUSED",
+                    format!(
+                        "swarm is {}, not interrupted: only interrupted swarms can be resumed",
+                        if manifest.status.is_empty() {
+                            "unknown"
+                        } else {
+                            manifest.status.as_str()
+                        }
+                    ),
+                ));
+            }
+            if manifest.staged {
+                return Err(SwarmError::bad_request(
+                    "SWARM_RESUME_REFUSED",
+                    "staged swarms re-execute through their review loop; resume is not supported",
+                ));
+            }
+            if manifest.agents.is_empty() {
+                return Err(SwarmError::bad_request(
+                    "SWARM_RESUME_REFUSED",
+                    "interrupted swarm has no agents to resume",
+                ));
+            }
+            // The judge the swarm started with, or judge-free when this
+            // process has no judge transport to run it with (same degrade
+            // as create).
+            let judge = if manifest.judge && self.judge.is_none() {
+                log_warn!(
+                    "interrupted swarm requested a judge but no [judge] transport is configured; resuming judge-free"
+                );
+                false
+            } else {
+                manifest.judge
+            };
+            // Profiles come from the agent labels (`{id}:{profile}:{name}`);
+            // a label that does not match its role is a CLI-written manifest,
+            // whose agents run on the default profile.
+            let profile_for = |agent: &crate::swarm_persist::SwarmAgentManifest| -> String {
+                let parts: Vec<&str> = agent.label.split(':').collect();
+                if parts.len() == 3 && parts[2] == agent.role {
+                    parts[1].to_string()
+                } else {
+                    "default".to_string()
+                }
+            };
+            let mut record = SwarmRecord {
+                id: manifest.swarm_id.clone(),
+                task: manifest.task.clone(),
+                judge_enabled: judge,
+                created_ms: manifest.created_ms,
+                specs: manifest
+                    .roles
+                    .iter()
+                    .map(|name| {
+                        let profile = manifest
+                            .agents
+                            .iter()
+                            .find(|a| &a.role == name)
+                            .map(profile_for)
+                            .unwrap_or_else(|| "default".to_string());
+                        AgentSpec {
+                            name: name.clone(),
+                            profile,
+                        }
+                    })
+                    .collect(),
+                round: 1,
+                status: SwarmStatus::Running,
+                agents: Vec::new(),
+                verdict: None,
+                staged: None,
+            };
+            // Settled agents keep their outcome and run id; interrupted
+            // ones are re-spawned below with their transcript as context.
+            // The roster is rebuilt from the manifest, not the specs: a
+            // role with no agent row never ran, so there is nothing to resume.
+            let mut resume_tasks: HashMap<String, String> = HashMap::new();
+            for agent in &manifest.agents {
+                match agent.status.as_str() {
+                    "ok" => record.agents.push(AgentRecord {
+                        name: agent.role.clone(),
+                        profile: profile_for(agent),
+                        run_id: agent.run_id.clone(),
+                        status: SwarmAgentStatus::Done,
+                        round: 1,
+                        stage: None,
+                        lead: false,
+                    }),
+                    "error" => record.agents.push(AgentRecord {
+                        name: agent.role.clone(),
+                        profile: profile_for(agent),
+                        run_id: agent.run_id.clone(),
+                        status: SwarmAgentStatus::Failed,
+                        round: 1,
+                        stage: None,
+                        lead: false,
+                    }),
+                    _ => {
+                        // The ledger transcript is the checkpoint: the
+                        // worker reads it from the dead run, so the
+                        // replacement picks up where the original stopped.
+                        let transcript = self
+                            .worker
+                            .agent_transcript(&agent.run_id)
+                            .unwrap_or_default();
+                        let excerpt = {
+                            let t = transcript.as_str();
+                            if t.len() > RESUME_TRANSCRIPT_CHARS {
+                                let mut start = t.len() - RESUME_TRANSCRIPT_CHARS;
+                                while !t.is_char_boundary(start) {
+                                    start += 1;
+                                }
+                                &t[start..]
+                            } else {
+                                t
+                            }
+                        };
+                        resume_tasks.insert(
+                            agent.role.clone(),
+                            format!(
+                                "{}\n\nYou were interrupted mid-task and are resuming it. \
+                                 Your earlier run ({}) got this far before it stopped:\n\
+                                 {}\n\nContinue from where it left off; do not redo completed work.",
+                                manifest.task, agent.run_id, excerpt
+                            ),
+                        );
+                        record.agents.push(AgentRecord {
+                            name: agent.role.clone(),
+                            profile: profile_for(agent),
+                            run_id: String::new(),
+                            status: SwarmAgentStatus::Waiting,
+                            round: 1,
+                            stage: None,
+                            lead: false,
+                        });
+                    }
+                }
+            }
+            // Spawn the waiting agents with their resume tasks, not the bare
+            // swarm task: `launch_waiting` uses `record.task` as-is.
+            let saved_task = std::mem::take(&mut record.task);
+            let launch = (|| -> Result<(), SwarmError> {
+                let roster: Vec<String> = record.agents.iter().map(|a| a.profile.clone()).collect();
+                for agent in record
+                    .agents
+                    .iter_mut()
+                    .filter(|a| a.status == SwarmAgentStatus::Waiting)
+                {
+                    let task = resume_tasks
+                        .get(&agent.name)
+                        .cloned()
+                        .unwrap_or_else(|| saved_task.clone());
+                    let task = augment_with_swarm_roster(&task, &agent.profile, &roster);
+                    let run_id =
+                        self.worker
+                            .spawn_agent(&record.id, &agent.name, &agent.profile, &task)?;
+                    agent.run_id = run_id;
+                    agent.status = SwarmAgentStatus::Working;
+                }
+                Ok(())
+            })();
+            record.task = saved_task;
+            launch?;
+            let view = self.view(&record);
+            let manifest = self.manifest_for(&record);
+            self.swarms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(record.id.clone(), record);
+            if let Some(m) = manifest {
+                self.write_manifest(&m);
+            }
+            Ok(view)
+        }
+
         /// Retry an `incomplete` swarm: round < 3, a verdict exists, and the
         /// verdict is not done. Registers a fresh round of agents as
         /// `waiting` with the judge's feedback appended to their task, then
         /// spawns them (`waiting` → `working`). Staged swarms are refused:
         /// their review loop is the re-execution mechanism.
         pub fn retry(&self, swarm_id: &str) -> Result<SwarmStatusView, SwarmError> {
+            // A swarm whose process died has no in-memory record: its
+            // manifest is the only trace. Resume it from there instead of
+            // reporting it missing.
+            {
+                let swarms = self.swarms.lock().unwrap_or_else(|e| e.into_inner());
+                if !swarms.contains_key(swarm_id) {
+                    if let Some(dd) = &self.data_dir {
+                        if let Some(m) = crate::swarm_persist::read_manifest(dd, swarm_id) {
+                            if m.status == "interrupted" {
+                                drop(swarms);
+                                return self.resume_interrupted(swarm_id);
+                            }
+                        }
+                    }
+                }
+            }
             let (view, manifest) = {
                 let mut swarms = self.swarms.lock().unwrap_or_else(|e| e.into_inner());
                 let record = swarms
@@ -3514,6 +3790,94 @@ pub mod swarm_exec {
             assert_eq!(manifest.status, "failed");
         }
 
+        /// A crashed swarm is recoverable: reconcile flips its manifest to
+        /// "interrupted", and a fresh orchestrator over the same data dir
+        /// resumes it through `retry`, rebuilding each interrupted agent's
+        /// task from its ledger transcript. Agents that had already settled
+        /// keep their outcome and run id.
+        #[test]
+        fn interrupted_swarm_resumes_from_ledger_transcript() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            // The worker survives the "restart" (in production it reads
+            // the on-disk ledger), so the dead runs' transcripts are
+            // still there for the resume to rebuild from.
+            let worker = Arc::new(ScriptedWorker::new());
+            let first = SwarmOrchestrator::with_data_dir(tmp.path().into(), worker.clone(), None);
+            let specs = vec![
+                AgentSpec {
+                    name: "a".into(),
+                    profile: "default".into(),
+                },
+                AgentSpec {
+                    name: "b".into(),
+                    profile: "default".into(),
+                },
+            ];
+            let created = first
+                .create_with_specs("write the report", specs, false)
+                .expect("create");
+            let id = created.id.clone();
+            // Agent a finished; a status poll records that on the
+            // manifest, then the process dies with b still working.
+            worker.complete("r_1", "drafted the outline");
+            let view = first.status(&id).expect("status");
+            assert_eq!(view.status, SwarmStatus::Running);
+            drop(first);
+            let reconciled = crate::swarm_persist::reconcile_interrupted_manifests(tmp.path());
+            assert_eq!(reconciled, vec![id.clone()]);
+            let manifest = crate::swarm_persist::read_manifest(tmp.path(), &id).expect("manifest");
+            assert_eq!(manifest.status, "interrupted");
+            assert_eq!(manifest.agents[0].status, "ok");
+            assert_eq!(manifest.agents[1].status, "interrupted");
+
+            // Fresh orchestrator, same data dir and worker: retry resumes it.
+            let second = SwarmOrchestrator::with_data_dir(tmp.path().into(), worker.clone(), None);
+            let view = second.retry(&id).expect("resume");
+            assert_eq!(view.status, SwarmStatus::Running);
+            assert_eq!(view.agents.len(), 2);
+            assert_eq!(view.agents[0].status, SwarmAgentStatus::Done);
+            assert_eq!(view.agents[0].run_id, "r_1");
+            assert_eq!(view.agents[1].status, SwarmAgentStatus::Working);
+            assert_eq!(view.agents[1].run_id, "r_3");
+            // Only the interrupted agent was re-spawned, and its task
+            // carries the dead run's transcript.
+            let spawns = worker.spawns();
+            assert_eq!(spawns.len(), 3, "two original spawns plus one resume");
+            let resume_task = &spawns[2].3;
+            assert!(
+                resume_task.contains("r_2") && resume_task.contains("task: write the report"),
+                "resume task rebuilds from the dead run's transcript: {resume_task}"
+            );
+            // The manifest flips back to running with the new roster.
+            let manifest = crate::swarm_persist::read_manifest(tmp.path(), &id).expect("manifest");
+            assert_eq!(manifest.status, "running");
+            assert_eq!(manifest.agents[1].run_id, "r_3");
+            // A resumed swarm is live, not incomplete: retry refuses it.
+            let err = second.retry(&id).expect_err("live swarm must refuse retry");
+            assert_eq!(err.code, "SWARM_RETRY_REFUSED");
+        }
+
+        /// A staged swarm that died mid-run cannot be resumed: the manifest
+        /// holds no plan to rebuild from, so it stays interrupted.
+        #[test]
+        fn staged_interrupted_swarm_refuses_resume() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let worker = Arc::new(ScriptedWorker::new());
+            let first = SwarmOrchestrator::with_data_dir(tmp.path().into(), worker.clone(), None);
+            let created = first
+                .create_staged("task", review_plan(), false)
+                .expect("create");
+            let id = created.id.clone();
+            drop(first);
+            assert_eq!(
+                crate::swarm_persist::reconcile_interrupted_manifests(tmp.path()),
+                vec![id.clone()]
+            );
+            let second = SwarmOrchestrator::with_data_dir(tmp.path().into(), worker.clone(), None);
+            let err = second.retry(&id).expect_err("staged resume must refuse");
+            assert_eq!(err.code, "SWARM_RESUME_REFUSED");
+        }
+
         /// After a retry the manifest must contain only the new round's roster,
         /// not the superseded round's agents (which would double the agent count
         /// and repeat labels).
@@ -3621,9 +3985,22 @@ pub mod swarm_persist {
         #[serde(default)]
         pub created_ms: u64,
         /// `"running"` while work proceeds, then `"complete"` / `"partial"` /
-        /// `"failed"`. `#[serde(default)]` so pre-status manifests still parse.
+        /// `"failed"`, or `"interrupted"` when the process died mid-run (see
+        /// [`reconcile_interrupted_manifests`]). `#[serde(default)]` so
+        /// pre-status manifests still parse.
         #[serde(default)]
         pub status: String,
+        /// Whether a judge settles the swarm. The orchestrator writes it so
+        /// a resumed swarm settles the same way it started;
+        /// `#[serde(default)]` keeps older manifests (judge-free) loadable.
+        #[serde(default)]
+        pub judge: bool,
+        /// Whether this was a staged swarm (execution plan + lead). A resume
+        /// cannot rebuild the plan from the manifest, so staged swarms are
+        /// never resumed - they re-execute through their review loop.
+        /// `#[serde(default)]` keeps older manifests (classic) loadable.
+        #[serde(default)]
+        pub staged: bool,
     }
 
     /// `<data_dir>/swarms` - the one place every swarm manifest lives.
@@ -3697,6 +4074,34 @@ pub mod swarm_persist {
         serde_json::from_str(&raw).ok()
     }
 
+    /// Startup reconciliation: a manifest still marked `"running"` means its
+    /// process died before the swarm settled - no live worker is coming back
+    /// for it. Flip it (and its still-`"running"` agents) to `"interrupted"`
+    /// so `swarm list` / `swarm status` show the crash instead of a swarm
+    /// that looks live forever, and so `retry` knows it can be resumed.
+    /// Returns the reconciled swarm ids, newest first. Settled manifests
+    /// are untouched; an unreadable manifest is skipped, never fatal.
+    pub fn reconcile_interrupted_manifests(data_dir: &Path) -> Vec<String> {
+        let mut reconciled = Vec::new();
+        for mut m in load_all_manifests(data_dir) {
+            if m.status != "running" {
+                continue;
+            }
+            m.status = "interrupted".to_string();
+            for a in m.agents.iter_mut() {
+                if a.status == "running" {
+                    a.status = "interrupted".to_string();
+                }
+            }
+            // A failed write leaves the stale "running" row in place; the
+            // next startup retries it. Best-effort either way.
+            if write_manifest(data_dir, &m).is_ok() {
+                reconciled.push(m.swarm_id);
+            }
+        }
+        reconciled
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -3715,6 +4120,8 @@ pub mod swarm_persist {
                 delivery: None,
                 created_ms,
                 status: "complete".to_string(),
+                judge: false,
+                staged: false,
             }
         }
 
@@ -3764,6 +4171,40 @@ pub mod swarm_persist {
             assert!(write_manifest(dir.path(), &m).is_err());
             m.swarm_id = "safe".to_string();
             assert!(write_manifest(dir.path(), &m).is_ok());
+        }
+
+        #[test]
+        fn reconcile_flips_running_manifests_to_interrupted() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut running = manifest("sw_live", 100);
+            running.status = "running".to_string();
+            running.agents[0].status = "running".to_string();
+            running.agents.push(SwarmAgentManifest {
+                label: "sw_live:default:1".to_string(),
+                run_id: "run-done".to_string(),
+                role: "default".to_string(),
+                status: "ok".to_string(),
+            });
+            write_manifest(dir.path(), &running).expect("write running");
+            let settled = manifest("sw_done", 50);
+            write_manifest(dir.path(), &settled).expect("write settled");
+
+            let reconciled = reconcile_interrupted_manifests(dir.path());
+            assert_eq!(reconciled, vec!["sw_live".to_string()]);
+
+            let m = read_manifest(dir.path(), "sw_live").expect("read back");
+            assert_eq!(m.status, "interrupted");
+            assert_eq!(m.agents[0].status, "interrupted");
+            // An agent that had already settled keeps its status.
+            assert_eq!(m.agents[1].status, "ok");
+            // Settled manifests are untouched, and a second pass is a no-op.
+            assert_eq!(
+                read_manifest(dir.path(), "sw_done")
+                    .expect("read settled")
+                    .status,
+                "complete"
+            );
+            assert!(reconcile_interrupted_manifests(dir.path()).is_empty());
         }
     }
 }
