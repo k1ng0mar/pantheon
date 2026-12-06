@@ -1822,11 +1822,6 @@ pub mod commands {
                 category: "system",
             },
             CommandMeta {
-                name: "vim",
-                desc: "modal vim editing for the composer (v1: Normal/Insert only)",
-                category: "system",
-            },
-            CommandMeta {
                 name: "exit",
                 desc: "leave pantheon",
                 category: "system",

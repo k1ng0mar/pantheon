@@ -79,7 +79,6 @@ pub mod statusbar;
 pub mod theme;
 mod timeline;
 pub mod verify_gate;
-pub mod vim;
 
 /// (command, short description).
 /// Used by `/help`, the `/` palette, and completion so they all stay in sync.
@@ -174,7 +173,6 @@ const COMMANDS: &[(&str, &str)] = &[
         "/queue [steer|followup|collect|interrupt]",
         "Choose what a mid-turn message does",
     ),
-    ("/vim [on|off|status]", "Turn vim-style editing on or off"),
     (
         "/nightly [on|off|status]",
         "Run maintenance now or change the schedule",
@@ -337,9 +335,9 @@ fn command_group(name: &str) -> &'static str {
         "/secrets" => "Access and safety",
         "/help" | "/exit" | "/new" | "/temp" | "/sessions" | "/resume" | "/runs" | "/title"
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
-        | "/export" | "/yank" | "/queue" | "/steer" | "/vim" | "/undo" | "/rewind"
-        | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project" | "/worktree"
-        | "/status" | "/stats" => "Conversation",
+        | "/export" | "/yank" | "/queue" | "/steer" | "/undo" | "/rewind" | "/checkpoint"
+        | "/checkpoints" | "/restore" | "/import" | "/project" | "/worktree" | "/status"
+        | "/stats" => "Conversation",
         "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
         "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp" | "/agent"
         | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
@@ -914,7 +912,6 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
             "max_tokens",
         ],
     ),
-    ("/vim", &["on", "off", "status"]),
     ("/nightly", &["on", "off", "status"]),
     ("/reflect", &["on", "off", "status"]),
     ("/consolidate", &["status", "--dry-run"]),
@@ -1846,7 +1843,7 @@ pub struct TuiState {
     /// composer cursor as a char index into `input` (never bytes, so
     /// multi-byte text can't split). the composer used to be append-only,
     /// which made Left/Right/Home/End dead keys. always clamped on use, so
-    /// a bare `input = …` only parks it at the end. vim mode keeps its own.
+    /// a bare `input = …` only parks it at the end.
     pub input_cursor: usize,
     /// saved column for vertical moves: Up onto a short line then Down must
     /// return to the original column, not the short line's length. set on
@@ -2088,9 +2085,6 @@ pub struct TuiState {
     /// tab bar geometry + clickable ranges from the last render
     pub tab_bar_area: Option<Rect>,
     pub tab_hits: Vec<(u16, u16, crate::tabs::TabHit)>,
-    /// modal vim composer state (`/vim`). off by default; when off input
-    /// behaves exactly as before.
-    pub vim: vim::VimState,
     /// active theme; every renderer reads its palette from here, `/theme`
     /// swaps it live
     pub theme: theme::Theme,
@@ -2259,7 +2253,6 @@ impl Default for TuiState {
             block_line_starts: Vec::new(),
             tab_bar_area: None,
             tab_hits: Vec::new(),
-            vim: vim::VimState::new(),
             git_label: None,
             git_checked_at: Instant::now(),
             bg_tasks: Vec::new(),
@@ -2808,7 +2801,6 @@ impl TuiState {
             block_line_starts: Vec::new(),
             tab_bar_area: None,
             tab_hits: Vec::new(),
-            vim: vim::VimState::new(),
             git_label: None,
             git_checked_at: Instant::now(),
             bg_tasks: Vec::new(),
@@ -4736,9 +4728,8 @@ impl TuiState {
         self.scroll_offset = self.scroll_offset.saturating_sub(lines);
     }
 
-    // --- Non-vim composer cursor + history (arrow keys) -----------------
-    // The whole cursor model: char indices, never bytes. Vim mode keeps its own
-    // cursor and doesn't use these. Any direct `input = ...` elsewhere leaves the
+    // --- Composer cursor + history (arrow keys) -----------------
+    // The whole cursor model: char indices, never bytes. Any direct `input = ...` elsewhere leaves the
     // cursor clamped by `composer_cursor`, parked at the end.
 
     /// Submitted-message history cap: enough for a session's recall,
@@ -4775,7 +4766,7 @@ impl TuiState {
         self.input_history_draft.clear();
     }
 
-    /// Insert one char at the cursor (non-vim typing). Typing while
+    /// Insert one char at the cursor. Typing while
     /// recalling ends recall: the recalled text plus the typed char
     /// becomes the new draft.
     pub fn composer_insert_char(&mut self, c: char) {
@@ -7345,10 +7336,6 @@ fn render_shortcuts(f: &mut Frame, area: Rect, state: &TuiState) {
         ("Ctrl+Enter", "send from editor"),
         ("Ctrl+S", "send from editor"),
         ("/steer <text>", "steer the running turn mid-flight"),
-        (
-            "/vim [on|off]",
-            "vim editing (Normal/Insert); v1: no Visual",
-        ),
     ];
     let footer = Line::from(Span::styled(
         "Esc / ? / q to close",
@@ -7387,33 +7374,8 @@ fn composer_text(state: &TuiState) -> String {
             }
         }
     }
-    if state.vim.enabled && state.is_inputting {
-        // Vim: draw the cursor at the modal (row, col) instead of the
-        // trailing `_`. Normal shows a bar before the char under the
-        // cursor; Insert keeps the `_` idiom, positioned.
-        let (row, col) = state.vim.cursor(&state.input);
-        let marker = if state.vim.mode == vim::VimMode::Normal {
-            '▌'
-        } else {
-            '_'
-        };
-        let mut out = String::new();
-        for (i, l) in state.input.split('\n').enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            if i == row {
-                let mut chars: Vec<char> = l.chars().collect();
-                let at = col.min(chars.len());
-                chars.insert(at, marker);
-                out.extend(chars);
-            } else {
-                out.push_str(l);
-            }
-        }
-        out
-    } else if state.is_inputting {
-        // Non-vim cursor: the `_` sits at the cursor char index, not at the end.
+    if state.is_inputting {
+        // The `_` sits at the cursor char index, not at the end.
         // When idle there is no cursor to show, so the trailing space is kept.
         let at = state.composer_cursor();
         let mut chars: Vec<char> = state.input.chars().collect();
@@ -7560,11 +7522,8 @@ fn composer_prompt_spans(state: &TuiState, th: &theme::Theme, max_w: usize) -> V
     }
     let text = composer_text(state);
     let lines: Vec<&str> = text.split('\n').collect();
-    // Cursor line: non-vim cursor char index, else the vim row.
-    let (row, col) = if state.vim.enabled && state.is_inputting {
-        let (r, c) = state.vim.cursor(&state.input);
-        (r, c)
-    } else {
+    // Cursor line: cursor char index.
+    let (row, col) = {
         let cur = state.composer_cursor();
         let mut seen = 0usize;
         let mut found = (0usize, cur);
@@ -7769,8 +7728,7 @@ fn resolve_context_warn_pct(cfg: Option<&crate::config::Config>) -> f64 {
 /// only when active: the active subagent count (only when >0), the
 /// live token count (see below), and the `ctx` element (amber, only
 /// at or above the configured context-warning threshold, default
-/// 80% of the context window). Vim mode, when on, leads the row
-/// in dim text. When the left side does not fit, the right hint is
+/// 80% of the context window). When the left side does not fit, the right hint is
 /// shed first and the left side clips; the row never wraps and never grows the
 /// box.
 ///
@@ -7785,12 +7743,6 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
     // ONE threshold, shared with the sidebar meter (`build_agent_view_lines`):
     // `[tui] context_warn_pct`, 80 by default.
     let mut left: Vec<Span<'static>> = Vec::new();
-    if let Some(mode) = state.vim.status_label() {
-        left.push(Span::styled(
-            format!("{mode} · "),
-            Style::default().fg(th.dim),
-        ));
-    }
     left.extend(composer_provider_spans(state, th, budget));
     // Permission posture rides next to Build/Plan: Shift+Tab cycles it, so
     // leaving it invisible made a safety toggle silent. The words come from
@@ -9923,8 +9875,6 @@ pub fn run_tui_session_with(
     // context_warn_pct` (80 by default): the composer row and the
     // sidebar meter both read it off the state.
     state.context_warn_pct = resolve_context_warn_pct(file_cfg.as_ref());
-    // Restore saved vim mode the same way: absent config = off.
-    state.vim.enabled = vim::load_vim(&crate::terminal::data_dir());
     // Prime the git segment so the first frame already shows it.
     state.refresh_git();
 
@@ -12039,8 +11989,6 @@ fn submit_text(
     state.composer_push_history(&msg);
     state.clear_composer();
     state.is_inputting = false;
-    // A sent message leaves the composer in Normal mode, cursor home.
-    state.vim.on_submit();
     if msg.is_empty() {
         return;
     }
@@ -12246,11 +12194,6 @@ fn handle_mention_key(state: &mut TuiState, code: KeyCode) -> bool {
             if let Some(picker) = state.mention.take() {
                 let applied = picker.apply_to(&state.input);
                 state.set_composer_text(applied);
-                if state.vim.enabled {
-                    // The replacement lands at end-of-input; park the
-                    // vim cursor there.
-                    vim::move_to_end(&state.input, &mut state.vim);
-                }
             }
             return true;
         }
@@ -12264,31 +12207,21 @@ fn handle_mention_key(state: &mut TuiState, code: KeyCode) -> bool {
         KeyCode::Up => picker.move_sel(-1),
         KeyCode::Down => picker.move_sel(1),
         KeyCode::Char(c) => {
-            // Vim: type at the vim cursor (parked at end-of-input when
-            // the picker opened) so the cursor tracks the filter text.
-            if state.vim.enabled {
-                vim::insert_char(&mut state.input, &mut state.vim, c);
-            } else {
-                // Mentions complete at end-of-input (as before): the
-                // filter text always lands at the end, so keep the
-                // non-vim cursor parked there while the picker is open.
-                // Direct field write (not composer_move_end(), a &mut
-                // self method) so it compiles while `picker` borrows
-                // state.mention; semantics are identical.
-                state.input.push(c);
-                state.input_cursor = state.input.chars().count();
-            }
+            // Mentions complete at end-of-input: the filter text always
+            // lands at the end, so keep the cursor parked there while
+            // the picker is open. Direct field write (not
+            // composer_move_end(), a &mut self method) so it compiles
+            // while `picker` borrows state.mention; semantics are
+            // identical.
+            state.input.push(c);
+            state.input_cursor = state.input.chars().count();
             picker.input.push(c);
             picker.requery();
         }
         KeyCode::Backspace => {
-            if state.vim.enabled {
-                vim::backspace(&mut state.input, &mut state.vim);
-            } else {
-                state.input.pop();
-                // Direct field write, as above (picker borrow in scope).
-                state.input_cursor = state.input.chars().count();
-            }
+            state.input.pop();
+            // Direct field write, as above (picker borrow in scope).
+            state.input_cursor = state.input.chars().count();
             picker.input.pop();
             if state.input.len() <= picker.anchor {
                 return true; // backspaced over the `@`: cancel the mention
@@ -12304,43 +12237,10 @@ fn handle_mention_key(state: &mut TuiState, code: KeyCode) -> bool {
 /// true when an arrow was owned here, even at an edge - the caller must not let it
 /// fall through. Overlays own the keyboard while open and handle their own arrows.
 ///
-/// - Vim on + inputting: arrows move the vim cursor, either mode.
-/// - Vim on + not inputting: untouched, arrows don't wake the composer.
-/// - Vim off: Left/Right/Home/End/Delete move the cursor; Up/Down move vertically
+/// - Left/Right/Home/End/Delete move the cursor; Up/Down move vertically
 ///   in a multi-line draft, otherwise recall submitted messages (past the newest
 ///   entry restores the saved draft).
 fn handle_composer_arrow(state: &mut TuiState, code: KeyCode) -> bool {
-    if state.vim.enabled {
-        if !state.is_inputting {
-            return false;
-        }
-        match code {
-            KeyCode::Left => vim::move_arrow(&state.input, &mut state.vim, 0, -1),
-            KeyCode::Right => vim::move_arrow(&state.input, &mut state.vim, 0, 1),
-            KeyCode::Up => vim::move_arrow(&state.input, &mut state.vim, -1, 0),
-            KeyCode::Down => vim::move_arrow(&state.input, &mut state.vim, 1, 0),
-            KeyCode::Home => {
-                let (_, col) = state.vim.cursor(&state.input);
-                vim::move_arrow(&state.input, &mut state.vim, 0, -(col as isize));
-            }
-            KeyCode::End => {
-                let (row, col) = state.vim.cursor(&state.input);
-                let len = state
-                    .input
-                    .split('\n')
-                    .nth(row)
-                    .map(|l| l.chars().count())
-                    .unwrap_or(0);
-                vim::move_arrow(&state.input, &mut state.vim, 0, (len - col) as isize);
-            }
-            // Delete had no vim arm (fell to `_ => return false`,
-            // which the caller ignores), so Delete worked only in
-            // non-vim mode.
-            KeyCode::Delete => vim::delete_char(&mut state.input, &mut state.vim),
-            _ => return false,
-        }
-        return true;
-    }
     match code {
         KeyCode::Left => state.composer_move_left(),
         KeyCode::Right => state.composer_move_right(),
@@ -12643,13 +12543,7 @@ fn tui_loop(
                 if !state.is_inputting {
                     state.is_inputting = true;
                 }
-                if state.vim.enabled {
-                    for c in text.chars() {
-                        vim::insert_char(&mut state.input, &mut state.vim, c);
-                    }
-                } else {
-                    state.composer_insert_str(&text);
-                }
+                state.composer_insert_str(&text);
                 state.tick();
                 terminal.draw(|f| render(state, f))?;
                 continue;
@@ -13054,7 +12948,6 @@ fn tui_loop(
                     // Form fill modal: the composer collects one field at
                     // a time. Enter validates + advances (submits on the
                     // last field), Esc cancels, everything else types.
-                    // Vim modes are bypassed while filling.
                     match key.code {
                         KeyCode::Esc => {
                             state.form_fill = None;
@@ -13065,10 +12958,10 @@ fn tui_loop(
                         KeyCode::Enter => {
                             advance_form_fill(state, &session);
                         }
-                        // Form fields are single-line composer text with
-                        // vim bypassed, so the composer cursor applies
-                        // here too; Up/Down stay unbound (no field list
-                        // to move through in this arm).
+                        // Form fields are single-line composer text, so
+                        // the composer cursor applies here too; Up/Down
+                        // stay unbound (no field list to move through in
+                        // this arm).
                         KeyCode::Left => state.composer_move_left(),
                         KeyCode::Right => state.composer_move_right(),
                         KeyCode::Home => state.composer_move_home(),
@@ -14046,66 +13939,6 @@ fn tui_loop(
                             // Fill the most recent published form (uppercase
                             // only, empty composer: never steals typed text).
                             start_form_fill(state);
-                        } else if state.vim.enabled {
-                            // Vim: the composer is a modal buffer. Normal
-                            // mode interprets the key as a motion/edit;
-                            // Insert mode types at the vim cursor.
-                            // Waking the composer always starts in Normal:
-                            // the first key is never typed text.
-                            if !state.is_inputting && !matches!(c, 'q' | 'Q' | '?') {
-                                state.is_inputting = true;
-                                state.vim.mode = vim::VimMode::Normal;
-                            }
-                            if state.vim.mode == vim::VimMode::Normal && state.is_inputting {
-                                match vim::handle_normal_key(&mut state.input, &mut state.vim, c) {
-                                    vim::NormalKey::ToInsert => {
-                                        // Snapshot so `u` undoes the whole
-                                        // insert session, not each char.
-                                        vim::begin_insert_undo(&state.input, &mut state.vim);
-                                        state.vim.mode = vim::VimMode::Insert;
-                                    }
-                                    // Empty-buffer app affordances, same as
-                                    // the non-vim path below.
-                                    vim::NormalKey::Quit => break,
-                                    vim::NormalKey::Shortcuts => {
-                                        state.show_shortcuts = true;
-                                    }
-                                    // `v` still opens the image preview when
-                                    // the transcript has images; with none it
-                                    // is an unbound Normal key, not typed.
-                                    vim::NormalKey::Pass('v') | vim::NormalKey::Pass('V') => {
-                                        if !state.img.placements.is_empty() {
-                                            state.img.open_preview();
-                                        }
-                                    }
-                                    vim::NormalKey::Pass(_) | vim::NormalKey::Consumed => {}
-                                }
-                            } else if state.is_inputting {
-                                if c == '@' {
-                                    // Open the `@` file picker: the `@` stays
-                                    // in the composer and the picker filters
-                                    // on the text typed after it. Mentions
-                                    // complete at end-of-input, exactly like
-                                    // the legacy path below.
-                                    vim::move_to_end(&state.input, &mut state.vim);
-                                    vim::insert_char(&mut state.input, &mut state.vim, '@');
-                                    let anchor = state.input.len() - 1;
-                                    let cwd = std::env::current_dir()
-                                        .unwrap_or_else(|_| PathBuf::from("."));
-                                    state.mention =
-                                        Some(crate::mentions::MentionPicker::open(cwd, anchor));
-                                } else {
-                                    vim::insert_char(&mut state.input, &mut state.vim, c);
-                                }
-                            } else {
-                                // Not inputting and vim on: only q/? reach
-                                // here (guarded above); same as non-vim.
-                                match c {
-                                    'q' | 'Q' => break,
-                                    '?' => state.show_shortcuts = true,
-                                    _ => {}
-                                }
-                            }
                         } else if state.is_inputting {
                             if c == '@' {
                                 // Open the `@` file picker: the `@` stays in
@@ -14154,29 +13987,13 @@ fn tui_loop(
                         }
                     }
                     KeyCode::Backspace => {
-                        if state.vim.enabled && state.is_inputting {
-                            match state.vim.mode {
-                                // Insert: delete before the cursor.
-                                vim::VimMode::Insert => {
-                                    vim::backspace(&mut state.input, &mut state.vim);
-                                }
-                                // Normal: Backspace steps left like `h`.
-                                vim::VimMode::Normal => {
-                                    let _ = vim::handle_normal_key(
-                                        &mut state.input,
-                                        &mut state.vim,
-                                        'h',
-                                    );
-                                }
-                            }
-                        } else if state.is_inputting {
+                        if state.is_inputting {
                             state.composer_backspace();
                         }
                     }
                     KeyCode::Enter => {
                         if state.is_inputting {
-                            // Submit in both modes: Normal+Enter sends, the
-                            // same muscle memory as Insert.
+                            // Enter sends the draft.
                             let raw = state.input.clone();
                             if state.pending_clarify.is_some() && !raw.trim().is_empty() {
                                 // Free-text answer to the clarify card.
@@ -14187,9 +14004,6 @@ fn tui_loop(
                             }
                         } else {
                             state.is_inputting = true;
-                            if state.vim.enabled {
-                                state.vim.mode = vim::VimMode::Normal;
-                            }
                         }
                     }
                     KeyCode::Esc => {
@@ -14260,30 +14074,6 @@ fn tui_loop(
                             state.ready = true;
                             state.active_run = None;
                             drain_queued_message(state, &session, tx);
-                        } else if state.vim.enabled
-                            && state.pending_approval.is_none()
-                            && state.pending_reflect.is_none()
-                        {
-                            match state.vim.mode {
-                                // Insert → Normal. Never arms the
-                                // interrupt/rewind: the legacy path below is
-                                // skipped entirely.
-                                vim::VimMode::Insert => state.vim.esc_to_normal(),
-                                // Normal with a draft: Esc is a no-op, the
-                                // text is kept (vim-like; the legacy path
-                                // would clear it).
-                                vim::VimMode::Normal if !state.input.trim().is_empty() => {}
-                                // Normal on an empty prompt: the legacy
-                                // double-Esc interrupt/rewind still works.
-                                vim::VimMode::Normal => {
-                                    state.is_inputting = false;
-                                    if state.press_esc() {
-                                        let target = state.interrupt_target().to_string();
-                                        session
-                                            .cancel_current_run(&target, "user pressed esc twice");
-                                    }
-                                }
-                            }
                         } else {
                             state.is_inputting = false;
                             // Double-Esc interrupts the active run. The arm
@@ -16326,43 +16116,6 @@ fn handle_slash_inner(
     }
     if cmd == "/queue" || cmd.starts_with("/queue ") {
         do_queue(state, cmd.strip_prefix("/queue").unwrap_or(""));
-        return;
-    }
-    if cmd == "/vim" || cmd.starts_with("/vim ") {
-        // Modal vim editing for the composer: opt-in, persisted to
-        // `[tui] vim`. Bare `/vim` toggles; on/off/status are explicit.
-        let arg = cmd.strip_prefix("/vim").unwrap_or("").trim().to_lowercase();
-        let enabled = match arg.as_str() {
-            "" => !state.vim.enabled,
-            "on" => true,
-            "off" => false,
-            "status" => {
-                let on_off = if state.vim.enabled { "on" } else { "off" };
-                state.add_status(format!("vim mode: {on_off}"));
-                return;
-            }
-            _ => {
-                state.add_status("usage: /vim [on|off|status]".into());
-                return;
-            }
-        };
-        state.vim.enabled = enabled;
-        if enabled {
-            // Enabling mid-composer starts in Normal, cursor home.
-            state.vim.on_submit();
-        }
-        let word = if enabled { "on" } else { "off" };
-        match vim::save_vim(&crate::terminal::data_dir(), enabled) {
-            Ok(()) => state.announce(if enabled {
-                "Turned vim mode on (-- NORMAL --) and saved it for new sessions".to_string()
-            } else {
-                "Turned vim mode off and saved it for new sessions".to_string()
-            }),
-            Err(e) => state.add_status(format!(
-                "Turned vim mode {word} for this session; saving it failed: {}",
-                e.cause
-            )),
-        }
         return;
     }
     if cmd == "/fork" || cmd.starts_with("/fork ") {
@@ -19313,28 +19066,7 @@ mod composer_arrow_tests {
     }
 
     #[test]
-    fn handle_arrow_vim_moves_cursor_only_when_inputting() {
-        let mut s = state();
-        s.vim.enabled = true;
-        s.vim.mode = vim::VimMode::Insert;
-        s.set_composer_text("abcd".into());
-        vim::move_to_end(&s.input, &mut s.vim);
-        assert_eq!(s.vim.cursor(&s.input), (0, 4));
-        s.is_inputting = false;
-        assert!(!handle_composer_arrow(&mut s, KeyCode::Left));
-        assert_eq!(s.vim.cursor(&s.input), (0, 4));
-        s.is_inputting = true;
-        assert!(handle_composer_arrow(&mut s, KeyCode::Left));
-        assert_eq!(s.vim.cursor(&s.input), (0, 3));
-        assert!(handle_composer_arrow(&mut s, KeyCode::Home));
-        assert_eq!(s.vim.cursor(&s.input), (0, 0));
-        assert!(handle_composer_arrow(&mut s, KeyCode::End));
-        // Insert mode: End is the line length.
-        assert_eq!(s.vim.cursor(&s.input), (0, 4));
-    }
-
-    #[test]
-    fn handle_arrow_nonvim_moves_and_recalls() {
+    fn handle_arrow_moves_and_recalls() {
         let mut s = state();
         s.composer_push_history("previous");
         s.set_composer_text("hello".into());
@@ -20206,7 +19938,7 @@ mod palette_tests {
 
     #[test]
     fn tab_leaves_a_space_only_for_commands_that_take_arguments() {
-        for name in ["/goal", "/theme", "/vim", "/plugins", "/swarm", "/model"] {
+        for name in ["/goal", "/theme", "/plugins", "/swarm", "/model"] {
             assert!(takes_args(name), "{name} takes arguments");
         }
         for name in ["/clear", "/exit", "/todos", "/checkpoints", "/stats"] {

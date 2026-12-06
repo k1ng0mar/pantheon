@@ -1638,9 +1638,6 @@ pub struct TuiSection {
     /// active theme (`pantheon`, `dark`, `light`). absent = default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
-    /// modal vim editing for the composer (`/vim`). absent = off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vim: Option<bool>,
     /// context-warning threshold in percent: one threshold the composer's
     /// `ctx NN%` element and the sidebar context meter both warn at. absent
     /// or out of range (0, 100] = 80.
@@ -2871,7 +2868,7 @@ impl Config {
     /// document (the save creates it), but a file that exists and doesn't
     /// parse is an error, never a default. `load(...).unwrap_or_default()` at
     /// a save site would replace a corrupt `config.toml` with defaults + one
-    /// field: `/theme`, `/vim`, `/model`, `/nightly` and CLI `model` would all
+    /// field: `/theme`, `/model`, `/nightly` and CLI `model` would all
     /// clobber the user's config on a typo. fail closed.
     pub fn load_for_save(data_dir: &Path) -> Result<Self, PantheonError> {
         match Self::load(data_dir) {
