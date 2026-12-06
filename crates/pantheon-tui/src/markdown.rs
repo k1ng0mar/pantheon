@@ -104,11 +104,13 @@ pub fn render_markdown(text: &str, th: &Theme) -> Vec<Line<'static>> {
 }
 
 /// Render markdown `text`, wrapping prose lines to `width` columns.
-/// Fenced code blocks, indented code blocks and tables are never
-/// wrapped (wrapping them would mangle their layout); prose,
-/// headings, blockquotes, and list bodies are wrapped at word
-/// boundaries, with styled spans preserved and continuation lines
-/// indented to the body column. Wrapping happens here, before the
+/// Fenced code blocks and indented code blocks are never wrapped
+/// (wrapping them would mangle their layout); prose, headings,
+/// blockquotes, and list bodies are wrapped at word boundaries, with
+/// styled spans preserved and continuation lines indented to the
+/// body column. Tables fit the width instead of clipping: columns
+/// shrink widest-first, wrap, and below 30 columns degrade to
+/// `label: value` lines, with no cell text dropped. Wrapping happens here, before the
 /// transcript builds its line list, so scroll offsets, jump targets,
 /// click-to-toggle rows, and image placements all stay in wrapped
 /// coordinates: a ratatui `Paragraph::wrap()` on the whole transcript
@@ -1796,11 +1798,26 @@ fn table_cells(line: &str) -> Vec<String> {
     cells
 }
 
+/// A table narrower than this degrades to `label: value` lines instead of
+/// a grid, and a column never shrinks below this before it is dropped.
+/// Same values as `verb_fmt`'s table fitting, which this mirrors.
+const TABLE_NARROW: usize = 30;
+const TABLE_MIN_COL: usize = 6;
+/// Widest a single column may grow before it is capped and wrapped.
+const TABLE_MAX_COL: usize = 40;
+
 impl<'a> Renderer<'a> {
     /// Render a pipe table starting at `i`; returns lines and the
     /// index of the first line after the table. Cells are inline-
     /// formatted; the header row is heading-bold, body rows keep
-    /// their inline styles.
+    /// their inline styles. When the terminal width is known the
+    /// columns fit it the `verb_fmt` way - cap, shrink widest-first,
+    /// drop columns from the right, wrap cell text - so a wide agent
+    /// table no longer clips mid-word at the viewport edge; below
+    /// `TABLE_NARROW` columns it degrades to `label: value` lines.
+    /// No cell text is ever dropped: wrapping splits words only when
+    /// a single word is longer than its column, and dropped columns
+    /// are the last resort after shrinking to `TABLE_MIN_COL`.
     fn render_table(&self, lines: &[&str], i: usize) -> (Vec<Line<'static>>, usize) {
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut j = i;
@@ -1834,13 +1851,39 @@ impl<'a> Renderer<'a> {
         let col_align: Vec<Align> = (0..cols)
             .map(|c| rule_aligns.get(c).copied().unwrap_or(Align::Left))
             .collect();
+        let mut cols_used = cols;
+        if let Some(w) = self.width {
+            if w < TABLE_NARROW {
+                return (self.render_table_vertical(&body_rows, w), j);
+            }
+            let gap = 2usize;
+            let total = |ws: &[usize]| ws.iter().sum::<usize>() + gap * ws.len().saturating_sub(1);
+            for wd in widths.iter_mut() {
+                *wd = (*wd).min(TABLE_MAX_COL);
+            }
+            while total(&widths) > w && widths.iter().any(|x| *x > TABLE_MIN_COL) {
+                if let Some((k, _)) = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| **x > TABLE_MIN_COL)
+                    .max_by_key(|(_, x)| **x)
+                {
+                    widths[k] -= 1;
+                } else {
+                    break;
+                }
+            }
+            while total(&widths[..cols_used]) > w && cols_used > 1 {
+                cols_used -= 1;
+            }
+            widths.truncate(cols_used);
+        }
         let mut out = Vec::new();
         for (ri, row) in body_rows.iter().enumerate() {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for c in 0..cols {
-                if c > 0 {
-                    spans.push(Span::styled("  ", Style::default()));
-                }
+            // Wrap each cell to its fitted column first, then stack the
+            // wrapped lines: a row is as tall as its longest cell.
+            let mut wrapped: Vec<Vec<Line<'static>>> = Vec::new();
+            for c in 0..cols_used {
                 let cell = row.get(c).map(String::as_str).unwrap_or("");
                 let mut cell_spans = inline(cell, self.th, self.defs);
                 if ri == 0 {
@@ -1849,37 +1892,109 @@ impl<'a> Renderer<'a> {
                         sp.style = sp.style.add_modifier(Modifier::BOLD);
                     }
                 }
-                let cell_w: usize = cell_spans.iter().map(|s| s.content.chars().count()).sum();
-                let pad = widths[c].saturating_sub(cell_w);
-                match col_align[c] {
-                    Align::Left => {
-                        spans.extend(cell_spans);
-                        if pad > 0 {
-                            spans.push(Span::styled(" ".repeat(pad), Style::default()));
-                        }
+                let cell_line = Line::from(cell_spans);
+                let cell_lines = if self.width.is_some() {
+                    wrap_line(cell_line, widths[c], 0)
+                } else {
+                    vec![cell_line]
+                };
+                wrapped.push(cell_lines);
+            }
+            let height = wrapped.iter().map(|v| v.len()).max().unwrap_or(0);
+            for k in 0..height {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for c in 0..cols_used {
+                    if c > 0 {
+                        spans.push(Span::styled("  ", Style::default()));
                     }
-                    Align::Right => {
-                        if pad > 0 {
-                            spans.push(Span::styled(" ".repeat(pad), Style::default()));
+                    let line = wrapped[c].get(k);
+                    let cell_w: usize = line
+                        .map(|l| l.spans.iter().map(|s| s.content.chars().count()).sum())
+                        .unwrap_or(0);
+                    let pad = widths[c].saturating_sub(cell_w);
+                    match col_align[c] {
+                        Align::Left => {
+                            if let Some(l) = line {
+                                spans.extend(l.spans.iter().cloned());
+                            }
+                            if pad > 0 {
+                                spans.push(Span::styled(" ".repeat(pad), Style::default()));
+                            }
                         }
-                        spans.extend(cell_spans);
-                    }
-                    Align::Center => {
-                        let left = pad / 2;
-                        let right = pad - left;
-                        if left > 0 {
-                            spans.push(Span::styled(" ".repeat(left), Style::default()));
+                        Align::Right => {
+                            if pad > 0 {
+                                spans.push(Span::styled(" ".repeat(pad), Style::default()));
+                            }
+                            if let Some(l) = line {
+                                spans.extend(l.spans.iter().cloned());
+                            }
                         }
-                        spans.extend(cell_spans);
-                        if right > 0 {
-                            spans.push(Span::styled(" ".repeat(right), Style::default()));
+                        Align::Center => {
+                            let left = pad / 2;
+                            let right = pad - left;
+                            if left > 0 {
+                                spans.push(Span::styled(" ".repeat(left), Style::default()));
+                            }
+                            if let Some(l) = line {
+                                spans.extend(l.spans.iter().cloned());
+                            }
+                            if right > 0 {
+                                spans.push(Span::styled(" ".repeat(right), Style::default()));
+                            }
                         }
                     }
                 }
+                out.push(Line::from(spans));
             }
-            out.push(Line::from(spans));
         }
         (out, j)
+    }
+
+    /// The narrow-terminal form of a table: one `label: value` line per
+    /// cell, the header cell as the label, rows separated by a blank
+    /// line. Values keep their inline styles and wrap to `width`.
+    fn render_table_vertical(
+        &self,
+        body_rows: &[&Vec<String>],
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        let Some(header) = body_rows.first() else {
+            return out;
+        };
+        for (ri, row) in body_rows.iter().enumerate().skip(1) {
+            if ri > 1 {
+                out.push(Line::default());
+            }
+            for (c, cell) in row.iter().enumerate() {
+                let label = header.get(c).map(String::as_str).unwrap_or("");
+                let mut spans: Vec<Span<'static>> = vec![Span::styled(
+                    format!("{label}: "),
+                    Style::default()
+                        .fg(self.th.heading)
+                        .add_modifier(Modifier::BOLD),
+                )];
+                spans.extend(inline(cell, self.th, self.defs));
+                out.extend(wrap_line(Line::from(spans), width, 0));
+            }
+        }
+        // Header only, no data rows: the header itself, wrapped.
+        if body_rows.len() == 1 {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (c, cell) in header.iter().enumerate() {
+                if c > 0 {
+                    spans.push(Span::styled("  ", Style::default()));
+                }
+                let mut cell_spans = inline(cell, self.th, self.defs);
+                for sp in cell_spans.iter_mut() {
+                    sp.style.fg = Some(self.th.heading);
+                    sp.style = sp.style.add_modifier(Modifier::BOLD);
+                }
+                spans.extend(cell_spans);
+            }
+            out.extend(wrap_line(Line::from(spans), width, 0));
+        }
+        out
     }
 }
 
@@ -3266,7 +3381,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_prose_keeps_styled_spans_and_does_not_wrap_code_or_tables() {
+    fn wrapped_prose_keeps_styled_spans_and_does_not_wrap_code() {
         let input = "The **sky looks blue** because air scatters blue light in every direction, and that scattered blue is what reaches our eyes from all over the sky above us.";
         let lines = render_markdown_wrapped(input, &theme(), 40);
         assert!(lines.len() > 1, "must wrap at 40");
@@ -3279,12 +3394,6 @@ mod tests {
         let code = render_markdown_wrapped("```\nlet very_long_line = some_function_call(with_many_arguments, and_more_arguments, even_more);\n```", &theme(), 40);
         assert_eq!(code.len(), 1, "code must not wrap: {code:?}");
         assert!(code[0].width() > 40, "code line must stay long");
-        let table = render_markdown_wrapped(
-            "| Name | Cost |\n| --- | --- |\n| averylongname | 12345 |",
-            &theme(),
-            20,
-        );
-        assert_eq!(table.len(), 2, "table must not wrap: {table:?}");
         let list = render_markdown_wrapped("- a very long list item that keeps going and going until it must wrap onto another line", &theme(), 40);
         assert!(list.len() > 1, "list must wrap");
         assert!(
@@ -3306,6 +3415,58 @@ mod tests {
                 .collect::<String>(),
             word
         );
+    }
+
+    /// Complaint 9: a wide agent table used to clip mid-word at the
+    /// viewport edge (the smoke-test Result/Error columns). At width 40
+    /// the columns wrap and every line fits; no cell word is dropped.
+    /// Below 30 columns the table degrades to `label: value` lines.
+    #[test]
+    fn wide_table_fits_the_width_and_loses_no_text() {
+        let table = "| Result | Error |\n| --- | --- |\n| browser_extract heading returned null for h1 on the page | the smoke test could not find the heading it expected |";
+        let lines = render_markdown_wrapped(table, &theme(), 40);
+        assert!(
+            lines.len() > 2,
+            "wide table must wrap into more rows: {lines:?}"
+        );
+        for l in &lines {
+            assert!(l.width() <= 40, "line wider than the viewport: {l:?}");
+        }
+        let joined = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        for word in [
+            "browser_extract",
+            "heading",
+            "returned",
+            "null",
+            "smoke",
+            "expected",
+        ] {
+            assert!(joined.contains(word), "lost {word} in {lines:?}");
+        }
+        let narrow = render_markdown_wrapped(
+            "| Name | Cost |\n| --- | --- |\n| averylongname | 12345 |",
+            &theme(),
+            20,
+        );
+        assert!(
+            narrow.iter().any(|l| l
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+                .starts_with("Name: ")),
+            "narrow table must degrade to label: value: {narrow:?}"
+        );
+        for l in &narrow {
+            assert!(
+                l.width() <= 20,
+                "narrow line wider than the viewport: {l:?}"
+            );
+        }
     }
 
     #[test]
