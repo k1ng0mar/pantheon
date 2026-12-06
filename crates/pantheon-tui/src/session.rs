@@ -6062,6 +6062,9 @@ fn render_inline_select(f: &mut Frame, area: Rect, state: &TuiState) {
             } else {
                 format!("{marker} {:<12} {}", option.value, option.hint)
             };
+            // A long hint used to run off the popup's right edge with
+            // no marker; clip it with an ellipsis instead.
+            let text = clip_to_width(&text, width.saturating_sub(2) as usize);
             Line::from(Span::styled(text, style))
         })
         .collect();
@@ -6188,11 +6191,17 @@ fn render_arg_complete(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.dim),
         )));
     }
+    // The full title is 40 cells; a narrow popup clipped it.
+    let title = if inner_w >= 42 {
+        " tab: next · enter: insert · esc: close "
+    } else {
+        " tab · enter · esc "
+    };
     let para = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(th.primary))
-            .title(" tab: next · enter: insert · esc: close "),
+            .title(title),
     );
     f.render_widget(para, popup);
 }
@@ -6458,8 +6467,12 @@ fn render_body(state: &mut TuiState, f: &mut Frame, area: Rect) {
         if state.sidebar_overlay_open() {
             // Narrow terminal: the sidebar floats over the body's right
             // edge (~36 cols) once explicitly toggled on with ^b - it
-            // never opens by itself.
-            let ow = 36.min(area.width);
+            // never opens by itself. At phone widths a fixed 36 cols
+            // covered 90% of the screen, so it caps at two-thirds of
+            // the width there, leaving the transcript visible.
+            let ow = ((area.width as u32 * 2 / 3) as u16)
+                .clamp(20, 36)
+                .min(area.width);
             let overlay = Rect::new(
                 area.x + area.width.saturating_sub(ow),
                 area.y,
@@ -6576,11 +6589,23 @@ fn render_mention_picker(f: &mut Frame, area: Rect, state: &TuiState) {
         width: w,
         height: h,
     };
-    let mut lines = vec![Line::from(Span::styled(
+    // The full header clips below 56 cols, so it shortens and the
+    // typed filter is capped to what fits.
+    let header = if w >= 56 {
         format!(
             "  @{} - type to filter, Enter to insert, Esc to cancel",
             picker.input
-        ),
+        )
+    } else {
+        let shown: String = picker
+            .input
+            .chars()
+            .take(w.saturating_sub(26) as usize)
+            .collect();
+        format!("  @{shown} - Enter insert · Esc")
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        clip_to_width(&header, w.saturating_sub(2) as usize),
         Style::default().fg(th.primary),
     ))];
     if picker.files.is_empty() {
@@ -6666,19 +6691,6 @@ fn render_history(f: &mut Frame, area: Rect, state: &TuiState) {
             _ => "\u{25d0}",
         };
         let short = pantheon_api::ids::short(id.as_str());
-        // The generated session title leads; untitled runs fall back to
-        // the run id stem so the row still reads as an identity.
-        let label = match title.as_deref().filter(|t| !t.is_empty()) {
-            Some(t) => t.chars().take(34).collect::<String>(),
-            None => short.clone(),
-        };
-        // The pinned home session leads the list; mark it so it reads as
-        // permanent rather than just another recent run.
-        let pin = if id == pantheon_storage::HOME_SESSION_ID {
-            "\u{2302} "
-        } else {
-            "  "
-        };
         // In the all-projects view the project tag disambiguates rows;
         // in the single-project view it would just repeat the header.
         let proj_tag = if state.history_all_projects {
@@ -6689,14 +6701,39 @@ fn render_history(f: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             String::new()
         };
+        let age = fmt_age(*ts);
+        // The title takes whatever is left after the fixed cells
+        // ("  " + pin + glyph + spaces + age + project tag), never a
+        // fixed 34: at phone widths a fixed title pushed the age and
+        // the project tag off the right edge.
+        let label_w = inner
+            .saturating_sub(7 + age.chars().count() + proj_tag.chars().count())
+            .max(8);
+        // The generated session title leads; untitled runs fall back to
+        // the run id stem so the row still reads as an identity.
+        let label: String = match title.as_deref().filter(|t| !t.is_empty()) {
+            Some(t) => t.chars().take(label_w).collect(),
+            None => short.chars().take(label_w).collect(),
+        };
+        // The pinned home session leads the list; mark it so it reads as
+        // permanent rather than just another recent run.
+        let pin = if id == pantheon_storage::HOME_SESSION_ID {
+            "\u{2302} "
+        } else {
+            "  "
+        };
         let selected = i == state.history_sel;
         let is_renaming = renaming.as_ref().is_some_and(|(rid, _)| rid == id);
         let row_text = if is_renaming {
             // Inline rename: the row becomes an editor.
             let buf = renaming.as_ref().map(|(_, b)| b.as_str()).unwrap_or("");
-            format!("  > {buf}\u{258f}")
+            let shown: String = buf.chars().take(inner.saturating_sub(5).max(1)).collect();
+            format!("  > {shown}\u{258f}")
         } else {
-            format!("  {pin}{glyph} {label:<34} {}{}", fmt_age(*ts), proj_tag)
+            format!(
+                "  {pin}{glyph} {label:<label_w$} {age}{proj_tag}",
+                label_w = label_w
+            )
         };
         let padded = format!("{row_text:<inner$}");
         let style = if selected {
@@ -6718,16 +6755,32 @@ fn render_history(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.dim),
         )));
     } else {
+        // The full hint is 54 cells; below that it clipped off the
+        // right edge, so it shortens instead of losing keys. The
+        // longest hint that actually fits wins, so no tier can
+        // itself clip.
+        let hint = if inner >= 54 {
+            "  delete ctrl+d    rename ctrl+r    all projects ctrl+a"
+        } else if inner >= 44 {
+            "  ctrl+d delete · ctrl+r rename · ctrl+a all"
+        } else {
+            "  ctrl+d del · ctrl+r rename"
+        };
         lines.push(Line::from(Span::styled(
-            "  delete ctrl+d    rename ctrl+r    all projects ctrl+a",
+            clip_to_width(hint, inner),
             Style::default().fg(th.dim),
         )));
     }
-    let scope = if state.history_all_projects {
-        "all projects"
+    let scope: String = if state.history_all_projects {
+        "all projects".to_string()
     } else {
-        state.history_own_project.as_deref().unwrap_or("sessions")
+        state
+            .history_own_project
+            .as_deref()
+            .unwrap_or("sessions")
+            .to_string()
     };
+    let scope: String = scope.chars().take(w.saturating_sub(4) as usize).collect();
     let card = Paragraph::new(lines).block(
         Block::bordered()
             .border_type(BorderType::Double)
@@ -6829,7 +6882,12 @@ fn render_providers(f: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             format!("  {} models", row.model_count)
         };
-        let text = format!("  {}{}", row.provider_label, count);
+        // The label takes what is left after the count, never the
+        // whole row: a long provider name used to push the count
+        // off the right edge at phone widths.
+        let label_w = inner.saturating_sub(2 + count.chars().count()).max(4);
+        let label: String = row.provider_label.chars().take(label_w).collect();
+        let text = format!("  {label}{count}");
         let padded = format!("{text:<inner$}");
         let style = if selected {
             Style::default()
@@ -6842,8 +6900,13 @@ fn render_providers(f: &mut Frame, area: Rect, state: &TuiState) {
         lines.push(Line::from(Span::styled(padded, style)));
     }
     lines.push(Line::from(""));
+    let footer = if inner >= 35 {
+        "  Enter opens models   Esc closes"
+    } else {
+        "  Enter opens · Esc closes"
+    };
     lines.push(Line::from(Span::styled(
-        "  Enter opens models   Esc closes",
+        clip_to_width(footer, inner),
         Style::default().fg(th.dim),
     )));
     let card = Paragraph::new(lines).block(
@@ -6908,7 +6971,11 @@ fn render_models(f: &mut Frame, area: Rect, state: &TuiState) {
             Some(c) => format!("{c} ctx"),
             None => "ctx ?".to_string(),
         };
-        let model: String = row.model_id.chars().take(40).collect();
+        // The model name takes what is left after the badge and the
+        // marker, never a fixed 40: at 48 cols a 40-char name plus
+        // the badge was ~52 wide and the badge clipped off.
+        let model_w = inner.saturating_sub(badge.chars().count() + 5).max(6);
+        let model: String = row.model_id.chars().take(model_w).collect();
         let marker = if current { "\u{25cf}" } else { " " };
         // Left part width, then a gap so the badge hugs the right edge
         // and the row fills the card exactly.
@@ -6949,15 +7016,21 @@ fn render_models(f: &mut Frame, area: Rect, state: &TuiState) {
         ]));
     }
     lines.push(Line::from(""));
+    let footer = if inner >= 43 {
+        "  Enter switches   Esc back to providers"
+    } else {
+        "  Enter switches · Esc back"
+    };
     lines.push(Line::from(Span::styled(
-        "  Enter switches   Esc back to providers",
+        clip_to_width(footer, inner),
         Style::default().fg(th.dim),
     )));
-    let scope = state
+    let scope: String = state
         .filtered_models()
         .first()
         .map(|r| r.provider_label.clone())
         .unwrap_or_default();
+    let scope: String = scope.chars().take(w.saturating_sub(13) as usize).collect();
     let title = if scope.is_empty() {
         " models ".to_string()
     } else {
@@ -7083,18 +7156,35 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
         None => "no row selected".to_string(),
     };
     lines.push(Line::from(Span::styled(
-        format!("  {hint}"),
+        clip_to_width(&format!("  {hint}"), inner),
         Style::default().fg(th.dim),
     )));
 
     let changed = panel.change_count();
+    // The full footer is 51 cells (longer with a change count);
+    // below that it clipped off the right edge, so it shortens
+    // instead of losing keys. The longest footer that actually
+    // fits wins, so no tier can itself clip.
+    let full = if changed == 0 {
+        "  space cycles   r clears rule   s save   Esc close".to_string()
+    } else {
+        format!("  space cycles   r clears rule   s save ({changed} changed)   Esc close")
+    };
+    let medium = if changed == 0 {
+        "  space cycles · r clear · s save · Esc close".to_string()
+    } else {
+        format!("  space cycles · r clear · s save ({changed}) · Esc close")
+    };
+    let footer = if full.chars().count() <= inner {
+        full
+    } else if medium.chars().count() <= inner {
+        medium
+    } else {
+        "  space · r · s · Esc".to_string()
+    };
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        if changed == 0 {
-            "  space cycles   r clears rule   s save   Esc close".to_string()
-        } else {
-            format!("  space cycles   r clears rule   s save ({changed} changed)   Esc close")
-        },
+        clip_to_width(&footer, inner),
         Style::default().fg(th.dim),
     )));
 
@@ -7127,9 +7217,16 @@ fn render_timeline(f: &mut Frame, area: Rect, state: &TuiState) {
     };
     f.render_widget(ratatui::widgets::Clear, panel);
 
+    // The full header is 42 cells; the panel is 46 wide at most,
+    // so below that it clipped. It shortens instead.
+    let header = if w >= 46 {
+        "  turns  ↑/↓ move · Enter jump · Esc close"
+    } else {
+        "  turns ↑/↓ · Enter · Esc"
+    };
     let mut lines = vec![
         Line::from(Span::styled(
-            "  turns  ↑/↓ move · Enter jump · Esc close",
+            clip_to_width(header, w.saturating_sub(2) as usize),
             Style::default().fg(th.primary),
         )),
         Line::from(""),
@@ -7257,8 +7354,15 @@ fn render_search(f: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
 
+    // The full footer is 52 cells; the card can be 40 wide, so
+    // below 54 it clipped. It shortens instead.
+    let footer = if width >= 54 {
+        "  ↑/↓ pick · Enter jump · n/N next/prev · Esc close"
+    } else {
+        "  ↑/↓ pick · Enter · n/N · Esc"
+    };
     lines.push(Line::from(Span::styled(
-        "  ↑/↓ pick · Enter jump · n/N next/prev · Esc close",
+        clip_to_width(footer, width.saturating_sub(2) as usize),
         Style::default().fg(th.dim),
     )));
 
@@ -8562,7 +8666,12 @@ fn render_splash(f: &mut Frame, area: Rect, state: &TuiState) {
         // while it is open), right-aligned to its edge. It names the
         // keys that actually do what it says: Shift+Tab cycles the permission
         // mode, and plan mode is Ctrl+P (a bare Tab belongs to the composer).
-        let hint = "Ctrl+P plan · Shift+Tab permissions · / commands";
+        // The full hint is 48 cells; a narrow splash box clipped it.
+        let hint = if box_w >= 48 {
+            "Ctrl+P plan · Shift+Tab permissions · / commands"
+        } else {
+            "Ctrl+P plan · Shift+Tab"
+        };
         let hint_w = (hint.chars().count() as u16).min(box_w);
         let hint_x = box_x + box_w.saturating_sub(hint_w);
         if zone_y + 4 + palette_rows < area.y + area.height {
@@ -9545,21 +9654,47 @@ fn render_block(
             // Long diffs collapse behind an `(N more lines)` expander,
             // opencode-style; click the diff to toggle. Short diffs
             // render fully - nothing to collapse.
+            // Diff content wraps at the transcript width instead of
+            // being silently cut at the right edge: at phone widths
+            // most code lines are longer than the screen. The card
+            // borders (╭/╰) are clipped to the width, never wrapped,
+            // so the card keeps its shape.
             const DIFF_VISIBLE_LINES: usize = 12;
             let rendered = crate::diffview::render_diff_lines(diff_lines, th);
             let hidden = rendered
                 .len()
                 .checked_sub(DIFF_VISIBLE_LINES)
                 .filter(|&n| n > 0 && !expanded);
+            // Borders clip, content wraps: a closure cannot take
+            // `lines` here (its `Line` lifetime is not `'static`),
+            // so the two branches share this shape inline.
             match hidden {
                 Some(n) => {
-                    lines.extend(rendered.into_iter().take(DIFF_VISIBLE_LINES));
+                    for line in rendered.into_iter().take(DIFF_VISIBLE_LINES) {
+                        if line.spans.first().is_some_and(|s| {
+                            s.content.starts_with('╭') || s.content.starts_with('╰')
+                        }) {
+                            lines.push(clip_line_spans(line, term_width as usize));
+                        } else {
+                            lines.extend(wrap_line(line, term_width as usize));
+                        }
+                    }
                     lines.push(Line::from(Span::styled(
                         format!("  ({n} more lines)"),
                         Style::default().fg(th.dim),
                     )));
                 }
-                None => lines.extend(rendered),
+                None => {
+                    for line in rendered {
+                        if line.spans.first().is_some_and(|s| {
+                            s.content.starts_with('╭') || s.content.starts_with('╰')
+                        }) {
+                            lines.push(clip_line_spans(line, term_width as usize));
+                        } else {
+                            lines.extend(wrap_line(line, term_width as usize));
+                        }
+                    }
+                }
             }
         }
         BlockKind::Approval {
@@ -17874,7 +18009,18 @@ mod picker_render_tests {
         draw: impl FnOnce(&mut Frame, Rect, &TuiState),
         state: &TuiState,
     ) -> Vec<String> {
-        let backend = TestBackend::new(84, 24);
+        render_at_width(draw, state, 84, 24)
+    }
+
+    /// Same as `render_to_string`, at an explicit size: phone widths
+    /// (40-60 cols) are where fixed-width picker rows used to clip.
+    fn render_at_width(
+        draw: impl FnOnce(&mut Frame, Rect, &TuiState),
+        state: &TuiState,
+        width: u16,
+        height: u16,
+    ) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| draw(f, f.area(), state)).unwrap();
         let buf = term.backend().buffer().clone();
@@ -18847,6 +18993,146 @@ mod picker_render_tests {
             pos + "1M ctx".len() + 1 >= 82,
             "badge not right-aligned: [{badge_line}]"
         );
+    }
+
+    #[test]
+    fn models_render_narrow_keeps_badge_and_footer() {
+        // Phone width: a 40-char model name used to push the ctx
+        // badge off the right edge. The name shrinks, the badge stays.
+        let mut s = test_state();
+        s.models = Some(vec![ModelRow {
+            provider_id: "llm-router".into(),
+            provider_label: "LLM Router".into(),
+            model_id: "a-very-long-model-name-that-exceeds-the-card".into(),
+            ctx: Some(256_000),
+        }]);
+        s.model = "llm-router/a-very-long-model-name-that-exceeds-the-card".to_string();
+        let lines = render_at_width(render_models, &s, 40, 24);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("256k ctx"),
+            "badge clipped at 40 cols:\n{text}"
+        );
+        assert!(
+            text.contains("a-very-long-model"),
+            "model name missing at 40 cols:\n{text}"
+        );
+        assert!(
+            text.contains("Enter switches"),
+            "footer clipped at 40 cols:\n{text}"
+        );
+    }
+
+    #[test]
+    fn providers_render_narrow_keeps_model_count() {
+        let mut s = test_state();
+        s.providers = Some(provider_rows(&[model_row(
+            "llm-router",
+            "A Very Long Provider Name That Exceeds The Card",
+            "router",
+        )]));
+        let lines = render_at_width(render_providers, &s, 40, 24);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("1 models"),
+            "model count clipped at 40 cols:\n{text}"
+        );
+        assert!(
+            text.contains("A Very Long Provider"),
+            "provider label missing at 40 cols:\n{text}"
+        );
+        assert!(text.contains("Esc closes"), "footer clipped:\n{text}");
+    }
+
+    #[test]
+    fn history_renders_narrow_keeps_age_and_footer() {
+        let mut s = test_state();
+        s.history = Some(vec![run(
+            "a",
+            "A very long session title that exceeds the card width easily",
+            Some("a-very-long-project-name"),
+            1790510400000,
+        )]);
+        s.history_all_projects = true;
+        let lines = render_at_width(render_history, &s, 40, 24);
+        let text = lines.join("\n");
+        // The age token is time-dependent; compute it the same way
+        // the renderer does, so the test checks it survives, not its value.
+        let age = fmt_age(1790510400000);
+        assert!(
+            text.contains(&age),
+            "age clipped at 40 cols (want {age}):\n{text}"
+        );
+        assert!(
+            text.contains("ctrl+d"),
+            "footer hints clipped at 40 cols:\n{text}"
+        );
+        assert!(
+            text.contains("rename"),
+            "footer hints clipped at 40 cols:\n{text}"
+        );
+    }
+
+    #[test]
+    fn permissions_render_narrow_keeps_footer() {
+        let mut s = test_state();
+        s.permissions = Some(PermissionsPanel::new(Policy::baseline()));
+        let lines = render_at_width(render_permissions, &s, 40, 24);
+        let text = lines.join("\n");
+        assert!(text.contains("Esc"), "footer clipped at 40 cols:\n{text}");
+        assert!(
+            text.contains("Filter"),
+            "filter header missing at 40 cols:\n{text}"
+        );
+    }
+
+    #[test]
+    fn diff_wraps_long_lines_at_phone_width() {
+        // A diff line longer than the screen used to be cut silently
+        // at the right edge. It now wraps, so the tail survives.
+        let mut s = test_state();
+        s.term_width = 40;
+        s.blocks.push(TranscriptBlock {
+            kind: BlockKind::Diff {
+                lines: vec![
+                    crate::diffview::DiffLine::FileHeader("src/session.rs".to_string()),
+                    crate::diffview::DiffLine::Add(
+                        "let very_long_variable_name = compute_something_important_here();"
+                            .to_string(),
+                    ),
+                ],
+                expanded: true,
+            },
+        });
+        let lines = draw_frame(&mut s, 40, 24);
+        let text = lines.join("\n");
+        // Wrapping splits mid-word across rows, so join the rows
+        // back together before checking: no char may be lost.
+        let joined = lines.join("");
+        assert!(
+            joined.contains("compute_something_important_here"),
+            "diff tail clipped at 40 cols:\n{text}"
+        );
+    }
+
+    #[test]
+    fn full_frame_at_phone_width_keeps_composer_and_no_sidebar() {
+        // 40 cols is a phone terminal in portrait: the composer and
+        // the transcript must still render, and the inspector sidebar
+        // must not appear below 160 cols.
+        for w in [40u16, 60] {
+            let lines = snapshot_frame(w, 24);
+            let text = lines.join("\n");
+            assert!(text.contains("User"), "{w} cols missing User:\n{text}");
+            assert!(
+                text.contains("Yes, go ahead"),
+                "{w} cols missing composer:\n{text}"
+            );
+            assert!(
+                !text.contains("Turns:"),
+                "sidebar leaked at {w} cols:\n{text}"
+            );
+        }
     }
 }
 
