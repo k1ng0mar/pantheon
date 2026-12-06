@@ -2606,6 +2606,10 @@ pub struct Session {
     /// system prompt at turn assembly so the model keeps pursuing it
     /// across turns until `/goal clear`. `None` = no active goal.
     pub goal: Mutex<Option<pantheon_api::goal::Goal>>,
+    /// Consecutive judge failures for the goal loop. Three in a row
+    /// auto-pauses the goal (see `note_judge_failure`); a single good
+    /// verdict resets the streak.
+    goal_judge_failures: Mutex<u32>,
     /// Opt-in depth directives (`[model] depth_directives`): when on, a turn
     /// whose prompt asks for depth runs at a higher reasoning effort **for
     /// that turn only**. Off by default; effort costs tokens. Never written
@@ -3041,6 +3045,7 @@ impl Session {
             budget_max_tokens: Mutex::new(None),
             loaded_tools: Mutex::new(std::collections::HashSet::new()),
             goal: Mutex::new(None),
+            goal_judge_failures: Mutex::new(0),
             depth_directives: std::sync::atomic::AtomicBool::new(Self::env_depth_directives()),
             mode: Arc::new(Mutex::new(AgentMode::default())),
             permission_mode: Arc::new(Mutex::new(configured_permission_mode)),
@@ -3583,6 +3588,104 @@ impl Session {
     /// The active goal with its criteria, when one is set.
     pub fn goal(&self) -> Option<pantheon_api::goal::Goal> {
         self.goal.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// One continuation mechanism, shared by the queue drain (complaint
+    /// 40) and the goal loop (complaint 41): after a turn ends, the host
+    /// asks here whether to keep working, and on what prompt. The TUI
+    /// calls this on `TurnComplete`; the runtime decides from the goal,
+    /// the judge, and the ledger's unfinished calls.
+    pub fn goal_continuation(&self, run_id: &str) -> Option<GoalContinuation> {
+        // Gates run before the judge: no goal gate store exists (the
+        // verify gate is TUI claim-checking, `GateVerdict` is tool
+        // gating), so there is nothing to consult yet.
+        let goal = self.goal();
+        let active_goal = goal.as_ref().filter(|g| !g.paused);
+        let entries = self.supervisor.replay(run_id).unwrap_or_default();
+        let unfinished = unfinished_calls(&entries);
+        if active_goal.is_none() && unfinished.is_empty() {
+            return None;
+        }
+        let unfinished_names = unfinished_call_names(&entries, &unfinished);
+        let last_text = last_assistant_text(&entries);
+        if let Some(g) = active_goal {
+            if let Some(judge) = self.build_judge(run_id) {
+                match judge_goal_verdict(&judge, run_id, Some(g), &unfinished_names, &last_text) {
+                    Some(c) => {
+                        if let Ok(mut f) = self.goal_judge_failures.lock() {
+                            *f = 0;
+                        }
+                        return Some(c);
+                    }
+                    None => {
+                        if self.note_judge_failure() {
+                            // Three straight judge failures: the goal is
+                            // paused rather than looped on a broken helper.
+                            // The fallback below still drains any
+                            // unfinished queue this round.
+                            if unfinished.is_empty() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            if g.all_met() {
+                return Some(GoalContinuation {
+                    verdict: GoalVerdict::Done,
+                    prompt: String::new(),
+                    judged: false,
+                });
+            }
+        }
+        // Safety net for the queue drain: a turn that ended with tool
+        // calls started but never completed keeps working until the queue
+        // drains or a real blocker is named, goal or no goal.
+        if !unfinished.is_empty() {
+            return Some(GoalContinuation {
+                verdict: GoalVerdict::Continue,
+                prompt: format!(
+                    "These tool calls started but never completed: {}. Finish them with tool calls, or name the concrete blocker and stop.",
+                    unfinished_names.join(", ")
+                ),
+                judged: false,
+            });
+        }
+        if let Some(g) = active_goal {
+            return Some(GoalContinuation {
+                verdict: GoalVerdict::Continue,
+                prompt: format!(
+                    "Continue working toward the goal: {}. Do not stop with a progress note; either make progress with tool calls or name the concrete blocker.",
+                    g.objective.trim()
+                ),
+                judged: false,
+            });
+        }
+        None
+    }
+
+    /// Record one judge failure for the goal loop. Returns true when the
+    /// streak hits the cap: the goal is auto-paused and the streak reset,
+    /// so a resume gets a fresh one. A success resets the streak through
+    /// `goal_continuation`, never here.
+    fn note_judge_failure(&self) -> bool {
+        const GOAL_JUDGE_MAX_FAILURES: u32 = 3;
+        let failures = self
+            .goal_judge_failures
+            .lock()
+            .map(|mut f| {
+                *f += 1;
+                *f
+            })
+            .unwrap_or(0);
+        if failures >= GOAL_JUDGE_MAX_FAILURES {
+            self.set_goal_paused(true);
+            if let Ok(mut f) = self.goal_judge_failures.lock() {
+                *f = 0;
+            }
+            return true;
+        }
+        false
     }
 
     /// Add a criterion to the active goal. Returns its 1-based position for
@@ -7934,6 +8037,12 @@ Extracted:
                             (kept_calls, kept_refs)
                         }
                     };
+                // Dedup (complaint 40): a fresh call repeating one already
+                // queued without executing, or already denied, never runs
+                // again. Computed now, settled after the assistant row
+                // lands below so each duplicate's result follows its own
+                // call id in the transcript.
+                let dups = duplicate_calls(messages, &calls, &refs);
                 // Plan mode: partition the batch BEFORE the budget check.
                 // A refused call is never executed and must not consume
                 // budget - otherwise a Plan-mode turn would burn the
@@ -7946,6 +8055,9 @@ Extracted:
                 let mut sandbox_refused: Vec<usize> = Vec::new();
                 let mut allowed: Vec<usize> = Vec::with_capacity(calls.len());
                 for (i, call) in calls.iter().enumerate() {
+                    if dups[i].is_some() {
+                        continue;
+                    }
                     if plan && self.tool_is_mutating(&call.name, &call.args) {
                         refused.push(i);
                     } else if sandbox_breaker_refuses(&call.name, *sandbox_down) {
@@ -7979,6 +8091,41 @@ Extracted:
                         run_id: run_id.into(),
                         message: row,
                     })?;
+                }
+                // Settle the duplicates: each gets a tool result telling
+                // the model not to re-issue it, plus the started/completed
+                // rows, so the transcript stays provider-valid and the
+                // queued card flips instead of queueing twice. Counted
+                // like a denied call: the whole-run budget seeds from the
+                // ledger's ToolCompleted rows, so the counter must agree.
+                for (i, kind) in dups.iter().enumerate() {
+                    let Some(kind) = kind else { continue };
+                    let (call, r) = (&calls[i], &refs[i]);
+                    self.supervisor.emit(Event::ToolStarted {
+                        run_id: run_id.into(),
+                        call_id: r.id.clone(),
+                        tool: call.name.clone(),
+                        args: self.scrub_recorded(&call.args),
+                        provenance: self.tool_call_provenance(&call.name, &call.args),
+                    })?;
+                    let text = match kind {
+                        DuplicateKind::Outstanding => "duplicate: this exact tool call is already queued and has not run yet. Do not re-issue it; wait for its result.",
+                        DuplicateKind::Denied => "duplicate: this exact tool call was already denied by the operator. Do not re-issue it.",
+                    };
+                    let tool_msg = Message::tool(r.id.clone(), text)
+                        .with_provenance(Provenance::system("pantheon"));
+                    messages.push(tool_msg.clone());
+                    self.supervisor.emit(Event::ToolMessage {
+                        run_id: run_id.into(),
+                        message: tool_msg,
+                    })?;
+                    self.supervisor.emit(Event::ToolCompleted {
+                        run_id: run_id.into(),
+                        call_id: r.id.clone(),
+                        tool: call.name.clone(),
+                        provenance: Provenance::system("pantheon"),
+                    })?;
+                    *tool_calls_used += 1;
                 }
                 // Refuse the mutating calls as tool results BEFORE the
                 // approval gate. The mode is read fresh per batch, so a
@@ -8329,6 +8476,392 @@ Extracted:
             }
         }
         Ok(None)
+    }
+}
+
+/// Which way a fresh tool call repeats work that already has an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateKind {
+    /// The exact call (same name, same argument bytes) is already queued
+    /// with no result yet: re-issuing it queues the same work twice with
+    /// nothing executed in between.
+    Outstanding,
+    /// The exact call was already denied by the operator.
+    Denied,
+}
+
+/// For each fresh call, whether it duplicates one already in the
+/// transcript: outstanding (queued, no result) or denied. Pure over the
+/// transcript so it is testable without a session. Keyed by (tool name,
+/// argument bytes): a call with different arguments is different work.
+/// `refs` are the fresh batch's own ids, so a batch whose assistant row
+/// is already persisted (UI publish) never matches itself; a call
+/// repeated inside the same batch counts as outstanding on its second
+/// occurrence.
+fn duplicate_calls(
+    messages: &[Message],
+    calls: &[pantheon_agent::ToolCall],
+    refs: &[ToolCallRef],
+) -> Vec<Option<DuplicateKind>> {
+    use std::collections::HashSet;
+    let fresh_ids: HashSet<&str> = refs.iter().map(|r| r.id.as_str()).collect();
+    let settled: HashSet<&str> = messages
+        .iter()
+        .filter(|m| m.role == pantheon_api::message::Role::Tool)
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    let mut denied_ids: HashSet<&str> = HashSet::new();
+    for m in messages {
+        if m.role == pantheon_api::message::Role::Tool
+            && m.content.starts_with("denied by operator:")
+        {
+            if let Some(id) = m.tool_call_id.as_deref() {
+                denied_ids.insert(id);
+            }
+        }
+    }
+    let mut outstanding: HashSet<(&str, &str)> = HashSet::new();
+    let mut denied: HashSet<(&str, &str)> = HashSet::new();
+    for m in messages {
+        for c in &m.tool_calls {
+            if fresh_ids.contains(c.id.as_str()) {
+                continue;
+            }
+            if denied_ids.contains(c.id.as_str()) {
+                denied.insert((c.name.as_str(), c.arguments.as_str()));
+                continue;
+            }
+            if settled.contains(c.id.as_str()) {
+                continue;
+            }
+            outstanding.insert((c.name.as_str(), c.arguments.as_str()));
+        }
+    }
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    calls
+        .iter()
+        .map(|c| {
+            let key = (c.name.as_str(), c.args.as_str());
+            if denied.contains(&key) {
+                Some(DuplicateKind::Denied)
+            } else if outstanding.contains(&key) || !seen.insert(key) {
+                Some(DuplicateKind::Outstanding)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod duplicate_calls_tests {
+    use super::*;
+    use pantheon_api::capability::Capability;
+
+    fn mk_call(name: &str, args: &str) -> pantheon_agent::ToolCall {
+        pantheon_agent::ToolCall {
+            name: name.into(),
+            capability: Capability::Other(name.into()),
+            args: args.into(),
+        }
+    }
+
+    fn mk_ref(id: &str, name: &str, args: &str) -> ToolCallRef {
+        ToolCallRef {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        }
+    }
+
+    #[test]
+    fn queued_call_without_a_result_is_an_outstanding_duplicate() {
+        let messages = vec![Message::assistant_tool_calls(vec![mk_ref(
+            "c1",
+            "shell",
+            "{\"command\":\"ls\"}",
+        )])];
+        let calls = vec![mk_call("shell", "{\"command\":\"ls\"}")];
+        let refs = vec![mk_ref("c2", "shell", "{\"command\":\"ls\"}")];
+        assert_eq!(
+            duplicate_calls(&messages, &calls, &refs),
+            vec![Some(DuplicateKind::Outstanding)]
+        );
+    }
+
+    #[test]
+    fn settled_call_is_not_a_duplicate() {
+        let messages = vec![
+            Message::assistant_tool_calls(vec![mk_ref("c1", "shell", "{\"command\":\"ls\"}")]),
+            Message::tool("c1".to_string(), "total 4"),
+        ];
+        let calls = vec![mk_call("shell", "{\"command\":\"ls\"}")];
+        let refs = vec![mk_ref("c2", "shell", "{\"command\":\"ls\"}")];
+        assert_eq!(duplicate_calls(&messages, &calls, &refs), vec![None]);
+    }
+
+    #[test]
+    fn denied_call_is_a_denied_duplicate() {
+        let messages = vec![
+            Message::assistant_tool_calls(vec![mk_ref("c1", "shell", "{\"command\":\"rm x\"}")]),
+            Message::tool(
+                "c1".to_string(),
+                "denied by operator: this tool call was rejected and was not executed",
+            ),
+        ];
+        let calls = vec![mk_call("shell", "{\"command\":\"rm x\"}")];
+        let refs = vec![mk_ref("c2", "shell", "{\"command\":\"rm x\"}")];
+        assert_eq!(
+            duplicate_calls(&messages, &calls, &refs),
+            vec![Some(DuplicateKind::Denied)]
+        );
+    }
+
+    #[test]
+    fn different_arguments_are_different_work() {
+        let messages = vec![Message::assistant_tool_calls(vec![mk_ref(
+            "c1",
+            "shell",
+            "{\"command\":\"ls\"}",
+        )])];
+        let calls = vec![mk_call("shell", "{\"command\":\"pwd\"}")];
+        let refs = vec![mk_ref("c2", "shell", "{\"command\":\"pwd\"}")];
+        assert_eq!(duplicate_calls(&messages, &calls, &refs), vec![None]);
+    }
+
+    #[test]
+    fn second_repeat_inside_one_batch_is_outstanding() {
+        let messages: Vec<Message> = vec![];
+        let calls = vec![
+            mk_call("shell", "{\"command\":\"ls\"}"),
+            mk_call("shell", "{\"command\":\"ls\"}"),
+        ];
+        let refs = vec![
+            mk_ref("c1", "shell", "{\"command\":\"ls\"}"),
+            mk_ref("c2", "shell", "{\"command\":\"ls\"}"),
+        ];
+        assert_eq!(
+            duplicate_calls(&messages, &calls, &refs),
+            vec![None, Some(DuplicateKind::Outstanding)]
+        );
+    }
+
+    #[test]
+    fn a_persisted_batch_never_matches_itself() {
+        // The UI-publish path persists the assistant row before the
+        // dedup runs; the batch's own ids must not count as outstanding.
+        let messages = vec![Message::assistant_tool_calls(vec![mk_ref(
+            "c1",
+            "shell",
+            "{\"command\":\"ls\"}",
+        )])];
+        let calls = vec![mk_call("shell", "{\"command\":\"ls\"}")];
+        let refs = vec![mk_ref("c1", "shell", "{\"command\":\"ls\"}")];
+        assert_eq!(duplicate_calls(&messages, &calls, &refs), vec![None]);
+    }
+}
+
+#[cfg(test)]
+mod goal_continuation_tests {
+    use super::*;
+    use pantheon_api::goal::{Goal, GoalCriterion};
+    use pantheon_api::model::{
+        DecisionAnswer, DecisionRequest, DefaultModel, FallbackChain, Judge, ModelPolicy,
+        ReasoningLevel,
+    };
+
+    fn test_session() -> (Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::new(
+            dir.path().to_path_buf(),
+            Policy::baseline(),
+            ModelPolicy {
+                reasoning_budget: None,
+                reasoning: ReasoningLevel::default(),
+                default: DefaultModel {
+                    provider: "local".into(),
+                    model: "default".into(),
+                    key_env: None,
+                },
+                fallbacks: FallbackChain { fallbacks: vec![] },
+                auxiliaries: vec![],
+            },
+            SecretsBroker::from_system_env(),
+        )
+        .expect("session");
+        (session, dir)
+    }
+
+    fn set_goal(session: &Session, goal: Goal) {
+        *session.goal.lock().expect("goal lock") = Some(goal);
+    }
+
+    fn start_call(session: &Session, run_id: &str, call_id: &str, tool: &str) {
+        session
+            .supervisor
+            .emit(Event::AssistantMessage {
+                run_id: run_id.into(),
+                message: Message::assistant_tool_calls(vec![ToolCallRef {
+                    id: call_id.into(),
+                    name: tool.into(),
+                    arguments: "{}".into(),
+                }]),
+            })
+            .expect("assistant row");
+        session
+            .supervisor
+            .emit(Event::ToolStarted {
+                run_id: run_id.into(),
+                call_id: call_id.into(),
+                tool: tool.into(),
+                args: "{}".into(),
+                provenance: Provenance::system("test"),
+            })
+            .expect("tool started");
+    }
+
+    #[test]
+    fn no_goal_and_no_unfinished_calls_means_no_continuation() {
+        let (session, _dir) = test_session();
+        assert!(session.goal_continuation("run-1").is_none());
+    }
+
+    #[test]
+    fn goal_with_all_criteria_met_is_done() {
+        let (session, _dir) = test_session();
+        set_goal(
+            &session,
+            Goal {
+                objective: "fix the parser".into(),
+                criteria: vec![GoalCriterion {
+                    claim: "parser handles CRLF".into(),
+                    probe: "cargo test crlf".into(),
+                    evidence: Some("tests pass".into()),
+                }],
+                paused: false,
+            },
+        );
+        let cont = session
+            .goal_continuation("run-1")
+            .expect("a met goal continues nowhere");
+        assert_eq!(cont.verdict, GoalVerdict::Done);
+        assert!(!cont.judged, "no judge configured: criteria fallback");
+    }
+
+    #[test]
+    fn unfinished_call_keeps_the_run_working_and_names_the_tool() {
+        let (session, _dir) = test_session();
+        start_call(&session, "run-1", "c1", "shell");
+        let cont = session
+            .goal_continuation("run-1")
+            .expect("an unfinished call continues");
+        assert_eq!(cont.verdict, GoalVerdict::Continue);
+        assert!(cont.prompt.contains("shell"), "prompt: {}", cont.prompt);
+        assert!(!cont.judged);
+    }
+
+    #[test]
+    fn paused_goal_still_drains_its_queue_but_starts_nothing_new() {
+        let (session, _dir) = test_session();
+        set_goal(
+            &session,
+            Goal {
+                objective: "fix the parser".into(),
+                criteria: vec![],
+                paused: true,
+            },
+        );
+        assert!(
+            session.goal_continuation("run-1").is_none(),
+            "a paused goal alone never continues"
+        );
+        start_call(&session, "run-1", "c1", "shell");
+        let cont = session
+            .goal_continuation("run-1")
+            .expect("the queue still drains under a paused goal");
+        assert_eq!(cont.verdict, GoalVerdict::Continue);
+    }
+
+    #[test]
+    fn open_goal_without_a_judge_keeps_working_on_its_prompt() {
+        let (session, _dir) = test_session();
+        session.set_goal(Some("fix the parser".to_string()));
+        let cont = session
+            .goal_continuation("run-1")
+            .expect("an open goal continues");
+        assert_eq!(cont.verdict, GoalVerdict::Continue);
+        assert!(
+            cont.prompt.contains("fix the parser"),
+            "prompt: {}",
+            cont.prompt
+        );
+        assert!(!cont.judged);
+    }
+
+    struct StubJudge {
+        choice: Option<String>,
+    }
+
+    impl Judge for StubJudge {
+        fn decide(&self, req: &DecisionRequest) -> Result<DecisionAnswer, PantheonError> {
+            match &self.choice {
+                Some(choice) => Ok(DecisionAnswer::Route {
+                    choice: choice.clone(),
+                    confidence: 0.9,
+                }),
+                None => Err(PantheonError::new(
+                    "JUDGE_HTTP",
+                    pantheon_api::error::Layer::Agent,
+                    false,
+                    "judge down".to_string(),
+                    "check the judge endpoint".to_string(),
+                    "",
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn judge_verdict_maps_each_offered_choice() {
+        let goal = Goal::new("fix the parser");
+        for (choice, verdict) in [
+            ("done", GoalVerdict::Done),
+            ("continue", GoalVerdict::Continue),
+            ("blocked", GoalVerdict::Blocked),
+            ("wait", GoalVerdict::Wait),
+        ] {
+            let judge = StubJudge {
+                choice: Some(choice.to_string()),
+            };
+            let cont = judge_goal_verdict(&judge, "run-1", Some(&goal), &[], "last text")
+                .expect("a valid choice decides");
+            assert_eq!(cont.verdict, verdict, "choice {choice}");
+            assert!(cont.judged);
+        }
+    }
+
+    #[test]
+    fn judge_error_and_unknown_choice_fall_back() {
+        let goal = Goal::new("fix the parser");
+        let down = StubJudge { choice: None };
+        assert!(judge_goal_verdict(&down, "run-1", Some(&goal), &[], "last text").is_none());
+        let weird = StubJudge {
+            choice: Some("maybe".to_string()),
+        };
+        assert!(judge_goal_verdict(&weird, "run-1", Some(&goal), &[], "last text").is_none());
+    }
+
+    #[test]
+    fn three_judge_failures_pause_the_goal() {
+        let (session, _dir) = test_session();
+        session.set_goal(Some("fix the parser".to_string()));
+        assert!(!session.note_judge_failure());
+        assert!(!session.note_judge_failure());
+        assert!(session.note_judge_failure(), "third strike pauses");
+        assert!(
+            session.goal().expect("goal").paused,
+            "goal auto-paused after three failures"
+        );
     }
 }
 
@@ -9728,6 +10261,144 @@ pub fn rebuild_transcript(entries: Vec<pantheon_storage::LedgerEntry>) -> Vec<Tr
         }
     }
     out
+}
+
+/// The loop's verdict after a turn ends, from `goal_continuation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalVerdict {
+    /// The goal is met; the loop stops and the goal clears.
+    Done,
+    /// Keep working; `GoalContinuation::prompt` is the next turn's prompt.
+    Continue,
+    /// A real blocker: the loop stops and the goal auto-pauses.
+    Blocked,
+    /// Stop for now (the judge says to wait); the goal stays as is.
+    Wait,
+}
+
+/// What to do next after a turn, from `Session::goal_continuation`.
+/// One mechanism for the queue drain and the goal loop.
+#[derive(Debug, Clone)]
+pub struct GoalContinuation {
+    pub verdict: GoalVerdict,
+    /// The next turn's prompt when `verdict` is `Continue`; empty
+    /// otherwise.
+    pub prompt: String,
+    /// True when a judge model decided; false when the criteria/cap
+    /// fallback decided (no judge configured, or the judge failed).
+    pub judged: bool,
+}
+
+/// Ask the judge whether the goal is done, and what to do next. `None`
+/// when the judge errors or answers outside the offered choices: the
+/// caller falls back to the criteria check, it never invents a verdict.
+fn judge_goal_verdict(
+    judge: &dyn pantheon_api::model::Judge,
+    run_id: &str,
+    goal: Option<&pantheon_api::goal::Goal>,
+    unfinished: &[String],
+    last_text: &str,
+) -> Option<GoalContinuation> {
+    use pantheon_api::model::{DecisionPoint, DecisionRequest};
+    let choices = ["done", "continue", "blocked", "wait"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    let mut query = String::new();
+    if let Some(g) = goal {
+        query.push_str(&g.prompt_block());
+        query.push('\n');
+    }
+    if !unfinished.is_empty() {
+        query.push_str(&format!(
+            "Tool calls started but never completed: {}.\n",
+            unfinished.join(", ")
+        ));
+    }
+    query.push_str("The agent's last message was:\n");
+    query.push_str(last_text);
+    query.push_str(
+        "\nIs the goal done, should the agent continue, is it blocked, or should it wait?",
+    );
+    let req = DecisionRequest {
+        run_id: run_id.to_string(),
+        point: DecisionPoint::Other("goal_judge".to_string()),
+        query,
+        choices: choices.clone(),
+        context: None,
+    };
+    let answer = judge.decide(&req).ok()?;
+    let choice = answer.validated_route(&choices)?;
+    let verdict = match choice.as_str() {
+        "done" => GoalVerdict::Done,
+        "blocked" => GoalVerdict::Blocked,
+        "wait" => GoalVerdict::Wait,
+        _ => GoalVerdict::Continue,
+    };
+    let prompt = if verdict == GoalVerdict::Continue {
+        match goal {
+            Some(g) => format!(
+                "Continue working toward the goal: {}. Do not stop with a progress note; either make progress with tool calls or name the concrete blocker.",
+                g.objective.trim()
+            ),
+            None => "Continue the work: finish the outstanding calls or name the concrete blocker."
+                .to_string(),
+        }
+    } else {
+        String::new()
+    };
+    Some(GoalContinuation {
+        verdict,
+        prompt,
+        judged: true,
+    })
+}
+
+/// Tool names for unfinished call ids, resolved through the assistant
+/// `tool_calls` rows; the raw id when no row names it.
+fn unfinished_call_names(
+    entries: &[pantheon_storage::LedgerEntry],
+    unfinished: &[String],
+) -> Vec<String> {
+    unfinished
+        .iter()
+        .map(|id| {
+            entries
+                .iter()
+                .filter_map(|e| match &e.event {
+                    Event::AssistantMessage { message, .. } => message
+                        .tool_calls
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .map(|c| c.name.clone()),
+                    _ => None,
+                })
+                .next()
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect()
+}
+
+/// The last assistant message text in the run, capped for the judge
+/// query. Empty when the run has no assistant text yet.
+fn last_assistant_text(entries: &[pantheon_storage::LedgerEntry]) -> String {
+    const MAX_CHARS: usize = 2000;
+    let text = entries
+        .iter()
+        .rev()
+        .filter_map(|e| match &e.event {
+            Event::AssistantMessage { message, .. } if !message.content.trim().is_empty() => {
+                Some(message.content.clone())
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap_or_default();
+    if text.chars().count() <= MAX_CHARS {
+        text
+    } else {
+        text.chars().take(MAX_CHARS).collect()
+    }
 }
 
 /// Call ids that started and never completed.

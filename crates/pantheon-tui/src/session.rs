@@ -13351,6 +13351,69 @@ fn drain_queued_message(
     }
 }
 
+/// One continuation mechanism, shared by the queue drain (complaint 40)
+/// and the goal loop (complaint 41): after a turn ends, ask the runtime
+/// whether the goal is met, blocked, waiting, or still open. `Continue`
+/// starts the next turn with the runtime's prompt; anything else
+/// announces the outcome once and stops. Never fires for a turn the
+/// operator interrupted, for a run parked on approval, or while a queued
+/// message of theirs is waiting to go out instead (the caller checks
+/// `active_run` after the drain).
+fn maybe_continue_after_turn(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    was_interrupted: bool,
+) {
+    if was_interrupted || state.pending_approval.is_some() || state.pending_ui_approval.is_some() {
+        return;
+    }
+    let parked = session
+        .supervisor
+        .pending_approvals(&state.session_id)
+        .map(|p| !p.is_empty())
+        .unwrap_or(false);
+    if parked {
+        return;
+    }
+    let Some(cont) = session.goal_continuation(&state.session_id) else {
+        return;
+    };
+    match cont.verdict {
+        pantheon_runtime::session::GoalVerdict::Continue => {
+            // start_turn enforces the goal iteration budget; a refusal
+            // surfaces as a status line and the loop stops there.
+            let _ = start_turn(state, session, tx, cont.prompt);
+        }
+        pantheon_runtime::session::GoalVerdict::Done => {
+            let objective = state
+                .goal
+                .as_ref()
+                .map(|g| g.text.clone())
+                .unwrap_or_default();
+            state.goal = None;
+            session.set_goal(None);
+            if objective.is_empty() {
+                state.add_status("goal done".into());
+            } else {
+                state.add_status(format!("goal done: {objective}"));
+            }
+        }
+        pantheon_runtime::session::GoalVerdict::Blocked => {
+            if let Some(g) = state.goal.as_mut() {
+                g.paused = true;
+            }
+            session.set_goal_paused(true);
+            state.add_status("goal blocked - paused; /goal resume to keep going".into());
+        }
+        pantheon_runtime::session::GoalVerdict::Wait => {
+            state.add_status(
+                "goal waiting - stopping here; the loop resumes on the next turn".into(),
+            );
+        }
+    }
+}
+
 /// Resume a parked run after a decision (approval granted / clarify
 /// answered): `chat_turn` with an empty message rebuilds from the ledger
 /// and continues the loop on a worker thread. Shared by the approval and
@@ -14216,6 +14279,10 @@ fn tui_loop(
                 }
                 TuiEvent::Runtime(re) => state.handle_runtime_event(&re),
                 TuiEvent::TurnComplete { run_id } => {
+                    // Capture the interrupt flag before `on_turn_complete`
+                    // clears it below: a turn the operator stopped must
+                    // never auto-continue.
+                    let was_interrupted = state.interrupted;
                     // Steering that arrived after the turn's last boundary
                     // was never delivered: fold it into the queued
                     // follow-up so it isn't silently lost. It goes out
@@ -14257,6 +14324,12 @@ fn tui_loop(
                         // A message typed while the turn ran goes out now,
                         // to the currently selected run.
                         drain_queued_message(state, &session, tx);
+                        // No queued message of the operator's took the turn:
+                        // the shared continuation mechanism decides whether
+                        // the goal or an unfinished queue keeps working.
+                        if state.active_run.is_none() {
+                            maybe_continue_after_turn(state, &session, tx, was_interrupted);
+                        }
                         // Titles/busy badges may have changed.
                         refresh_tabs(state, &session);
                         // Automatic reflection: every `auto_turns`
@@ -23255,6 +23328,98 @@ mod slash_dispatch_tests {
             s.blocks.last().map(|b| &b.kind),
             Some(BlockKind::Status(t)) if t.contains("resumed other-run")
         ));
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> (TuiState, Arc<Session>, std::sync::mpsc::Sender<TuiEvent>) {
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-continue-tui-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let policy = pantheon_api::capability::Policy::baseline();
+        let model_policy = pantheon_api::model::ModelPolicy {
+            default: pantheon_api::model::DefaultModel {
+                provider: "test".into(),
+                model: "test".into(),
+                key_env: None,
+            },
+            fallbacks: Default::default(),
+            auxiliaries: Vec::new(),
+            reasoning: pantheon_api::model::ReasoningLevel::Off,
+            reasoning_budget: None,
+        };
+        let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
+        let session = Arc::new(Session::new(dir, policy, model_policy, secrets).expect("session"));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let state = TuiState::new("test-session".to_string(), "test/test".to_string(), 0);
+        (state, session, tx)
+    }
+
+    fn last_status(state: &TuiState) -> Option<&str> {
+        match state.blocks.last().map(|b| &b.kind) {
+            Some(BlockKind::Status(t)) => Some(t.as_str()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn done_goal_clears_on_both_sides_and_announces_once() {
+        let (mut s, sess, tx) = fixture("done");
+        *sess.goal.lock().expect("goal lock") = Some(pantheon_api::goal::Goal {
+            objective: "fix the parser".into(),
+            criteria: vec![pantheon_api::goal::GoalCriterion {
+                claim: "parser handles CRLF".into(),
+                probe: "cargo test crlf".into(),
+                evidence: Some("tests pass".into()),
+            }],
+            paused: false,
+        });
+        s.goal = Some(ActiveGoal {
+            text: "fix the parser".into(),
+            iterations_used: 1,
+            max_iterations: 5,
+            paused: false,
+            criteria: Vec::new(),
+        });
+        maybe_continue_after_turn(&mut s, &sess, &tx, false);
+        assert!(s.goal.is_none(), "TUI goal clears on done");
+        assert!(sess.goal().is_none(), "runtime goal clears on done");
+        assert_eq!(s.active_run, None, "done starts no turn");
+        assert!(
+            last_status(&s).is_some_and(|t| t.contains("goal done: fix the parser")),
+            "announced: {:?}",
+            last_status(&s)
+        );
+    }
+
+    #[test]
+    fn no_goal_means_no_continuation() {
+        let (mut s, sess, tx) = fixture("none");
+        maybe_continue_after_turn(&mut s, &sess, &tx, false);
+        assert_eq!(s.active_run, None);
+        assert!(s.goal.is_none());
+    }
+
+    #[test]
+    fn interrupted_turn_never_auto_continues() {
+        let (mut s, sess, tx) = fixture("interrupted");
+        sess.set_goal(Some("fix the parser".to_string()));
+        s.goal = Some(ActiveGoal {
+            text: "fix the parser".into(),
+            iterations_used: 0,
+            max_iterations: 5,
+            paused: false,
+            criteria: Vec::new(),
+        });
+        maybe_continue_after_turn(&mut s, &sess, &tx, true);
+        assert_eq!(s.active_run, None, "an interrupted turn stays stopped");
+        assert!(s.goal.is_some(), "the goal itself survives the interrupt");
     }
 }
 
