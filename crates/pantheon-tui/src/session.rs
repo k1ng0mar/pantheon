@@ -13088,16 +13088,18 @@ fn tui_loop(
                         }
                         KeyCode::Enter => {
                             if let Some(row) = state.take_model_selection() {
-                                // The row already carries the live
-                                // context limit the provider reported
-                                // for this model, if it reported one.
+                                // The row came from the provider's own
+                                // live list, with the live context
+                                // limit it reported, if any.
                                 apply_model_switch(
                                     state,
                                     &session,
                                     &row.provider_id,
                                     &row.provider_label,
                                     &row.model_id,
-                                    row.ctx.map(|c| c as u64),
+                                    LiveModelCheck::Listed {
+                                        context_limit: row.ctx.map(|c| c as u64),
+                                    },
                                 );
                             }
                         }
@@ -14869,19 +14871,39 @@ fn parse_model_args(rest: &str, current_provider: &str) -> Option<(String, Strin
     }
 }
 
-/// Context limit for one model from the provider's own live `/models`
-/// list. None when the provider has no key on file, the fetch fails, or
-/// the model is not in the live list. Callers treat None as "unknown",
-/// never as "no window". One bounded request, the same kind the picker
-/// already makes on Enter.
-fn live_model_context_limit(provider: &str, model: &str) -> Option<u64> {
+/// What the provider's own live `/models` list said about one model.
+/// Live first, the embedded catalog is fallback only. There is no
+/// hosted manifest to fetch, so the provider's own live list is the
+/// only live source; the no-remote-refresh reason in `catalog.rs` stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LiveModelCheck {
+    /// No live answer: no key on file, the fetch failed, or the caller
+    /// never asked. The catalog is the only fallback.
+    Unknown,
+    /// The live list was fetched and contains the model, with the
+    /// context limit the provider reported for it, if any.
+    Listed { context_limit: Option<u64> },
+    /// The live list was fetched and does not contain the model.
+    NotListed,
+}
+
+/// Live check for one model: the provider's own `/models` answer, or
+/// `Unknown` when there is no key on file or the fetch fails. One
+/// bounded request, the same kind the picker already makes on Enter.
+fn live_model_check(provider: &str, model: &str) -> LiveModelCheck {
     let data_dir = crate::terminal::data_dir();
-    let live_provider = live::find(&data_dir, provider)?;
-    let models = live_provider.models(&data_dir).ok()?;
-    models
-        .into_iter()
-        .find(|m| m.id == model)
-        .and_then(|m| m.context_limit)
+    let Some(live_provider) = live::find(&data_dir, provider) else {
+        return LiveModelCheck::Unknown;
+    };
+    let Ok(models) = live_provider.models(&data_dir) else {
+        return LiveModelCheck::Unknown;
+    };
+    match models.into_iter().find(|m| m.id == model) {
+        Some(m) => LiveModelCheck::Listed {
+            context_limit: m.context_limit,
+        },
+        None => LiveModelCheck::NotListed,
+    }
 }
 
 fn apply_model_switch(
@@ -14890,7 +14912,7 @@ fn apply_model_switch(
     provider: &str,
     provider_label: &str,
     model: &str,
-    live_context_limit: Option<u64>,
+    live_check: LiveModelCheck,
 ) {
     // `custom:<name>` is config sugar; the runtime and the key env want the
     // canonical id.
@@ -14907,11 +14929,16 @@ fn apply_model_switch(
     // and new models ship constantly, so an id it never heard of is not
     // a typo and is never warned about here. A typo fails at the
     // provider with a real error, which is cheaper than warning on
-    // every new model (complaint 27). The window comes from the catalog
-    // when known, else from the provider's own live `/models` answer
-    // when the caller had one; only when neither reports a limit is
-    // the window unknown.
-    let context_limit = meta.context_limit.map(|c| c as u64).or(live_context_limit);
+    // every new model (complaint 27). Live first, the catalog as
+    // fallback. The window comes from the live answer when it has one
+    // — context comes from live provider APIs, not the catalog file —
+    // else from the catalog;
+    // only when neither reports a limit is the window unknown.
+    let live_limit = match live_check {
+        LiveModelCheck::Listed { context_limit } => context_limit,
+        _ => None,
+    };
+    let context_limit = live_limit.or(meta.context_limit.map(|c| c as u64));
     match context_limit {
         Some(limit) => state.tokens_max = limit.min(u32::MAX as u64) as u32,
         None => {
@@ -14922,6 +14949,23 @@ fn apply_model_switch(
             state.add_status(format!(
                 "warning: no known context window for {provider}/{model}; transcript fitting is disabled until the provider reports one"
             ));
+        }
+    }
+    // Soft accept: an undeclared model is never
+    // a warning and never a block. When the model is in neither the
+    // live list nor the catalog, say so plainly and that it may still
+    // work — the provider is the judge, not Pantheon. A model the
+    // catalog knows needs no note: the catalog is the fallback and it
+    // answered. A model the live list contains needs no note either.
+    if !pantheon_providers::catalog::model_known(provider, model) {
+        match live_check {
+            LiveModelCheck::Listed { .. } => {}
+            LiveModelCheck::NotListed => state.add_status(format!(
+                "note: {model} was not found in {provider}'s live model listing. The model may still work if the provider accepts it"
+            )),
+            LiveModelCheck::Unknown => state.add_status(format!(
+                "note: {model} was not found in the {provider} catalog and the live model list was unreachable. The model may still work if it exists on the provider"
+            )),
         }
     }
     // A live /tokens cap set for the previous model survives the
@@ -16450,22 +16494,20 @@ fn handle_slash_inner(
             return;
         };
         let label = provider_display(&provider);
-        // The catalog is metadata, not a whitelist: a model it never
-        // heard of (a new release) still switches. When the catalog has
-        // no context limit for it, ask the provider's own `/models`
-        // list before saying the window is unknown — one bounded
-        // request, only in the case where the answer changes the
-        // outcome. No key on file or a failed fetch means unknown,
-        // not "no window".
-        let live_limit = if pantheon_providers::catalog::model_meta(&provider, &model)
-            .context_limit
-            .is_some()
-        {
-            None
+        // Live first, catalog as fallback: when the catalog already
+        // knows the model it answers the switch (accept + metadata)
+        // and no live fetch is needed, so a known-model switch stays
+        // instant. When it does not know the model, ask the provider's
+        // own `/models` list before saying anything about it — one
+        // bounded request, only in the case where the answer changes
+        // the outcome. No key on file or a failed fetch means the live
+        // answer is unknown, and the catalog fallback decides.
+        let live_check = if pantheon_providers::catalog::model_known(&provider, &model) {
+            LiveModelCheck::Unknown
         } else {
-            live_model_context_limit(&provider, &model)
+            live_model_check(&provider, &model)
         };
-        apply_model_switch(state, session, &provider, &label, &model, live_limit);
+        apply_model_switch(state, session, &provider, &label, &model, live_check);
         return;
     }
     if cmd == "/reasoning" {
@@ -20015,7 +20057,7 @@ mod slash_dispatch_tests {
     /// needs a `Session` (supervisor, budget, secrets), so these tests
     /// drive the same entry the Enter key drives, not a copy of a
     /// handler. No network, no provider calls, with one exception:
-    /// a typed `/model` to a model the catalog has no limit for
+    /// a typed `/model` to a model the catalog does not know
     /// consults the provider's live `/models` list when a key is on
     /// file; with no key on file it resolves locally like everything
     /// else. The scratch dir is per-test; the live
@@ -20113,15 +20155,37 @@ mod slash_dispatch_tests {
                 .any(|l| l.contains("warning: no known context window for openai/testers")),
             "unknown model with no live limit must still warn about fitting: {all:?}"
         );
+        // Soft accept, not a warning: live unreachable
+        // and not in the catalog, so the note says it may still work.
+        assert!(
+            all.iter().any(|l| l.contains(
+                "note: testers was not found in the openai catalog and the live model list was unreachable"
+            )),
+            "unreachable live list plus unknown model must soft-accept with a note: {all:?}"
+        );
+        assert!(
+            all.iter().any(|l| l.contains("may still work")),
+            "the soft-accept note must say it may still work: {all:?}"
+        );
     }
 
     #[test]
     fn picker_model_switch_uses_the_live_context_limit() {
         // A model the static catalog never heard of, present in the
         // provider's live list with a limit: no declared-models
-        // warning, no fitting warning, and the live limit is used.
+        // warning, no fitting warning, no soft-accept note, and the
+        // live limit is used.
         let (mut s, sess, _tx) = fixture("model-picker");
-        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "testers", Some(200_000));
+        apply_model_switch(
+            &mut s,
+            &sess,
+            "openai",
+            "OpenAI",
+            "testers",
+            LiveModelCheck::Listed {
+                context_limit: Some(200_000),
+            },
+        );
         let all = all_lines(&s);
         assert!(
             !all.iter()
@@ -20131,6 +20195,10 @@ mod slash_dispatch_tests {
         assert!(
             !all.iter().any(|l| l.contains("no known context window")),
             "a live-reported limit must not get the fitting warning: {all:?}"
+        );
+        assert!(
+            !all.iter().any(|l| l.contains("was not found")),
+            "a live-listed model must not get a soft-accept note: {all:?}"
         );
         assert_eq!(s.tokens_max, 200_000, "live limit was not used: {all:?}");
         assert!(
@@ -20143,19 +20211,60 @@ mod slash_dispatch_tests {
     #[test]
     fn known_catalog_model_keeps_its_metadata() {
         let (mut s, sess, _tx) = fixture("model-known");
-        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "gpt-4o", None);
+        apply_model_switch(
+            &mut s,
+            &sess,
+            "openai",
+            "OpenAI",
+            "gpt-4o",
+            LiveModelCheck::Unknown,
+        );
         let all = all_lines(&s);
         assert_eq!(s.tokens_max, 128_000, "catalog limit was not used: {all:?}");
         assert!(
             !all.iter().any(|l| l.contains("no known context window")),
             "a catalog-known model must not warn about fitting: {all:?}"
         );
+        assert!(
+            !all.iter().any(|l| l.contains("was not found")),
+            "a catalog-known model must not get a soft-accept note: {all:?}"
+        );
+    }
+
+    #[test]
+    fn live_limit_wins_over_the_catalog_limit() {
+        // Context comes from live provider APIs, not the catalog file:
+        // a live-reported limit beats the catalog's stale one.
+        let (mut s, sess, _tx) = fixture("model-live-wins");
+        apply_model_switch(
+            &mut s,
+            &sess,
+            "openai",
+            "OpenAI",
+            "gpt-4o",
+            LiveModelCheck::Listed {
+                context_limit: Some(500_000),
+            },
+        );
+        assert_eq!(
+            s.tokens_max,
+            500_000,
+            "live limit must win: {all:?}",
+            all = all_lines(&s)
+        );
     }
 
     #[test]
     fn unknown_model_with_no_live_limit_still_warns_about_fitting() {
         let (mut s, sess, _tx) = fixture("model-unknown");
-        apply_model_switch(&mut s, &sess, "openai", "OpenAI", "testers", None);
+        apply_model_switch(
+            &mut s,
+            &sess,
+            "openai",
+            "OpenAI",
+            "testers",
+            LiveModelCheck::Unknown,
+        );
         let all = all_lines(&s);
         assert_eq!(s.tokens_max, 0, "unknown window must leave tokens_max at 0");
         assert!(
@@ -20167,6 +20276,44 @@ mod slash_dispatch_tests {
             !all.iter()
                 .any(|l| l.contains("is not in openai's declared models")),
             "even with no live data, the catalog must never warn: {all:?}"
+        );
+        assert!(
+            all.iter().any(|l| l.contains(
+                "note: testers was not found in the openai catalog and the live model list was unreachable"
+            )),
+            "unreachable live list plus unknown model must soft-accept with a note: {all:?}"
+        );
+    }
+
+    #[test]
+    fn live_list_without_the_model_soft_accepts_with_a_note() {
+        // Live list fetched and the model is not in it, and the catalog
+        // does not know it either: soft-accept with a note, never a
+        // warning, and the fitting warning still fires (no limit known).
+        let (mut s, sess, _tx) = fixture("model-not-listed");
+        apply_model_switch(
+            &mut s,
+            &sess,
+            "openai",
+            "OpenAI",
+            "testers",
+            LiveModelCheck::NotListed,
+        );
+        let all = all_lines(&s);
+        assert_eq!(s.tokens_max, 0, "unknown window must leave tokens_max at 0");
+        assert!(
+            all.iter()
+                .any(|l| l.contains("note: testers was not found in openai's live model listing")),
+            "a model missing from the live list must soft-accept with a note: {all:?}"
+        );
+        assert!(
+            all.iter().any(|l| l.contains("may still work")),
+            "the soft-accept note must say it may still work: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|l| l.contains("warning: no known context window for openai/testers")),
+            "no limit from either source must still warn about fitting: {all:?}"
         );
     }
 
