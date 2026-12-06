@@ -28,7 +28,8 @@ Say that, do not just hammer the public server.
 
 ## Commands
 
-`scripts/geocode.sh <command> ...`:
+Run the `geocode` entry through the `skill_exec` tool. It takes one
+subcommand:
 
 ```sh
 scripts/geocode.sh geocode "10 Downing Street, London"

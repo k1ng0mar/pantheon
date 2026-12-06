@@ -26,14 +26,17 @@ syntax; your job is to judge the results and never claim more than you read.
 
 ## How to use it
 
-1. Search with `arxiv-search`. Narrow with prefixes: `all:`, `ti:` for
+1. Search with `arxiv-search`, run through the `skill_exec` tool.
+   Narrow with prefixes: `all:`, `ti:` for
    title, `au:` for author, `abs:` for abstract, `cat:` for subject
    (for example `cat:cs.AI`).
 2. Read the ids, titles, dates, and abstracts that come back. Shortlist
    the ones that actually match the question, not the catchiest titles.
-3. Fetch full metadata for the shortlist with `arxiv-fetch`.
-4. For full text, download the PDF link the helper prints and read it
-   with the file tools. The helper does not do that part.
+3. Fetch full metadata for the shortlist with `arxiv-fetch`, also
+   through `skill_exec`.
+4. For full text, download the PDF link the helper prints. Pantheon has
+   no PDF reader, so reading it needs an external extractor run through
+   the shell. The helper does not do that part.
 5. Cite a paper as `arXiv:YYMM.NNNNN` with title and authors, and only
    say what the abstract or the PDF you read actually says.
 
