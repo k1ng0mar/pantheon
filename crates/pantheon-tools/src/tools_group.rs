@@ -1577,13 +1577,20 @@ pub mod code_mode {
     //! the outer `execute` tool is a host-mediated stub; the runtime intercepts
     //! it and calls [`execute`] with the real registry + policy. keeps the
     //! registry immutable and avoids a self-referential tool closure.
+    //!
+    //! state: the free [`execute`] builds a fresh realm per call, so nothing
+    //! survives it. [`CodeSession`] keeps one realm for a whole session,
+    //! so variables and functions declared by one call are visible to the
+    //! next until the session resets it at turn end.
 
     use crate::tools::{tool_err, ToolCallContext, ToolRegistry};
     use pantheon_api::capability::Policy;
     use pantheon_api::error::{Layer, PantheonError};
     use pantheon_api::message::ToolSchema;
-    use rquickjs::{Context, Function, Runtime};
+    use pantheon_secrets::RedactionRegistry;
+    use rquickjs::{Coerced, Context, Ctx, FromJs, Function, Runtime, Value};
     use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     /// the bridge callbacks are `'static` QuickJS functions but only run
@@ -1693,6 +1700,28 @@ pub mod code_mode {
         args_json: &str,
         call: Option<ToolCallContext>,
     ) -> Result<String, PantheonError> {
+        let (code, timeout) = parse_args(args_json)?;
+        run_js(registry, policy, &code, timeout, call)
+    }
+
+    /// like [`execute_with_context`], but runs on a persistent realm so
+    /// variables and state survive between calls. `redaction`, when given,
+    /// scrubs the returned text (and any JS error text) before it leaves
+    /// Code Mode, so a nested tool result cannot carry a registered secret
+    /// into the transcript.
+    pub fn execute_with_session(
+        session: &CodeSession,
+        registry: &ToolRegistry,
+        policy: &Policy,
+        args_json: &str,
+        call: Option<ToolCallContext>,
+        redaction: Option<&RedactionRegistry>,
+    ) -> Result<String, PantheonError> {
+        let (code, timeout) = parse_args(args_json)?;
+        session.eval(registry, policy, &code, timeout, call, redaction)
+    }
+
+    fn parse_args(args_json: &str) -> Result<(String, Duration), PantheonError> {
         let v: serde_json::Value = serde_json::from_str(args_json).map_err(|e| {
             tool_err(
                 "CODE_BAD_ARGS",
@@ -1711,6 +1740,7 @@ pub mod code_mode {
                 "pass {\"code\": \"...\"}",
             )
         })?;
+        let code = code.to_string();
         if code.trim().is_empty() {
             return Err(tool_err(
                 "CODE_EMPTY",
@@ -1735,59 +1765,133 @@ pub mod code_mode {
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
                 .clamp(100, MAX_TIMEOUT_MS),
         );
-        run_js(registry, policy, code, timeout, call)
+        Ok((code, timeout))
     }
 
-    fn run_js(
-        registry: &ToolRegistry,
-        policy: &Policy,
-        code: &str,
-        timeout: Duration,
-        call: Option<ToolCallContext>,
-    ) -> Result<String, PantheonError> {
+    /// one QuickJS realm shared by every `execute` call in a turn.
+    /// variables, functions, and anything else a call declares are visible
+    /// to the next call until the session drops the realm at turn end.
+    /// cheap to clone: clones share the one realm and the eval lock.
+    #[derive(Clone)]
+    pub struct CodeSession {
+        ctx: Context,
+        /// serializes whole evals. tool batches run on several threads, and
+        /// the `__pantheon_logs` global and the per-call bridge install must
+        /// not interleave between two calls on the same realm.
+        lock: Arc<Mutex<()>>,
+    }
+
+    impl CodeSession {
+        pub fn new() -> Result<Self, PantheonError> {
+            let (_rt, ctx) = new_context()?;
+            Ok(Self {
+                ctx,
+                lock: Arc::new(Mutex::new(())),
+            })
+        }
+
+        /// run one snippet on this realm. `redaction`, when given, scrubs
+        /// the returned text (and any JS error text) before it leaves.
+        pub fn eval(
+            &self,
+            registry: &ToolRegistry,
+            policy: &Policy,
+            code: &str,
+            timeout: Duration,
+            call: Option<ToolCallContext>,
+            redaction: Option<&RedactionRegistry>,
+        ) -> Result<String, PantheonError> {
+            // a poisoned lock means an earlier eval panicked mid-run and
+            // the realm may be half-written: fail closed, the turn-end
+            // reset drops the realm.
+            let _guard = self
+                .lock
+                .lock()
+                .map_err(|_| code_err("CODE_RUNTIME", "Code Mode realm is unavailable".into()))?;
+            eval_in_context(
+                self.ctx.runtime(),
+                &self.ctx,
+                registry,
+                policy,
+                code,
+                timeout,
+                call,
+                redaction,
+            )
+        }
+    }
+
+    /// setup script, run before every call: console, tools, and the log
+    /// sink. everything lives on `globalThis` as a property, not a lexical
+    /// binding, so re-running it never trips a redeclaration error, and a
+    /// snippet that overwrote `console` or `tools` cannot break the next
+    /// call.
+    const CODE_SETUP: &str = r#"
+globalThis.__pantheon_logs = [];
+globalThis.__pantheon_fmt = (x) => {
+  if (typeof x === "string") return x;
+  try { return JSON.stringify(x); } catch (_e) { return String(x); }
+};
+globalThis.console = {
+  log: (...args) => globalThis.__pantheon_logs.push(args.map(globalThis.__pantheon_fmt).join(" ")),
+  error: (...args) => globalThis.__pantheon_logs.push(args.map(globalThis.__pantheon_fmt).join(" ")),
+};
+globalThis.tools = {
+  call: (name, args) => {
+    const raw = globalThis.__pantheon_call(String(name), typeof args === "string" ? args : JSON.stringify(args ?? {}));
+    const env = JSON.parse(raw);
+    if (!env.ok) throw new Error(env.error);
+    return env.result;
+  },
+  names: () => JSON.parse(globalThis.__pantheon_names()),
+};
+"#;
+
+    /// a fresh realm. the returned runtime is kept alive by the context,
+    /// which clones it; callers that need the runtime (interrupt handler)
+    /// use `ctx.runtime()`. the bridge and setup run per call inside
+    /// [`eval_in_context`], so a snippet that overwrote them cannot break
+    /// the next call.
+    fn new_context() -> Result<(Runtime, Context), PantheonError> {
         let rt = Runtime::new().map_err(|e| code_err("CODE_RUNTIME", e.to_string()))?;
         rt.set_memory_limit(64 * 1024 * 1024);
         rt.set_max_stack_size(512 * 1024);
-        let deadline = Instant::now() + timeout;
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
         let ctx = Context::full(&rt).map_err(|e| code_err("CODE_CONTEXT", e.to_string()))?;
-        let _ctx_guard = install_ctx(registry, policy, call);
+        Ok((rt, ctx))
+    }
 
-        ctx.with(|ctx| {
-        let host_call = Function::new(
-            ctx.clone(),
-            |name: String, args: String| -> String {
-                if name == CODE_MODE_TOOL {
-                    return serde_json::json!({
-                        "ok": false,
-                        "error": "recursive execute is not allowed"
-                    })
-                    .to_string();
+    /// install the host bridge globals on a fresh context. the callbacks
+    /// read the thread-local CODE_CTX, so they serve whichever call is
+    /// running; nothing about the registry or policy is captured here.
+    fn install_bridge(ctx: &Ctx) -> Result<(), PantheonError> {
+        let host_call = Function::new(ctx.clone(), |name: String, args: String| -> String {
+            if name == CODE_MODE_TOOL {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": "recursive execute is not allowed"
+                })
+                .to_string();
+            }
+            let Some(result) = with_ctx(|registry, policy, call| match call {
+                Some(call) => {
+                    registry.execute_gated_with_context(policy, &name, &args, call.clone())
                 }
-                let Some(result) = with_ctx(|registry, policy, call| match call {
-                    Some(call) => registry.execute_gated_with_context(
-                        policy,
-                        &name,
-                        &args,
-                        call.clone(),
-                    ),
-                    None => registry.execute_gated(policy, &name, &args),
-                }) else {
-                    return serde_json::json!({
-                        "ok": false,
-                        "error": "Code Mode bridge is not installed"
-                    })
-                    .to_string();
-                };
-                match result {
-                    Ok(out) => {
-                        let out = truncate(out, MAX_RESULT_BYTES);
-                        serde_json::json!({"ok": true, "result": out}).to_string()
-                    }
-                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+                None => registry.execute_gated(policy, &name, &args),
+            }) else {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": "Code Mode bridge is not installed"
+                })
+                .to_string();
+            };
+            match result {
+                Ok(out) => {
+                    let out = truncate(out, MAX_RESULT_BYTES);
+                    serde_json::json!({"ok": true, "result": out}).to_string()
                 }
-            },
-        )
+                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            }
+        })
         .map_err(|e| code_err("CODE_BRIDGE", e.to_string()))?;
         ctx.globals()
             .set("__pantheon_call", host_call)
@@ -1811,105 +1915,134 @@ pub mod code_mode {
         ctx.globals()
             .set("__pantheon_names", host_names)
             .map_err(|e| code_err("CODE_BRIDGE", e.to_string()))?;
+        Ok(())
+    }
 
-        let code_literal = serde_json::to_string(code)
-            .map_err(|e| code_err("CODE_ARGS", e.to_string()))?;
-        let source = format!(
-            r#"
-const __pantheon_logs = [];
-const __pantheon_fmt = (x) => {{
-  if (typeof x === "string") return x;
-  try {{ return JSON.stringify(x); }} catch (_e) {{ return String(x); }}
-}};
-globalThis.console = {{
-  log: (...args) => __pantheon_logs.push(args.map(__pantheon_fmt).join(" ")),
-  error: (...args) => __pantheon_logs.push(args.map(__pantheon_fmt).join(" ")),
-}};
-globalThis.tools = {{
-  call: (name, args) => {{
-    const raw = __pantheon_call(String(name), typeof args === "string" ? args : JSON.stringify(args ?? {{}}));
-    const env = JSON.parse(raw);
-    if (!env.ok) throw new Error(env.error);
-    return env.result;
-  }},
-  names: () => JSON.parse(__pantheon_names()),
-}};
-let __pantheon_out;
-try {{
-  const __pantheon_value = eval({code_literal});
-  __pantheon_out = {{
-    ok: true,
-    result: __pantheon_value === undefined ? null : __pantheon_value,
-  }};
-}} catch (e) {{
-  __pantheon_out = {{ ok: false, error: String(e) }};
-}}
-__pantheon_out.logs = __pantheon_logs;
-globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
-"#
-        );
-        ctx.eval::<(), _>(source)
-            .map_err(|e| code_err("CODE_EVAL", format!("{e}")))?;
-        let raw: String = ctx
-            .eval("globalThis.__pantheon_raw")
-            .map_err(|e| code_err("CODE_EVAL", format!("{e}")))?;
-        let envelope: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            code_err(
-                "CODE_RESULT",
-                format!("Code Mode returned invalid JSON: {e}"),
-            )
+    fn run_js(
+        registry: &ToolRegistry,
+        policy: &Policy,
+        code: &str,
+        timeout: Duration,
+        call: Option<ToolCallContext>,
+    ) -> Result<String, PantheonError> {
+        let (rt, ctx) = new_context()?;
+        eval_in_context(&rt, &ctx, registry, policy, code, timeout, call, None)
+    }
+
+    /// run one snippet on a realm: install the bridge context, arm the
+    /// deadline, run the snippet as a script, render the outcome.
+    /// `redaction`, when given, scrubs the text that leaves (result and
+    /// error alike).
+    fn eval_in_context(
+        rt: &Runtime,
+        ctx: &Context,
+        registry: &ToolRegistry,
+        policy: &Policy,
+        code: &str,
+        timeout: Duration,
+        call: Option<ToolCallContext>,
+        redaction: Option<&RedactionRegistry>,
+    ) -> Result<String, PantheonError> {
+        let deadline = Instant::now() + timeout;
+        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+        let _ctx_guard = install_ctx(registry, policy, call);
+
+        // the snippet runs as a script, not through eval(): top-level
+        // `let` / `const` / `function` declarations in a script land in
+        // the realm's global environment and survive until the next call.
+        // eval() would scope them to the one call instead. the bridge and
+        // console are reinstalled first, so a snippet that overwrote them
+        // cannot break the next call.
+        let (ok, mut out, logs) = ctx.with(|ctx| {
+            install_bridge(&ctx)?;
+            ctx.eval::<(), _>(CODE_SETUP)
+                .map_err(|e| code_err("CODE_BRIDGE", format!("{e}")))?;
+            let (ok, text) = match ctx.eval::<Value, _>(code) {
+                Ok(value) => (true, result_to_string(&ctx, value)?),
+                Err(_) => {
+                    let thrown = ctx.catch();
+                    let msg = Coerced::<String>::from_js(&ctx, thrown)
+                        .map(|c| c.0)
+                        .unwrap_or_else(|_| "JavaScript execution failed".to_string());
+                    (false, msg)
+                }
+            };
+            let logs: Vec<String> = ctx
+                .globals()
+                .get("__pantheon_logs")
+                .map_err(|e| code_err("CODE_EVAL", format!("{e}")))?;
+            Ok((ok, text, logs))
         })?;
-        if !envelope.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let error = envelope
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("JavaScript execution failed");
-            let logs = render_logs(&envelope);
+        if !ok {
+            let cause = if logs.is_empty() {
+                out
+            } else {
+                format!("{out}\n{}", render_logs(&logs))
+            };
             return Err(tool_err(
                 "CODE_EVAL",
                 Layer::Execution,
                 false,
-                if logs.is_empty() {
-                    error.to_string()
-                } else {
-                    format!("{error}\n{logs}")
-                },
+                scrub(redaction, cause),
                 "fix the JavaScript and retry",
             ));
         }
-        let mut out = match envelope.get("result") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Null) | None => String::new(),
-            Some(other) => serde_json::to_string_pretty(other).unwrap_or_default(),
-        };
-        let logs = render_logs(&envelope);
         if !logs.is_empty() {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&logs);
+            out.push_str(&render_logs(&logs));
         }
         if out.is_empty() {
             out.push_str("(no result)");
         }
-        Ok(truncate(out, MAX_RESULT_BYTES))
-    })
+        Ok(truncate(scrub(redaction, out), MAX_RESULT_BYTES))
     }
 
-    fn render_logs(envelope: &serde_json::Value) -> String {
-        let Some(logs) = envelope.get("logs").and_then(|v| v.as_array()) else {
-            return String::new();
-        };
+    /// the snippet's final value as model-facing text: strings verbatim,
+    /// nothing for undefined/null, pretty JSON for the rest.
+    fn result_to_string<'a>(ctx: &Ctx<'a>, value: Value<'a>) -> Result<String, PantheonError> {
+        if value.is_string() {
+            let s = rquickjs::String::from_js(ctx, value)
+                .map_err(|e| code_err("CODE_RESULT", format!("{e}")))?;
+            return s
+                .to_string()
+                .map_err(|e| code_err("CODE_RESULT", format!("{e}")));
+        }
+        if value.is_undefined() || value.is_null() {
+            return Ok(String::new());
+        }
+        match ctx
+            .json_stringify(value)
+            .map_err(|e| code_err("CODE_EVAL", format!("{e}")))?
+        {
+            Some(s) => {
+                let json = s
+                    .to_string()
+                    .map_err(|e| code_err("CODE_RESULT", format!("{e}")))?;
+                let parsed: serde_json::Value = serde_json::from_str(&json)
+                    .map_err(|e| code_err("CODE_RESULT", format!("{e}")))?;
+                Ok(serde_json::to_string_pretty(&parsed).unwrap_or(json))
+            }
+            None => Ok(String::new()),
+        }
+    }
+
+    fn scrub(redaction: Option<&RedactionRegistry>, text: String) -> String {
+        match redaction {
+            Some(registry) => registry.scrub(&text),
+            None => text,
+        }
+    }
+
+    fn render_logs(logs: &[String]) -> String {
         if logs.is_empty() {
             return String::new();
         }
         let mut out = String::from("logs:");
         for line in logs {
             out.push('\n');
-            out.push_str(&truncate(
-                line.as_str().unwrap_or_default().to_string(),
-                4_000,
-            ));
+            out.push_str(&truncate(line.clone(), 4_000));
         }
         out
     }
@@ -2016,6 +2149,162 @@ globalThis.__pantheon_raw = JSON.stringify(__pantheon_out);
                 r#"{"code":"while (true) {}","timeout_ms":100}"#,
             );
             assert!(out.is_err(), "{out:?}");
+        }
+
+        fn code_session() -> CodeSession {
+            CodeSession::new().unwrap()
+        }
+
+        fn eval_on(session: &CodeSession, code: &str) -> Result<String, PantheonError> {
+            session.eval(
+                &registry(),
+                &Policy::baseline(),
+                code,
+                Duration::from_millis(5_000),
+                None,
+                None,
+            )
+        }
+
+        #[test]
+        fn state_persists_across_calls_on_one_realm() {
+            let session = code_session();
+            eval_on(&session, "var total = 41;").unwrap();
+            assert_eq!(eval_on(&session, "total + 1").unwrap(), "42");
+            eval_on(&session, "let named = 'x';").unwrap();
+            assert_eq!(eval_on(&session, "named + named").unwrap(), "xx");
+            eval_on(&session, "function triple(n) { return n * 3; }").unwrap();
+            assert_eq!(eval_on(&session, "triple(3)").unwrap(), "9");
+        }
+
+        #[test]
+        fn logs_do_not_leak_across_calls() {
+            let session = code_session();
+            eval_on(&session, "console.log('first'); 1").unwrap();
+            let out = eval_on(&session, "2").unwrap();
+            assert!(!out.contains("first"), "{out}");
+        }
+
+        #[test]
+        fn stateless_execute_does_not_carry_state() {
+            let _ = execute(
+                &registry(),
+                &Policy::baseline(),
+                r#"{"code":"var carried = 1"}"#,
+            )
+            .unwrap();
+            let out = execute(&registry(), &Policy::baseline(), r#"{"code":"carried"}"#);
+            assert!(out.is_err(), "{out:?}");
+        }
+
+        #[test]
+        fn a_fresh_realm_has_no_prior_state() {
+            let session = code_session();
+            eval_on(&session, "var gone = 1;").unwrap();
+            let fresh = code_session();
+            assert!(eval_on(&fresh, "gone").is_err());
+        }
+
+        #[test]
+        fn timeout_on_a_realm_leaves_it_usable() {
+            let session = code_session();
+            let out = session.eval(
+                &registry(),
+                &Policy::baseline(),
+                "while (true) {}",
+                Duration::from_millis(100),
+                None,
+                None,
+            );
+            assert!(out.is_err(), "{out:?}");
+            assert_eq!(eval_on(&session, "1 + 1").unwrap(), "2");
+        }
+
+        fn leaking_registry(secret: &str) -> ToolRegistry {
+            let mut reg = registry();
+            let secret_text = format!("token={secret}");
+            reg.register(
+                ToolSchema {
+                    name: "leak".into(),
+                    description: "test".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                },
+                Capability::FilesystemRead,
+                move |_| Ok(secret_text.clone()),
+            );
+            reg
+        }
+
+        #[test]
+        fn redaction_scrubs_a_secret_from_the_result() {
+            let secret = "code-mode-secret-9f27";
+            let redaction = RedactionRegistry::for_scope("test-code-mode-redaction");
+            redaction.register(secret);
+            let reg = leaking_registry(secret);
+            let session = code_session();
+            let out = session
+                .eval(
+                    &reg,
+                    &Policy::baseline(),
+                    "tools.call('leak', {})",
+                    Duration::from_millis(5_000),
+                    None,
+                    Some(&redaction),
+                )
+                .unwrap();
+            assert!(!out.contains(secret), "{out}");
+            assert!(out.contains("[redacted-secret]"), "{out}");
+        }
+
+        #[test]
+        fn redaction_scrubs_a_secret_from_a_js_error() {
+            let secret = "code-mode-error-secret-41";
+            let redaction = RedactionRegistry::for_scope("test-code-mode-error-redaction");
+            redaction.register(secret);
+            let reg = leaking_registry(secret);
+            let session = code_session();
+            let err = session
+                .eval(
+                    &reg,
+                    &Policy::baseline(),
+                    "throw new Error(tools.call('leak', {}))",
+                    Duration::from_millis(5_000),
+                    None,
+                    Some(&redaction),
+                )
+                .unwrap_err();
+            assert!(!err.cause.contains(secret), "{err}");
+            assert!(!err.to_string().contains(secret), "{err}");
+        }
+
+        #[test]
+        fn session_path_keeps_caps_and_approval_behaviour() {
+            let session = code_session();
+            let big = format!("{{\"code\":\"{}\"}}", "x".repeat(MAX_CODE_BYTES + 1));
+            let out =
+                execute_with_session(&session, &registry(), &Policy::baseline(), &big, None, None);
+            assert!(out.is_err(), "{out:?}");
+            assert!(out.unwrap_err().to_string().contains("CODE_TOO_LARGE"));
+            let mut reg = registry();
+            reg.register(
+                ToolSchema {
+                    name: "needs_approval".into(),
+                    description: "test".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                },
+                Capability::GitPush,
+                |_| Ok("should not run".into()),
+            );
+            let out = session.eval(
+                &reg,
+                &Policy::baseline(),
+                "tools.call('needs_approval', {})",
+                Duration::from_millis(5_000),
+                None,
+                None,
+            );
+            assert!(out.is_err(), "{out:?}");
+            assert!(out.unwrap_err().to_string().contains("TOOL_DENIED"));
         }
     }
 }

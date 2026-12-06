@@ -32,7 +32,7 @@ regex = "1"
 portable-pty = "0.9"
 # Code Mode: an embedded QuickJS runtime with no host I/O of its own. The
 # only way out is the explicitly installed tool bridge.
-rquickjs = "0.14"
+rquickjs = { version = "0.14", features = ["parallel"] }
 
 [dev-dependencies]
 tempfile = "3"

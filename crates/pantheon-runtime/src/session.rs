@@ -532,6 +532,46 @@ impl<'a> ModelEventSink for LedgerModelSink<'a> {
 /// is where the `pre_tool_call` gate and the `transform_tool_result` hook
 /// fire. Both are inline and synchronous by necessity: a gate must be able to
 /// stop the call, and a transform must return the payload the model sees.
+/// Slot holding a session's persistent Code Mode realm. The runners
+/// borrow it; `None` means a bare runner (tests, embedded use) that keeps
+/// the old per-call realm.
+type CodeSessionSlot<'a> = &'a Mutex<Option<pantheon_tools::code_mode::CodeSession>>;
+
+/// Fetch the session's Code Mode realm, creating it on first use. The
+/// clone shares the one realm; `CodeSession::eval` serializes whole
+/// evals, so the slot lock is only held for the get-or-create.
+fn code_session_or_create(
+    slot: &Mutex<Option<pantheon_tools::code_mode::CodeSession>>,
+) -> Result<pantheon_tools::code_mode::CodeSession, PantheonError> {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(pantheon_tools::code_mode::CodeSession::new()?);
+    }
+    Ok(guard.as_ref().expect("just created").clone())
+}
+
+/// Drop the realm in a slot, if one was created. A poisoned lock still
+/// drops it: the realm is turn-scoped state, never data that needs the
+/// lock's protection to stay consistent.
+fn drop_code_session(slot: &Mutex<Option<pantheon_tools::code_mode::CodeSession>>) {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+/// Drops the session's Code Mode realm when the turn ends, on every exit
+/// path after this point (including errors and cancel). Installed just
+/// before `drive` runs: anything before that point ran no tools, so
+/// there is no realm to drop yet.
+struct CodeSessionResetGuard<'a> {
+    slot: CodeSessionSlot<'a>,
+}
+
+impl Drop for CodeSessionResetGuard<'_> {
+    fn drop(&mut self) {
+        drop_code_session(self.slot);
+    }
+}
+
 /// The manager is optional so a bare `Session` (tests, embedded use) keeps
 /// working with no extensions loaded.
 /// Legacy `ToolRunner` path. The production turn loop executes tools
@@ -558,14 +598,29 @@ struct RegRunner<'a> {
     /// Loop-hygiene gate for this turn: refuses the third consecutive
     /// identical (tool, args) call (see `loop_guard`).
     loop_guard: &'a crate::loop_guard::LoopGuard,
+    /// The session's persistent Code Mode realm. `None` keeps bare
+    /// runners (tests, embedded use) on the old per-call realm.
+    code_session: Option<CodeSessionSlot<'a>>,
 }
 impl<'a> RegRunner<'a> {
     fn run_tool(&self, name: &str, args: &str) -> Result<String, PantheonError> {
         if name == pantheon_tools::code_mode::CODE_MODE_TOOL {
-            pantheon_tools::code_mode::execute(self.registry, self.policy, args)
-        } else {
-            self.registry.execute(name, args)
+            return match self.code_session {
+                Some(slot) => {
+                    let session = code_session_or_create(slot)?;
+                    pantheon_tools::code_mode::execute_with_session(
+                        &session,
+                        self.registry,
+                        self.policy,
+                        args,
+                        None,
+                        Some(&self.redaction),
+                    )
+                }
+                None => pantheon_tools::code_mode::execute(self.registry, self.policy, args),
+            };
         }
+        self.registry.execute(name, args)
     }
 }
 impl<'a> pantheon_agent::ToolRunner for RegRunner<'a> {
@@ -682,6 +737,8 @@ struct RegistryToolAdapter<'a> {
     /// the production path has no loop protection. `None` keeps bare-adapter tests and
     /// embedded uses working; the production `durable_tool` path always passes `Some`.
     loop_guard: Option<&'a crate::loop_guard::LoopGuard>,
+    /// The session's persistent Code Mode realm (see RegRunner).
+    code_session: Option<CodeSessionSlot<'a>>,
 }
 
 /// Scrub a tool failure before it becomes model-facing text or a ledger row.
@@ -705,15 +762,27 @@ impl<'a> RegistryToolAdapter<'a> {
             call_id: self.call_id.clone(),
         };
         if name == pantheon_tools::code_mode::CODE_MODE_TOOL {
-            pantheon_tools::code_mode::execute_with_context(
-                self.registry,
-                self.policy,
-                args,
-                Some(ctx),
-            )
-        } else {
-            self.registry.execute_with_context(name, args, ctx)
+            return match self.code_session {
+                Some(slot) => {
+                    let session = code_session_or_create(slot)?;
+                    pantheon_tools::code_mode::execute_with_session(
+                        &session,
+                        self.registry,
+                        self.policy,
+                        args,
+                        Some(ctx),
+                        Some(&self.redaction),
+                    )
+                }
+                None => pantheon_tools::code_mode::execute_with_context(
+                    self.registry,
+                    self.policy,
+                    args,
+                    Some(ctx),
+                ),
+            };
         }
+        self.registry.execute_with_context(name, args, ctx)
     }
 }
 
@@ -2705,6 +2774,12 @@ pub struct Session {
     /// registers the `verdict` tool so the reviewer can emit its verdict as
     /// a structured tool call. Never set on regular member/lead runs.
     verdict_tool: Mutex<bool>,
+    /// Persistent Code Mode realm for this session: one QuickJS runtime
+    /// shared by every `execute` call in a turn, so variables and state
+    /// survive between calls. Created lazily on first use, dropped at
+    /// turn end (`reset_code_session`) or an explicit reset. `None` until
+    /// the first `execute` call.
+    code_session: Mutex<Option<pantheon_tools::code_mode::CodeSession>>,
     /// Delegation depth of this session's agent loop (0 = primary agent).
     ///
     /// Threaded through delegation: when this session's loop delegates,
@@ -3113,6 +3188,7 @@ impl Session {
             provider_timeout,
             todo_state: Arc::new(Mutex::new(TodoList::default())),
             verdict_tool: Mutex::new(false),
+            code_session: Mutex::new(None),
             depth: 0,
             system_prompt: String::new(),
             memory,
@@ -4610,6 +4686,13 @@ impl Session {
         Ok(true)
     }
 
+    /// Drop the persistent Code Mode realm, if one was created. The next
+    /// `execute` call starts from a fresh realm. Called at turn end; also
+    /// the explicit reset for anything that needs JS state gone sooner.
+    pub fn reset_code_session(&self) {
+        drop_code_session(&self.code_session);
+    }
+
     fn durable_tool(
         &self,
         run_id: &str,
@@ -4724,6 +4807,7 @@ impl Session {
             redaction: self.secrets.redaction_registry(),
             data_dir: self.supervisor.data_dir().to_path_buf(),
             loop_guard: Some(loop_guard),
+            code_session: Some(&self.code_session),
         };
         let operation_id = format!("{run_id}:{call_id}");
         let op = run_tool_operation(
@@ -7055,6 +7139,7 @@ Extracted:
             redaction: self.secrets.redaction_registry(),
             data_dir: self.supervisor.data_dir().to_path_buf(),
             loop_guard: &loop_guard,
+            code_session: Some(&self.code_session),
         };
         let _ = &sink;
         // Title generation runs in parallel with the first turn (not before
@@ -7150,6 +7235,12 @@ Extracted:
         // Circuit breaker for complaint 34: reset every chat_turn, so a
         // new user turn gets one fresh probe attempt.
         let mut sandbox_down: bool = false;
+
+        // Code Mode state lives for this turn only: the guard drops the
+        // realm when the turn ends, on every exit path after this point.
+        let _code_session_guard = CodeSessionResetGuard {
+            slot: &self.code_session,
+        };
 
         let outcome = match self.drive(
             &loop_,
@@ -11762,6 +11853,7 @@ mod delegate_tool_tests {
             redaction: RedactionRegistry::for_scope("test-adapter-guard"),
             data_dir: dir.path().to_path_buf(),
             loop_guard: Some(&guard),
+            code_session: None,
         };
         let req = serde_json::json!({"name": "echo", "args": r#"{"x":1}"#});
         assert_eq!(adapter.execute(&req).unwrap().as_str(), Some("ok"));
@@ -11777,6 +11869,54 @@ mod delegate_tool_tests {
         let other = serde_json::json!({"name": "echo", "args": r#"{"x":2}"#});
         assert_eq!(adapter.execute(&other).unwrap().as_str(), Some("ok"));
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// Code Mode state lives on the session: two `execute` calls through
+    /// the production adapter share one realm, and an explicit reset
+    /// drops it so the next call starts fresh.
+    #[test]
+    fn code_mode_state_persists_across_adapter_calls_and_reset_clears_it() {
+        let (session, dir) = test_session();
+        let reg = ToolRegistry::new();
+        let adapter = RegistryToolAdapter {
+            registry: &reg,
+            policy: &session.policy_snapshot_caps(),
+            name: "execute".to_string(),
+            hooks: None,
+            run_id: "run-code-persist".to_string(),
+            call_id: "call_code_persist".to_string(),
+            redaction: RedactionRegistry::for_scope("test-code-mode-session-persist"),
+            data_dir: dir.path().to_path_buf(),
+            loop_guard: None,
+            code_session: Some(&session.code_session),
+        };
+        let run = |code: &str| {
+            let req = serde_json::json!({
+                "name": "execute",
+                "args": serde_json::json!({"code": code}).to_string(),
+            });
+            adapter
+                .execute(&req)
+                .unwrap()
+                .as_str()
+                .expect("execute returns text")
+                .to_string()
+        };
+        run("var kept = 40;");
+        assert_eq!(run("kept + 2"), "42");
+        session.reset_code_session();
+        let err = adapter
+            .execute(&serde_json::json!({
+                "name": "execute",
+                "args": serde_json::json!({"code": "kept"}).to_string(),
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, "CODE_EVAL");
+        assert!(
+            err.cause.contains("kept") && err.cause.contains("not defined"),
+            "state must be gone after reset: {}",
+            err.cause
+        );
     }
 
     /// A failing tool can quote the secret it was given (a provider error
@@ -11837,6 +11977,7 @@ mod delegate_tool_tests {
             redaction: RedactionRegistry::for_scope("test-adapter-keyed"),
             data_dir: dir.path().to_path_buf(),
             loop_guard: None,
+            code_session: None,
         };
         let translated = serde_json::json!({"name": "counting", "args": "{}"});
         let first = adapter
@@ -11999,6 +12140,7 @@ mod delegate_tool_tests {
             redaction: RedactionRegistry::for_scope("test-adapter-redaction"),
             data_dir: dir.path().to_path_buf(),
             loop_guard: None,
+            code_session: None,
         };
         let out = adapter
             .execute(&serde_json::json!({
