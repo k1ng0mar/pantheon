@@ -2768,18 +2768,31 @@ pub mod plugin_remote {
     /// the on-disk manifests, which carry no scan verdict; the dashboard
     /// `GET /api/plugins` list shape likewise has no verdict field - per
     /// the task, no scan-verdict display was added there.
+
+    // The argument after an import verb, or `None` when `rest` starts
+    // with another verb. `install` is an alias for `import`, so
+    // `/plugins install <url>` imports exactly like `/plugins import
+    // <url>`; a glued spelling (`importx`) is not a verb.
+    fn import_args(rest: &str) -> Option<&str> {
+        for verb in ["import", "install"] {
+            if let Some(r) = rest.strip_prefix(verb) {
+                if r.is_empty() || r.starts_with(char::is_whitespace) {
+                    return Some(r.trim());
+                }
+            }
+        }
+        None
+    }
+
     pub fn do_plugins(state: &mut TuiState, cmd: &str) {
         let rest = cmd.strip_prefix("/plugins").unwrap_or("").trim();
-        if let Some(r) = rest.strip_prefix("import") {
-            if r.is_empty() || r.starts_with(char::is_whitespace) {
-                let r = r.trim();
-                if r.is_empty() {
-                    state.add_status(format!("/plugins: {IMPORT_USAGE}"));
-                } else {
-                    do_import(state, r);
-                }
-                return;
+        if let Some(r) = import_args(rest) {
+            if r.is_empty() {
+                state.add_status(format!("/plugins: {IMPORT_USAGE}"));
+            } else {
+                do_import(state, r);
             }
+            return;
         }
         if let Some(r) = rest.strip_prefix("search") {
             if r.is_empty() || r.starts_with(char::is_whitespace) {
@@ -2788,7 +2801,7 @@ pub mod plugin_remote {
             }
         }
         state.add_status(
-            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] | /plugins search <query>"
+            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] (install is an alias) | /plugins search <query>"
                 .to_string(),
         );
     }
@@ -2817,6 +2830,25 @@ pub mod plugin_remote {
                 body.get("spec").is_none(),
                 "the server has no {{spec}} field; sending it 400s"
             );
+        }
+
+        #[test]
+        fn install_is_an_alias_for_import_in_plugin_routing() {
+            assert_eq!(
+                import_args("install https://github.com/obra/superpowers"),
+                Some("https://github.com/obra/superpowers")
+            );
+            assert_eq!(
+                import_args("install https://github.com/obra/superpowers --ref v1"),
+                Some("https://github.com/obra/superpowers --ref v1")
+            );
+            assert_eq!(import_args("install"), Some(""));
+            assert_eq!(
+                import_args("import https://github.com/owner/repo"),
+                Some("https://github.com/owner/repo")
+            );
+            assert_eq!(import_args("search redis"), None);
+            assert_eq!(import_args("importx https://github.com/owner/repo"), None);
         }
 
         #[test]

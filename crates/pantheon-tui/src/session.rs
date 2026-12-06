@@ -15522,6 +15522,16 @@ fn do_send(state: &mut TuiState, arg: &str) {
 fn normalize_command_alias(cmd: &str) -> Option<String> {
     if let Some(rest) = cmd.strip_prefix("/plugin ") {
         let rest = rest.trim_start();
+        // `install` is an alias for `import` (Claude Code's spelling), so
+        // `/plugin install <url>` must not fall through to the install
+        // shorthand below, which would treat `install` as the target.
+        let rest = if rest == "install" {
+            "import"
+        } else if let Some(r) = rest.strip_prefix("install ") {
+            return Some(format!("/plugins import {}", r.trim_start()));
+        } else {
+            rest
+        };
         // Import/search keep their old spellings; any other argument is the
         // install shorthand (`/plugin clawhub:foo` or `/plugin <github-url>`).
         let normalized = if rest == "import"
@@ -16396,7 +16406,8 @@ fn handle_slash_inner(
     }
     if cmd == "/plugin" {
         state.add_status(
-            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] (or /plugin <url|slug>)".into(),
+            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] (install is an alias for import; or /plugin <url|slug>)"
+                .into(),
         );
         return;
     }
@@ -20285,6 +20296,24 @@ mod palette_tests {
         assert_eq!(
             normalize_command_alias("/plugin import clawhub:redis").as_deref(),
             Some("/plugins import clawhub:redis")
+        );
+        assert_eq!(
+            normalize_command_alias("/plugin install https://github.com/obra/superpowers")
+                .as_deref(),
+            Some("/plugins import https://github.com/obra/superpowers")
+        );
+        assert_eq!(
+            normalize_command_alias("/plugin install https://github.com/obra/superpowers --ref v1")
+                .as_deref(),
+            Some("/plugins import https://github.com/obra/superpowers --ref v1")
+        );
+        assert_eq!(
+            normalize_command_alias("/plugin install clawhub:redis").as_deref(),
+            Some("/plugins import clawhub:redis")
+        );
+        assert_eq!(
+            normalize_command_alias("/plugin install").as_deref(),
+            Some("/plugins import")
         );
         assert_eq!(
             normalize_command_alias("/plugin clawhub:redis").as_deref(),
