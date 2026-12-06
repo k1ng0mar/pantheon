@@ -2038,6 +2038,10 @@ pub struct ActiveGoal {
     /// ideal-state criteria mirrored from the runtime goal; each carries its
     /// probe and (once met) the evidence that met it
     pub criteria: Vec<pantheon_api::goal::GoalCriterion>,
+    /// whether the no-judge fallback has been announced for this goal.
+    /// The loop says once, on the first fallback verdict, that no judge
+    /// is configured; a fresh goal resets it.
+    pub fallback_announced: bool,
 }
 
 /// parked `ask_user` question: what the clarify card shows and what
@@ -6041,7 +6045,7 @@ fn hydrate_decisions(state: &mut TuiState, session: &Arc<Session>, run_id: &str)
 /// Start a new conversation **in the current tab**: the run the tab was
 /// showing is parked (its ledger row stays, `/sessions` reopens it), the tab
 /// keeps its position, and the view resets. `Ctrl+T` is what opens a new tab.
-fn new_conversation_in_place(state: &mut TuiState, session: &Arc<Session>, status: &str) {
+fn new_conversation_in_place(state: &mut TuiState, _session: &Arc<Session>, status: &str) {
     let old = state.session_id.clone();
     if !state.input.is_empty() {
         state
@@ -6069,10 +6073,13 @@ fn new_conversation_in_place(state: &mut TuiState, session: &Arc<Session>, statu
     state.turn_in = None;
     state.turn_out = None;
     state.cost_cents = 0;
-    // A new conversation is a new objective: the old /goal iteration gate
-    // must not block it.
-    state.goal = None;
-    session.set_goal(None);
+    // The goal survives a fresh conversation: it is the operator's
+    // objective, not the old transcript's. The iteration gate travels
+    // with it, so a carried-over goal keeps its used count. Said aloud,
+    // never silently.
+    if let Some(g) = &state.goal {
+        state.add_status(format!("goal carried over: {}", g.text));
+    }
     state.add_status(status.into());
 }
 
@@ -6080,7 +6087,7 @@ fn new_conversation_in_place(state: &mut TuiState, session: &Arc<Session>, statu
 /// No ledger row until the first turn, so abandoned tabs leave nothing
 /// behind. Stashes the current tab's draft first - switching never eats
 /// one. Never forces `ready`: a turn may still run for the previous run.
-fn new_tab(state: &mut TuiState, session: &Arc<Session>, status: &str) {
+fn new_tab(state: &mut TuiState, _session: &Arc<Session>, status: &str) {
     let old = state.session_id.clone();
     if !state.input.is_empty() {
         state.drafts.insert(old, std::mem::take(&mut state.input));
@@ -6107,10 +6114,11 @@ fn new_tab(state: &mut TuiState, session: &Arc<Session>, status: &str) {
     state.turn_in = None;
     state.turn_out = None;
     state.cost_cents = 0;
-    // A new conversation is a new objective: the /goal iteration gate
-    // belongs to the old work and must not block the new session.
-    state.goal = None;
-    session.set_goal(None);
+    // Same carry-over as /new: the goal belongs to the operator, not the
+    // tab it was set in.
+    if let Some(g) = &state.goal {
+        state.add_status(format!("goal carried over: {}", g.text));
+    }
     state.add_status(status.into());
 }
 
@@ -12306,30 +12314,67 @@ fn do_recurrences_at(state: &mut TuiState, path: &std::path::Path, cmd: &str) {
     }
 }
 
-fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
-    let arg = cmd.strip_prefix("/goal").map(str::trim).unwrap_or("");
-    if arg.is_empty() {
-        match state.goal.clone() {
-            Some(g) => {
-                state.add_status(format!("goal: {}", g.text));
-                if g.paused {
-                    state.add_status("status: paused - /goal resume to continue".into());
-                }
-                state.add_status(format!(
-                    "iterations: {}/{}",
-                    g.iterations_used, g.max_iterations
-                ));
-                if g.criteria.is_empty() {
-                    state
-                        .add_status("criteria: none - /goal criteria add <claim> | <probe>".into());
-                } else {
-                    state.add_status(goal_criteria_summary(&g.criteria));
-                }
+/// Show the active goal: text, pause state, iterations, criteria.
+/// Shared by bare `/goal` and `/goal status` / `/goal show`.
+fn show_goal(state: &mut TuiState) {
+    match state.goal.clone() {
+        Some(g) => {
+            state.add_status(format!("goal: {}", g.text));
+            if g.paused {
+                state.add_status("status: paused - /goal resume to continue".into());
             }
-            None => state.add_status("no active goal - /goal <text> to set one".into()),
+            state.add_status(format!(
+                "iterations: {}/{}",
+                g.iterations_used, g.max_iterations
+            ));
+            if g.criteria.is_empty() {
+                state.add_status("criteria: none - /goal criteria add <claim> | <probe>".into());
+            } else {
+                state.add_status(goal_criteria_summary(&g.criteria));
+            }
         }
+        None => state.add_status("no active goal - /goal <text> to set one".into()),
+    }
+}
+
+/// Kick off a turn for the goal text, now or queued behind the running
+/// turn. `start_turn` queues the message itself when busy; the refusal
+/// case (budget exhausted) already announced itself, so it stays quiet
+/// here.
+fn kick_off_goal(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    text: &str,
+) {
+    if !start_turn(state, session, tx, text.to_string()) && state.goal_refusal().is_none() {
+        state.add_status("goal queued - starts when the running turn finishes".into());
+    }
+}
+
+fn do_goal(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    cmd: &str,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+) {
+    let arg = cmd.strip_prefix("/goal").map(str::trim).unwrap_or("");
+    if arg.is_empty() || arg == "status" || arg == "show" {
+        show_goal(state);
         return;
     }
+    // `/goal -- <text>` sets the goal verbatim: even text that reads as
+    // a verb (`pause`, `clear`) is the objective, never the command.
+    let arg = match arg.strip_prefix("--").map(str::trim) {
+        Some(text) => {
+            if text.is_empty() {
+                state.add_status("usage: /goal -- <text>".into());
+                return;
+            }
+            return set_goal_and_kick_off(state, session, tx, text);
+        }
+        None => arg,
+    };
     if arg == "clear" {
         state.goal = None;
         session.set_goal(None);
@@ -12371,7 +12416,7 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
         }
         return;
     }
-    if arg == "resume" {
+    if arg == "resume" || arg == "continue" || arg == "unpause" {
         let paused = state.goal.as_ref().is_some_and(|g| g.paused);
         if state.goal.is_some() && !paused {
             state.add_status("goal is not paused".into());
@@ -12383,6 +12428,7 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
                 let text = g.text.clone();
                 session.set_goal_paused(false);
                 state.announce(format!("Resumed the goal: {text}"));
+                kick_off_goal(state, session, tx, &text);
             }
             None => state.add_status("no active goal - /goal <text> first".into()),
         }
@@ -12418,10 +12464,21 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
         }
         return;
     }
+    set_goal_and_kick_off(state, session, tx, arg);
+}
+
+/// Set the goal on both sides and start working on it at once: the loop
+/// model means a set goal is a running goal, not a stored note.
+fn set_goal_and_kick_off(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    text: &str,
+) {
     let max_iterations = crate::config::Config::load_or_report(&crate::terminal::data_dir())
         .map(|c| c.goal_iterations())
         .unwrap_or(10);
-    let text = arg.to_string();
+    let text = text.to_string();
     session.set_goal(Some(text.clone()));
     state.goal = Some(ActiveGoal {
         text: text.clone(),
@@ -12429,10 +12486,12 @@ fn do_goal(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
         max_iterations,
         paused: false,
         criteria: Vec::new(),
+        fallback_announced: false,
     });
     state.announce(format!(
         "Set the goal ({max_iterations} iterations): {text}"
     ));
+    kick_off_goal(state, session, tx, &text);
 }
 
 /// `/todos` - inspect the session's todo list. Read-only: the agent
@@ -13379,11 +13438,38 @@ fn maybe_continue_after_turn(
     let Some(cont) = session.goal_continuation(&state.session_id) else {
         return;
     };
+    // No judge configured: say so once per goal, on the first fallback
+    // verdict. The verdict itself still stands; the operator just
+    // deserves to know it came from criteria, not a model.
+    if !cont.judged {
+        if let Some(g) = state.goal.as_mut() {
+            if !g.fallback_announced {
+                g.fallback_announced = true;
+                state.add_status(
+                    "no judge configured - deciding by criteria; set [judge] for a model verdict"
+                        .into(),
+                );
+            }
+        }
+    }
     match cont.verdict {
         pantheon_runtime::session::GoalVerdict::Continue => {
-            // start_turn enforces the goal iteration budget; a refusal
-            // surfaces as a status line and the loop stops there.
-            let _ = start_turn(state, session, tx, cont.prompt);
+            // The loop ran out of turns: pause the goal instead of
+            // spinning on refusals, and say so plainly. Otherwise start
+            // the next turn; when a turn is already running the prompt
+            // queues behind it and the loop resumes after it.
+            if state.goal_refusal().is_some() {
+                if let Some(g) = state.goal.as_mut() {
+                    g.paused = true;
+                }
+                session.set_goal_paused(true);
+                state.add_status(
+                    "goal iteration budget exhausted - paused; /goal iterations N to raise it, /goal resume to keep going"
+                        .into(),
+                );
+            } else {
+                let _ = start_turn(state, session, tx, cont.prompt);
+            }
         }
         pantheon_runtime::session::GoalVerdict::Done => {
             let objective = state
@@ -17534,7 +17620,7 @@ fn handle_slash_inner(
     // /goal shows it, /goal clear drops it, /goal iterations N retunes
     // the cap. Each turn started under a goal consumes one iteration.
     if cmd == "/goal" || cmd.starts_with("/goal ") {
-        do_goal(state, session, cmd);
+        do_goal(state, session, cmd, tx);
         return;
     }
     // Token cap: strictly optional, session-scoped. Bare /tokens shows it.
@@ -19351,6 +19437,7 @@ mod suggestion_tests {
             max_iterations: 5,
             paused,
             criteria: Vec::new(),
+            fallback_announced: false,
         }
     }
 
@@ -23386,6 +23473,7 @@ mod continuation_tests {
             max_iterations: 5,
             paused: false,
             criteria: Vec::new(),
+            fallback_announced: false,
         });
         maybe_continue_after_turn(&mut s, &sess, &tx, false);
         assert!(s.goal.is_none(), "TUI goal clears on done");
@@ -23416,6 +23504,7 @@ mod continuation_tests {
             max_iterations: 5,
             paused: false,
             criteria: Vec::new(),
+            fallback_announced: false,
         });
         maybe_continue_after_turn(&mut s, &sess, &tx, true);
         assert_eq!(s.active_run, None, "an interrupted turn stays stopped");
@@ -24951,9 +25040,11 @@ mod goal_criteria_dispatch_tests {
             1,
             "runtime criteria survive the pause"
         );
-        // A paused goal consumes no iterations and never refuses.
+        // A paused goal consumes no iterations and never refuses. The
+        // set kickoff already used one iteration, so the paused consume
+        // must leave the count at 1, not 0.
         s.consume_goal_iteration();
-        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 0);
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 1);
         assert!(s.goal_refusal().is_none());
         let text = run(&mut s, &sess, &tx, "/goal");
         assert!(text.contains("paused"), "status must show paused: {text}");
@@ -24964,8 +25055,144 @@ mod goal_criteria_dispatch_tests {
         assert!(text.contains("Resumed the goal"), "{text}");
         assert!(!s.goal.as_ref().unwrap().paused);
         assert!(!sess.goal().unwrap().paused);
+        // Resume kicks off a turn, but one is already running from the
+        // set kickoff, so it queues instead of consuming; the manual
+        // consume below is the second used iteration.
         s.consume_goal_iteration();
-        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 1);
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 2);
+    }
+
+    #[test]
+    fn setting_a_goal_kicks_off_a_turn_with_the_goal_as_the_prompt() {
+        let (mut s, sess, tx) = fixture("kickoff");
+        let text = run(&mut s, &sess, &tx, "/goal ship the feature");
+        assert!(text.contains("Set the goal"), "{text}");
+        assert_eq!(s.active_run.as_deref(), Some("goal-test"));
+        assert!(!s.ready, "the kickoff turn is running");
+        assert_eq!(
+            s.goal.as_ref().unwrap().iterations_used,
+            1,
+            "the kickoff is a goal turn"
+        );
+    }
+
+    #[test]
+    fn goal_kickoff_queues_behind_a_running_turn() {
+        let (mut s, sess, tx) = fixture("queue");
+        s.ready = false;
+        let text = run(&mut s, &sess, &tx, "/goal ship the feature");
+        assert!(text.contains("goal queued"), "{text}");
+        assert_eq!(
+            s.take_queued_for("goal-test").as_deref(),
+            Some("ship the feature"),
+            "the goal text itself is the queued prompt"
+        );
+    }
+
+    #[test]
+    fn goal_status_show_continue_unpause_are_aliases() {
+        let (mut s, sess, tx) = fixture("aliases");
+        run(&mut s, &sess, &tx, "/goal ship the feature");
+        let bare = run(&mut s, &sess, &tx, "/goal");
+        assert_eq!(run(&mut s, &sess, &tx, "/goal status"), bare);
+        assert_eq!(run(&mut s, &sess, &tx, "/goal show"), bare);
+        run(&mut s, &sess, &tx, "/goal pause");
+        let text = run(&mut s, &sess, &tx, "/goal continue");
+        assert!(text.contains("Resumed the goal"), "{text}");
+        assert!(!s.goal.as_ref().unwrap().paused);
+        run(&mut s, &sess, &tx, "/goal pause");
+        let text = run(&mut s, &sess, &tx, "/goal unpause");
+        assert!(text.contains("Resumed the goal"), "{text}");
+        assert!(!s.goal.as_ref().unwrap().paused);
+    }
+
+    #[test]
+    fn goal_dashdash_sets_verbatim_even_for_verbs() {
+        let (mut s, sess, tx) = fixture("verbatim");
+        run(&mut s, &sess, &tx, "/goal -- pause");
+        assert_eq!(s.goal.as_ref().unwrap().text, "pause");
+        assert!(
+            !s.goal.as_ref().unwrap().paused,
+            "verbatim 'pause' is a goal, not the verb"
+        );
+        assert_eq!(sess.goal().unwrap().objective, "pause");
+        let text = run(&mut s, &sess, &tx, "/goal --");
+        assert!(text.contains("usage: /goal -- <text>"), "{text}");
+    }
+
+    #[test]
+    fn goal_survives_a_new_conversation_and_a_new_tab() {
+        let (mut s, sess, tx) = fixture("carry");
+        run(&mut s, &sess, &tx, "/goal ship the feature");
+        let old_run = s.session_id.clone();
+        super::new_conversation_in_place(&mut s, &sess, "new conversation");
+        assert_eq!(
+            s.goal.as_ref().map(|g| g.text.as_str()),
+            Some("ship the feature")
+        );
+        assert_eq!(sess.goal().unwrap().objective, "ship the feature");
+        assert!(
+            s.blocks.iter().any(|b| matches!(
+                &b.kind,
+                BlockKind::Status(t) if t.contains("goal carried over: ship the feature")
+            )),
+            "carry-over is announced, never silent"
+        );
+        assert_ne!(s.session_id, old_run);
+        super::new_tab(&mut s, &sess, "new tab");
+        assert_eq!(
+            s.goal.as_ref().map(|g| g.text.as_str()),
+            Some("ship the feature")
+        );
+        assert_eq!(sess.goal().unwrap().objective, "ship the feature");
+    }
+
+    #[test]
+    fn budget_exhaustion_pauses_the_goal_in_the_hook() {
+        let (mut s, sess, tx) = fixture("budget");
+        run(&mut s, &sess, &tx, "/goal ship the feature");
+        let max = s.goal.as_ref().unwrap().max_iterations;
+        s.goal.as_mut().unwrap().iterations_used = max;
+        // Simulate the kickoff turn having completed.
+        s.ready = true;
+        s.active_run = None;
+        super::maybe_continue_after_turn(&mut s, &sess, &tx, false);
+        assert!(
+            s.goal.as_ref().unwrap().paused,
+            "exhausted goal auto-pauses"
+        );
+        assert!(sess.goal().unwrap().paused, "runtime pauses too");
+        assert!(
+            s.blocks.iter().any(|b| matches!(
+                &b.kind,
+                BlockKind::Status(t) if t.contains("budget exhausted - paused")
+            )),
+            "the pause is announced"
+        );
+        assert_eq!(s.active_run, None, "no turn starts past the budget");
+    }
+
+    #[test]
+    fn no_judge_fallback_is_announced_once_per_goal() {
+        let (mut s, sess, tx) = fixture("fallback");
+        run(&mut s, &sess, &tx, "/goal ship the feature");
+        let announced = |s: &TuiState| {
+            s.blocks
+                .iter()
+                .filter(|b| {
+                    matches!(&b.kind, BlockKind::Status(t) if t.contains("no judge configured"))
+                })
+                .count()
+        };
+        s.ready = true;
+        s.active_run = None;
+        super::maybe_continue_after_turn(&mut s, &sess, &tx, false);
+        assert_eq!(announced(&s), 1, "said once on the first fallback verdict");
+        assert!(s.goal.as_ref().unwrap().fallback_announced);
+        s.ready = true;
+        s.active_run = None;
+        super::maybe_continue_after_turn(&mut s, &sess, &tx, false);
+        assert_eq!(announced(&s), 1, "not repeated on the next verdict");
     }
 
     #[test]
