@@ -1214,9 +1214,10 @@ pub fn do_theme(state: &mut TuiState, arg: &str, data_dir: &std::path::Path) {
     }
     let applied = state.theme.name;
     match theme::save_theme(data_dir, applied) {
-        Ok(()) => state.announce(format!(
-            "Set the theme to {applied} and saved it for new sessions"
-        )),
+        Ok(()) => state.announce_command(
+            "/theme",
+            format!("Set the theme to {applied} and saved it for new sessions"),
+        ),
         Err(e) => state.add_status(format!(
             "Set the theme to {applied} for this session; saving it failed: {}",
             e.cause
@@ -2913,8 +2914,11 @@ impl TuiState {
         self.history_rename = None;
     }
 
-    /// matching rows, catalog order. matches provider id/label and model id,
-    /// so `anth` finds the provider and `mini` the model.
+    /// matching rows, catalog order. matches model id only: this list is
+    /// already scoped to the one provider drilled into from the provider
+    /// picker, so a provider match would pass every row (e.g. `route`
+    /// matches `llm-router` on all five of its models) and the filter
+    /// would do nothing. provider search lives in `filtered_providers`.
     pub fn filtered_models(&self) -> Vec<ModelRow> {
         match &self.models {
             None => Vec::new(),
@@ -2924,11 +2928,7 @@ impl TuiState {
                     rows.clone()
                 } else {
                     rows.iter()
-                        .filter(|r| {
-                            r.provider_id.to_lowercase().contains(&f)
-                                || r.provider_label.to_lowercase().contains(&f)
-                                || r.model_id.to_lowercase().contains(&f)
-                        })
+                        .filter(|r| r.model_id.to_lowercase().contains(&f))
                         .cloned()
                         .collect()
                 }
@@ -4741,6 +4741,27 @@ impl TuiState {
         self.add_status(text);
     }
 
+    /// Announce a setting change as its own command result: `❯ /cmd` echo,
+    /// then `└ …` in the success colour, the Claude shape. Used where a
+    /// picker or overlay applies the change outside `handle_slash`'s
+    /// capture, so there is no echo to sit under yet. Inside a capture it
+    /// is just `announce`: the captured line renders the same way under
+    /// the typed command's echo.
+    pub fn announce_command(&mut self, cmd: &str, text: String) {
+        if self.cmd_capture.is_some() {
+            self.announce(text);
+            return;
+        }
+        self.blocks.push(TranscriptBlock {
+            kind: BlockKind::Command {
+                cmd: cmd.to_string(),
+                lines: vec![format!("{ANNOUNCE_MARK} {text}")],
+                failed: false,
+            },
+        });
+        self.scroll_to_bottom();
+    }
+
     /// Report a failure the operator has to see.
     ///
     /// Failures used to go to `status_line`, which only the form-fill prompt
@@ -6075,10 +6096,13 @@ fn apply_inline_selection(
                 level,
                 session.reasoning_budget(),
             ) {
-                Ok(()) => state.announce(format!(
-                    "Set reasoning to {} and saved it for new sessions",
-                    level.as_str()
-                )),
+                Ok(()) => state.announce_command(
+                    "/reasoning",
+                    format!(
+                        "Set reasoning to {} and saved it for new sessions",
+                        level.as_str()
+                    ),
+                ),
                 Err(e) => state.add_status(format!(
                     "Set reasoning to {} for this session; saving it failed: {e}",
                     level.as_str()
@@ -12872,6 +12896,7 @@ fn tui_loop(
                                     state,
                                     &session,
                                     &row.provider_id,
+                                    &row.provider_label,
                                     &row.model_id,
                                 );
                             }
@@ -14644,7 +14669,13 @@ fn parse_model_args(rest: &str, current_provider: &str) -> Option<(String, Strin
     }
 }
 
-fn apply_model_switch(state: &mut TuiState, session: &Arc<Session>, provider: &str, model: &str) {
+fn apply_model_switch(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    provider: &str,
+    provider_label: &str,
+    model: &str,
+) {
     // `custom:<name>` is config sugar; the runtime and the key env want the
     // canonical id.
     let provider = &pantheon_providers::catalog::canonical_provider_id(provider);
@@ -14695,15 +14726,21 @@ fn apply_model_switch(state: &mut TuiState, session: &Arc<Session>, provider: &s
         // one.
         state.add_status("this switch applies to the next turn".into());
     }
-    // `/model` is session-scoped: it changes the model this conversation uses
-    // and leaves `[model]` alone. The default is written only by
-    // `pantheon model` (and `pantheon agent model`), which is the one place
-    // config changes. `persist_model_choice` stays for an explicit save
-    // command; nothing calls it from a picker any more.
-    let _ = persist_model_choice;
-    state.announce(format!(
-        "Set the model to {provider}/{model} for this session; the default model is unchanged"
-    ));
+    // `/model` saves as the default for new sessions, Claude-style: the
+    // switch lands live in this session and `[model]` is rewritten so the
+    // next session starts on it. A failed save is said plainly instead of
+    // claiming the default changed.
+    match persist_model_choice(&crate::terminal::data_dir(), provider, model) {
+        Ok(()) => state.announce_command(
+            "/model",
+            format!(
+                "Set model to {provider_label} · {model} and saved as your default for new sessions"
+            ),
+        ),
+        Err(e) => state.add_status(format!(
+            "Set model to {provider_label} · {model} for this session; saving it failed: {e}"
+        )),
+    }
     // Key warning against the *resolved* key env var, not only a catalog row's
     // explicit `key_env`: the default `PANTHEON_KEY_<ID>` and custom-provider keys get
     // the same warning before the first 401. `<data_dir>/.env` counts as set - the
@@ -15008,10 +15045,13 @@ fn do_reasoning_directives(
     };
     session.set_depth_directives(on);
     match persist_depth_directives(dd, on) {
-        Ok(()) => state.add_status(format!(
-            "depth directives {} (saved to [model] depth_directives)",
-            if on { "on" } else { "off" }
-        )),
+        Ok(()) => state.announce_command(
+            "/reasoning directives",
+            format!(
+                "Depth directives {} and saved to [model] depth_directives",
+                if on { "on" } else { "off" }
+            ),
+        ),
         Err(e) => state.add_status(format!(
             "depth directives {} for this session; save failed: {e}",
             if on { "on" } else { "off" }
@@ -16187,7 +16227,8 @@ fn handle_slash_inner(
             state.add_status("usage: /model | /model <id> | /model <provider> <id>".into());
             return;
         };
-        apply_model_switch(state, session, &provider, &model);
+        let label = provider_display(&provider);
+        apply_model_switch(state, session, &provider, &label, &model);
         return;
     }
     if cmd == "/reasoning" {
@@ -17641,6 +17682,76 @@ mod picker_tests {
         assert_eq!(s.filtered_providers().len(), 1);
         s.providers_input = String::new();
         assert_eq!(s.filtered_providers().len(), 2);
+    }
+
+    #[test]
+    fn filtered_models_matches_model_id_only() {
+        // The complaint-19 case: `route` must find only `router`, even
+        // though every row's provider is LLM Router / llm-router.
+        let mut s = test_state();
+        s.models = Some(vec![
+            model_row("llm-router", "LLM Router", "router"),
+            model_row("llm-router", "LLM Router", "auto"),
+            model_row("llm-router", "LLM Router", "chat"),
+            model_row("llm-router", "LLM Router", "code"),
+            model_row("llm-router", "LLM Router", "media"),
+        ]);
+        s.models_input = "route".to_string();
+        let rows = s.filtered_models();
+        assert_eq!(rows.len(), 1, "provider match must not pass every row");
+        assert_eq!(rows[0].model_id, "router");
+        s.models_input = "chat".to_string();
+        assert_eq!(s.filtered_models().len(), 1);
+        // A provider-only query matches no model at all now.
+        s.models_input = "llm".to_string();
+        assert!(s.filtered_models().is_empty());
+        s.models_input = String::new();
+        assert_eq!(s.filtered_models().len(), 5);
+    }
+
+    #[test]
+    fn announce_command_outside_a_capture_is_its_own_command_block() {
+        let mut s = test_state();
+        s.announce_command(
+            "/model",
+            "Set model to LLM Router · router and saved as your default for new sessions"
+                .to_string(),
+        );
+        let Some(block) = s.blocks.last() else {
+            panic!("announce_command pushed no block");
+        };
+        match &block.kind {
+            BlockKind::Command { cmd, lines, failed } => {
+                assert_eq!(cmd, "/model");
+                assert!(!failed);
+                assert_eq!(lines.len(), 1);
+                assert!(
+                    lines[0].starts_with(ANNOUNCE_MARK),
+                    "announce line must carry the marker: {}",
+                    lines[0]
+                );
+                assert!(lines[0].contains("LLM Router · router"));
+            }
+            other => panic!("expected a Command block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn announce_command_inside_a_capture_is_a_plain_announce_line() {
+        let mut s = test_state();
+        s.cmd_capture = Some(("/model llm-router/router".to_string(), Vec::new()));
+        s.announce_command(
+            "/model",
+            "Set model to LLM Router · router and saved as your default for new sessions"
+                .to_string(),
+        );
+        let (_, lines) = s.cmd_capture.take().expect("capture kept");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(ANNOUNCE_MARK));
+        assert!(
+            s.blocks.is_empty(),
+            "in-capture announce must not push its own block"
+        );
     }
 
     #[test]
