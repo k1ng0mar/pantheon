@@ -1,6 +1,6 @@
 //! number formatting for the token lines. footer and sidebar render their own
-//! lines from [`fmt_count`]; a status bar surface belongs in the footer token
-//! line, not here
+//! lines from [`fmt_count`]; a status bar surface belongs in the docked footer,
+//! not here
 
 /// 1234 → "1.2k", 999 → "999", 2_500_000 → "2.5M"
 pub fn fmt_count(n: u64) -> String {
