@@ -79,6 +79,9 @@ pub struct WriterClaim {
     pub token: String,
     pub pid: i64,
     pub claimed_ms: i64,
+    /// Owner epoch stamped at claim time: the lease epoch the claim was
+    /// taken under. A fenced append must carry this same epoch.
+    pub owner_epoch: i64,
 }
 
 /// True when `pid` names a live process. `/proc` is the Linux answer; on

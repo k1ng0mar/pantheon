@@ -2779,6 +2779,14 @@ pub struct Session {
     /// startup and on resume, so `/agent` can ask the ledger who owns the
     /// conversation without the caller passing an id in.
     pub current_run: Mutex<String>,
+    /// Owner epoch this session held when it last acquired the current
+    /// run's lease (set in `chat_turn`). `None` = no turn has taken a
+    /// lease yet, so there is nothing to be stale against. The gated
+    /// operations (`switch_model`, interrupt, approval settle) compare
+    /// this against the lease store before acting: a takeover since
+    /// then bumps the epoch and they refuse instead of acting on a
+    /// newer turn.
+    owner_epoch: Mutex<Option<i64>>,
     /// Browser automation knobs (`[browser]` in config.toml). Read at
     /// registration time; secrets resolve then, so a resolved key never
     /// sits in session state.
@@ -3119,6 +3127,7 @@ impl Session {
             agent: Mutex::new(None),
             temporal: Mutex::new(pantheon_api::temporal::TemporalConfig::default()),
             current_run: Mutex::new(String::new()),
+            owner_epoch: Mutex::new(None),
             browser_config: Mutex::new(BrowserToolConfig::default()),
             websearch_config: Mutex::new(WebsearchToolConfig::default()),
             mcp_config: Mutex::new(McpToolConfig::default()),
@@ -3407,7 +3416,32 @@ impl Session {
     /// Validation is deliberately shallow (non-empty): unknown ids fail at request
     /// time with structured provider errors, and a provider string may be a raw base
     /// URL rather than a catalog id, so catalog membership is not a valid gate.
+    ///
+    /// Epoch-gated on the run this session is driving: when the session
+    /// captured an owner epoch for it, a takeover since then refuses the
+    /// switch instead of retargeting a newer turn's model.
     pub fn switch_model(&self, provider: &str, model: &str) -> Result<(), PantheonError> {
+        let run = self.current_run_id();
+        if !run.is_empty() {
+            self.assert_captured_epoch(&run)?;
+        }
+        self.switch_model_unchecked(provider, model)
+    }
+
+    /// Epoch-gated form of [`Session::switch_model`]: refuses when
+    /// `expected_epoch` predates a takeover of `run_id`.
+    pub fn switch_model_at_epoch(
+        &self,
+        run_id: &str,
+        provider: &str,
+        model: &str,
+        expected_epoch: i64,
+    ) -> Result<(), PantheonError> {
+        self.supervisor.assert_owner_epoch(run_id, expected_epoch)?;
+        self.switch_model_unchecked(provider, model)
+    }
+
+    fn switch_model_unchecked(&self, provider: &str, model: &str) -> Result<(), PantheonError> {
         let provider = provider.trim();
         let model = model.trim();
         if provider.is_empty() || model.is_empty() {
@@ -3950,11 +3984,34 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The owner epoch captured when this session last acquired a lease
+    /// for the current run, if any turn has done so.
+    fn captured_owner_epoch(&self) -> Option<i64> {
+        self.owner_epoch.lock().ok().and_then(|g| *g)
+    }
+
+    /// Refuse work on `run_id` when the epoch this session captured has
+    /// been superseded by a takeover. No captured epoch means no turn
+    /// has taken a lease yet, so there is nothing to be stale against
+    /// and the check passes.
+    fn assert_captured_epoch(&self, run_id: &str) -> Result<(), PantheonError> {
+        match self.captured_owner_epoch() {
+            Some(epoch) => self.supervisor.assert_owner_epoch(run_id, epoch),
+            None => Ok(()),
+        }
+    }
+
     /// Record which run this session is driving, so an identity check can
     /// consult the ledger.
     pub fn set_current_run(&self, run_id: &str) {
         if let Ok(mut cur) = self.current_run.lock() {
             *cur = run_id.to_string();
+        }
+        // A new run means a new epoch: the epoch captured for the
+        // previous run must not gate work on this one. The next turn
+        // captures this run's epoch when it acquires the lease.
+        if let Ok(mut held) = self.owner_epoch.lock() {
+            *held = None;
         }
         // The browser tools read the run id through this mirror (their
         // closures are 'static and borrow nothing from the session).
@@ -3988,7 +4045,12 @@ impl Session {
     /// no `ToolCompleted`, emit the decision as the tool result and
     /// close the call. Deterministic from the ledger; safe to re-run.
     /// Returns the number of calls settled.
+    ///
+    /// Epoch-gated on the epoch this session captured: a takeover since
+    /// then refuses the settle instead of completing a newer turn's
+    /// parked call with a stale decision.
     pub fn settle_unsettled_ui_approvals(&self, run_id: &str) -> Result<usize, PantheonError> {
+        self.assert_captured_epoch(run_id)?;
         let _guard = self
             .ui_action_lock
             .lock()
@@ -4726,7 +4788,17 @@ impl Session {
     /// on a worker thread because the TERM/KILL escalation blocks.
     ///
     /// Safe to call from the UI thread: only the ledger write is synchronous.
+    ///
+    /// Epoch-gated on the epoch this session captured: a takeover since
+    /// then refuses the interrupt instead of canceling a newer turn.
+    /// The refusal is logged, not returned, matching this method's
+    /// fire-and-forget shape; use [`Session::cancel_current_run_at_epoch`]
+    /// when the caller needs the error.
     pub fn cancel_current_run(&self, run_id: &str, reason: &str) {
+        if let Err(e) = self.assert_captured_epoch(run_id) {
+            log_warn!("cancel refused: {e}");
+            return;
+        }
         // Phase 1: durable intent. Cheap, any thread.
         if let Err(e) = self.supervisor.cancel_run_intent(run_id, reason) {
             // Already canceled or terminal: nothing to interrupt, but the
@@ -4744,6 +4816,28 @@ impl Session {
         std::thread::spawn(move || {
             let _ = sup.finish_cancel(&run, &why);
         });
+    }
+
+    /// Epoch-gated form of [`Session::cancel_current_run`]: refuses with
+    /// `RT_STALE_EPOCH` when `expected_epoch` predates a takeover of
+    /// `run_id`, and otherwise cancels exactly as `cancel_current_run`
+    /// does (minus the fire-and-forget shape: the error is returned).
+    pub fn cancel_current_run_at_epoch(
+        &self,
+        run_id: &str,
+        reason: &str,
+        expected_epoch: i64,
+    ) -> Result<(), PantheonError> {
+        self.supervisor.assert_owner_epoch(run_id, expected_epoch)?;
+        self.supervisor.cancel_run_intent(run_id, reason)?;
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sup = self.supervisor.clone();
+        let run = run_id.to_string();
+        let why = reason.to_string();
+        std::thread::spawn(move || {
+            let _ = sup.finish_cancel(&run, &why);
+        });
+        Ok(())
     }
 
     /// Clear the cancel token so the same session can run again.
@@ -6410,11 +6504,6 @@ Extracted:
                 user_message.len()
             ),
         );
-        // Claim this run's event stream before anything is written. A live
-        // claim from another process refuses the turn here, naming the holder,
-        // instead of interleaving two transcripts. The guard releases on every
-        // exit path, including early errors.
-        let _writer = crate::TurnWriter::claim(&self.supervisor, run_id)?;
         // Global admission: a top-level turn takes a process-wide slot and
         // waits (bounded) when the gate is full. Delegated children inherit
         // their parent's slot rather than competing for one - a child that
@@ -6498,7 +6587,31 @@ Extracted:
         if let Some(agent) = self.agent() {
             agent.bind_run(run_id)?;
         }
-        let (recovered, _lease) = self.supervisor.start_run_with_lease(run_id)?;
+        // Lease first, then claim: the claim is stamped with the epoch
+        // this acquisition bumped to, so the turn's fenced appends carry
+        // it and a later takeover fences this turn out. Claiming before
+        // the lease would stamp the previous turn's epoch. A live claim
+        // from another process refuses the turn here, naming the holder,
+        // instead of interleaving two transcripts. The guard releases on
+        // every exit path, including early errors.
+        let lease = self.supervisor.acquire_lease(run_id)?;
+        if let Ok(mut held) = self.owner_epoch.lock() {
+            *held = Some(lease.owner_epoch);
+        }
+        let _writer = match crate::TurnWriter::claim(&self.supervisor, run_id) {
+            Ok(writer) => writer,
+            Err(e) => {
+                let _ = self.supervisor.release_lease(run_id);
+                return Err(e);
+            }
+        };
+        let recovered = match self.supervisor.start_run(run_id) {
+            Ok(recovered) => recovered,
+            Err(e) => {
+                let _ = self.supervisor.release_lease(run_id);
+                return Err(e);
+            }
+        };
         let _lease_guard = RunLeaseGuard::try_new(self.supervisor.clone(), run_id)?;
         // Record the turn's stable id in the ledger. Tool call ids derive
         // from it, so a second `chat_turn` on the same run can never reuse
@@ -11976,9 +12089,47 @@ mod delegate_tool_tests {
                     detail: "stale".into(),
                 },
                 &claim.token,
+                claim.owner_epoch,
             )
             .unwrap_err();
         assert_eq!(err.code, "LEDGER_STALE_WRITER");
+    }
+
+    /// A fenced append from before a lease takeover is refused on the
+    /// epoch even when the writer claim was never re-taken: the epoch
+    /// moved, so the old turn's events stay out of the transcript.
+    #[test]
+    fn a_fenced_append_fails_once_the_owner_epoch_moves() {
+        let (session, _dir) = test_session();
+        let run = "run-fenced-epoch";
+        session.supervisor.start_run(run).unwrap();
+        let lease = session.supervisor.acquire_lease(run).unwrap();
+        assert_eq!(lease.owner_epoch, 1);
+        let claim = session.supervisor.claim_writer(run).unwrap();
+        assert_eq!(claim.owner_epoch, 1);
+        session
+            .supervisor
+            .emit(pantheon_api::events::Event::RunProgress {
+                run_id: run.into(),
+                detail: "mid-turn".into(),
+            })
+            .unwrap();
+        // takeover: a second acquisition bumps the epoch
+        let taken = session.supervisor.acquire_lease(run).unwrap();
+        assert_eq!(taken.owner_epoch, 2);
+        let err = session
+            .supervisor
+            .ledger()
+            .append_fenced(
+                &pantheon_api::events::Event::RunProgress {
+                    run_id: run.into(),
+                    detail: "stale".into(),
+                },
+                &claim.token,
+                claim.owner_epoch,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "LEDGER_STALE_EPOCH", "{}", err.cause);
     }
 
     /// #7: the drive loop's turn boundary must see cancel intent recorded
@@ -14567,6 +14718,79 @@ mod tool_registration_diagnostics_tests {
             ("cheap", "judge-mini"),
             "pinned auxiliary must not follow the switch"
         );
+    }
+
+    #[test]
+    fn switch_model_interrupt_and_settle_refuse_a_stale_epoch() {
+        let (session, _dir) = test_session();
+        let run = "run-epoch-gate";
+        session.supervisor.start_run(run).unwrap();
+        let first = session.supervisor.acquire_lease(run).unwrap();
+        assert_eq!(first.owner_epoch, 1);
+        // takeover bumps the epoch; the session still holds 1
+        session.supervisor.acquire_lease(run).unwrap();
+
+        let err = session
+            .switch_model_at_epoch(run, "openai", "gpt-4o-mini", 1)
+            .unwrap_err();
+        assert_eq!(err.code, "RT_STALE_EPOCH", "{}", err.cause);
+        assert_eq!(
+            session.default_model().0,
+            "local",
+            "refused switch must not move the model"
+        );
+        session
+            .switch_model_at_epoch(run, "openai", "gpt-4o-mini", 2)
+            .expect("current epoch switches");
+        assert_eq!(
+            session.default_model(),
+            ("openai".to_string(), "gpt-4o-mini".to_string())
+        );
+
+        // captured-epoch path: switch_model consults what the session
+        // captured for its current run
+        session.set_current_run(run);
+        if let Ok(mut held) = session.owner_epoch.lock() {
+            *held = Some(1);
+        }
+        let err = session.switch_model("anthropic", "claude-x").unwrap_err();
+        assert_eq!(err.code, "RT_STALE_EPOCH", "{}", err.cause);
+
+        // interrupt and approval settle go through the same gate
+        let err = session
+            .cancel_current_run_at_epoch(run, "stale interrupt", 1)
+            .unwrap_err();
+        assert_eq!(err.code, "RT_STALE_EPOCH", "{}", err.cause);
+        assert_eq!(
+            session.supervisor.ledger_status(run).unwrap().as_deref(),
+            Some("running"),
+            "a refused interrupt must not cancel the run"
+        );
+        let err = session.settle_unsettled_ui_approvals(run).unwrap_err();
+        assert_eq!(err.code, "RT_STALE_EPOCH", "{}", err.cause);
+
+        if let Ok(mut held) = session.owner_epoch.lock() {
+            *held = Some(2);
+        }
+        session
+            .switch_model("anthropic", "claude-x")
+            .expect("current epoch switches");
+        session
+            .cancel_current_run_at_epoch(run, "current interrupt", 2)
+            .expect("current epoch interrupts");
+        assert_eq!(
+            session.supervisor.ledger_status(run).unwrap().as_deref(),
+            Some("canceled")
+        );
+    }
+
+    #[test]
+    fn switch_model_without_a_captured_epoch_is_unaffected() {
+        let (session, _dir) = test_session();
+        session
+            .switch_model("openai", "gpt-4o-mini")
+            .expect("no turn yet, no epoch to be stale against");
+        assert_eq!(session.default_model().0, "openai");
     }
 }
 

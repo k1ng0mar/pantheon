@@ -595,7 +595,8 @@ impl Supervisor {
     }
 
     pub fn acquire_lease(&self, run_id: &str) -> Result<RunLease, PantheonError> {
-        self.inner
+        let lease = self
+            .inner
             .leases
             .acquire(run_id, &self.inner.lease_id, self.lease_ttl_ms())?
             .ok_or_else(|| {
@@ -603,7 +604,14 @@ impl Supervisor {
                     "RT_LEASE_BUSY",
                     format!("run {run_id} is owned by another supervisor"),
                 )
-            })
+            })?;
+        // Mirror the bumped epoch onto the run row so fenced appends can
+        // tell the epoch moved (the lease store is authoritative; a failed
+        // mirror must not pretend the lease was not won, so it only logs).
+        if let Err(e) = self.ledger().set_owner_epoch(run_id, lease.owner_epoch) {
+            log_warn!("owner epoch mirror: {e}");
+        }
+        Ok(lease)
     }
 
     pub fn renew_lease(&self, run_id: &str) -> Result<RunLease, PantheonError> {
@@ -618,6 +626,37 @@ impl Supervisor {
 
     pub fn assert_lease(&self, run_id: &str) -> Result<RunLease, LostLeaseError> {
         self.inner.leases.assert_owned(run_id, &self.inner.lease_id)
+    }
+
+    /// The owner epoch recorded for `run_id`, or `None` when the run was
+    /// never leased. The epoch survives lease release (the lease row is
+    /// expired in place), so a parked run still has one.
+    pub fn owner_epoch(&self, run_id: &str) -> Result<Option<i64>, PantheonError> {
+        self.inner.leases.owner_epoch(run_id)
+    }
+
+    /// Refuse work from a holder of a superseded owner epoch. `expected`
+    /// is the epoch the caller held when it last owned the run; a lease
+    /// acquisition or takeover since then bumps the recorded epoch and
+    /// this fails with `RT_STALE_EPOCH`. A run that was never leased
+    /// records no epoch, so only `0` passes for it.
+    pub fn assert_owner_epoch(&self, run_id: &str, expected: i64) -> Result<(), PantheonError> {
+        match self.owner_epoch(run_id)? {
+            Some(current) if current == expected => Ok(()),
+            Some(current) => Err(rerr(
+                "RT_STALE_EPOCH",
+                format!(
+                    "run {run_id} owner epoch is {current}, caller held {expected}; the run was taken over"
+                ),
+            )),
+            None if expected == 0 => Ok(()),
+            None => Err(rerr(
+                "RT_STALE_EPOCH",
+                format!(
+                    "run {run_id} has no recorded owner epoch, caller held {expected}; the run was taken over"
+                ),
+            )),
+        }
     }
 
     /// Persist cancellation intent, terminate every process group owned by
@@ -749,11 +788,24 @@ impl Supervisor {
         run_id: &str,
     ) -> Result<pantheon_storage::WriterClaim, PantheonError> {
         let token = format!("{}-{}", std::process::id(), new_scoped_id("w"));
+        // Stamp the claim with the current lease epoch: the turn's
+        // fenced appends carry it, and a takeover after this point
+        // bumps the epoch and fences the old writer out. No lease
+        // held yet reads as epoch 0; `chat_turn` acquires the lease
+        // before claiming, so a turn always claims under its own epoch.
+        let owner_epoch = self
+            .inner
+            .leases
+            .owner_epoch(run_id)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         let claim = self.ledger().claim_writer(
             run_id,
             &token,
             i64::from(std::process::id()),
             WRITER_CLAIM_STALE_MS,
+            owner_epoch,
         )?;
         if let Ok(mut held) = self.inner.writer.lock() {
             held.insert(run_id.to_string(), claim.clone());
@@ -811,7 +863,9 @@ impl Supervisor {
             .ok()
             .and_then(|held| held.get(ev_run).cloned());
         let entry = match &held {
-            Some(claim) => self.ledger().append_fenced(&ev, &claim.token)?,
+            Some(claim) => self
+                .ledger()
+                .append_fenced(&ev, &claim.token, claim.owner_epoch)?,
             None => self.ledger().append(&ev)?,
         };
         // Index for session search (best-effort: a failed index write must
@@ -1040,6 +1094,22 @@ impl Supervisor {
 
     /// Record an approval grant for a parked run. Emits ApprovalGranted and
     /// flips the run back to running so resume() can continue it.
+    ///
+    /// Epoch-gated form: a client that held `expected_epoch` when the
+    /// approval was requested is refused once a takeover moved the run
+    /// on, so a lagging operator cannot grant an approval for a newer turn.
+    pub fn grant_at_epoch(
+        &self,
+        run_id: &str,
+        scope: &str,
+        expected_epoch: i64,
+    ) -> Result<(), PantheonError> {
+        self.assert_owner_epoch(run_id, expected_epoch)?;
+        self.grant(run_id, scope)
+    }
+
+    /// Record an approval grant for a parked run. Emits ApprovalGranted and
+    /// flips the run back to running so resume() can continue it.
     pub fn grant(&self, run_id: &str, scope: &str) -> Result<(), PantheonError> {
         self.require_parked(run_id)?;
         let entries = self.ledger().replay(run_id)?;
@@ -1100,6 +1170,22 @@ impl Supervisor {
             .filter(|s| !resolved.contains(s))
             .map(str::to_string)
             .collect())
+    }
+
+    /// Deny one approval scope and leave the run alive.  This is intentionally
+    /// different from `fail`: a scoped denial may be followed by another tool
+    /// call, a model explanation, or a normal completion.
+    ///
+    /// Epoch-gated form of [`Supervisor::deny`]: refuses when the caller's
+    /// epoch predates a takeover (see [`Supervisor::grant_at_epoch`]).
+    pub fn deny_at_epoch(
+        &self,
+        run_id: &str,
+        scope: &str,
+        expected_epoch: i64,
+    ) -> Result<(), PantheonError> {
+        self.assert_owner_epoch(run_id, expected_epoch)?;
+        self.deny(run_id, scope)
     }
 
     /// Deny one approval scope and leave the run alive.  This is intentionally
@@ -1448,6 +1534,25 @@ impl Supervisor {
     /// Phase 1 of cancellation: record intent (RunCanceled event + operation
     /// cancel requests) without touching any process. Safe to call from a
     /// request handler thread; it only writes to the ledger.
+    ///
+    /// Epoch-gated form: refuses when the caller's epoch predates a
+    /// takeover, so a lagging client cannot cancel a newer turn.
+    pub fn cancel_run_intent_at_epoch(
+        &self,
+        run_id: &str,
+        reason: &str,
+        expected_epoch: i64,
+    ) -> Result<(), PantheonError> {
+        self.assert_owner_epoch(run_id, expected_epoch)?;
+        self.cancel_run_intent(run_id, reason)
+    }
+
+    /// Cancel a run and all process groups registered by its current lease.
+    /// TERM/KILL escalation is performed only after the cancellation intent is
+    /// recorded in the ledger.
+    /// Phase 1 of cancellation: record intent (RunCanceled event + operation
+    /// cancel requests) without touching any process. Safe to call from a
+    /// request handler thread; it only writes to the ledger.
     pub fn cancel_run_intent(&self, run_id: &str, reason: &str) -> Result<(), PantheonError> {
         match self.ledger().status(run_id)?.as_deref() {
             Some("canceled") => {
@@ -1487,6 +1592,23 @@ impl Supervisor {
             self.settle_run_operation_cancellations(run_id, reason)?;
         }
         Ok(())
+    }
+
+    /// Cancel a run and all process groups registered by its current lease.
+    /// TERM/KILL escalation is performed only after the cancellation intent is
+    /// recorded in the ledger. Blocking form; prefer the two-phase
+    /// `cancel_run_intent` + `finish_cancel` from request handlers.
+    ///
+    /// Epoch-gated form of [`Supervisor::cancel_run`]: see
+    /// [`Supervisor::cancel_run_intent_at_epoch`].
+    pub fn cancel_run_at_epoch(
+        &self,
+        run_id: &str,
+        reason: &str,
+        expected_epoch: i64,
+    ) -> Result<(), PantheonError> {
+        self.assert_owner_epoch(run_id, expected_epoch)?;
+        self.cancel_run(run_id, reason)
     }
 
     /// Cancel a run and all process groups registered by its current lease.
@@ -1793,6 +1915,20 @@ impl Supervisor {
     /// agent mode, and its queued-message list (FIFO order preserved):
     /// a fork continues the conversation, and queued follow-ups are
     /// part of the user's intent, not the source's private future.
+    ///
+    /// Epoch-gated form: refuses when the caller's epoch for the source
+    /// run predates a takeover, so a lagging client cannot fork a run
+    /// that has moved on to a newer turn.
+    pub fn fork_run_at_epoch(
+        &self,
+        src: &str,
+        turn: Option<usize>,
+        expected_epoch: i64,
+    ) -> Result<(String, usize), PantheonError> {
+        self.assert_owner_epoch(src, expected_epoch)?;
+        self.fork_run(src, turn)
+    }
+
     pub fn fork_run(
         &self,
         src: &str,
@@ -2311,5 +2447,91 @@ mod fork_tests {
         );
         // The source keeps its own queue: forking copies, it does not drain.
         assert_eq!(sup.ledger().queued_messages(&src).unwrap().len(), 2);
+    }
+
+    fn forkable_run(sup: &Supervisor) -> String {
+        let src = new_run_id();
+        sup.start_run(&src).unwrap();
+        sup.emit(Event::AssistantMessage {
+            run_id: src.clone(),
+            message: pantheon_api::message::Message::user("hello"),
+        })
+        .unwrap();
+        src
+    }
+
+    #[test]
+    fn epoch_gated_fork_grant_and_cancel_refuse_a_stale_epoch() {
+        let (sup, _dir) = fork_supervisor();
+        let src = forkable_run(&sup);
+        let first = sup.acquire_lease(&src).unwrap();
+        assert_eq!(first.owner_epoch, 1);
+        // A second acquisition is a takeover as far as the epoch is
+        // concerned: the old epoch is stale from here on.
+        let second = sup.acquire_lease(&src).unwrap();
+        assert_eq!(second.owner_epoch, 2);
+
+        let err = sup.fork_run_at_epoch(&src, None, 1).unwrap_err();
+        assert_eq!(err.code, "RT_STALE_EPOCH", "{}", err.cause);
+        let (fork, _) = sup.fork_run_at_epoch(&src, None, 2).unwrap();
+        assert_eq!(
+            sup.ledger_status(&fork).unwrap().as_deref(),
+            Some("running")
+        );
+
+        let err = sup
+            .cancel_run_at_epoch(&src, "stale cancel", 1)
+            .unwrap_err();
+        assert_eq!(err.code, "RT_STALE_EPOCH", "{}", err.cause);
+        sup.cancel_run_at_epoch(&src, "current cancel", 2).unwrap();
+        assert_eq!(
+            sup.ledger_status(&src).unwrap().as_deref(),
+            Some("canceled")
+        );
+    }
+
+    #[test]
+    fn epoch_gated_grant_refuses_a_stale_epoch_and_accepts_the_current_one() {
+        let (sup, _dir) = fork_supervisor();
+        let run = new_run_id();
+        sup.start_run(&run).unwrap();
+        sup.emit(Event::ApprovalRequested {
+            run_id: run.clone(),
+            scope: "call-1:shell:{}".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            sup.ledger_status(&run).unwrap().as_deref(),
+            Some("awaiting_approval")
+        );
+        let first = sup.acquire_lease(&run).unwrap();
+        assert_eq!(first.owner_epoch, 1);
+        sup.acquire_lease(&run).unwrap();
+        let err = sup.grant_at_epoch(&run, "call-1:shell:{}", 1).unwrap_err();
+        assert_eq!(err.code, "RT_STALE_EPOCH", "{}", err.cause);
+        assert_eq!(
+            sup.ledger_status(&run).unwrap().as_deref(),
+            Some("awaiting_approval"),
+            "a refused grant must not settle the approval"
+        );
+        sup.grant_at_epoch(&run, "call-1:shell:{}", 2).unwrap();
+        assert_eq!(sup.ledger_status(&run).unwrap().as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn ungated_fork_grant_and_cancel_are_unaffected() {
+        let (sup, _dir) = fork_supervisor();
+        let src = forkable_run(&sup);
+        let (fork, turns) = sup.fork_run(&src, None).unwrap();
+        assert_eq!(turns, 1);
+        assert_eq!(
+            sup.ledger_status(&fork).unwrap().as_deref(),
+            Some("running")
+        );
+        sup.cancel_run(&src, "plain cancel").unwrap();
+        assert_eq!(
+            sup.ledger_status(&src).unwrap().as_deref(),
+            Some("canceled")
+        );
     }
 }

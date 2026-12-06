@@ -284,7 +284,8 @@ pub mod ledger {
       last_restart_ms INTEGER,
       fifo_paused INTEGER NOT NULL DEFAULT 0,
       auto_suspended INTEGER NOT NULL DEFAULT 0,
-      recovery_summary TEXT
+      recovery_summary TEXT,
+      owner_epoch INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS model_attempts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -316,7 +317,8 @@ pub mod ledger {
       run_id TEXT PRIMARY KEY,
       token TEXT NOT NULL,
       pid INTEGER NOT NULL,
-      claimed_ms INTEGER NOT NULL
+      claimed_ms INTEGER NOT NULL,
+      owner_epoch INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -476,6 +478,12 @@ pub mod ledger {
         add("ALTER TABLE runs ADD COLUMN forked_from TEXT")?;
         add("ALTER TABLE events ADD COLUMN run_seq INTEGER NOT NULL DEFAULT 0")?;
         add("ALTER TABLE events ADD COLUMN version INTEGER NOT NULL DEFAULT 1")?;
+        // Owner epoch: bumped on every lease acquisition/takeover (see
+        // `leases::RunLeaseStore::acquire`) and mirrored onto the run row
+        // when a writer claim is taken, so a lagging client holding an
+        // old epoch can be refused after a takeover. 0 = never leased.
+        add("ALTER TABLE runs ADD COLUMN owner_epoch INTEGER NOT NULL DEFAULT 0")?;
+        add("ALTER TABLE writer_claims ADD COLUMN owner_epoch INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
@@ -604,17 +612,22 @@ pub mod ledger {
             self.append_with_claim(event, None)
         }
 
-        /// Append only if `token` still holds the run's writer claim.
+        /// Append only if `token` still holds the run's writer claim and
+        /// `owner_epoch` still matches the epoch the claim was taken under.
         ///
         /// The check runs inside the same `BEGIN IMMEDIATE` transaction as the
         /// insert, so a superseded turn (or a second process that stole the
         /// claim) cannot commit a stale event even if it was mid-stream.
+        /// A lease takeover bumps the epoch, so a writer from before the
+        /// takeover fails here with `LEDGER_STALE_EPOCH` instead of
+        /// clobbering the new owner's transcript.
         pub fn append_fenced(
             &self,
             event: &Event,
             token: &str,
+            owner_epoch: i64,
         ) -> Result<LedgerEntry, PantheonError> {
-            self.append_with_claim(event, Some(token))
+            self.append_with_claim(event, Some((token, owner_epoch)))
         }
 
         /// Claim the right to write `run_id`'s event stream.
@@ -623,12 +636,16 @@ pub mod ledger {
         /// `stale_ms`) belongs to someone else and is refused with
         /// `LEDGER_WRITER_BUSY`, naming the holder. A dead pid or a stale
         /// claim is taken over: that is what recovery after a crash needs.
+        /// `owner_epoch` is the lease epoch the claim is taken under; it is
+        /// stored on the claim and mirrored onto the run row, and every
+        /// fenced append must carry it back.
         pub fn claim_writer(
             &self,
             run_id: &str,
             token: &str,
             pid: i64,
             stale_ms: i64,
+            owner_epoch: i64,
         ) -> Result<crate::WriterClaim, PantheonError> {
             let now = now_ms();
             let mut raw = self
@@ -663,9 +680,17 @@ pub mod ledger {
                 }
             }
             conn.execute(
-                "INSERT INTO writer_claims (run_id, token, pid, claimed_ms) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(run_id) DO UPDATE SET token = excluded.token, pid = excluded.pid, claimed_ms = excluded.claimed_ms",
-                params![run_id, token, pid, now],
+                "INSERT INTO writer_claims (run_id, token, pid, claimed_ms, owner_epoch) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(run_id) DO UPDATE SET token = excluded.token, pid = excluded.pid, claimed_ms = excluded.claimed_ms, owner_epoch = excluded.owner_epoch",
+                params![run_id, token, pid, now, owner_epoch],
+            )
+            .map_err(|e| err("LEDGER_CLAIM", e.to_string()))?;
+            // Mirror the epoch onto the run row when one exists, in the
+            // same transaction as the claim, so the run row keeps the
+            // epoch even after the lease row is released.
+            conn.execute(
+                "UPDATE runs SET owner_epoch = ?2 WHERE run_id = ?1",
+                params![run_id, owner_epoch],
             )
             .map_err(|e| err("LEDGER_CLAIM", e.to_string()))?;
             conn.commit()
@@ -675,6 +700,7 @@ pub mod ledger {
                 token: token.to_string(),
                 pid,
                 claimed_ms: now,
+                owner_epoch,
             })
         }
 
@@ -697,7 +723,7 @@ pub mod ledger {
         pub fn writer_claim(&self, run_id: &str) -> Option<crate::WriterClaim> {
             let conn = self.conn.lock().ok()?;
             conn.query_row(
-                "SELECT token, pid, claimed_ms FROM writer_claims WHERE run_id = ?1",
+                "SELECT token, pid, claimed_ms, owner_epoch FROM writer_claims WHERE run_id = ?1",
                 params![run_id],
                 |r| {
                     Ok(crate::WriterClaim {
@@ -705,6 +731,7 @@ pub mod ledger {
                         token: r.get(0)?,
                         pid: r.get(1)?,
                         claimed_ms: r.get(2)?,
+                        owner_epoch: r.get(3)?,
                     })
                 },
             )
@@ -713,10 +740,49 @@ pub mod ledger {
             .flatten()
         }
 
+        /// The owner epoch mirrored onto `run_id`'s run row by the last
+        /// writer claim, or `None` when the run has no row yet. 0 means
+        /// the run was never leased.
+        pub fn owner_epoch(&self, run_id: &str) -> Result<Option<i64>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.query_row(
+                "SELECT owner_epoch FROM runs WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| err("LEDGER_READ", e.to_string()))
+        }
+
+        /// Mirror a lease acquisition's epoch onto the run row, so a
+        /// fenced append can tell the epoch moved even though the writer
+        /// claim itself was never re-taken. Called by the supervisor
+        /// right after a lease win; the lease store stays authoritative.
+        pub fn set_owner_epoch(&self, run_id: &str, owner_epoch: i64) -> Result<(), PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO runs (run_id, created_ms, status, owner_epoch) VALUES (?1, ?2, 'running', ?3)",
+                params![run_id, now_ms(), owner_epoch],
+            )
+            .map_err(|e| err("LEDGER_RUN", e.to_string()))?;
+            conn.execute(
+                "UPDATE runs SET owner_epoch = ?2 WHERE run_id = ?1",
+                params![run_id, owner_epoch],
+            )
+            .map_err(|e| err("LEDGER_RUN", e.to_string()))?;
+            Ok(())
+        }
+
         fn append_with_claim(
             &self,
             event: &Event,
-            claim: Option<&str>,
+            claim: Option<(&str, i64)>,
         ) -> Result<LedgerEntry, PantheonError> {
             let run_id = run_id_of(event).to_string();
             let json = self.redacted_json(event)?;
@@ -728,29 +794,72 @@ pub mod ledger {
             let conn = raw_conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| err("LEDGER_APPEND", e.to_string()))?;
-            // Fenced writer: the claim must still be ours. Read inside the
-            // transaction so the check and the insert cannot be reordered.
-            if let Some(token) = claim {
-                let held: Option<String> = conn
+            // Fenced writer: the claim must still be ours, at the epoch
+            // it was taken under. Read inside the transaction so the
+            // check and the insert cannot be reordered.
+            if let Some((token, owner_epoch)) = claim {
+                let held: Option<(String, i64)> = conn
                     .query_row(
-                        "SELECT token FROM writer_claims WHERE run_id = ?1",
+                        "SELECT token, owner_epoch FROM writer_claims WHERE run_id = ?1",
                         params![run_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(|e| err("LEDGER_CLAIM", e.to_string()))?;
-                if held.as_deref() != Some(token) {
-                    return Err(PantheonError::new(
-                        "LEDGER_STALE_WRITER",
-                        Layer::Storage,
-                        false,
-                        format!(
-                            "run {run_id}: writer claim is {}, not the finished/superseded                              attempt's token; refusing a stale append",
-                            held.unwrap_or_else(|| "gone".to_string())
-                        ),
-                        "the turn was superseded; its events stay out of the transcript",
-                        "",
-                    ));
+                match held {
+                    Some((held_token, held_epoch)) if held_token == token => {
+                        // The epoch that counts is the run row's mirror of
+                        // the latest lease acquisition, not the claim's own
+                        // stamp: a takeover bumps the lease epoch without
+                        // ever re-taking the claim, and that is exactly the
+                        // writer this check must fence out. A run with no
+                        // row yet falls back to the claim's stamp.
+                        let current_epoch: i64 = conn
+                            .query_row(
+                                "SELECT owner_epoch FROM runs WHERE run_id = ?1",
+                                params![run_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| err("LEDGER_CLAIM", e.to_string()))?
+                            .unwrap_or(held_epoch);
+                        if current_epoch != owner_epoch {
+                            return Err(PantheonError::new(
+                                "LEDGER_STALE_EPOCH",
+                                Layer::Storage,
+                                false,
+                                format!(
+                                    "run {run_id}: owner epoch moved to {current_epoch}, writer held {owner_epoch}; refusing a stale append"
+                                ),
+                                "the run was taken over; reacquire the lease and reclaim the writer",
+                                "",
+                            ));
+                        }
+                    }
+                    Some((held_token, _)) => {
+                        return Err(PantheonError::new(
+                            "LEDGER_STALE_WRITER",
+                            Layer::Storage,
+                            false,
+                            format!(
+                                "run {run_id}: writer claim is {held_token}, not the finished/superseded                              attempt's token; refusing a stale append"
+                            ),
+                            "the turn was superseded; its events stay out of the transcript",
+                            "",
+                        ));
+                    }
+                    None => {
+                        return Err(PantheonError::new(
+                            "LEDGER_STALE_WRITER",
+                            Layer::Storage,
+                            false,
+                            format!(
+                                "run {run_id}: writer claim is gone, not the finished/superseded                              attempt's token; refusing a stale append"
+                            ),
+                            "the turn was superseded; its events stay out of the transcript",
+                            "",
+                        ));
+                    }
                 }
             }
             if matches!(event, Event::RunStarted { .. }) {
@@ -4920,6 +5029,11 @@ pub mod leases {
         pub lease_until_ms: i64,
         #[serde(rename = "heartbeatMs")]
         pub heartbeat_ms: i64,
+        /// Monotonic owner epoch: bumped on every acquisition/takeover
+        /// in the same transaction as the lease write, so a holder from
+        /// before the bump can be recognised as stale. 0 = never leased.
+        #[serde(rename = "ownerEpoch")]
+        pub owner_epoch: i64,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4988,8 +5102,14 @@ pub mod leases {
                    run_id TEXT PRIMARY KEY,
                    lease_id TEXT NOT NULL,
                    lease_until_ms INTEGER NOT NULL,
-                   heartbeat_ms INTEGER NOT NULL
+                   heartbeat_ms INTEGER NOT NULL,
+                   owner_epoch INTEGER NOT NULL DEFAULT 0
                  );",
+            )
+            .map_err(|e| err("LEASE_SCHEMA", e.to_string()))?;
+            crate::add_column_once(
+                &conn,
+                "ALTER TABLE run_leases ADD COLUMN owner_epoch INTEGER NOT NULL DEFAULT 0",
             )
             .map_err(|e| err("LEASE_SCHEMA", e.to_string()))?;
             Ok(Self {
@@ -4998,7 +5118,10 @@ pub mod leases {
         }
 
         /// Acquire a lease, or take over an expired lease.  Returns the lease
-        /// only when this caller won the CAS.
+        /// only when this caller won the CAS. Every win bumps `owner_epoch`
+        /// in the same transaction as the lease write: a first acquisition
+        /// is epoch 1, a takeover (or a re-acquire by the same owner) is
+        /// the previous epoch + 1, so any holder of the old epoch is stale.
         pub fn acquire(
             &self,
             run_id: &str,
@@ -5023,29 +5146,31 @@ pub mod leases {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| err("LEASE_ACQUIRE", e.to_string()))?;
-            let current: Option<(String, i64)> = tx
+            let current: Option<(String, i64, i64)> = tx
                 .query_row(
-                    "SELECT lease_id, lease_until_ms FROM run_leases WHERE run_id=?1",
+                    "SELECT lease_id, lease_until_ms, owner_epoch FROM run_leases WHERE run_id=?1",
                     params![run_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| err("LEASE_READ", e.to_string()))?;
-            let won = match current {
+            let won = match &current {
                 None => true,
-                Some((owner, expiry)) => owner == lease_id || expiry <= now,
+                Some((owner, expiry, _)) => owner == lease_id || *expiry <= now,
             };
             if !won {
                 tx.rollback()
                     .map_err(|e| err("LEASE_ACQUIRE", e.to_string()))?;
                 return Ok(None);
             }
+            let owner_epoch = current.map(|(_, _, epoch)| epoch + 1).unwrap_or(1);
             tx.execute(
-                "INSERT INTO run_leases (run_id, lease_id, lease_until_ms, heartbeat_ms)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO run_leases (run_id, lease_id, lease_until_ms, heartbeat_ms, owner_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(run_id) DO UPDATE SET lease_id=excluded.lease_id,
-                   lease_until_ms=excluded.lease_until_ms, heartbeat_ms=excluded.heartbeat_ms",
-                params![run_id, lease_id, until, now],
+                   lease_until_ms=excluded.lease_until_ms, heartbeat_ms=excluded.heartbeat_ms,
+                   owner_epoch=excluded.owner_epoch",
+                params![run_id, lease_id, until, now, owner_epoch],
             )
             .map_err(|e| err("LEASE_ACQUIRE", e.to_string()))?;
             tx.commit()
@@ -5055,12 +5180,14 @@ pub mod leases {
                 lease_id: lease_id.to_string(),
                 lease_until_ms: until,
                 heartbeat_ms: now,
+                owner_epoch,
             }))
         }
 
-        /// Heartbeat / renew.  A failed renewal means the caller must abandon the
+        /// Heartbeat / renew. A failed renewal means the caller must abandon the
         /// run; it must not continue executing tools under a stale ownership
-        /// assumption.
+        /// assumption. Renewal never bumps the epoch: only an acquisition
+        /// or takeover does, so a healthy holder keeps its epoch.
         pub fn renew(
             &self,
             run_id: &str,
@@ -5107,16 +5234,30 @@ pub mod leases {
                     "",
                 ));
             }
+            let owner_epoch: i64 = conn
+                .query_row(
+                    "SELECT owner_epoch FROM run_leases WHERE run_id=?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| err("LEASE_READ", e.to_string()))?
+                .unwrap_or(0);
             Ok(RunLease {
                 run_id: run_id.into(),
                 lease_id: lease_id.into(),
                 lease_until_ms: until,
                 heartbeat_ms: now,
+                owner_epoch,
             })
         }
 
-        /// Release only the caller's lease.  Releasing someone else's lease is a
-        /// no-op, which makes cleanup safe after a lease handoff.
+        /// Release only the caller's lease. Releasing someone else's lease is a
+        /// no-op, which makes cleanup safe after a lease handoff. The row is
+        /// expired in place rather than deleted, so its owner epoch survives
+        /// the release: a later epoch check can still tell a holder of the
+        /// old epoch it is stale. `list_active` and liveness checks only
+        /// look at unexpired rows, so the retained row frees the run.
         pub fn release(&self, run_id: &str, lease_id: &str) -> Result<bool, PantheonError> {
             let conn = self
                 .conn
@@ -5124,11 +5265,17 @@ pub mod leases {
                 .map_err(|e| err("LEASE_LOCK", e.to_string()))?;
             let n = conn
                 .execute(
-                    "DELETE FROM run_leases WHERE run_id=?1 AND lease_id=?2",
+                    "UPDATE run_leases SET lease_until_ms=0 WHERE run_id=?1 AND lease_id=?2 AND lease_until_ms > 0",
                     params![run_id, lease_id],
                 )
                 .map_err(|e| err("LEASE_RELEASE", e.to_string()))?;
             Ok(n == 1)
+        }
+
+        /// The owner epoch recorded for `run_id`, or `None` when the run
+        /// was never leased. Survives release: see [`RunLeaseStore::release`].
+        pub fn owner_epoch(&self, run_id: &str) -> Result<Option<i64>, PantheonError> {
+            Ok(self.get(run_id)?.map(|lease| lease.owner_epoch))
         }
 
         pub fn get(&self, run_id: &str) -> Result<Option<RunLease>, PantheonError> {
@@ -5137,7 +5284,7 @@ pub mod leases {
                 .lock()
                 .map_err(|e| err("LEASE_LOCK", e.to_string()))?;
             conn.query_row(
-                "SELECT run_id, lease_id, lease_until_ms, heartbeat_ms FROM run_leases WHERE run_id=?1",
+                "SELECT run_id, lease_id, lease_until_ms, heartbeat_ms, owner_epoch FROM run_leases WHERE run_id=?1",
                 params![run_id],
                 |r| {
                     Ok(RunLease {
@@ -5145,6 +5292,7 @@ pub mod leases {
                         lease_id: r.get(1)?,
                         lease_until_ms: r.get(2)?,
                         heartbeat_ms: r.get(3)?,
+                        owner_epoch: r.get(4)?,
                     })
                 },
             )
@@ -5181,7 +5329,7 @@ pub mod leases {
                 .map_err(|e| err("LEASE_LOCK", e.to_string()))?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT run_id, lease_id, lease_until_ms, heartbeat_ms
+                    "SELECT run_id, lease_id, lease_until_ms, heartbeat_ms, owner_epoch
                      FROM run_leases WHERE lease_until_ms > ?1",
                 )
                 .map_err(|e| err("LEASE_LIST", e.to_string()))?;
@@ -5192,6 +5340,7 @@ pub mod leases {
                         lease_id: r.get(1)?,
                         lease_until_ms: r.get(2)?,
                         heartbeat_ms: r.get(3)?,
+                        owner_epoch: r.get(4)?,
                     })
                 })
                 .map_err(|e| err("LEASE_LIST", e.to_string()))?;
@@ -5219,23 +5368,42 @@ mod writer_tests {
     fn a_claimed_run_rejects_a_foreign_token() {
         let l = Ledger::open_in_memory().unwrap();
         l.append(&started("r1")).unwrap();
-        l.claim_writer("r1", "mine", std::process::id() as i64, 60_000)
+        l.claim_writer("r1", "mine", std::process::id() as i64, 60_000, 1)
             .unwrap();
         // the holder can append
-        l.append_fenced(&started("r1"), "mine").unwrap();
+        l.append_fenced(&started("r1"), "mine", 1).unwrap();
         // a superseded attempt cannot
-        let err = l.append_fenced(&started("r1"), "stale").unwrap_err();
+        let err = l.append_fenced(&started("r1"), "stale", 1).unwrap_err();
         assert_eq!(err.code, "LEDGER_STALE_WRITER");
         // an unfenced writer (cancel/maintenance path) is still allowed
         l.append(&started("r1")).unwrap();
     }
 
     #[test]
+    fn a_fenced_append_rejects_a_stale_owner_epoch() {
+        let l = Ledger::open_in_memory().unwrap();
+        l.append(&started("r1")).unwrap();
+        l.claim_writer("r1", "mine", std::process::id() as i64, 60_000, 1)
+            .unwrap();
+        // the epoch the claim was taken under appends fine
+        l.append_fenced(&started("r1"), "mine", 1).unwrap();
+        // a takeover bumps the epoch; the old epoch is refused loudly
+        // even though the token still matches
+        l.claim_writer("r1", "mine", std::process::id() as i64, 60_000, 2)
+            .unwrap();
+        let err = l.append_fenced(&started("r1"), "mine", 1).unwrap_err();
+        assert_eq!(err.code, "LEDGER_STALE_EPOCH", "{}", err.cause);
+        assert!(err.cause.contains('2'), "{}", err.cause);
+        l.append_fenced(&started("r1"), "mine", 2).unwrap();
+        assert_eq!(l.owner_epoch("r1").unwrap(), Some(2));
+    }
+
+    #[test]
     fn a_live_foreign_claim_is_refused_and_names_the_holder() {
         let l = Ledger::open_in_memory().unwrap();
         let pid = std::process::id() as i64;
-        l.claim_writer("r2", "first", pid, 60_000).unwrap();
-        let err = l.claim_writer("r2", "second", pid, 60_000).unwrap_err();
+        l.claim_writer("r2", "first", pid, 60_000, 1).unwrap();
+        let err = l.claim_writer("r2", "second", pid, 60_000, 1).unwrap_err();
         assert_eq!(err.code, "LEDGER_WRITER_BUSY");
         assert!(err.cause.contains(&pid.to_string()), "{}", err.cause);
     }
@@ -5244,14 +5412,15 @@ mod writer_tests {
     fn a_stale_or_dead_claim_is_taken_over() {
         let l = Ledger::open_in_memory().unwrap();
         // dead pid: takeover immediately
-        l.claim_writer("r3", "dead", 999_999, 60_000).unwrap();
-        l.claim_writer("r3", "next", std::process::id() as i64, 60_000)
+        l.claim_writer("r3", "dead", 999_999, 60_000, 1).unwrap();
+        l.claim_writer("r3", "next", std::process::id() as i64, 60_000, 2)
             .unwrap();
         assert_eq!(l.writer_claim("r3").unwrap().token, "next");
+        assert_eq!(l.writer_claim("r3").unwrap().owner_epoch, 2);
         // a fresh claim older than the stale window: takeover too
-        l.claim_writer("r4", "old", std::process::id() as i64, 60_000)
+        l.claim_writer("r4", "old", std::process::id() as i64, 60_000, 1)
             .unwrap();
-        l.claim_writer("r4", "new", std::process::id() as i64, 0)
+        l.claim_writer("r4", "new", std::process::id() as i64, 0, 2)
             .unwrap();
         assert_eq!(l.writer_claim("r4").unwrap().token, "new");
     }
@@ -5260,7 +5429,7 @@ mod writer_tests {
     fn release_is_owner_only() {
         let l = Ledger::open_in_memory().unwrap();
         let pid = std::process::id() as i64;
-        l.claim_writer("r5", "owner", pid, 60_000).unwrap();
+        l.claim_writer("r5", "owner", pid, 60_000, 1).unwrap();
         l.release_writer("r5", "someone-else").unwrap();
         assert_eq!(l.writer_claim("r5").unwrap().token, "owner");
         l.release_writer("r5", "owner").unwrap();
@@ -5271,6 +5440,45 @@ mod writer_tests {
     fn run_id_extraction_still_matches_the_claim_key() {
         let ev = started("run_1");
         assert_eq!(run_id_of(&ev), "run_1");
+    }
+}
+
+#[cfg(test)]
+mod lease_epoch_tests {
+    use super::leases::RunLeaseStore;
+
+    #[test]
+    fn acquire_bumps_the_epoch_and_takeover_bumps_it_again() {
+        let store = RunLeaseStore::open_in_memory().unwrap();
+        let first = store.acquire("r1", "lease-a", 60_000).unwrap().unwrap();
+        assert_eq!(first.owner_epoch, 1);
+        // same owner re-acquiring also bumps: the old epoch is stale
+        let again = store.acquire("r1", "lease-a", 60_000).unwrap().unwrap();
+        assert_eq!(again.owner_epoch, 2);
+        // renew keeps the epoch: a healthy holder is not fenced out
+        let renewed = store.renew("r1", "lease-a", 60_000).unwrap();
+        assert_eq!(renewed.owner_epoch, 2);
+        // a different owner cannot take a live lease
+        assert!(store.acquire("r1", "lease-b", 60_000).unwrap().is_none());
+        assert_eq!(store.owner_epoch("r1").unwrap(), Some(2));
+        // release keeps the epoch row so a later check still sees it,
+        // and the next acquisition bumps from it
+        assert!(store.release("r1", "lease-a").unwrap());
+        assert_eq!(store.owner_epoch("r1").unwrap(), Some(2));
+        let taken = store.acquire("r1", "lease-b", 60_000).unwrap().unwrap();
+        assert_eq!(taken.owner_epoch, 3);
+        assert_eq!(store.owner_epoch("r1").unwrap(), Some(3));
+        assert_eq!(store.owner_epoch("never-leased").unwrap(), None);
+    }
+
+    #[test]
+    fn an_expired_lease_is_taken_over_with_a_bumped_epoch() {
+        let store = RunLeaseStore::open_in_memory().unwrap();
+        let first = store.acquire("r2", "lease-a", 1).unwrap().unwrap();
+        assert_eq!(first.owner_epoch, 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let taken = store.acquire("r2", "lease-b", 60_000).unwrap().unwrap();
+        assert_eq!(taken.owner_epoch, 2);
     }
 }
 
