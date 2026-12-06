@@ -82,9 +82,10 @@ pub fn find(blocks: &[TranscriptBlock], query: &str) -> Vec<Hit> {
 /// user can read on screen (args, shell output, errors), never internal ids.
 pub fn searchable_text(kind: &BlockKind) -> String {
     match kind {
-        BlockKind::UserMessage(t) | BlockKind::AssistantMessage(t) | BlockKind::Status(t) => {
-            t.clone()
-        }
+        BlockKind::UserMessage(t)
+        | BlockKind::AssistantMessage(t)
+        | BlockKind::Status(t)
+        | BlockKind::Alert(t) => t.clone(),
         BlockKind::Thinking { text, .. } => text.clone(),
         BlockKind::ToolCall {
             name,
@@ -156,6 +157,7 @@ pub fn searchable_text(kind: &BlockKind) -> String {
             ..
         } => format!("{provider} {model} {message}"),
         BlockKind::Ui { document, .. } => format!("{document:?}"),
+        BlockKind::Compression { status } => status.lines().join(" "),
     }
 }
 
@@ -168,6 +170,7 @@ pub fn label(kind: &BlockKind) -> &'static str {
         BlockKind::ToolCall { .. } => "tool",
         BlockKind::Swarm { .. } => "agents",
         BlockKind::Status(_) => "status",
+        BlockKind::Alert(_) => "alert",
         BlockKind::Todos(_) => "todos",
         BlockKind::BgResult { .. } => "btw",
         BlockKind::Diff { .. } => "diff",
@@ -179,6 +182,7 @@ pub fn label(kind: &BlockKind) -> &'static str {
         BlockKind::Confirm { .. } => "confirm",
         BlockKind::ProviderError { .. } => "error",
         BlockKind::Ui { .. } => "ui",
+        BlockKind::Compression { .. } => "compress",
     }
 }
 

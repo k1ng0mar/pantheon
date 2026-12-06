@@ -117,7 +117,7 @@ live default and saves it to `[model]`; `/model <provider> <id>` switches
 without the browser), `/reasoning [off|minimal|low|medium|high|xhigh|max]` (effort
 for chat turns, saved to `[model].reasoning`; maps to `reasoning_effort`
 on the OpenAI wire and a thinking budget on the Anthropic wire),
-`/remember KEY TEXT` (agent-memory write
+`/remember [TEXT]` (live-agent turn: the agent stores the fact as memory via `memory_propose`)
 through the policy gate), `/skills [filter]`, `/settings` (config readout),
 `/gateway` (service + outbox state), `/doctor` (full system preflight),
 `/sessions` (runs holding a live lease), `/new`, `/compress` (compress now,

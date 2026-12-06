@@ -859,21 +859,32 @@ url postgres://user:hunter2pass@db:5432/x\n";
 // --- other harnesses -------------------------------------------------------
 //
 // Claude Code's layout is exact (`~/.claude/projects/<encoded>/<id>.jsonl`).
-// The others are read best-effort: a bounded walk of the tool's own data
-// root, then the same redacted, clipped extract. A file that yields no prose
-// reports `message_count == 0` instead of pretending to be a transcript.
+// The others are read best-effort from one session file per session, in the
+// layout that tool actually writes, then the same redacted, clipped
+// extract. A file that yields no prose reports `message_count == 0`
+// instead of pretending to be a transcript.
+//
+// The count on a harness row is the total number of those session files,
+// uncapped. The list behind the row is capped at LIST_LIMIT, and the
+// session panel says how many of the total it is showing. A source with
+// no verified session-file layout returns no sessions at all: it is
+// hidden instead of being given a count made of unrelated files under
+// its home directory.
 
-/// Extra files a source scan will look at, and how deep it will go. Bounded
-/// so a picker can never turn into an unbounded filesystem walk.
-const MAX_SCAN_FILES: usize = 400;
+/// How deep a source scan will walk, and how many files it will visit.
+/// Bounded so a picker can never turn into an unbounded filesystem walk.
 const MAX_SCAN_DEPTH: usize = 4;
+/// Files visited while counting, well above the list cap, so a total is
+/// exact for any history a picker can realistically show. Beyond this the
+/// count stops growing and the row is still honest about the list cap.
+const COUNT_SCAN_FILES: usize = 5000;
 /// Ignore tiny files and anything larger than the tail window already reads.
 const MIN_SESSION_BYTES: u64 = 32;
 const MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024;
 
-/// How many sessions a picker lists, and how many `/import N` accepts. One
-/// constant, so the count on a harness row, the rows behind it, and the
-/// numbered form's bound cannot disagree.
+/// How many sessions a picker lists, and how many `/import N` accepts.
+/// The row count is the uncapped total; only the list behind it is
+/// capped at this number.
 pub const LIST_LIMIT: usize = 10;
 
 /// A harness whose session files can be read from this machine.
@@ -951,64 +962,187 @@ impl SourceKind {
         self == Self::Claude
     }
 
-    /// The data root this source keeps its sessions under, when the tool has
-    /// one. Aider is file-based and handled separately.
-    fn root(self, home: &Path, cwd: &Path) -> Option<PathBuf> {
-        let home_dir = |name: &str| Some(home.join(name));
-        match self {
-            Self::Claude => home_dir(".claude/projects"),
-            Self::Codex => home_dir(".codex/sessions"),
-            Self::OpenCode => home_dir(".local/share/opencode"),
-            Self::OpenClaw => home_dir(".openclaw"),
-            Self::Hermes => home_dir(".hermes"),
-            Self::Omp => home_dir(".omp"),
-            Self::Codebuff => home_dir(".codebuff"),
-            Self::Aider => Some(cwd.to_path_buf()),
-        }
+    /// True when this source has a verified session-file layout below, so
+    /// its count is a count of real sessions. A source without one is
+    /// hidden from the picker rather than counted from unrelated files.
+    pub fn has_session_files(self) -> bool {
+        matches!(
+            self,
+            Self::Claude | Self::Codex | Self::OpenCode | Self::OpenClaw | Self::Aider
+        )
     }
 }
 
-/// Every source that has at least one readable session here, with its count.
-/// The cap is the same one the picker's next stage lists, so the number on a
-/// row is the number of rows behind it. Ordered as [`SourceKind::ALL`].
+/// Every source that has at least one real session here, with its total
+/// count, uncapped. A source with zero real sessions is not listed at
+/// all, even if its home directory exists. Ordered as [`SourceKind::ALL`].
 pub fn available_sources(home: &Path, cwd: &Path) -> Vec<(SourceKind, usize)> {
     let mut out = Vec::new();
     for source in SourceKind::ALL {
-        let found = find_for_source(source, home, cwd, LIST_LIMIT);
-        if !found.is_empty() {
-            out.push((source, found.len()));
+        let total = count_for_source(source, home, cwd);
+        if total > 0 {
+            out.push((source, total));
         }
     }
     out
 }
 
-/// Sessions for one source, newest first. Claude Code uses its exact layout;
-/// the rest use the bounded scan.
+/// The total number of real sessions for one source, uncapped. The list
+/// behind a row is still capped at [`LIST_LIMIT`]; this is the number
+/// the row shows.
+pub fn count_for_source(source: SourceKind, home: &Path, cwd: &Path) -> usize {
+    enumerate_source(source, home, cwd, COUNT_SCAN_FILES).len()
+}
+
+/// Sessions for one source, newest first, capped at `limit`. One file is
+/// one session, in that source's own layout:
+///
+/// - Claude: `~/.claude/projects/<encoded-cwd>/<id>.jsonl`, exact.
+/// - Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, one per
+///   session. Compressed `rollout-*.jsonl.zst` files are not counted:
+///   Pantheon cannot read them, so counting one would promise a
+///   session the picker cannot import.
+/// - OpenCode: `~/.local/share/opencode/storage/session/<project>/ses_*.json`,
+///   one JSON file per session. Message and part files under the same
+///   store are not sessions and are never counted.
+/// - OpenClaw: `~/.openclaw/agents/<agent>/sessions/<session>.jsonl`,
+///   one transcript per session. `sessions.json` is the index, not a
+///   session, and neither are `.deleted` backups or `.lock` files.
+/// - Aider: `.aider.chat.history.md` in the working directory (or its
+///   git root), at most one per folder. Unrelated md/json files in the
+///   project are not sessions.
+/// - Any other source: no verified session-file layout, so no sessions
+///   are returned. Its sessions, if it keeps any, do not live in plain
+///   session files under its home directory, and a generic json/md
+///   count of that directory would be a made-up number.
 pub fn find_for_source(
     source: SourceKind,
     home: &Path,
     cwd: &Path,
     limit: usize,
 ) -> Vec<SessionRef> {
-    if source == SourceKind::Claude {
-        let folders = accepted_folders(cwd);
-        return find_sessions(home, &folders, limit);
-    }
-    let Some(root) = source.root(home, cwd) else {
+    enumerate_source(source, home, cwd, limit)
+}
+
+fn enumerate_source(
+    source: SourceKind,
+    home: &Path,
+    cwd: &Path,
+    max_collected: usize,
+) -> Vec<SessionRef> {
+    if max_collected == 0 {
         return Vec::new();
+    }
+    match source {
+        SourceKind::Claude => {
+            let folders = accepted_folders(cwd);
+            find_sessions(home, &folders, max_collected)
+        }
+        SourceKind::Aider => accepted_folders(cwd)
+            .iter()
+            .filter_map(|folder| {
+                let path = Path::new(folder).join(".aider.chat.history.md");
+                session_ref(&path, folder)
+            })
+            .collect(),
+        SourceKind::Codex => walk_session_files(
+            &home.join(".codex").join("sessions"),
+            max_collected,
+            |path| {
+                let name = file_name(path);
+                name.starts_with("rollout-")
+                    && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            },
+        ),
+        SourceKind::OpenCode => walk_session_files(
+            &home
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("storage")
+                .join("session"),
+            max_collected,
+            |path| {
+                let name = file_name(path);
+                name.starts_with("ses_")
+                    && path.extension().and_then(|e| e.to_str()) == Some("json")
+            },
+        ),
+        SourceKind::OpenClaw => walk_session_files(
+            &home.join(".openclaw").join("agents"),
+            max_collected,
+            |path| {
+                let name = file_name(path);
+                path.parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("sessions")
+                    && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                    && name != "sessions.json"
+                    && !name.contains(".deleted")
+                    && !name.ends_with(".lock")
+            },
+        ),
+        _ => Vec::new(),
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// One candidate session file, if it is a real file in the size window
+/// the extract already reads. Anything else is skipped, never fatal.
+fn session_ref(path: &Path, folder: &str) -> Option<SessionRef> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return None;
     };
+    if !meta.is_file() || meta.len() < MIN_SESSION_BYTES || meta.len() > MAX_SESSION_BYTES {
+        return None;
+    }
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session")
+        .to_string();
+    Some(SessionRef {
+        path: path.to_path_buf(),
+        id,
+        cwd: folder.to_string(),
+        modified_ms,
+    })
+}
+
+/// Bounded walk under `root`, collecting files `accept` matches, newest
+/// first, at most `max_collected`. Stops early once that many are found,
+/// and never visits more than [`COUNT_SCAN_FILES`] files in total, so a
+/// huge history cannot turn the picker into a long walk.
+fn walk_session_files(
+    root: &Path,
+    max_collected: usize,
+    accept: impl Fn(&Path) -> bool,
+) -> Vec<SessionRef> {
     let mut files: Vec<SessionRef> = Vec::new();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
     while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_SCAN_DEPTH || visited >= MAX_SCAN_FILES {
+        if depth > MAX_SCAN_DEPTH || visited >= COUNT_SCAN_FILES {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if visited >= MAX_SCAN_FILES {
+            if files.len() >= max_collected || visited >= COUNT_SCAN_FILES {
                 break;
             }
             let path = entry.path();
@@ -1017,70 +1151,27 @@ pub fn find_for_source(
                 continue;
             }
             visited += 1;
-            if !is_session_file(&path) {
+            if !accept(&path) {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() < MIN_SESSION_BYTES || meta.len() > MAX_SESSION_BYTES {
-                continue;
-            }
-            let modified_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("session")
-                .to_string();
             let folder = path
                 .parent()
                 .and_then(|p| p.to_str())
                 .unwrap_or("")
                 .to_string();
-            files.push(SessionRef {
-                path,
-                id,
-                cwd: folder,
-                modified_ms,
-            });
+            if let Some(found) = session_ref(&path, &folder) {
+                files.push(found);
+            }
         }
     }
-    files.sort_by_key(|s| std::cmp::Reverse(s.modified_ms));
+    files.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     files.dedup_by(|a, b| a.path == b.path);
-    files.truncate(limit);
+    files.truncate(max_collected);
     files
-}
-
-/// Files a source scan may read: transcript-ish extensions only, never the
-/// tool's own config or credential files.
-fn is_session_file(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if [
-        "config",
-        "auth",
-        "credential",
-        "secret",
-        "settings",
-        "token",
-    ]
-    .iter()
-    .any(|bad| name.contains(bad))
-    {
-        return false;
-    }
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("jsonl" | "json" | "md")
-    ) || name == ".aider.chat.history.md"
 }
 
 /// Handoff message for any source: Claude keeps its exact wording, the rest
@@ -1195,14 +1286,277 @@ mod source_tests {
         assert!(events_in(r#"{"role":"system","content":"x"}"#, true).is_empty());
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-import-count-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn write_session(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        // Session files must clear the 32-byte minimum to count.
+        std::fs::write(
+            path,
+            "{\"role\":\"user\",\"content\":\"hello\"}\n".repeat(2),
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn scan_filters_config_and_credential_files() {
-        assert!(is_session_file(Path::new("/tmp/a/session.jsonl")));
-        assert!(is_session_file(Path::new("/tmp/a/history.md")));
-        assert!(!is_session_file(Path::new("/tmp/a/config.json")));
-        assert!(!is_session_file(Path::new("/tmp/a/auth.json")));
-        assert!(!is_session_file(Path::new("/tmp/a/credentials.json")));
-        assert!(!is_session_file(Path::new("/tmp/a/binary.bin")));
+    fn codex_counts_rollout_files_only_and_uncapped() {
+        let home = scratch("count-codex");
+        let cwd = scratch("count-codex-cwd");
+        // 12 real sessions: the row must show 12, not the list cap of 10.
+        for i in 0..12 {
+            write_session(
+                &home
+                    .join(".codex/sessions/2026/06/05")
+                    .join(format!("rollout-20260605-{i:02}.jsonl")),
+            );
+        }
+        // Noise under the same root: never a session.
+        write_session(&home.join(".codex/sessions/history.jsonl"));
+        write_session(&home.join(".codex/sessions/config.json"));
+        write_session(&home.join(".codex/sessions/2026/06/05/rollout-20260605-99.jsonl.zst"));
+        assert_eq!(count_for_source(SourceKind::Codex, &home, &cwd), 12);
+        assert_eq!(
+            find_for_source(SourceKind::Codex, &home, &cwd, LIST_LIMIT).len(),
+            LIST_LIMIT,
+            "the list behind the row is capped even when the count is not"
+        );
+    }
+
+    #[test]
+    fn openclaw_counts_transcripts_not_its_index() {
+        let home = scratch("openclaw");
+        let cwd = scratch("openclaw-cwd");
+        let sessions = home.join(".openclaw/agents/main/sessions");
+        write_session(&sessions.join("abc123.jsonl"));
+        write_session(&sessions.join("def456.jsonl"));
+        write_session(&sessions.join("sessions.json"));
+        write_session(&sessions.join("abc123.jsonl.deleted.1"));
+        write_session(&sessions.join("abc123.jsonl.lock"));
+        write_session(&home.join(".openclaw/openclaw.json"));
+        assert_eq!(count_for_source(SourceKind::OpenClaw, &home, &cwd), 2);
+    }
+
+    #[test]
+    fn opencode_counts_session_files_not_messages() {
+        let home = scratch("opencode");
+        let cwd = scratch("opencode-cwd");
+        let store = home.join(".local/share/opencode/storage");
+        write_session(&store.join("session/proj1/ses_abc.json"));
+        write_session(&store.join("session/proj1/ses_def.json"));
+        write_session(&store.join("message/ses_abc/msg_1.json"));
+        write_session(&store.join("part/msg_1/part_1.json"));
+        write_session(&store.join("session/proj1/other.json"));
+        assert_eq!(count_for_source(SourceKind::OpenCode, &home, &cwd), 2);
+    }
+
+    #[test]
+    fn aider_counts_only_its_history_file_not_project_files() {
+        let home = scratch("aider-home");
+        let cwd = scratch("aider-cwd");
+        write_session(&cwd.join("notes.md"));
+        write_session(&cwd.join("data.json"));
+        write_session(&cwd.join("session.jsonl"));
+        assert_eq!(count_for_source(SourceKind::Aider, &home, &cwd), 0);
+        write_session(&cwd.join(".aider.chat.history.md"));
+        assert_eq!(count_for_source(SourceKind::Aider, &home, &cwd), 1);
+    }
+
+    fn session_at(dir: &Path) -> std::sync::Arc<pantheon_runtime::session::Session> {
+        let model_policy = pantheon_api::model::ModelPolicy {
+            default: pantheon_api::model::DefaultModel {
+                provider: "test".into(),
+                model: "test".into(),
+                key_env: None,
+            },
+            fallbacks: Default::default(),
+            auxiliaries: Vec::new(),
+            reasoning: pantheon_api::model::ReasoningLevel::Off,
+            reasoning_budget: None,
+        };
+        let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
+        std::sync::Arc::new(
+            pantheon_runtime::session::Session::new(
+                dir.to_path_buf(),
+                pantheon_api::capability::Policy::baseline(),
+                model_policy,
+                secrets,
+            )
+            .expect("session"),
+        )
+    }
+
+    fn render_panel_lines(panel: super::super::PanelState, width: u16, height: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut state = super::super::TuiState::new("test".into(), "test-model".into(), 0);
+        state.panel = Some(panel);
+        let backend = TestBackend::new(width, height);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| super::super::render_panel(f, f.area(), &state))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn codex_home_with(name: &str, count: usize) -> (PathBuf, PathBuf) {
+        let home = scratch(&format!("modal-{name}"));
+        let cwd = scratch(&format!("modal-{name}-cwd"));
+        for i in 0..count {
+            write_session(
+                &home
+                    .join(".codex/sessions/2026/06/05")
+                    .join(format!("rollout-20260605-{i:02}.jsonl")),
+            );
+        }
+        (home, cwd)
+    }
+
+    #[test]
+    fn import_modal_hugs_its_content_with_rounded_chrome() {
+        let (home, cwd) = codex_home_with("hug", 2);
+        write_session(&home.join(".local/share/opencode/storage/session/proj1/ses_abc.json"));
+        let sess = session_at(&cwd);
+        let panel = super::super::import_sources_panel_at(&sess, &home);
+        assert_eq!(panel.total, 3);
+        let lines = render_panel_lines(panel, 80, 24);
+        let top = lines
+            .iter()
+            .position(|l| l.contains('╭'))
+            .expect("rounded top border");
+        let bottom = lines
+            .iter()
+            .rposition(|l| l.contains('╰'))
+            .expect("rounded bottom border");
+        // 2 rows, a header, and 2 padding rows inside 2 borders: 7 rows
+        // tall, centred, not stretched across the 24-row viewport.
+        assert_eq!(
+            bottom - top,
+            6,
+            "modal height is borders + padding + header + rows"
+        );
+        assert!(top > 2, "modal is centred, not flush to the top");
+        assert!(bottom < 20, "no dead black space below the modal");
+        assert!(
+            !lines.iter().any(|l| l.contains('┌')),
+            "no sharp corners anywhere in the modal"
+        );
+        let top_line = &lines[top];
+        assert!(top_line.contains("Import from a harness"));
+        assert!(
+            top_line.contains("3 sessions"),
+            "total badge in the top-right border"
+        );
+        let header = lines
+            .iter()
+            .find(|l| l.contains("HARNESS"))
+            .expect("column header");
+        assert!(header.contains("SESSIONS") && header.contains("FORMAT"));
+        let bottom_line = &lines[bottom];
+        assert!(bottom_line.contains("↑↓ move · Enter select · Esc close"));
+        // "sessions" is said in the header and the badge only, never on a row.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.to_lowercase().contains("sessions"))
+                .count(),
+            2,
+            "no repeated 'sessions' on the rows"
+        );
+    }
+
+    #[test]
+    fn import_modal_shows_the_uncapped_total() {
+        let (home, cwd) = codex_home_with("total", 12);
+        let sess = session_at(&cwd);
+        let panel = super::super::import_sources_panel_at(&sess, &home);
+        assert_eq!(
+            panel.total, 12,
+            "row total is the real count, not the list cap"
+        );
+        let lines = render_panel_lines(panel, 80, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("12 sessions")),
+            "badge shows 12, not 10"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Codex") && l.contains("12")),
+            "the Codex row shows 12"
+        );
+    }
+
+    #[test]
+    fn second_step_swaps_the_title_and_esc_goes_back() {
+        let (home, cwd) = codex_home_with("second", 2);
+        let sess = session_at(&cwd);
+        let panel = super::super::import_sessions_panel_at(SourceKind::Codex, &sess, &home);
+        assert_eq!(panel.title, "Codex · 2 sessions");
+        assert_eq!(panel.total, 2);
+        let lines = render_panel_lines(panel, 80, 24);
+        let top = lines
+            .iter()
+            .position(|l| l.contains('╭'))
+            .expect("rounded top border");
+        assert!(lines[top].contains("Codex · 2 sessions"));
+        let bottom = lines
+            .iter()
+            .rposition(|l| l.contains('╰'))
+            .expect("rounded bottom border");
+        assert!(
+            lines[bottom].contains("Esc back"),
+            "second step offers Esc back, not Esc close"
+        );
+        // No column header on the session list, and the modal is still
+        // content-hugging: 2 borders + 2 padding + 2 rows = 6 tall.
+        assert_eq!(bottom - top, 5);
+        assert!(!lines.iter().any(|l| l.contains("HARNESS")));
+    }
+
+    #[test]
+    fn sources_without_a_session_file_layout_are_hidden_not_invented() {
+        let home = scratch("unknown");
+        let cwd = scratch("unknown-cwd");
+        // A home full of json/md files, the old generic scan's count.
+        for (dir, name) in [
+            (".hermes", "notes.json"),
+            (".hermes", "history.md"),
+            (".omp", "config.json"),
+            (".codebuff", "session.jsonl"),
+        ] {
+            write_session(&home.join(dir).join(name));
+        }
+        for source in [SourceKind::Hermes, SourceKind::Omp, SourceKind::Codebuff] {
+            assert_eq!(
+                count_for_source(source, &home, &cwd),
+                0,
+                "{} must not count unrelated files as sessions",
+                source.name()
+            );
+            assert!(!source.has_session_files());
+        }
+        assert!(
+            !available_sources(&home, &cwd).iter().any(|(s, _)| matches!(
+                s,
+                SourceKind::Hermes | SourceKind::Omp | SourceKind::Codebuff
+            )),
+            "zero-session sources are hidden, even when their folder exists"
+        );
     }
 
     #[test]
