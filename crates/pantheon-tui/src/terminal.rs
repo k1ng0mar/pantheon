@@ -1235,6 +1235,11 @@ struct RunArgs {
     agent_profile: Option<String>,
     /// Resume a parked run with an empty turn (no --say needed).
     resume: bool,
+    /// Resolve a run parked by crash recovery (`--resume-recovered`) or
+    /// discard it (`--discard-recovered`). Out-of-band like --grant/--deny:
+    /// they settle the park and return, never starting a turn.
+    resume_recovered: bool,
+    discard_recovered: bool,
     /// Ledger run mode the turn runs in (`plan`|`build`).
     mode: Option<pantheon_api::mode::AgentMode>,
     no_resume: bool,
@@ -1271,6 +1276,8 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         deliver: None,
         agent_profile: None,
         resume: false,
+        resume_recovered: false,
+        discard_recovered: false,
         mode: None,
         no_resume: false,
         print: false,
@@ -1354,6 +1361,8 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             },
             "--agent" => out.agent_profile = take_value(&mut i),
             "--resume" => out.resume = true,
+            "--resume-recovered" => out.resume_recovered = true,
+            "--discard-recovered" => out.discard_recovered = true,
             "--no-resume" => out.no_resume = true,
             "--mode" => match take_value(&mut i) {
                 Some(v) => match pantheon_api::mode::AgentMode::parse(&v) {
@@ -1975,6 +1984,9 @@ timeout_ms = 5000
                 );
                 println!("       pantheon run --taskID <id> --resume [--mode plan|build]");
                 println!("       pantheon run --taskID <id> --grant <scope> [--grant-choice once|always] | --deny <scope> [--no-resume]");
+                println!(
+                    "       pantheon run --taskID <id> --resume-recovered | --discard-recovered"
+                );
                 println!();
                 println!("--say TEXT runs a real model turn and prints the answer. That is the");
                 println!("default: no flag is needed to get a real answer.");
@@ -2092,6 +2104,46 @@ timeout_ms = 5000
                 println!("{verb} {scope} for {run_id}");
                 if !no_resume {
                     crate::agui::resume_after_grant(&run_id);
+                }
+                return;
+            }
+            // Out-of-band crash-recovery resolution: resume or discard a run
+            // parked `awaiting_input` by the startup sweep. Same shape as
+            // the approval block above: settle the park and return, never
+            // starting a turn - the next message or --resume drives it.
+            if parsed.resume_recovered || parsed.discard_recovered {
+                if parsed.resume_recovered && parsed.discard_recovered {
+                    eprintln!(
+                        "run: --resume-recovered and --discard-recovered conflict - pick one"
+                    );
+                    std::process::exit(2);
+                }
+                let run_id = id.clone().unwrap_or_else(|| {
+                    eprintln!("run --resume-recovered/--discard-recovered needs --id <run_id>");
+                    std::process::exit(2);
+                });
+                let sup = Supervisor::open(data_dir()).unwrap_or_else(|e| {
+                    eprintln!("open runtime: {e}");
+                    std::process::exit(1);
+                });
+                if parsed.resume_recovered {
+                    match sup.resume_recovered_run(&run_id) {
+                        Ok(summary) => println!("resumed {run_id} ({summary})"),
+                        Err(e) => {
+                            eprintln!("resume: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    match sup.discard_recovered_run(&run_id) {
+                        Ok(dropped) => println!(
+                            "discarded recovered run {run_id} ({dropped} queued message(s) dropped)"
+                        ),
+                        Err(e) => {
+                            eprintln!("discard: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 return;
             }
@@ -2891,6 +2943,20 @@ mod run_args_tests {
     fn resume_without_an_id_is_rejected() {
         assert!(check_run_flag_mix(false, true, false, false, false).is_err());
         assert!(check_run_flag_mix(true, true, false, false, false).is_ok());
+    }
+
+    #[test]
+    fn recovery_resolution_flags_parse() {
+        let p =
+            parse_run_args(&argv(&["run", "--taskID", "r", "--resume-recovered"])).expect("parses");
+        assert!(p.resume_recovered);
+        assert!(!p.discard_recovered);
+        let p = parse_run_args(&argv(&["run", "--taskID", "r", "--discard-recovered"]))
+            .expect("parses");
+        assert!(p.discard_recovered);
+        assert!(!p.resume_recovered);
+        let p = parse_run_args(&argv(&["run", "--say", "x"])).expect("parses");
+        assert!(!p.resume_recovered && !p.discard_recovered);
     }
 
     #[test]

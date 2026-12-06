@@ -258,6 +258,16 @@ pub mod agui {
                         "run {run_id} is parked on approval; grant/deny first"
                     )));
                 }
+                if status == "awaiting_input" {
+                    let summary = sup
+                        .recovery_summary(&run_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "recovered after restart".into());
+                    return Err(RpcError::invalid_params(format!(
+                        "run {run_id} is parked after crash recovery ({summary}); resume it explicitly with `pantheon run --taskID {run_id} --resume-recovered` or discard it with `--discard-recovered`"
+                    )));
+                }
             }
             let factory = session_factory_for(&dir)?;
             let session =

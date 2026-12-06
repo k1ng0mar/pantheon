@@ -451,9 +451,10 @@ impl Supervisor {
 
     /// Settle crash-orphaned runs once per process per data dir: runs
     /// whose status is still `running` but whose lease has expired
-    /// (the driver died mid-turn) are marked failed with a REPAIRED
-    /// note so they stop showing as live in the dashboard. Live-lease
-    /// runs and `awaiting_approval` parks are never touched (see
+    /// (the driver died mid-turn) are parked `awaiting_input` with a
+    /// recovery summary, so they wait for an explicit operator resume or
+    /// discard instead of silently re-running. Live-lease runs and
+    /// `awaiting_approval` parks are never touched (see
     /// [`Ledger::settle_expired_runs`]).
     ///
     /// Best-effort: a failed sweep must never prevent the daemon from
@@ -472,10 +473,24 @@ impl Supervisor {
         match self.settle_expired_runs() {
             Ok(settled) if !settled.is_empty() => {
                 eprintln!(
-                    "startup recovery: settled {} crash-orphaned run(s): {}",
+                    "startup recovery: parked {} crash-orphaned run(s) awaiting operator input: {}",
                     settled.len(),
                     settled.join(", ")
                 );
+                let suspended: Vec<&String> = settled
+                    .iter()
+                    .filter(|id| self.ledger().auto_suspended(id).unwrap_or(false))
+                    .collect();
+                if !suspended.is_empty() {
+                    eprintln!(
+                        "startup recovery: auto-suspended after repeated restarts: {}",
+                        suspended
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
             }
             Err(e) => {
                 eprintln!("startup recovery: settle_expired_runs failed: {e}");
@@ -1570,10 +1585,48 @@ impl Supervisor {
     /// Settle every crash-orphaned run (status `running`, no live lease).
     /// See [`Ledger::settle_expired_runs`](pantheon_storage::Ledger::settle_expired_runs).
     /// The gateway daemon calls this once at startup so a crash mid-turn
-    /// stops showing the run as live in the dashboard. Returns the settled
-    /// run ids, oldest first.
+    /// parks the run awaiting operator input instead of showing it as live
+    /// in the dashboard. Returns the parked run ids, oldest first.
     pub fn settle_expired_runs(&self) -> Result<Vec<String>, PantheonError> {
         self.ledger().settle_expired_runs()
+    }
+
+    /// How many times this run has been recovered after a crash, inside
+    /// the suspend window. See [`Ledger::restart_count`](pantheon_storage::Ledger::restart_count).
+    pub fn restart_count(&self, run_id: &str) -> Result<u32, PantheonError> {
+        self.ledger().restart_count(run_id)
+    }
+
+    /// Whether the run's FIFO is paused pending an operator decision on a
+    /// recovered run. See [`Ledger::fifo_paused`](pantheon_storage::Ledger::fifo_paused).
+    pub fn fifo_paused(&self, run_id: &str) -> Result<bool, PantheonError> {
+        self.ledger().fifo_paused(run_id)
+    }
+
+    /// Whether the run auto-suspended after repeated restarts. See
+    /// [`Ledger::auto_suspended`](pantheon_storage::Ledger::auto_suspended).
+    pub fn auto_suspended(&self, run_id: &str) -> Result<bool, PantheonError> {
+        self.ledger().auto_suspended(run_id)
+    }
+
+    /// The recovery summary parked with the run, if it was ever recovered.
+    /// See [`Ledger::recovery_summary`](pantheon_storage::Ledger::recovery_summary).
+    pub fn recovery_summary(&self, run_id: &str) -> Result<Option<String>, PantheonError> {
+        self.ledger().recovery_summary(run_id)
+    }
+
+    /// Explicit operator resume of a recovered run: the only path back to
+    /// `running` from `awaiting_input`. Returns the parked recovery
+    /// summary. See [`Ledger::resume_recovered_run`](pantheon_storage::Ledger::resume_recovered_run).
+    pub fn resume_recovered_run(&self, run_id: &str) -> Result<String, PantheonError> {
+        self.ledger().resume_recovered_run(run_id)
+    }
+
+    /// Explicit operator discard of a recovered run. Returns how many
+    /// queued messages were dropped with it. See
+    /// [`Ledger::discard_recovered_run`](pantheon_storage::Ledger::discard_recovered_run).
+    pub fn discard_recovered_run(&self, run_id: &str) -> Result<usize, PantheonError> {
+        self.ledger().discard_recovered_run(run_id)
     }
 
     /// Persist one committed delegation against a root run's budget. See
@@ -2038,11 +2091,13 @@ mod tests {
     }
 
     /// Item 8: `Supervisor::open` runs startup recovery once per data
-    /// dir - a crash-orphaned `running` run (no live lease) is settled
-    /// failed with a REPAIRED note, while a live-lease run and an
-    /// `awaiting_approval` park are left alone. The orphan is seeded
-    /// through a raw `Ledger` so it predates the supervisor's open (the
-    /// once-per-dir guard only skips a *second* open of the same dir).
+    /// dir - a crash-orphaned `running` run (no live lease) is parked
+    /// `awaiting_input` with a recovery summary and a paused FIFO, while a
+    /// live-lease run and an `awaiting_approval` park are left alone. The
+    /// orphan is seeded through a raw `Ledger` so it predates the
+    /// supervisor's open (the once-per-dir guard only skips a *second*
+    /// open of the same dir). The parked run does not auto-resume: only an
+    /// explicit resume flips it back to `running`.
     #[test]
     fn supervisor_open_settles_crash_orphaned_running_run() {
         let dir = std::env::temp_dir().join(format!(
@@ -2075,21 +2130,40 @@ mod tests {
         let sup = Supervisor::open(dir.clone()).expect("supervisor opens");
         assert_eq!(
             sup.ledger_status("orphan").expect("status").as_deref(),
-            Some("failed"),
-            "crash-orphaned run settled on startup"
+            Some("awaiting_input"),
+            "crash-orphaned run parks awaiting input on startup"
         );
         assert_eq!(
             sup.ledger_status("live").expect("status").as_deref(),
             Some("running"),
             "live-lease run untouched"
         );
+        assert_eq!(
+            sup.recovery_summary("orphan").expect("summary").as_deref(),
+            Some("recovered, 0 calls re-run / 0 unknown")
+        );
+        assert_eq!(sup.restart_count("orphan").expect("count"), 1);
+        assert!(sup.fifo_paused("orphan").expect("paused"));
         let entries = sup.ledger().replay("orphan").expect("replay orphan");
         assert!(
             entries
                 .iter()
-                .any(|e| format!("{:?}", e.event).contains("REPAIRED")),
-            "settlement carries the REPAIRED note"
+                .any(|e| matches!(&e.event, Event::RunRecovered { .. })),
+            "park carries the RunRecovered marker"
         );
+        // No auto-resume: still parked after the sweep, until the operator
+        // resumes it explicitly.
+        assert_eq!(
+            sup.ledger_status("orphan").expect("status").as_deref(),
+            Some("awaiting_input")
+        );
+        sup.resume_recovered_run("orphan").expect("explicit resume");
+        assert_eq!(
+            sup.ledger_status("orphan").expect("status").as_deref(),
+            Some("running"),
+            "explicit resume flips the run back to running"
+        );
+        assert!(!sup.fifo_paused("orphan").expect("unpaused"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1155,12 +1155,20 @@ pub mod runs {
         // Terminal statuses (completed/failed/canceled) only mark the end of
         // the latest turn: `chat_turn` reopens the run and rebuilds the
         // transcript from the ledger, so a settled session keeps talking.
-        // Only a parked run (awaiting approval) refuses a new turn until it
-        // is granted or denied.
+        // Only a parked run (awaiting approval, or awaiting input after
+        // crash recovery) refuses a new turn until it is resolved.
         if ledger.status(run_id).unwrap_or(None).as_deref() == Some("awaiting_approval") {
             return conflict(
                 "RUN_PARKED",
                 &format!("run {run_id} is parked on approval; grant or deny it first"),
+            );
+        }
+        if ledger.status(run_id).unwrap_or(None).as_deref() == Some("awaiting_input") {
+            return conflict(
+                "RUN_RECOVERED_PARKED",
+                &format!(
+                    "run {run_id} is parked after crash recovery; resume it explicitly with `pantheon run --taskID {run_id} --resume-recovered` or discard it with `--discard-recovered`"
+                ),
             );
         }
         // Serialize turn-starting requests per run: the busy-check → drain →
@@ -1321,6 +1329,14 @@ pub mod runs {
             return conflict(
                 "RUN_PARKED",
                 &format!("run {run_id} is parked on approval; grant or deny it first"),
+            );
+        }
+        if ledger.status(run_id).unwrap_or(None).as_deref() == Some("awaiting_input") {
+            return conflict(
+                "RUN_RECOVERED_PARKED",
+                &format!(
+                    "run {run_id} is parked after crash recovery; resume it explicitly with `pantheon run --taskID {run_id} --resume-recovered` or discard it with `--discard-recovered`"
+                ),
             );
         }
         let send_lock = app.send_guard(run_id);

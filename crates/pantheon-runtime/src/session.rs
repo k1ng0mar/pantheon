@@ -6457,6 +6457,27 @@ Extracted:
                 );
                 return Err(aerr("RUN_PARKED", how));
             }
+            Some("awaiting_input") => {
+                // Crash recovery parked this run: its unfinished calls were
+                // settled as interrupted, never re-run, and the turn must not
+                // auto-resume. Only an explicit resume (or discard) clears
+                // the park; a new message is not one.
+                let summary = self
+                    .supervisor
+                    .recovery_summary(run_id)?
+                    .unwrap_or_else(|| "recovered after restart".into());
+                let how = format!(
+                    "run {run_id} is parked after crash recovery ({summary}); resume it explicitly with\n  \
+                     pantheon run --taskID {run_id} --resume-recovered\n\
+                     or discard it with\n  \
+                     pantheon run --taskID {run_id} --discard-recovered"
+                );
+                pantheon_api::logging::info(
+                    "turn",
+                    format!("run={run_id} is parked after recovery; not starting a turn"),
+                );
+                return Err(aerr("RUN_RECOVERED_PARKED", how));
+            }
             Some("completed") | Some("failed") | Some("canceled") => {
                 // Interactive continuation: flip the terminal status back
                 // to running and rebuild the transcript below. The ledger

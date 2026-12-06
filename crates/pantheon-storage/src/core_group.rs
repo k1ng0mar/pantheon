@@ -279,7 +279,12 @@ pub mod ledger {
       project TEXT,
       cancel_intent INTEGER NOT NULL DEFAULT 0,
       pinned INTEGER NOT NULL DEFAULT 0,
-      archived INTEGER NOT NULL DEFAULT 0
+      archived INTEGER NOT NULL DEFAULT 0,
+      restart_count INTEGER NOT NULL DEFAULT 0,
+      last_restart_ms INTEGER,
+      fifo_paused INTEGER NOT NULL DEFAULT 0,
+      auto_suspended INTEGER NOT NULL DEFAULT 0,
+      recovery_summary TEXT
     );
     CREATE TABLE IF NOT EXISTS model_attempts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -387,6 +392,13 @@ pub mod ledger {
     pub const HOME_SESSION_ID: &str = "home";
     /// Display title written onto the home session's run row at creation.
     const HOME_SESSION_TITLE: &str = "Home";
+    /// Restarts inside this window count toward the auto-suspend streak:
+    /// a run that crashes three times in an hour is looping, not unlucky.
+    /// A restart after the window has passed starts a fresh streak.
+    const RESTART_SUSPEND_WINDOW_MS: i64 = 3_600_000;
+    /// Restarts inside the window after which the session FIFO suspends
+    /// until the operator resolves the recovered run explicitly.
+    const MAX_RESTARTS_BEFORE_SUSPEND: u32 = 3;
 
     /// Forward-only column migrations for ledgers created before a column
     /// existed. "duplicate column name" is ignored so the migration stays
@@ -447,6 +459,16 @@ pub mod ledger {
         // metadata, not agent events.
         add("ALTER TABLE runs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")?;
         add("ALTER TABLE runs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")?;
+        // Crash-recovery bookkeeping: how many times the run has been
+        // recovered, when the last recovery happened, whether its FIFO is
+        // paused pending an operator decision, whether it auto-suspended
+        // after repeated restarts, and the recovery summary shown to the
+        // operator. NULL summary = never recovered.
+        add("ALTER TABLE runs ADD COLUMN restart_count INTEGER NOT NULL DEFAULT 0")?;
+        add("ALTER TABLE runs ADD COLUMN last_restart_ms INTEGER")?;
+        add("ALTER TABLE runs ADD COLUMN fifo_paused INTEGER NOT NULL DEFAULT 0")?;
+        add("ALTER TABLE runs ADD COLUMN auto_suspended INTEGER NOT NULL DEFAULT 0")?;
+        add("ALTER TABLE runs ADD COLUMN recovery_summary TEXT")?;
         // Fork lineage: when a run was created by forking another run, the
         // source run id is recorded here. NULL for runs that were not forked.
         // Written once at fork creation; never updated (a fork-of-a-fork
@@ -1801,7 +1823,20 @@ pub mod ledger {
         /// queue stays queued for subsequent turns. Atomic across processes
         /// via [`Self::with_queue`]: each queued message is handed to
         /// exactly one consumer; none is lost or duplicated.
+        ///
+        /// Refuses while the run's FIFO is paused (crash recovery park or
+        /// auto-suspend): the queue is held, not drained, until the operator
+        /// resolves the recovered run with an explicit resume or discard.
+        /// Callers that ignore the error leave the message queued.
         pub fn take_queued_message(&self, run_id: &str) -> Result<Option<String>, PantheonError> {
+            if self.fifo_paused(run_id)? || self.auto_suspended(run_id)? {
+                return Err(err(
+                    "LEDGER_FIFO_PAUSED",
+                    format!(
+                        "run {run_id} FIFO is paused until its recovered run is resolved (resume or discard)"
+                    ),
+                ));
+            }
             self.with_queue(run_id, |mut queue| {
                 if queue.is_empty() {
                     // Nothing to do; the row stays untouched.
@@ -2495,17 +2530,23 @@ pub mod ledger {
         /// (gateway) startup so a server crash mid-turn stops showing the run
         /// as live in the dashboard.
         ///
-        /// Only `running` runs are settled. `awaiting_approval` parks are
+        /// A settled run is parked `awaiting_input`, not failed: its
+        /// unfinished calls are retired as interrupted (outcome unconfirmed,
+        /// never silently re-run) and the run waits for an explicit operator
+        /// decision ([`Self::resume_recovered_run`] or
+        /// [`Self::discard_recovered_run`]). No turn starts on it until then,
+        /// and its FIFO stays paused, so queued work is held, not dropped.
+        /// Only `running` runs are parked. `awaiting_approval` parks are
         /// operator decisions, not crash victims: their `ApprovalRequested`
         /// rows survive a restart and the operator can still grant or deny
         /// them, so auto-settling those would destroy a pending decision.
         /// The home session is already excluded by [`stuck_runs`].
         ///
-        /// Each settle goes through [`settle_stuck_run`], which re-checks the
+        /// Each park goes through [`park_recovered_run`], which re-checks the
         /// lease fail-closed - a run whose driver came back between the scan
-        /// and the settle is left alone - and retires that run's unfinished
-        /// tool calls as [`Event::ToolInterrupted`] first, so the settled
-        /// run leaves no pending-call residue behind. Returns the settled
+        /// and the park is left alone - and retires that run's unfinished
+        /// tool calls as [`Event::ToolInterrupted`] first, so the parked
+        /// run leaves no pending-call residue behind. Returns the parked
         /// run ids, oldest first.
         pub fn settle_expired_runs(&self) -> Result<Vec<String>, PantheonError> {
             let mut settled = Vec::new();
@@ -2514,19 +2555,275 @@ pub mod ledger {
                     continue;
                 }
                 // A run whose holder renewed its lease between the scan and
-                // the settle is alive, not stuck: skip it and keep going.
+                // the park is alive, not stuck: skip it and keep going.
                 // Propagating that refusal aborted the whole startup sweep,
                 // leaving every later stuck run unsettled (audit COR-07).
-                match self.settle_stuck_run(
-                    &run_id,
-                    "startup recovery: lease expired with no live holder; the turn was interrupted",
-                ) {
-                    Ok(()) => settled.push(run_id),
+                match self.park_recovered_run(&run_id) {
+                    Ok(_) => settled.push(run_id),
                     Err(e) if e.code == "REPAIR_LEASE_ACTIVE" || e.code == "REPAIR_NOT_STUCK" => {}
                     Err(e) => return Err(e),
                 }
             }
             Ok(settled)
+        }
+
+        /// How many times this run has been recovered after a crash, inside
+        /// the suspend window. Missing row = never recovered.
+        pub fn restart_count(&self, run_id: &str) -> Result<u32, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let v: Option<i64> = conn
+                .query_row(
+                    "SELECT restart_count FROM runs WHERE run_id=?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| err("LEDGER_QUERY", e.to_string()))?;
+            Ok(v.unwrap_or(0).max(0) as u32)
+        }
+
+        /// Whether the run's FIFO is paused: set when the run is parked by
+        /// crash recovery, cleared only by an explicit operator resolution
+        /// (resume or discard). While paused, [`Self::take_queued_message`]
+        /// refuses to drain, so queued work waits instead of being lost.
+        /// Missing row = not paused.
+        pub fn fifo_paused(&self, run_id: &str) -> Result<bool, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let v: Option<i64> = conn
+                .query_row(
+                    "SELECT fifo_paused FROM runs WHERE run_id=?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| err("LEDGER_QUERY", e.to_string()))?;
+            Ok(v.unwrap_or(0) != 0)
+        }
+
+        /// Whether the run auto-suspended after repeated restarts inside
+        /// the window. Surfaced, never silent: the recovery summary says so,
+        /// and only an explicit resume or discard clears it.
+        pub fn auto_suspended(&self, run_id: &str) -> Result<bool, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let v: Option<i64> = conn
+                .query_row(
+                    "SELECT auto_suspended FROM runs WHERE run_id=?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| err("LEDGER_QUERY", e.to_string()))?;
+            Ok(v.unwrap_or(0) != 0)
+        }
+
+        /// The recovery summary parked with the run (`None` = never
+        /// recovered): "recovered, N calls re-run / M unknown", where N is
+        /// the unfinished read-only calls (safe to re-run on resume) and M
+        /// is the unfinished mutating calls (outcome unconfirmed, re-running
+        /// them may repeat a side effect).
+        pub fn recovery_summary(&self, run_id: &str) -> Result<Option<String>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.query_row(
+                "SELECT recovery_summary FROM runs WHERE run_id=?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|o| o.flatten())
+            .map_err(|e| err("LEDGER_QUERY", e.to_string()))
+        }
+
+        /// Park one crash-orphaned run `awaiting_input` instead of failing
+        /// it: the run is interrupted mid-turn, not finished, and failing it
+        /// would both hide the interruption and let the next turn reopen it
+        /// and silently re-run the unfinished tools. Refuses while a live
+        /// lease exists, and refuses a run that is not `running` (already
+        /// parked, terminal, or never existed).
+        ///
+        /// The park records, on the run row and in the event trail, a
+        /// "recovered, N calls re-run / M unknown" summary (see
+        /// [`Self::recovery_summary`]), bumps `restart_count`, pauses the
+        /// FIFO, and retires the unfinished calls as interrupted, so a later
+        /// resume sees the interruption instead of re-driving the calls.
+        /// Three restarts inside the window auto-suspend the run: the FIFO
+        /// stays paused and the summary says so until the operator resolves
+        /// it. Queued messages are kept, never dropped by the park.
+        /// Returns the summary. Idempotent in effect: a second call finds
+        /// the run no longer `running` and refuses, so a repeated sweep
+        /// never double-counts the restart.
+        pub fn park_recovered_run(&self, run_id: &str) -> Result<String, PantheonError> {
+            if self.has_active_lease(run_id)? {
+                return Err(err(
+                    "REPAIR_LEASE_ACTIVE",
+                    format!("run {run_id} still holds a live lease; stop the session first"),
+                ));
+            }
+            let status = self
+                .status(run_id)?
+                .ok_or_else(|| err("REPAIR_NO_RUN", format!("no run {run_id} in ledger")))?;
+            if status != "running" {
+                return Err(err(
+                    "REPAIR_NOT_STUCK",
+                    format!("run {run_id} is {status}, which is not a crash orphan"),
+                ));
+            }
+            let unfinished = self.unfinished_calls(run_id)?;
+            let rerun = unfinished
+                .iter()
+                .filter(|c| !pantheon_api::mode::is_mutating_tool(&c.tool))
+                .count();
+            let unknown = unfinished.len() - rerun;
+            let now = now_ms();
+            let (count, last): (i64, Option<i64>) = {
+                let conn = self
+                    .conn
+                    .lock()
+                    .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+                conn.query_row(
+                    "SELECT restart_count, last_restart_ms FROM runs WHERE run_id=?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| err("LEDGER_QUERY", e.to_string()))?
+                .unwrap_or((0, None))
+            };
+            let count = if last.is_some_and(|t| now - t <= RESTART_SUSPEND_WINDOW_MS) {
+                count + 1
+            } else {
+                1
+            };
+            let suspended = count >= i64::from(MAX_RESTARTS_BEFORE_SUSPEND);
+            let mut summary = format!("recovered, {rerun} calls re-run / {unknown} unknown");
+            if suspended {
+                summary.push_str(&format!(
+                    "; auto-suspended after {MAX_RESTARTS_BEFORE_SUSPEND} restarts within 1h"
+                ));
+            }
+            // Park the row first: a crash after this still leaves the run
+            // parked with its summary, never silently runnable again.
+            {
+                let conn = self
+                    .conn
+                    .lock()
+                    .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+                conn.execute(
+                    "UPDATE runs SET status='awaiting_input', restart_count=?2, \
+                     last_restart_ms=?3, fifo_paused=1, auto_suspended=?4, \
+                     recovery_summary=?5 WHERE run_id=?1",
+                    params![run_id, count, now, i64::from(suspended), summary],
+                )
+                .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
+            }
+            // Retire in-flight calls: their outcome is unconfirmed, so they
+            // are settled as interrupted, never re-run on resume.
+            self.retire_unfinished_calls(run_id)?;
+            self.append(&Event::RunProgress {
+                run_id: run_id.into(),
+                detail: summary.clone(),
+            })?;
+            self.append(&Event::RunRecovered {
+                run_id: run_id.into(),
+            })?;
+            Ok(summary)
+        }
+
+        /// Explicit operator resume of a recovered run: the only path back
+        /// to `running` from `awaiting_input`. Refuses any other status, so
+        /// a turn can never auto-resume a recovered run by reopening it.
+        /// Any unfinished calls the park left behind (a crash between the
+        /// park row and the retire) are retired here first, so resume never
+        /// re-runs a call whose outcome is unconfirmed; the model sees the
+        /// interruption and decides fresh. Clears the FIFO pause and the
+        /// auto-suspend flag. Returns the parked recovery summary.
+        pub fn resume_recovered_run(&self, run_id: &str) -> Result<String, PantheonError> {
+            let status = self
+                .status(run_id)?
+                .ok_or_else(|| err("REPAIR_NO_RUN", format!("no run {run_id} in ledger")))?;
+            if status != "awaiting_input" {
+                return Err(err(
+                    "RECOVERY_NOT_PARKED",
+                    format!("run {run_id} is {status}, not parked after recovery"),
+                ));
+            }
+            self.retire_unfinished_calls(run_id)?;
+            let summary = self
+                .recovery_summary(run_id)?
+                .unwrap_or_else(|| "recovered after restart".to_string());
+            {
+                let conn = self
+                    .conn
+                    .lock()
+                    .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+                conn.execute(
+                    "UPDATE runs SET status='running', cancel_intent=0, fifo_paused=0, \
+                     auto_suspended=0 WHERE run_id=?1",
+                    params![run_id],
+                )
+                .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
+            }
+            self.append(&Event::RunProgress {
+                run_id: run_id.into(),
+                detail: format!(
+                    "operator resumed recovered run ({summary}); interrupted calls stay settled, they are not re-run"
+                ),
+            })?;
+            Ok(summary)
+        }
+
+        /// Explicit operator discard of a recovered run: the run ends
+        /// canceled, the FIFO pause and auto-suspend clear, and the queued
+        /// messages go with it - but counted in the event trail, so the
+        /// discard is an operator decision with a visible cost, not a silent
+        /// drop. Refuses any status other than `awaiting_input`. Returns
+        /// how many queued messages were dropped.
+        pub fn discard_recovered_run(&self, run_id: &str) -> Result<usize, PantheonError> {
+            let status = self
+                .status(run_id)?
+                .ok_or_else(|| err("REPAIR_NO_RUN", format!("no run {run_id} in ledger")))?;
+            if status != "awaiting_input" {
+                return Err(err(
+                    "RECOVERY_NOT_PARKED",
+                    format!("run {run_id} is {status}, not parked after recovery"),
+                ));
+            }
+            let queued = self.queued_messages(run_id)?.len();
+            self.retire_unfinished_calls(run_id)?;
+            {
+                let conn = self
+                    .conn
+                    .lock()
+                    .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+                conn.execute(
+                    "UPDATE runs SET status='canceled', fifo_paused=0, auto_suspended=0, \
+                     queued_message=NULL WHERE run_id=?1",
+                    params![run_id],
+                )
+                .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
+            }
+            self.append(&Event::RunProgress {
+                run_id: run_id.into(),
+                detail: format!(
+                    "operator discarded recovered run; {queued} queued message(s) dropped with it"
+                ),
+            })?;
+            self.append(&Event::RunCanceled {
+                run_id: run_id.into(),
+                reason: "recovered run discarded by operator".into(),
+            })?;
+            Ok(queued)
         }
 
         /// Per-run counters folded from the event log.
@@ -3401,10 +3698,10 @@ pub mod ledger {
             std::fs::remove_dir_all(&_dir).ok();
         }
 
-        /// #8: settle_expired_runs settles crash-orphaned `running` runs (no
-        /// live lease), leaves live-lease runs alone, and never touches
-        /// `awaiting_approval` parks (those are operator decisions, still
-        /// grantable after a restart).
+        /// #8: settle_expired_runs parks crash-orphaned `running` runs
+        /// (no live lease) `awaiting_input`, leaves live-lease runs alone,
+        /// and never touches `awaiting_approval` parks (those are operator
+        /// decisions, still grantable after a restart).
         #[test]
         fn settle_expired_runs_only_settles_running_without_live_lease() {
             let (_dir, db) = tmp_db("settle-expired");
@@ -3437,7 +3734,10 @@ pub mod ledger {
             let settled = l.settle_expired_runs().expect("settle");
             assert_eq!(settled, vec!["orphan".to_string()]);
 
-            assert_eq!(l.status("orphan").unwrap().as_deref(), Some("failed"));
+            assert_eq!(
+                l.status("orphan").unwrap().as_deref(),
+                Some("awaiting_input")
+            );
             assert_eq!(l.status("live").unwrap().as_deref(), Some("running"));
             assert_eq!(
                 l.status("parked").unwrap().as_deref(),
@@ -3445,8 +3745,9 @@ pub mod ledger {
             );
             assert_eq!(l.status("done").unwrap().as_deref(), Some("completed"));
 
-            // The event trail explains itself: a progress note, then the
-            // terminal REPAIRED failure.
+            // The event trail explains itself: a progress note carrying the
+            // recovery summary, then the RunRecovered marker. No terminal
+            // failure: the run is parked for an operator decision, not ended.
             let events: Vec<String> = l
                 .replay("orphan")
                 .expect("replay")
@@ -3454,12 +3755,18 @@ pub mod ledger {
                 .map(|e| format!("{:?}", e.event))
                 .collect();
             assert!(
-                events.iter().any(|e| e.contains("RunProgress")),
-                "expected a repair note, got: {events:?}"
+                events
+                    .iter()
+                    .any(|e| e.contains("recovered, 0 calls re-run")),
+                "expected a recovery summary, got: {events:?}"
             );
             assert!(
-                events.iter().any(|e| e.contains("REPAIRED")),
-                "expected REPAIRED, got: {events:?}"
+                events.iter().any(|e| e.contains("RunRecovered")),
+                "expected RunRecovered, got: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|e| e.contains("REPAIRED")),
+                "a parked run must not be failed as repaired: {events:?}"
             );
             std::fs::remove_dir_all(&_dir).ok();
         }
@@ -3591,8 +3898,8 @@ pub mod ledger {
             );
         }
 
-        /// The startup sweep retires unfinished calls before it fails the
-        /// run, so a settled run leaves no pending-call residue behind,
+        /// The startup sweep retires unfinished calls before it parks the
+        /// run, so a parked run leaves no pending-call residue behind,
         /// while a completed call and an awaiting-approval park are untouched.
         #[test]
         fn settle_expired_runs_retires_unfinished_calls() {
@@ -3623,7 +3930,10 @@ pub mod ledger {
 
             let settled = l.settle_expired_runs().expect("settle");
             assert_eq!(settled, vec!["orphan".to_string()]);
-            assert_eq!(l.status("orphan").unwrap().as_deref(), Some("failed"));
+            assert_eq!(
+                l.status("orphan").unwrap().as_deref(),
+                Some("awaiting_input")
+            );
             assert!(
                 l.unfinished_calls("orphan").expect("re-scan").is_empty(),
                 "settled run must have no pending calls"
@@ -3650,6 +3960,136 @@ pub mod ledger {
                 "a parked run has no started calls to retire"
             );
             std::fs::remove_dir_all(&_dir).ok();
+        }
+
+        /// A recovered run parks `awaiting_input` with a "recovered, N calls
+        /// re-run / M unknown" summary: read-only unfinished calls count as
+        /// re-runnable, mutating ones as unknown. The FIFO pauses and the
+        /// queued message is held, not dropped or drained.
+        #[test]
+        fn recovered_run_parks_awaiting_input_with_summary_and_paused_fifo() {
+            let l = Ledger::open_in_memory().expect("in-memory ledger");
+            start(&l, "orphan");
+            // Mutating call: outcome unconfirmed, re-running may repeat it.
+            started_call(&l, "orphan", "call-1", "shell", "{\"command\":\"rm x\"}");
+            // Read-only call: safe to re-run on resume.
+            started_call(&l, "orphan", "call-2", "read_file", "{\"path\":\"x\"}");
+            l.set_queued_message("orphan", Some("follow-up while busy"))
+                .expect("queue");
+
+            let summary = l.park_recovered_run("orphan").expect("park");
+            assert_eq!(summary, "recovered, 1 calls re-run / 1 unknown");
+            assert_eq!(
+                l.status("orphan").unwrap().as_deref(),
+                Some("awaiting_input")
+            );
+            assert_eq!(
+                l.recovery_summary("orphan").unwrap().as_deref(),
+                Some("recovered, 1 calls re-run / 1 unknown")
+            );
+            assert_eq!(l.restart_count("orphan").unwrap(), 1);
+            assert!(l.fifo_paused("orphan").unwrap());
+            assert!(!l.auto_suspended("orphan").unwrap());
+            assert!(
+                l.unfinished_calls("orphan").expect("re-scan").is_empty(),
+                "unfinished calls are retired as interrupted, not left pending"
+            );
+            // Held, not dropped: still peekable, but the drain refuses.
+            assert_eq!(
+                l.queued_messages("orphan").unwrap(),
+                vec!["follow-up while busy".to_string()]
+            );
+            let err = l.take_queued_message("orphan").unwrap_err();
+            assert_eq!(err.code, "LEDGER_FIFO_PAUSED");
+            // A parked run is not re-parked by a second sweep.
+            assert_eq!(l.settle_expired_runs().unwrap(), Vec::<String>::new());
+            assert_eq!(l.restart_count("orphan").unwrap(), 1);
+        }
+
+        /// No auto-resume: a parked run stays parked until the operator
+        /// resumes it explicitly, and only then does the FIFO drain again.
+        /// Resuming a run that was never parked is refused.
+        #[test]
+        fn recovered_run_needs_explicit_resume_no_auto_resume() {
+            let l = Ledger::open_in_memory().expect("in-memory ledger");
+            start(&l, "orphan");
+            l.set_queued_message("orphan", Some("held follow-up"))
+                .expect("queue");
+            assert_eq!(
+                l.resume_recovered_run("orphan").unwrap_err().code,
+                "RECOVERY_NOT_PARKED",
+                "a running run has nothing to resume"
+            );
+            l.park_recovered_run("orphan").expect("park");
+            assert_eq!(
+                l.status("orphan").unwrap().as_deref(),
+                Some("awaiting_input"),
+                "the sweep must not auto-resume the run it parked"
+            );
+            let summary = l.resume_recovered_run("orphan").expect("resume");
+            assert_eq!(summary, "recovered, 0 calls re-run / 0 unknown");
+            assert_eq!(l.status("orphan").unwrap().as_deref(), Some("running"));
+            assert!(!l.fifo_paused("orphan").unwrap());
+            assert_eq!(
+                l.take_queued_message("orphan").unwrap().as_deref(),
+                Some("held follow-up"),
+                "the held message drains only after explicit resume"
+            );
+            assert_eq!(
+                l.resume_recovered_run("orphan").unwrap_err().code,
+                "RECOVERY_NOT_PARKED",
+                "a resumed run cannot be resumed again"
+            );
+        }
+
+        /// Three restarts inside the window auto-suspend the run: the FIFO
+        /// stays paused, the summary says so, and the count keeps the
+        /// streak. Discard resolves it and drops the queue with the count
+        /// on the record.
+        #[test]
+        fn restart_count_increments_and_auto_suspends_at_three() {
+            let l = Ledger::open_in_memory().expect("in-memory ledger");
+            start(&l, "loopy");
+            l.set_queued_message("loopy", Some("do not lose this"))
+                .expect("queue");
+            for n in 1..=3 {
+                l.park_recovered_run("loopy").expect("park");
+                assert_eq!(l.restart_count("loopy").unwrap(), n);
+                if n < 3 {
+                    assert!(!l.auto_suspended("loopy").unwrap());
+                    l.resume_recovered_run("loopy").expect("resume");
+                }
+            }
+            assert!(l.auto_suspended("loopy").unwrap());
+            assert!(l.fifo_paused("loopy").unwrap());
+            assert!(
+                l.recovery_summary("loopy")
+                    .unwrap()
+                    .expect("summary")
+                    .contains("auto-suspended after 3 restarts"),
+                "the suspend must be surfaced in the summary"
+            );
+            assert_eq!(
+                l.queued_messages("loopy").unwrap(),
+                vec!["do not lose this".to_string()],
+                "suspension holds queued work, it never drops it"
+            );
+            let dropped = l.discard_recovered_run("loopy").expect("discard");
+            assert_eq!(dropped, 1);
+            assert_eq!(l.status("loopy").unwrap().as_deref(), Some("canceled"));
+            assert!(!l.fifo_paused("loopy").unwrap());
+            assert!(!l.auto_suspended("loopy").unwrap());
+            assert!(
+                l.queued_messages("loopy").unwrap().is_empty(),
+                "discard drops the queue, and the progress note records the count"
+            );
+            assert!(
+                l.replay("loopy")
+                    .expect("replay")
+                    .iter()
+                    .any(|e| matches!(&e.event, Event::RunProgress { detail, .. } if detail.contains("1 queued message(s) dropped"))),
+                "the discard must leave the dropped count on the record"
+            );
         }
     }
 
