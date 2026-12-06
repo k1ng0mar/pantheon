@@ -80,3 +80,14 @@ REA supports Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, Windsurf, D
 ## License
 
 MIT
+
+## Ideal State
+
+- rea doctor --json is run first and shows which engines are available before any analysis is attempted.
+- Each conclusion is backed by evidence from the analysis output (disassembly, decompilation, extracted strings or bundles) with its limitations and unknowns stated.
+- Analysis runs locally on the target the operator named, using the provider that supports that target type.
+
+## Anti-criteria
+
+- Never present a conclusion about a binary, app, or site without the evidence behind it, and never claim a capability from an engine that rea doctor shows as unavailable.
+- Never analyze a target the operator has not named, and never treat a recovered guess as confirmed behavior.

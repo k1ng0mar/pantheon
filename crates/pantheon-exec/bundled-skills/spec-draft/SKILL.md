@@ -49,3 +49,14 @@ document says this" and "we talked about this".
 
 End your reply with what the document still does not decide. An open question is
 cheaper than an invented answer.
+
+## Ideal State
+
+- A design document exists at docs/designs/<name>.md covering the problem, who it is for, constraints, decisions with reasons, rejected options, open questions, and the files it will touch by path.
+- The document is written from reading the code the change touches, and the trade-offs and rejected options are argued out loud in it.
+- The hand-off names the document path, hands it to spec-review in a fresh context, and ends by stating what the document still does not decide.
+
+## Anti-criteria
+
+- Never write or edit code (not a snippet, not a patch, not a sketch) in a spec-draft session, and never dump the design into chat instead of the document file.
+- Never invent an answer for an open question; leave it open and stated.

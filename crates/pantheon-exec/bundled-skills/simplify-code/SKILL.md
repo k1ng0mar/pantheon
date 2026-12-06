@@ -50,3 +50,14 @@ before and after.
    candidate and stops.
 5. Cleanup commits stay separate from feature commits. Mixed diffs are
    unreviewable.
+
+## Ideal State
+
+- The test suite is run before cleanup and recorded as the baseline, and run again after; the final suite is green with the same test count as the baseline.
+- Each delegate gets exactly one named target with a tight mandate, and the report lists per target what was removed or restructured in concrete terms (functions deleted, lines removed, duplications collapsed).
+- Dead code is deleted outright, and cleanup commits stay separate from feature commits.
+
+## Anti-criteria
+
+- Never change behavior in a cleanup pass; any proposed behavior change is a separate task with its own review.
+- Never comment out dead code instead of deleting it, and never touch a target the tests do not cover except by deletions provable safe from reading all callers.

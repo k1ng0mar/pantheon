@@ -85,3 +85,14 @@ decisions. Full policy: `docs/code-generation-policy.md`.
 - Tests: behavior verified, not weakened? Important failures covered?
 - Style: consistent with neighboring code in naming, density, and
   abstraction level?
+
+## Ideal State
+
+- The change inspects neighboring code first, reuses existing functions, types, and errors, and changes only what the requirement needs, with every changed file having a reason.
+- Format, compile, and targeted tests are run, and the final diff passes a reviewer-style check on scope, correctness, failure behavior, security, and test quality.
+- Tests verify behavior from requirements and invariants (including important failure cases), and the work distinguishes implemented, unit-tested, integration-tested, and manually verified.
+
+## Anti-criteria
+
+- Never hide a failing test by weakening it, never silently convert failures into success-like values, and never log secrets or cross a trust boundary without validation.
+- Never invent package names or APIs, and never add speculative features, compatibility layers, or config nobody asked for.

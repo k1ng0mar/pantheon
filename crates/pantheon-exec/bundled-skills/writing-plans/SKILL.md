@@ -111,3 +111,14 @@ method, ask them to confirm the plan; otherwise ask them to review and pick:
   of the whole branch at the end. Cheapest and fastest.
 
 Recommend one in a sentence, then wait for the answer.
+
+## Ideal State
+
+- The plan is saved under docs/plans/<feature>.md with a header (goal, architecture, tech stack, spec) and global constraints copied verbatim from the spec.
+- Every task names exact files to create/modify/test, exact interfaces consumed and produced (names, signatures, types), and steps with the named failing test, expected failure, minimal implementation, passing run, and commit.
+- The self-review passes: every spec requirement has a task, every Review Focus line has its test in the owning task, and names/signatures stay consistent across tasks.
+
+## Anti-criteria
+
+- Never write a step that decides nothing ("handle edge cases", "add appropriate validation") or a plan several times longer than the spec that transcribes code bodies the signatures already determine.
+- Never hand off without linking the plan and asking the operator to confirm the execution method (subagent-driven or native) before implementing.

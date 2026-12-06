@@ -47,3 +47,14 @@ properly. Spikes that quietly become production code are how systems rot.
    rate-limits at 10 req/s" is the whole value of the spike.
 5. The timebox is a hard stop, not a suggestion. An expired spike with a
    written partial answer beats a week-long "almost done" prototype.
+
+## Ideal State
+
+- The question is stated in one sentence with what "yes" and "no" look like, and a timebox of 1-2 hours (a day at most) is set before building starts.
+- The write-up records what was tried, what happened with numbers where relevant, and the recommendation, including negative results.
+- The code has an explicit disposition: deleted, or promoted with a written plan for the rewrite it needs.
+
+## Anti-criteria
+
+- Never merge spike code as-is into production, and never let an expired timebox keep running; stop and write up the partial answer.
+- Never build scaffolding (configs, CI, docs) for a spike, and never record "keep it for now" as a disposition.

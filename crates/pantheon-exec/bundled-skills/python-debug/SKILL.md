@@ -54,3 +54,14 @@ the whole skill.
    runs. Details in `references/attach-mode.md`.
 4. Strip debugger hooks, `breakpoint()` and `debugpy.listen`, before the
    code ships. Grep for them in the final diff.
+
+## Ideal State
+
+- The repro command and full traceback are captured before any debugger session runs.
+- Every debugger invocation is scripted up front with -c commands (break, continue, p, where, up/down) and the session output shows the state that revealed the root cause.
+- The fix addresses the root cause, has a regression test, and the final diff contains no debugger hooks, breakpoint(), or debugpy.listen calls.
+
+## Anti-criteria
+
+- Never assume an interactive (Pdb) prompt or run debugger expressions that mutate program state and then draw conclusions from the mutated program.
+- Never ship code with debugger hooks, breakpoint(), or debugpy.listen left in it.

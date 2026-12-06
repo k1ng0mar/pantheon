@@ -135,3 +135,14 @@ Skip any step = lying, not verifying
 - Paraphrases and synonyms
 - Implications of success
 - ANY communication suggesting completion/correctness
+
+## Ideal State
+
+- Before any completion, fix, or passing claim, the full verification command is run fresh in that message, its output read, its exit code checked, and failures counted.
+- The claim is stated together with the evidence that confirms it (command output, pass counts, exit 0), and independent verification uses a separate agent's own finding when the user asks for it.
+- Requirements are checked line by line against a checklist, with gaps reported rather than covered by "tests pass".
+
+## Anti-criteria
+
+- Never claim success, express satisfaction, commit, or open a PR on the basis of "should", "probably", or a previous run, and never present a self-authored check script as independent verification.
+- Never trust an agent's success report without checking the VCS diff and verifying the changes yourself.

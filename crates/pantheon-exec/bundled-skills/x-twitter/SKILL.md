@@ -71,3 +71,14 @@ token, never write it into a file, never put it in a URL.
    archive and not a firehose. Say so when the results are thin.
 5. DMs are out of scope for this skill: the script does not implement
    them, and DM access needs a higher-tier approval from X.
+
+## Ideal State
+
+- tw.sh me is run first on any new session and succeeds, verifying the credential and showing the connected account before any search or post.
+- Search results are reported as recent posts (last ~7 days on most tiers), with thin results flagged as such rather than presented as an archive.
+- A post is published only with explicit user approval naming the exact text, using a user-context OAuth 2.0 token with tweet.write scope.
+
+## Anti-criteria
+
+- Never post without explicit approval of the exact text, never paraphrase a user's draft into something punchier, and never print the bearer token, write it into a file, or put it in a URL.
+- Never retry harder on a 429; back off and stop for the run, and never claim DMs are in scope.

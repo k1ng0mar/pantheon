@@ -190,3 +190,14 @@ The build is done when every numbered criterion is checked and passing, and the 
 - [template.md](references/template.md). The blank document. Copy it, fill it in.
 - [reference.md](references/reference.md). Every section, what belongs in it, what does not, and the failure to watch for.
 - [examples.md](references/examples.md). A vague brief, the interview that sharpened it, the spec that came out, and more vague-versus-falsifiable pairs.
+
+## Ideal State
+
+- A PRD file exists at a named path, with at least three non-goals, numbered acceptance criteria (AC-1, AC-2, ...), assumed decisions marked ASSUMED and dated (three or fewer), and open questions listed.
+- Every acceptance criterion passes the two-reader test: two people reading it and looking at the same finished build cannot disagree about whether it passes, and each criterion holds a number, literal string, file path, URL, or observable state plus where to check it.
+- The change log records every new requirement with date, request, and cost in criteria and days, and no logged item marked IN is left unbuilt.
+
+## Anti-criteria
+
+- Never write code, scaffolding, config files, or folders during the spec, and never build a logged change-log item without a user verdict (IN, NEXT, or TRADE).
+- Never fill a section with plausible invented text or accept an adjective (fast, clean, simple) where a noun, number, or screen belongs.

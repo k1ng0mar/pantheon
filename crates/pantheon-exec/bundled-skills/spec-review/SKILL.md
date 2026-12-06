@@ -58,3 +58,14 @@ can reconstruct the design. It cannot test whether the design preserves the
 decisions that govern implementation - those have to be in the document, not in
 anyone's memory. A design can be easy to understand and still specify the wrong
 system.
+
+## Ideal State
+
+- The review runs in a fresh child context via delegate, given only the document path and the files it references, never the drafting conversation.
+- Three report files are written beside the document: zoom_out_report.md (comprehension), critic_report.md (hostile critic), and readiness_report.md (implementation readiness), and the reply reports their paths plus at most three findings.
+- Each stage tests what the document alone says: what a new reader cannot tell from it is recorded as an omission in the document.
+
+## Anti-criteria
+
+- Never review the document in the same context that drafted it, and never fall back to self-review if delegate is unavailable; stop and say a same-context review is not a review.
+- Never hand the child the drafting conversation, an unopenable URL, or anything beyond the document and its referenced files.

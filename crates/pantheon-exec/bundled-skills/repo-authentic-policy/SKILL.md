@@ -86,3 +86,13 @@ Report pre-existing failures as pre-existing, with the evidence. Do not let them
 Read the diff hunk by hunk like a reviewer of someone else's PR: scope, architecture fit, style continuity, correctness, failure behavior, security, test quality. Then the maintainer test: would a new contributor understand why this exists, and will it make sense in six months.
 
 Short version: read before writing, search before creating, reuse before abstracting, local conventions before best practices, smallest correct change, every change has a reason, verify behavior not compilation, review the diff like a maintainer.
+## Ideal State
+
+- Every change is the smallest correct one, with each modified file having a stated reason, and new code reuses existing repo mechanisms, types, and vocabulary instead of inventing parallel ones.
+- Every API used is verified against the installed dependency source, lockfile, or compiler (and, for client adapters, against the server's real route and verb inventory), not assumed from memory.
+- The final diff is re-read hunk by hunk as a maintainer would, with pre-existing test failures reported as pre-existing, not folded into a clean summary.
+
+## Anti-criteria
+
+- Never invent APIs or package names, never weaken, skip, or delete a failing test to make it pass, and never present placeholders, mocks, or stubs as production behavior.
+- Never manufacture human imperfections (fake typos, inconsistent style, fake comments) to look less like AI.

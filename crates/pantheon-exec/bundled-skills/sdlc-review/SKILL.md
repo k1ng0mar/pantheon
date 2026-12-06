@@ -48,3 +48,14 @@ outcomes exist, and "looks fine" is not one of them.
   handoff was bad; request changes on the handoff itself.
 - Never approve what you did not check. "The builder is usually right"
   is how bugs get a signature.
+
+## Ideal State
+
+- The review routes the handoff to exactly one of Approve, Request changes, or Escalate, with a short written review record stating the outcome, what was checked, and what happens next.
+- An approval names, in one line each, what was actually verified against the spec and evidence; a change request is specific, actionable, and tied to the spec.
+- The verification steps the handoff gives are run or spot-checked, not taken on trust.
+
+## Anti-criteria
+
+- Never approve work you did not check, and never expand scope in review (a wrong spec is a new task, not a change request).
+- Never review the person (style, speed, effort) instead of whether the handoff proves the work meets the spec.

@@ -87,3 +87,14 @@ Never fix a bug without one.
 - edge cases and errors covered
 
 Cannot check all of them? You skipped TDD. Start over.
+
+## Ideal State
+
+- Every new behavior starts with a failing test that is run and observed to fail for the expected reason (feature missing, not a typo) before any production code is written.
+- Production code is the minimal code that passes, and after green the whole suite passes with output pristine and every failure named in the report.
+- Every new function has a test, and bug fixes have a failing test that reproduces the bug first.
+
+## Anti-criteria
+
+- Never write production code before its failing test, and never keep code written before the test as "reference"; delete it and implement from the tests.
+- Never weaken, skip, or delete a failing test to make it pass, and never assert on mock behavior instead of real behavior.

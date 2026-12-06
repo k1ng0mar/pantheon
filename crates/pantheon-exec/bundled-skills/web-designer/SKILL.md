@@ -322,3 +322,14 @@ what changed between rounds, and what you could not verify (glyph shapes and
 ClearType on real Windows, real devices, screen readers, real performance).
 Say if the brief was self-authored. For a redesign: the before/after, the
 keep list checked off, and the decisions the user needs to make.
+
+## Ideal State
+
+- Three genuinely different first-screen directions are rendered (different ground, type family, richness source, accent hue, grammar/shell, and motion technique), shot at phone and desktop widths, and the winner is chosen with a written reason for why each other direction lost.
+- The built site passes the shoot/scan and cross-platform matrix with no FAILs and every warning answered, after at least two critique rounds and at most four.
+- DIRECTION.md holds the brief, tokens, content, grammar, and signature, and the look is recorded in history differing from every earlier project on at least 4 of 6 look columns.
+
+## Anti-criteria
+
+- Never ship a design without rendering three directions, and never use placeholder images, fake logos, fake testimonials, lorem, or emoji as icons.
+- Never grade your own work and call it done, and never repeat a look already recorded in history or ship one of the four 2026 slop faces.
