@@ -8722,12 +8722,106 @@ const COMPOSER_PLACEHOLDER: &str = "Ask anything, 'Fix broken tests'";
 
 /// The placeholder the composer shows when the draft is empty. While an
 /// approval is pending the composer is paused, so it says why instead of
-/// inviting a message that would only queue behind the decision.
-fn composer_placeholder(state: &TuiState) -> &'static str {
+/// inviting a message that would only queue behind the decision. Otherwise
+/// it proposes the next step from session context, when there is one;
+/// with nothing useful to propose it falls back to the generic invite
+/// instead of inventing a step.
+fn composer_placeholder(state: &TuiState) -> String {
     if state.pending_approval.is_some() || state.pending_ui_approval.is_some() {
-        "Approval pending..."
+        "Approval pending...".to_string()
+    } else if let Some(step) = suggest_next_step(state) {
+        step
     } else {
-        COMPOSER_PLACEHOLDER
+        COMPOSER_PLACEHOLDER.to_string()
+    }
+}
+
+/// Longest a suggested next step may run: phone width. Longer steps
+/// truncate at a word boundary with an ellipsis, never mid-word.
+const SUGGESTION_MAX_CHARS: usize = 48;
+
+/// The next step worth proposing, from live session context, in priority
+/// order: the active unpaused goal first, then the next unfinished
+/// to-do, then the last tool that failed. Nothing useful means `None`,
+/// and the composer falls back to its normal placeholder.
+fn suggest_next_step(state: &TuiState) -> Option<String> {
+    if let Some(goal) = state.goal.as_ref().filter(|g| !g.paused) {
+        let text = goal.text.trim();
+        if !text.is_empty() {
+            return Some(shorten_suggestion(&format!("Continue: {text}")));
+        }
+    }
+    for item in &state.todo_items {
+        if item.status != crate::todo_card::TodoStatus::Completed {
+            let text = item.content.trim();
+            if !text.is_empty() {
+                return Some(shorten_suggestion(&format!("Next: {text}")));
+            }
+        }
+    }
+    for block in state.blocks.iter().rev() {
+        if let BlockKind::ToolCall {
+            name,
+            ok: Some(false),
+            error,
+            ..
+        } = &block.kind
+        {
+            let detail = error
+                .as_deref()
+                .map(crate::transcript::short_tool_error)
+                .unwrap_or_default();
+            let step = if detail.is_empty() {
+                format!("Retry {}", activity::tool_display_name(name))
+            } else {
+                format!("Retry {}: {detail}", activity::tool_display_name(name))
+            };
+            return Some(shorten_suggestion(&step));
+        }
+    }
+    None
+}
+
+/// Cap a suggestion at [`SUGGESTION_MAX_CHARS`], cutting at the last
+/// word boundary that fits and marking the cut with an ellipsis.
+fn shorten_suggestion(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= SUGGESTION_MAX_CHARS {
+        return text.to_string();
+    }
+    let mut end = 0usize;
+    for (i, c) in text.char_indices() {
+        if i >= SUGGESTION_MAX_CHARS {
+            break;
+        }
+        if c.is_whitespace() {
+            end = i;
+        }
+    }
+    let cut = if end > 0 { end } else { SUGGESTION_MAX_CHARS };
+    let mut out: String = text.chars().take(cut).collect();
+    out.push('…');
+    out
+}
+
+/// Fill the empty composer with the suggested next step, if there is
+/// one. A no-op with a draft already typed or while a decision surface
+/// owns the keys: the suggestion never overwrites the operator's text
+/// or fights a prompt. The palette, search, timeline and form-fill
+/// intercepts run before the Ctrl block, so they never reach here.
+fn fill_suggestion(state: &mut TuiState) {
+    if !state.input.trim().is_empty()
+        || state.pending_approval.is_some()
+        || state.pending_ui_approval.is_some()
+        || state.pending_clarify.is_some()
+        || state.pending_confirm.is_some()
+        || state.pending_reflect.is_some()
+    {
+        return;
+    }
+    if let Some(step) = suggest_next_step(state) {
+        state.set_composer_text(step);
+        state.is_inputting = true;
     }
 }
 
@@ -15409,8 +15503,26 @@ fn tui_loop(
                         {
                             do_yank(state, "");
                         }
+                        // Ctrl+Space fills the composer with the suggested
+                        // next step (goal, next to-do, last failed tool),
+                        // ready to edit and send, never auto-sent. Some
+                        // terminals send NUL for Ctrl+Space instead of a
+                        // space, so both arrive here. Unbound before this:
+                        // the old catch-all swallowed it.
+                        KeyCode::Char(' ') | KeyCode::Char('\0') => {
+                            fill_suggestion(state);
+                        }
                         _ => {}
                     }
+                    state.tick();
+                    terminal.draw(|f| render(state, f))?;
+                    continue;
+                }
+                // A bare NUL can only arrive as Ctrl+Space (or Ctrl+@)
+                // from a terminal that strips the modifier: treat it as
+                // the suggestion key, never as typed text.
+                if key.code == KeyCode::Char('\0') && key.modifiers.is_empty() {
+                    fill_suggestion(state);
                     state.tick();
                     terminal.draw(|f| render(state, f))?;
                     continue;
@@ -19148,6 +19260,135 @@ pub fn build_remember_prompt(request: &str) -> String {
          this task. Never store secrets (passwords, tokens, keys) - if the \
          request asks for one, refuse that part plainly and store nothing."
     )
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+    use crate::todo_card::{TodoCardItem, TodoStatus as CardStatus};
+
+    fn test_state() -> TuiState {
+        TuiState::new("test-session".to_string(), "test-model".to_string(), 0)
+    }
+
+    fn goal(text: &str, paused: bool) -> ActiveGoal {
+        ActiveGoal {
+            text: text.to_string(),
+            iterations_used: 0,
+            max_iterations: 5,
+            paused,
+            criteria: Vec::new(),
+        }
+    }
+
+    fn failed_tool_block(name: &str, error: &str) -> TranscriptBlock {
+        TranscriptBlock {
+            kind: BlockKind::ToolCall {
+                name: name.to_string(),
+                args: "{}".to_string(),
+                ok: Some(false),
+                call_id: "c1".to_string(),
+                started: None,
+                duration: None,
+                error: Some(error.to_string()),
+                expanded: false,
+                output: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn suggestion_prefers_the_active_goal() {
+        let mut s = test_state();
+        s.goal = Some(goal("fix the failing tests", false));
+        s.todo_items = vec![TodoCardItem {
+            content: "write the docs".to_string(),
+            status: CardStatus::Pending,
+        }];
+        assert_eq!(
+            suggest_next_step(&s).as_deref(),
+            Some("Continue: fix the failing tests")
+        );
+        assert_eq!(composer_placeholder(&s), "Continue: fix the failing tests");
+    }
+
+    #[test]
+    fn suggestion_skips_a_paused_goal_for_the_next_todo() {
+        let mut s = test_state();
+        s.goal = Some(goal("fix the failing tests", true));
+        s.todo_items = vec![
+            TodoCardItem {
+                content: "done already".to_string(),
+                status: CardStatus::Completed,
+            },
+            TodoCardItem {
+                content: "write the docs".to_string(),
+                status: CardStatus::Pending,
+            },
+        ];
+        assert_eq!(
+            suggest_next_step(&s).as_deref(),
+            Some("Next: write the docs")
+        );
+    }
+
+    #[test]
+    fn suggestion_names_the_last_failed_tool() {
+        let mut s = test_state();
+        s.blocks.push(failed_tool_block(
+            "shell",
+            "tool error exit 101; rerun with --nocapture for detail",
+        ));
+        assert_eq!(
+            suggest_next_step(&s).as_deref(),
+            Some("Retry Execute: exit 101")
+        );
+    }
+
+    #[test]
+    fn suggestion_caps_at_phone_width() {
+        let mut s = test_state();
+        s.goal = Some(goal(
+            "rewrite the whole authentication flow end to end, tests included",
+            false,
+        ));
+        let step = suggest_next_step(&s).expect("a goal suggests");
+        assert!(step.chars().count() <= SUGGESTION_MAX_CHARS, "{step}");
+        assert!(step.ends_with('…'), "cut marked: {step}");
+        assert!(step.starts_with("Continue: rewrite the whole"));
+    }
+
+    #[test]
+    fn no_context_means_no_suggestion_and_the_plain_placeholder() {
+        let s = test_state();
+        assert_eq!(suggest_next_step(&s), None);
+        assert_eq!(composer_placeholder(&s), COMPOSER_PLACEHOLDER);
+    }
+
+    #[test]
+    fn ctrl_space_fills_an_empty_composer_and_never_overwrites_a_draft() {
+        let mut s = test_state();
+        s.goal = Some(goal("fix the failing tests", false));
+        fill_suggestion(&mut s);
+        assert_eq!(s.input, "Continue: fix the failing tests");
+        assert!(s.is_inputting);
+
+        let mut s = test_state();
+        s.goal = Some(goal("fix the failing tests", false));
+        s.set_composer_text("already typing".to_string());
+        fill_suggestion(&mut s);
+        assert_eq!(s.input, "already typing");
+    }
+
+    #[test]
+    fn ctrl_space_stays_quiet_while_an_approval_is_pending() {
+        let mut s = test_state();
+        s.goal = Some(goal("fix the failing tests", false));
+        s.pending_approval = Some(("r1".to_string(), "c1:shell:{}".to_string()));
+        fill_suggestion(&mut s);
+        assert!(s.input.is_empty());
+        assert_eq!(composer_placeholder(&s), "Approval pending...");
+    }
 }
 
 #[cfg(test)]
