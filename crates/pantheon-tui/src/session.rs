@@ -10687,6 +10687,10 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
             "usage: /set <key> <value> - this session only; [budget] in config.toml holds the defaults"
                 .into(),
         );
+        state.add_status(
+            "channel tokens are not /set keys - use /secrets (masked entry) for PANTHEON_TELEGRAM_BOT_TOKEN or PANTHEON_DISCORD_TOKEN"
+                .into(),
+        );
         return;
     }
     let (key, val) = match arg.split_once(char::is_whitespace) {
@@ -10705,9 +10709,30 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
                     | "depth"
                     | "max_tokens"
                     | "tokens"
+                    | "pantheon_telegram_bot_token"
+                    | "pantheon_discord_token"
+                    | "pantheon_discord_bot_token"
             );
             if known {
-                state.add_status(format!("usage: /set {arg} <number> - value missing"));
+                // A token key with no value is still a token, not a number:
+                // point at /secrets rather than demanding a value here.
+                if matches!(
+                    arg.to_lowercase().as_str(),
+                    "pantheon_telegram_bot_token"
+                        | "pantheon_discord_token"
+                        | "pantheon_discord_bot_token"
+                ) {
+                    let name = if arg.eq_ignore_ascii_case("pantheon_telegram_bot_token") {
+                        pantheon_secrets::TELEGRAM_TOKEN_NAME
+                    } else {
+                        pantheon_secrets::DISCORD_TOKEN_NAME
+                    };
+                    state.add_status(format!(
+                        "/set does not take channel tokens - use /secrets: name {name}, scope bot_token, then type the token (masked)."
+                    ));
+                } else {
+                    state.add_status(format!("usage: /set {arg} <number> - value missing"));
+                }
             } else {
                 state.add_status(format!(
                     "unknown key: {arg} (max_turns, max_tool_calls, max_delegate_depth, max_tokens)"
@@ -10716,6 +10741,24 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
             return;
         }
     };
+    // Channel tokens are not numbers and /set does not store secrets: a
+    // Telegram token can never pass the <number> check below, and a second
+    // secret store in /set would split the one /secrets already owns.
+    // Point at the masked entry form instead, with the exact steps.
+    if matches!(
+        key.as_str(),
+        "pantheon_telegram_bot_token" | "pantheon_discord_token" | "pantheon_discord_bot_token"
+    ) {
+        let name = if key == "pantheon_telegram_bot_token" {
+            pantheon_secrets::TELEGRAM_TOKEN_NAME
+        } else {
+            pantheon_secrets::DISCORD_TOKEN_NAME
+        };
+        state.add_status(format!(
+            "/set does not take channel tokens - use /secrets: name {name}, scope bot_token, then type the token (masked). /send picks it up once it is saved."
+        ));
+        return;
+    }
     let n: u32 = match val.parse() {
         Ok(n) => n,
         Err(_) => {
@@ -11677,6 +11720,30 @@ fn advance_form_fill(state: &mut TuiState, session: &Arc<Session>) {
 /// report back into the form. The value travels only from the form to
 /// the store; it is never put in the status line, the transcript, or a
 /// log. The form is dropped on close, which drops the value with it.
+/// Mirror a bot token saved through /secrets into gateway.env as well.
+/// That file is the only store /send and `gateway run` read (process env,
+/// then gateway.env); the broker vault /secrets writes to is invisible to
+/// them, so without this a token saved in /secrets would still leave
+/// `/send telegram` reporting the token is not set. Only the two
+/// channel-token names, under the bot-token scope, mirror; every other
+/// secret stays in the broker alone. The value is never logged.
+fn mirror_channel_token(
+    data_dir: &std::path::Path,
+    name: &str,
+    scope: pantheon_secrets::SecretScope,
+    value: &pantheon_secrets::SecretValue,
+) -> Result<(), pantheon_secrets::SecretsError> {
+    if scope != pantheon_secrets::SecretScope::BotToken {
+        return Ok(());
+    }
+    let canonical = match name {
+        pantheon_secrets::TELEGRAM_TOKEN_NAME => pantheon_secrets::TELEGRAM_TOKEN_NAME,
+        pantheon_secrets::DISCORD_TOKEN_NAME => pantheon_secrets::DISCORD_TOKEN_NAME,
+        _ => return Ok(()),
+    };
+    pantheon_secrets::set_gateway_token(data_dir, canonical, value.clone())
+}
+
 fn submit_secrets_form(state: &mut TuiState, session: &Arc<Session>) {
     use pantheon_secrets::{
         BotTokenVerifier, ProviderModelsVerifier, SecretCaller, SecureFormStore,
@@ -11690,6 +11757,8 @@ fn submit_secrets_form(state: &mut TuiState, session: &Arc<Session>) {
     };
     let data_dir = crate::terminal::data_dir();
     let store = SecureFormStore::new(&session.secrets, &data_dir);
+    // The mirror needs the value after the save moves it in.
+    let mirror_value = value.clone();
     // Provider verification needs a base URL: a custom provider whose
     // key_env names this secret supplies one. Built-in providers have
     // per-provider models endpoints, so they save without a live check
@@ -11718,8 +11787,25 @@ fn submit_secrets_form(state: &mut TuiState, session: &Arc<Session>) {
         },
         _ => store.save(SecretCaller::UserSession, &name, scope, value, None),
     };
+    // The broker save above is what /secrets list shows; the mirror is
+    // what /send reads. It runs on any successful save, even when live
+    // verification failed - a failed check leaves the entry saved, and
+    // the mirror must not be the part that silently drops it.
+    let mirror = match &outcome {
+        Ok(_) => mirror_channel_token(&data_dir, &name, scope, &mirror_value),
+        Err(_) => Ok(()),
+    };
     match outcome {
         Ok(saved) => {
+            if let Err(e) = mirror {
+                form.set_outcome(crate::secrets_form::SubmitOutcome::Error(format!(
+                    "saved to the broker, but /send cannot use it yet: gateway.env write failed: {e}"
+                )));
+                state.status_line =
+                    format!("secret {name} saved to the broker, not to gateway.env");
+                state.secrets_form = Some(form);
+                return;
+            }
             let outcome = match saved.verification {
                 pantheon_secrets::VerifyOutcome::Verified => {
                     crate::secrets_form::SubmitOutcome::Verified
@@ -16973,7 +17059,13 @@ fn handle_slash_inner(
         let data_dir = crate::terminal::data_dir();
         let store = pantheon_secrets::SecureFormStore::new(&session.secrets, &data_dir);
         match store.delete(pantheon_secrets::SecretCaller::UserSession, name) {
-            Ok(()) => state.add_status(format!("deleted secret {name}")),
+            Ok(()) => {
+                // A channel token also lives in gateway.env, where /send
+                // reads it; dropping only the broker copy would leave
+                // /send working with a "deleted" token.
+                let _ = pantheon_secrets::delete_gateway_token(&data_dir, name);
+                state.add_status(format!("deleted secret {name}"))
+            }
             Err(e) => state.add_status(format!("secrets delete: {e}")),
         }
         return;
@@ -19662,6 +19754,103 @@ mod slash_dispatch_tests {
             lines.iter().any(|l| l.contains("max_turns = 3")),
             "{lines:?}"
         );
+    }
+
+    /// Complaint 15: `/set PANTHEON_TELEGRAM_BOT_TOKEN <token>` used to
+    /// fail with `usage: /set pantheon_telegram_bot_token <number>` because
+    /// the value was parsed as a u32 before the key was checked. /set stays
+    /// for numeric limits; a token key now points at /secrets, the one
+    /// masked entry form, with the exact steps - and stores nothing here,
+    /// so there is no second secret store.
+    #[test]
+    fn set_redirects_a_telegram_token_to_secrets() {
+        let (mut s, sess, tx) = fixture("set-telegram-token");
+        let token = "123456:ABC-def_7890";
+        let lines = run(
+            &mut s,
+            &sess,
+            &tx,
+            &format!("/set PANTHEON_TELEGRAM_BOT_TOKEN {token}"),
+        );
+        assert!(lines.iter().any(|l| l.contains("/secrets")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("scope bot_token")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("<number>")),
+            "token path must not demand a number: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains(token)),
+            "the token value must never be printed back: {lines:?}"
+        );
+        assert!(
+            pantheon_secrets::gateway_token(
+                &sess.supervisor.data_dir(),
+                pantheon_secrets::TELEGRAM_TOKEN_NAME,
+            )
+            .is_none(),
+            "/set must not store the token anywhere"
+        );
+        // No value at all: still the /secrets redirect, not a number demand.
+        let lines = run(&mut s, &sess, &tx, "/set PANTHEON_TELEGRAM_BOT_TOKEN");
+        assert!(lines.iter().any(|l| l.contains("/secrets")), "{lines:?}");
+        // Numeric keys still demand a number.
+        let lines = run(&mut s, &sess, &tx, "/set max_turns abc");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("usage: /set max_turns <number>")),
+            "{lines:?}"
+        );
+    }
+
+    /// The /secrets mirror: a bot token saved through the masked form must
+    /// also land in gateway.env, the only store /send and `gateway run`
+    /// read. Anything else stays in the broker alone.
+    #[test]
+    fn secrets_mirror_puts_a_bot_token_where_send_reads_it() {
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-secrets-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let token = pantheon_secrets::SecretValue::new("123456:ABC-def_7890");
+        mirror_channel_token(
+            &dir,
+            pantheon_secrets::TELEGRAM_TOKEN_NAME,
+            pantheon_secrets::SecretScope::BotToken,
+            &token,
+        )
+        .expect("mirror a bot token");
+        let stored = pantheon_secrets::gateway_token(&dir, pantheon_secrets::TELEGRAM_TOKEN_NAME)
+            .expect("token was not mirrored to gateway.env");
+        assert_eq!(stored.expose(), "123456:ABC-def_7890");
+        // A non-channel name, and a channel name under another scope, do
+        // not mirror: /secrets stays the only store for those.
+        mirror_channel_token(
+            &dir,
+            "SOME_OTHER_SECRET",
+            pantheon_secrets::SecretScope::BotToken,
+            &token,
+        )
+        .expect("non-channel mirror is a no-op");
+        assert!(
+            pantheon_secrets::gateway_token(&dir, "SOME_OTHER_SECRET").is_none(),
+            "non-channel names must not land in gateway.env"
+        );
+        mirror_channel_token(
+            &dir,
+            pantheon_secrets::DISCORD_TOKEN_NAME,
+            pantheon_secrets::SecretScope::Custom,
+            &token,
+        )
+        .expect("wrong-scope mirror is a no-op");
+        assert!(
+            pantheon_secrets::gateway_token(&dir, pantheon_secrets::DISCORD_TOKEN_NAME).is_none(),
+            "a discord token under another scope must not mirror"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
