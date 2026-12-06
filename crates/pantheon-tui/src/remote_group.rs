@@ -1352,7 +1352,9 @@ pub mod swarm_remote {
     }
 
     /// The id for a `/swarm <id>` show invocation: exactly one token. Extra words are
-    /// an error rather than dropped, so a typo like `/swarm abc status` says so.
+    /// an error rather than dropped, so a typo like `/swarm swarm_20261205180000abcd status`
+    /// says so instead of looking up the id and ignoring the rest. The id
+    /// shape is what makes the call: a swarm id is typed, `swarm_...`.
     pub fn show_id(rest: &str) -> Result<&str, String> {
         let mut words = rest.split_whitespace();
         let id = words.next().unwrap_or("");
@@ -1360,9 +1362,34 @@ pub mod swarm_remote {
             return Err("usage: /swarm <id>".into());
         }
         if words.next().is_some() {
-            return Err("usage: /swarm <id> (one id; got extra words - see /swarm tree, /swarm new <task>, /swarm retry <id>)".to_string());
+            return Err("usage: /swarm <id> (one id; got extra words - an id looks like swarm_20261205180000abcd; see /swarm tree, /swarm new <task>, /swarm retry <id>)".to_string());
         }
         Ok(id)
+    }
+
+    /// What a bare `/swarm <rest>` means when it is not `tree`, `new`,
+    /// `retry`, or empty: a task to start, or an id to show. A swarm id is
+    /// typed (`swarm_...`, see `pantheon_api::ids`), so extra words after
+    /// one are still the typo guard in `show_id`; extra words after
+    /// anything else are a task, which is what `/swarm research effect of
+    /// wiping out mosquitoes` tried. A leading number is the CLI form
+    /// `pantheon swarm <n> <task>`, mapped to `/swarm new`'s `--count`
+    /// (task text comes before flags there). Returns the rest to hand to
+    /// `spawn_swarm`, or `None` when this is an id lookup.
+    fn bare_task(rest: &str) -> Option<String> {
+        let mut words = rest.split_whitespace();
+        let first = words.next()?;
+        if words.next().is_none() {
+            return None;
+        }
+        if let Ok(n) = first.parse::<u32>() {
+            let task = rest[first.len()..].trim();
+            return Some(format!("{task} --count {n}"));
+        }
+        if pantheon_api::ids::kind(first) == Some(pantheon_api::ids::IdKind::Swarm) {
+            return None;
+        }
+        Some(rest.to_string())
     }
 
     /// `/swarm` and its subcommands. `/swarm tree` keeps the old read-only
@@ -1383,6 +1410,10 @@ pub mod swarm_remote {
         }
         if rest == "retry" || rest.starts_with("retry ") {
             retry_swarm(state, rest.strip_prefix("retry").unwrap_or("").trim());
+            return;
+        }
+        if let Some(task) = bare_task(rest) {
+            spawn_swarm(state, &task);
             return;
         }
         match show_id(rest) {
@@ -1784,6 +1815,26 @@ pub mod swarm_remote {
             let err = show_id("abc-123 status").unwrap_err();
             assert!(err.contains("one id"), "{err}");
             assert!(err.contains("/swarm tree"), "{err}");
+        }
+
+        /// Complaint 13: `/swarm research effect of wiping out mosquitoes`
+        /// must start a task, not answer with the show-id usage error.
+        /// The typo guard survives only for a real typed id followed by
+        /// extra words; anything else with more than one word is a task,
+        /// and a leading number is the CLI `pantheon swarm <n> <task>` form.
+        #[test]
+        fn bare_task_routes_words_to_spawn_and_keeps_the_id_guard() {
+            assert_eq!(
+                bare_task("research effect of wiping out mosquitoes"),
+                Some("research effect of wiping out mosquitoes".to_string())
+            );
+            assert_eq!(
+                bare_task("3 research mosquitoes"),
+                Some("research mosquitoes --count 3".to_string())
+            );
+            assert_eq!(bare_task("swarm_20261205180000abcd"), None);
+            assert_eq!(bare_task("swarm_20261205180000abcd status"), None);
+            assert_eq!(bare_task("abc-123"), None);
         }
     }
 }

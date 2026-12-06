@@ -145,7 +145,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/checkpoint [NAME]", "Save a checkpoint of this turn"),
     ("/checkpoints", "Show saved checkpoints"),
     ("/restore NAME", "Return to a saved checkpoint"),
-    ("/swarm", "Show swarms, or start one with /swarm new <task>"),
+    (
+        "/swarm",
+        "Show swarms, or start one with /swarm <task> or /swarm new <task>",
+    ),
+    ("/swarm <task>", "Start a swarm on a task"),
     ("/swarm <id>", "Show a swarm's agents and verdict"),
     ("/swarm retry <id>", "Restart a swarm"),
     ("/swarm tree", "Show this session's delegation tree"),
