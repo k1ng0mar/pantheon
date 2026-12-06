@@ -6248,10 +6248,16 @@ pub mod skills {
     /// on that string rather than on a source variant.
     pub fn parse_scope(s: &str) -> Option<SkillSource> {
         match s.to_lowercase().as_str() {
+            "pantheon" => Some(SkillSource::Pantheon),
             "hermes" => Some(SkillSource::Hermes),
             "openclaw" => Some(SkillSource::OpenClaw),
             "agents" => Some(SkillSource::Agents),
             "claude" => Some(SkillSource::Claude),
+            "claude-user" => Some(SkillSource::ClaudeUser),
+            "codex" => Some(SkillSource::Codex),
+            "omp" => Some(SkillSource::Omp),
+            "opencode" => Some(SkillSource::OpenCode),
+            "cline" => Some(SkillSource::Cline),
             "external" => Some(SkillSource::External),
             _ => None,
         }
@@ -6308,6 +6314,31 @@ pub mod skills {
                 path: PathBuf::from(dir).join("SKILL.md"),
                 dir: PathBuf::from(dir),
             }
+        }
+
+        #[test]
+        fn parse_scope_covers_every_source_tag() {
+            for source in [
+                SkillSource::Pantheon,
+                SkillSource::Hermes,
+                SkillSource::OpenClaw,
+                SkillSource::Agents,
+                SkillSource::Claude,
+                SkillSource::ClaudeUser,
+                SkillSource::Codex,
+                SkillSource::Omp,
+                SkillSource::OpenCode,
+                SkillSource::Cline,
+                SkillSource::External,
+            ] {
+                assert_eq!(parse_scope(source.tag()), Some(source));
+            }
+            assert_eq!(parse_scope("opencode"), Some(SkillSource::OpenCode));
+            assert_eq!(parse_scope("cline"), Some(SkillSource::Cline));
+            assert_eq!(parse_scope("codex"), Some(SkillSource::Codex));
+            assert_eq!(parse_scope("omp"), Some(SkillSource::Omp));
+            assert_eq!(parse_scope("claude-user"), Some(SkillSource::ClaudeUser));
+            assert_eq!(parse_scope("nope"), None);
         }
 
         #[test]
