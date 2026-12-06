@@ -237,6 +237,7 @@ fn run_delivered_task(
     agent_profile: Option<&str>,
     resume: bool,
     mode: Option<pantheon_api::mode::AgentMode>,
+    model: &crate::entry::ModelOverride,
 ) {
     let Delivery {
         target,
@@ -279,8 +280,12 @@ fn run_delivered_task(
             crate::config::set_admin_policy(admin.clone());
         }
     }
-    let model_policy =
-        crate::config::build_routed_model_policy(file_cfg.as_ref(), None, None, Some("chat"));
+    let model_policy = crate::config::build_routed_model_policy(
+        file_cfg.as_ref(),
+        model.provider.clone(),
+        model.model.clone(),
+        Some("chat"),
+    );
     // Tool selection honored verbatim: a config with Terminal off must stay
     // without a shell here, not silently widen on this path.
     let policy = crate::config_schema::policy_for_config(&file_cfg);
@@ -460,6 +465,15 @@ pub(crate) fn usage() -> String {
     s.push_str("  pantheon                      open a session (the terminal interface)\n");
     s.push_str("  pantheon --help | --version\n");
     s.push_str("  pantheon -r <session-id> [message]  resume and continue a session\n");
+    s.push_str("  pantheon --resume <id|\"title\"|latest> [--in DIR] [message]\n");
+    s.push_str("  pantheon --continue [message]       resume the newest session\n");
+    s.push_str("  pantheon --model PROVIDER/MODEL [--provider NAME]\n");
+    s.push_str(
+        "                                open a session with that model, this session only\n",
+    );
+    s.push_str(
+        "  pantheon -w [-z \"task\"]        open a session in a fresh isolated git worktree\n",
+    );
     s.push_str("  pantheon --temporary [message]      in-memory chat, nothing saved\n\n");
 
     s.push_str("COMMANDS\n");
@@ -581,6 +595,195 @@ fn temporary_args(args: &[String]) -> Result<TemporaryArgs, String> {
         prompt: (!prompt.is_empty()).then(|| prompt.join(" ")),
         profile,
     })
+}
+
+/// Top-level `--model` / `--provider` flags, for a bare `pantheon` (or a
+/// `--resume` / `--continue` / `--temporary` / `--profile` invocation).
+/// There is no `chat` verb in Pantheon: the interactive session IS the bare
+/// command, so these flags live on it. `--model` takes `provider/model` or a
+/// bare model name; `--provider` on its own keeps the configured model under
+/// that provider. Values are stripped from the argv so they never become a
+/// prompt or a verb; a missing value is an error, not a silent default.
+fn take_model_flags(
+    words: &[String],
+) -> Result<(crate::entry::ModelOverride, Vec<String>), String> {
+    let mut out = crate::entry::ModelOverride::default();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        let (flag, inline) = match word.split_once('=') {
+            Some((f, v)) if matches!(f, "--model" | "--provider") => (f, Some(v.to_string())),
+            _ => (word.as_str(), None),
+        };
+        match flag {
+            "--model" | "--provider" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        match words.get(i) {
+                            Some(v) if !v.starts_with('-') => v.clone(),
+                            _ => return Err(format!("{flag} needs a value")),
+                        }
+                    }
+                };
+                if value.trim().is_empty() {
+                    return Err(format!("{flag} needs a value"));
+                }
+                if flag == "--model" {
+                    let split = crate::entry::ModelOverride::from_model_arg(&value);
+                    if split.provider.is_some() {
+                        out.provider = split.provider;
+                    }
+                    out.model = split.model;
+                } else {
+                    out.provider = Some(value);
+                }
+            }
+            _ => rest.push(word.clone()),
+        }
+        i += 1;
+    }
+    Ok((out, rest))
+}
+
+/// Strip a `--in <dir>` / `--in=<dir>` flag from resume words. The dir is
+/// the session's workspace: the ledger records no cwd per run, so `--in`
+/// cannot filter sessions by directory, it only decides where the resumed
+/// session runs. Latest is therefore the newest session overall.
+fn strip_in_flag(words: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    let mut dir = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        if word == "--in" {
+            i += 1;
+            let value = words
+                .get(i)
+                .filter(|v| !v.starts_with('-'))
+                .ok_or_else(|| "--in needs a directory".to_string())?;
+            dir = Some(PathBuf::from(value));
+        } else if let Some(v) = word.strip_prefix("--in=") {
+            if v.is_empty() {
+                return Err("--in needs a directory".to_string());
+            }
+            dir = Some(PathBuf::from(v));
+        } else {
+            rest.push(word.clone());
+        }
+        i += 1;
+    }
+    Ok((dir, rest))
+}
+
+/// Resolve one `--resume` / `--continue` argument against the ledger: an
+/// exact run id, the newest session for `latest`, or an exact title.
+fn resolve_resume_arg(data_dir: &Path, arg: &str) -> Result<String, String> {
+    let sup = Supervisor::open(data_dir.to_path_buf()).map_err(|e| format!("open runtime: {e}"))?;
+    let rows = sup
+        .ledger_list_runs(200)
+        .map_err(|e| format!("list runs: {e}"))?;
+    crate::entry::resolve_resume(&rows, arg)
+}
+
+/// Name for a `-w` worktree: unique per process, and a valid worktree name
+/// (alphanumerics plus `-`, checked by the manager).
+fn worktree_session_name() -> String {
+    format!(
+        "session-{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        std::process::id()
+    )
+}
+
+/// `pantheon -w`: open a session in a fresh isolated git worktree, reusing
+/// the managed worktree code (`pantheon worktree create` / `enter`). The
+/// worktree is left in place for review: `pantheon worktree remove <name>`
+/// cleans it up. `-z "task"` runs that one task headlessly in the worktree
+/// instead of opening an interactive session.
+fn run_worktree(rest: &[String]) -> ! {
+    let (model, rest) = match take_model_flags(rest) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("pantheon: {e}");
+            std::process::exit(2);
+        }
+    };
+    let mut task: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-z" => {
+                i += 1;
+                task = match rest.get(i) {
+                    Some(v) if !v.starts_with('-') => Some(v.clone()),
+                    _ => {
+                        eprintln!("pantheon: -z needs a task");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            other => {
+                eprintln!("pantheon: -w does not take {other:?}");
+                eprintln!("pantheon: usage: pantheon -w [-z \"task\"] [--model PROVIDER/MODEL] [--provider NAME]");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manager = match pantheon_exec::worktree::WorktreeManager::new(&cwd, &data_dir()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("pantheon: worktree: {e}");
+            std::process::exit(1);
+        }
+    };
+    let name = worktree_session_name();
+    let wt = match manager.create(&name, None, None) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("pantheon: worktree: create failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("created {}", wt.path.display());
+    if let Some(b) = &wt.branch {
+        println!("branch  {b}");
+    }
+    println!("remove with: pantheon worktree remove {name}");
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("pantheon: worktree: locate current executable: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(&wt.path);
+    if let Some(task) = task {
+        cmd.args(["run", "--say", &task]);
+    }
+    if let (Some(p), Some(m)) = (&model.provider, &model.model) {
+        cmd.args(["--model", &format!("{p}/{m}")]);
+    } else if let Some(m) = &model.model {
+        cmd.args(["--model", m]);
+    } else if let Some(p) = &model.provider {
+        cmd.args(["--provider", p]);
+    }
+    println!("entering {}", wt.path.display());
+    match cmd.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("pantheon: worktree: launch session: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Tiny Levenshtein distance over chars (verbs are ASCII; no new deps).
@@ -1049,6 +1252,9 @@ struct RunArgs {
     fail: Option<String>,
     /// `--help`/`-h`: print run usage and exit 0 at the call site.
     help: bool,
+    /// `--model PROVIDER/MODEL` / `--provider NAME`: this run only, the
+    /// saved default is untouched.
+    model: crate::entry::ModelOverride,
 }
 
 /// Parse `pantheon run` argv (argv[1] is `run`). Unknown `--*` flags
@@ -1073,6 +1279,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         tool: None,
         fail: None,
         help: false,
+        model: crate::entry::ModelOverride::default(),
     };
     let mut i = 2;
     while i < args.len() {
@@ -1086,6 +1293,18 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         };
         match args[i].as_str() {
             "--help" | "-h" => out.help = true,
+            "--model" => {
+                let v = take_value(&mut i).ok_or_else(|| "--model needs a value".to_string())?;
+                let split = crate::entry::ModelOverride::from_model_arg(&v);
+                if split.provider.is_some() {
+                    out.model.provider = split.provider;
+                }
+                out.model.model = split.model;
+            }
+            "--provider" => {
+                let v = take_value(&mut i).ok_or_else(|| "--provider needs a value".to_string())?;
+                out.model.provider = Some(v);
+            }
             // `--taskID` is the documented name; `--id` stays as an
             // alias because eval/run.py and muscle memory use it.
             "--taskID" | "--id" => out.id = take_value(&mut i),
@@ -1187,6 +1406,29 @@ pub fn run() {
     // A temporary chat is a whole-process mode: no on-disk ledger, no
     // memory backend. Decide that before the logger is pointed at the data
     // dir, or the first turn still writes `<data_dir>/logs/agent.log`.
+    // `-w` first: it creates a worktree and re-execs, so nothing below runs
+    // in the original checkout.
+    if args.get(1).map(String::as_str) == Some("-w") {
+        run_worktree(&args[2..]);
+    }
+    // `--model` / `--provider` are top-level flags on a bare or flag-led
+    // invocation (there is no `chat` verb); strip them here so they never
+    // become a prompt, a verb, or a `--temporary` error. Verb invocations
+    // (`pantheon run ...`) keep their own parsers and are untouched.
+    let mut args = args;
+    let mut model = crate::entry::ModelOverride::default();
+    if args.len() < 2 || args[1].starts_with('-') {
+        match take_model_flags(&args[1..]) {
+            Ok((m, rest)) => {
+                model = m;
+                args = std::iter::once(args[0].clone()).chain(rest).collect();
+            }
+            Err(e) => {
+                eprintln!("pantheon: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     let temporary = temporary_args(&args);
     // Point the logger at the data dir before any verb runs, so a failure in
     // setup is already recorded by the time anyone goes looking. Level comes
@@ -1211,7 +1453,7 @@ pub fn run() {
             eprintln!("pantheon:   pantheon run --taskID <id> --say \"text\" --deliver telegram");
             std::process::exit(1);
         }
-        crate::entry::run();
+        crate::entry::run(model);
         return;
     }
     // A temporary chat is a whole-process mode: no on-disk ledger, no
@@ -1220,7 +1462,7 @@ pub fn run() {
     // a durable session past the flag.
     match temporary {
         Ok(TemporaryArgs::Start { prompt, profile }) => {
-            crate::entry::run_temporary(prompt, profile);
+            crate::entry::run_temporary(prompt, profile, model);
             return;
         }
         Ok(TemporaryArgs::Absent) => {}
@@ -1230,22 +1472,78 @@ pub fn run() {
             std::process::exit(2);
         }
     }
+    // `--continue` (also `-c`): resume the newest session. `--resume` takes
+    // a run id, an exact title, or `latest`; `--in <dir>` only decides where
+    // the resumed session runs, the ledger records no cwd per run. Remaining
+    // argv words form an optional continuation message.
+    if args.len() >= 2 && matches!(args[1].as_str(), "--continue" | "-c") {
+        let (in_dir, rest) = match strip_in_flag(&args[2..]) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("pantheon: {e}");
+                std::process::exit(2);
+            }
+        };
+        let prompt = (!rest.is_empty()).then(|| rest.join(" "));
+        if let Some(dir) = in_dir {
+            let dir = dir.canonicalize().unwrap_or(dir);
+            if let Err(e) = std::env::set_current_dir(&dir) {
+                eprintln!("pantheon: --in {}: {e}", dir.display());
+                std::process::exit(1);
+            }
+        }
+        let resume_id = match resolve_resume_arg(&data_dir(), "latest") {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("pantheon: --continue: {e}");
+                std::process::exit(1);
+            }
+        };
+        crate::entry::run_with_resume_and_prompt(Some(resume_id), prompt, model);
+        return;
+    }
     // `-r` is the short form of `--resume`. Remaining argv words form an
     // optional continuation message, allowing a quoted string or shell words.
     if args.len() >= 2 && matches!(args[1].as_str(), "--resume" | "-r") {
-        let resume_id: Option<String> = args.get(2).cloned();
-        let prompt = if args.len() > 3 {
-            Some(args[3..].join(" "))
-        } else {
-            None
+        let (in_dir, rest) = match strip_in_flag(&args[2..]) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("pantheon: {e}");
+                std::process::exit(2);
+            }
         };
-        crate::entry::run_with_resume_and_prompt(resume_id, prompt);
+        if let Some(dir) = in_dir {
+            let dir = dir.canonicalize().unwrap_or(dir);
+            if let Err(e) = std::env::set_current_dir(&dir) {
+                eprintln!("pantheon: --in {}: {e}", dir.display());
+                std::process::exit(1);
+            }
+        }
+        let (resume_id, prompt) = match rest.first() {
+            None => (None, None),
+            Some(arg) => {
+                let resume_id = match resolve_resume_arg(&data_dir(), arg) {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        eprintln!("pantheon: --resume: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let prompt = if rest.len() > 1 {
+                    Some(rest[1..].join(" "))
+                } else {
+                    None
+                };
+                (resume_id, prompt)
+            }
+        };
+        crate::entry::run_with_resume_and_prompt(resume_id, prompt, model);
         return;
     }
     // `pantheon --profile <name>` (also `-p`, `--agent <name>`): open the
     // TUI as the named agent profile instead of the configured default.
     if args.len() >= 3 && matches!(args[1].as_str(), "--profile" | "-p" | "--agent") {
-        crate::entry::run_with_profile(&args[2]);
+        crate::entry::run_with_profile(&args[2], model);
         return;
     }
     match args[1].as_str() {
@@ -1688,6 +1986,8 @@ timeout_ms = 5000
                 println!("  --resume continues that conversation.");
                 println!("--say - reads the message from stdin (never via argv, so it never");
                 println!("  appears in process listings); PANTHEON_SAY_STDIN=1 does the same.");
+                println!("--model PROVIDER/MODEL and --provider NAME pick the model for this");
+                println!("  run only; the saved default is untouched.");
                 println!("--deliver telegram|discord queues the answer in the gateway outbox");
                 println!("  instead of printing it.");
                 println!();
@@ -1843,6 +2143,7 @@ timeout_ms = 5000
                 agent_profile.as_deref(),
                 resume,
                 mode,
+                &parsed.model,
             );
         }
         "schedule" => {
@@ -2601,6 +2902,108 @@ mod run_args_tests {
     fn no_resume_is_approval_only() {
         assert!(check_run_flag_mix(false, false, true, false, false).is_err());
         assert!(check_run_flag_mix(true, false, true, true, false).is_ok());
+    }
+
+    #[test]
+    fn model_flag_splits_provider_and_model() {
+        let (m, rest) = take_model_flags(&argv(&[
+            "--model",
+            "anthropic/claude-sonnet-4",
+            "--resume",
+            "latest",
+        ]))
+        .expect("parses");
+        assert_eq!(m.provider.as_deref(), Some("anthropic"));
+        assert_eq!(m.model.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(rest, argv(&["--resume", "latest"]));
+    }
+
+    #[test]
+    fn model_flag_bare_name_keeps_provider_unset() {
+        let (m, _) = take_model_flags(&argv(&["--model", "gpt-6"])).expect("parses");
+        assert_eq!(m.provider, None);
+        assert_eq!(m.model.as_deref(), Some("gpt-6"));
+    }
+
+    #[test]
+    fn provider_flag_wins_over_the_model_prefix() {
+        let (m, _) = take_model_flags(&argv(&[
+            "--model",
+            "anthropic/claude-sonnet-4",
+            "--provider",
+            "openrouter",
+        ]))
+        .expect("parses");
+        assert_eq!(m.provider.as_deref(), Some("openrouter"));
+        assert_eq!(m.model.as_deref(), Some("claude-sonnet-4"));
+    }
+
+    #[test]
+    fn model_flag_equals_form_and_missing_value() {
+        let (m, _) = take_model_flags(&argv(&["--model=openai/gpt-6"])).expect("parses");
+        assert_eq!(m.provider.as_deref(), Some("openai"));
+        assert!(take_model_flags(&argv(&["--model"])).is_err());
+        assert!(take_model_flags(&argv(&["--provider", "--resume"])).is_err());
+    }
+
+    #[test]
+    fn in_flag_strips_and_keeps_the_rest() {
+        let (dir, rest) = strip_in_flag(&argv(&["latest", "--in", "./dir"])).expect("parses");
+        assert_eq!(dir, Some(PathBuf::from("./dir")));
+        assert_eq!(rest, argv(&["latest"]));
+        let (dir, rest) = strip_in_flag(&argv(&["--in=./dir", "hi"])).expect("parses");
+        assert_eq!(dir, Some(PathBuf::from("./dir")));
+        assert_eq!(rest, argv(&["hi"]));
+        assert!(strip_in_flag(&argv(&["--in"])).is_err());
+    }
+
+    #[test]
+    fn run_accepts_model_and_provider_flags() {
+        let p = parse_run_args(&argv(&[
+            "run",
+            "--say",
+            "hi",
+            "--model",
+            "anthropic/claude-sonnet-4",
+            "--provider",
+            "openrouter",
+        ]))
+        .expect("parses");
+        assert_eq!(p.model.provider.as_deref(), Some("openrouter"));
+        assert_eq!(p.model.model.as_deref(), Some("claude-sonnet-4"));
+    }
+
+    #[test]
+    fn model_override_is_session_only_and_leaves_config_alone() {
+        let cfg = crate::config::Config {
+            model: Some(crate::config::ModelSection {
+                provider: "cfg-provider".to_string(),
+                model: "cfg-model".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy = crate::config::build_model_policy(
+            Some(&cfg),
+            Some("flag-provider".into()),
+            Some("flag-model".into()),
+        );
+        assert_eq!(policy.default.provider, "flag-provider");
+        assert_eq!(policy.default.model, "flag-model");
+        // The builder takes the config by reference and returns a policy; it
+        // never writes the file, so the saved default is unchanged.
+        assert_eq!(cfg.model.as_ref().unwrap().provider, "cfg-provider");
+        assert_eq!(cfg.model.as_ref().unwrap().model, "cfg-model");
+    }
+
+    #[test]
+    fn worktree_session_name_is_a_valid_name() {
+        let name = worktree_session_name();
+        assert!(name.starts_with("session-"));
+        assert!(name.len() <= 64);
+        assert!(name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'));
     }
 }
 

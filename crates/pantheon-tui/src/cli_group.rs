@@ -763,6 +763,75 @@ pub mod entry {
         Repair,
     }
 
+    /// A `--model` / `--provider` override for one session only. It feeds the
+    /// in-memory model policy and is never written back to config, so the
+    /// saved default is untouched: the default changes only via `pantheon
+    /// model` in the CLI.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ModelOverride {
+        pub provider: Option<String>,
+        pub model: Option<String>,
+    }
+
+    impl ModelOverride {
+        /// Split a `--model` value of the form `provider/model`, or a bare
+        /// model name. The provider part is `None` when there is no slash,
+        /// so a bare name keeps the configured provider.
+        pub fn from_model_arg(value: &str) -> Self {
+            match value.split_once('/') {
+                Some((p, m)) if !p.trim().is_empty() && !m.trim().is_empty() => Self {
+                    provider: Some(p.trim().to_string()),
+                    model: Some(m.trim().to_string()),
+                },
+                _ => Self {
+                    provider: None,
+                    model: Some(value.trim().to_string()),
+                },
+            }
+        }
+    }
+
+    /// Resolve a `--resume` argument against the ledger's newest-first rows.
+    /// An exact run id wins over a title; `latest` is the newest row; anything
+    /// else is an exact title match, case-insensitive. A title shared by two
+    /// sessions is an error, never a silent pick.
+    pub fn resolve_resume(
+        rows: &[pantheon_storage::RunListing],
+        arg: &str,
+    ) -> Result<String, String> {
+        if arg == "latest" {
+            return rows
+                .first()
+                .map(|r| r.0.clone())
+                .ok_or_else(|| "no sessions yet; nothing to resume".to_string());
+        }
+        if let Some(row) = rows.iter().find(|r| r.0 == arg) {
+            return Ok(row.0.clone());
+        }
+        let matches: Vec<&pantheon_storage::RunListing> = rows
+            .iter()
+            .filter(|r| r.3.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(arg)))
+            .collect();
+        match matches.len() {
+            0 => Err(format!(
+                "no session with id or title {arg:?}; see `pantheon runs` for what exists"
+            )),
+            1 => Ok(matches[0].0.clone()),
+            _ => {
+                let ids: Vec<String> = matches
+                    .iter()
+                    .take(5)
+                    .map(|r| pantheon_api::ids::short(&r.0))
+                    .collect();
+                Err(format!(
+                    "{} sessions share the title {arg:?} ({}); resume one by id with `pantheon --resume <id>`",
+                    matches.len(),
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+
     /// The states a bare `pantheon` invocation can find the install in.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ConfigState {
@@ -850,10 +919,10 @@ pub mod entry {
     /// taken, so a user with no config is not flashed a blank alternate screen
     /// before the wizard draws. Setup runs, and on success the same process falls
     /// into a session without the user retyping anything.
-    pub fn run() {
+    pub fn run(model: ModelOverride) {
         let data_dir = crate::terminal::data_dir();
         match Entry::resolve_state(config_state(&data_dir), None) {
-            Entry::Session { resume } => launch(data_dir, resume, None, false),
+            Entry::Session { resume } => launch(data_dir, resume, None, false, &model),
             Entry::Setup { resume } => {
                 // Setup owns the terminal for the whole wizard. It is a TUI
                 // screen sequence, not a prompt loop, so there is no text mode
@@ -866,7 +935,7 @@ pub mod entry {
                 // missing. Only a cancelled wizard leaves no file, and there is
                 // nothing to open then.
                 if crate::config::Config::path(&data_dir).exists() {
-                    launch(data_dir, resume, None, false);
+                    launch(data_dir, resume, None, false, &model);
                 } else {
                     eprintln!("pantheon: setup did not finish, so there is no session to open.");
                     eprintln!("pantheon: run `pantheon setup` when you are ready.");
@@ -904,25 +973,29 @@ pub mod entry {
     /// Same launch path as a bare `pantheon`, so the two cannot drift: setup
     /// that ends in a shell prompt is setup that asked for a second command.
     pub fn launch_after_setup(data_dir: std::path::PathBuf) {
-        launch(data_dir, None, None, false);
+        launch(data_dir, None, None, false, &ModelOverride::default());
     }
 
     /// `pantheon --resume [run_id]`. Same product, same terminal, same rules.
     /// A resumed session may also submit its first message up front, so the
     /// prompt travels with the resume instead of needing a second keystroke.
-    pub fn run_with_resume_and_prompt(resume: Option<String>, prompt: Option<String>) {
+    pub fn run_with_resume_and_prompt(
+        resume: Option<String>,
+        prompt: Option<String>,
+        model: ModelOverride,
+    ) {
         let data_dir = crate::terminal::data_dir();
         if !is_configured(&data_dir) {
             eprintln!("pantheon: nothing is configured yet, so there is no session to resume.");
             eprintln!("pantheon: run `pantheon setup` first.");
             std::process::exit(1);
         }
-        launch(data_dir, resume, prompt, false);
+        launch(data_dir, resume, prompt, false, &model);
     }
 
     /// `pantheon --temporary [prompt]`: same terminal product, but the
     /// session's ledger and memory live only in this process.
-    pub fn run_temporary(prompt: Option<String>, profile: Option<String>) {
+    pub fn run_temporary(prompt: Option<String>, profile: Option<String>, model: ModelOverride) {
         let data_dir = crate::terminal::data_dir();
         if !is_configured(&data_dir) {
             eprintln!("pantheon: nothing is configured yet, so there is no session to open.");
@@ -933,7 +1006,7 @@ pub mod entry {
             super::validate_profile(&data_dir, name);
             pantheon_api::config::set_profile_override(Some(name.to_string()));
         }
-        launch(data_dir, None, prompt, true);
+        launch(data_dir, None, prompt, true, &model);
     }
 
     /// `pantheon --profile <name>` (also `-p`, `--agent`): open the TUI as the
@@ -945,7 +1018,7 @@ pub mod entry {
     /// open the wrong agent silently. The validated name is installed as the
     /// process-lifetime override that `Config::resolve_profile` consults, so
     /// session construction needs no new parameter.
-    pub fn run_with_profile(name: &str) {
+    pub fn run_with_profile(name: &str, model: ModelOverride) {
         let data_dir = crate::terminal::data_dir();
         if !is_configured(&data_dir) {
             eprintln!("pantheon: nothing is configured yet, so there is no session to open.");
@@ -954,7 +1027,7 @@ pub mod entry {
         }
         super::validate_profile(&data_dir, name);
         pantheon_api::config::set_profile_override(Some(name.to_string()));
-        run();
+        run(model);
     }
 
     /// Fail fast with Ollama guidance when the configured provider is `local` and
@@ -1011,6 +1084,7 @@ pub mod entry {
         resume: Option<String>,
         prompt: Option<String>,
         temporary: bool,
+        model: &ModelOverride,
     ) -> ! {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             eprintln!("pantheon: the terminal interface needs a terminal on stdin and stdout.");
@@ -1028,7 +1102,8 @@ pub mod entry {
             }
             default_hook(info);
         }));
-        let result = crate::session::run_tui_session_with(data_dir, resume, prompt, temporary);
+        let result =
+            crate::session::run_tui_session_with(data_dir, resume, prompt, temporary, model);
         if let Err(e) = result {
             // The TUI should have restored the screen, but a restore that itself
             // failed is exactly the case where the user needs to be told rather
@@ -1038,6 +1113,76 @@ pub mod entry {
             std::process::exit(1);
         }
         std::process::exit(0);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn row(id: &str, title: Option<&str>, created_ms: i64) -> pantheon_storage::RunListing {
+            (
+                id.to_string(),
+                "completed".to_string(),
+                created_ms,
+                title.map(str::to_string),
+                None,
+                false,
+                false,
+            )
+        }
+
+        #[test]
+        fn latest_picks_the_newest_row() {
+            let rows = vec![row("new", Some("New"), 200), row("old", Some("Old"), 100)];
+            assert_eq!(resolve_resume(&rows, "latest").as_deref(), Ok("new"));
+            assert!(resolve_resume(&[], "latest").is_err());
+        }
+
+        #[test]
+        fn exact_id_wins_over_a_title() {
+            let rows = vec![
+                row("abc", Some("My thread"), 200),
+                row("def", Some("abc"), 100),
+            ];
+            assert_eq!(resolve_resume(&rows, "abc").as_deref(), Ok("abc"));
+        }
+
+        #[test]
+        fn title_match_is_case_insensitive_and_exact() {
+            let rows = vec![row("abc", Some("My thread"), 100)];
+            assert_eq!(resolve_resume(&rows, "my THREAD").as_deref(), Ok("abc"));
+            assert!(resolve_resume(&rows, "my").is_err());
+            assert!(resolve_resume(&rows, "no such title").is_err());
+        }
+
+        #[test]
+        fn ambiguous_title_is_an_error_not_a_pick() {
+            let rows = vec![
+                row("aaa111", Some("My thread"), 200),
+                row("bbb222", Some("my thread"), 100),
+            ];
+            let err = resolve_resume(&rows, "My thread").unwrap_err();
+            assert!(err.contains("share the title"), "{err}");
+            assert!(err.contains("aaa111") || err.contains("bbb222"), "{err}");
+        }
+
+        #[test]
+        fn model_arg_splits_provider_and_model() {
+            assert_eq!(
+                ModelOverride::from_model_arg("anthropic/claude-sonnet-4"),
+                ModelOverride {
+                    provider: Some("anthropic".into()),
+                    model: Some("claude-sonnet-4".into()),
+                }
+            );
+            assert_eq!(
+                ModelOverride::from_model_arg("gpt-6"),
+                ModelOverride {
+                    provider: None,
+                    model: Some("gpt-6".into()),
+                }
+            );
+        }
     }
 }
 

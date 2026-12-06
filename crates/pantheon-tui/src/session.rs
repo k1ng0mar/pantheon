@@ -11529,6 +11529,7 @@ pub fn run_tui_session_with(
     resume: Option<String>,
     initial_prompt: Option<String>,
     temporary: bool,
+    model_override: &crate::cli_group::entry::ModelOverride,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::config;
     use crate::config::build_model_policy;
@@ -11540,7 +11541,11 @@ pub fn run_tui_session_with(
         .and_then(|c| c.runtime.as_ref())
         .map(|rt| rt.queue_mode)
         .unwrap_or_default();
-    let model_policy = build_model_policy(file_cfg.as_ref(), None, None);
+    let model_policy = build_model_policy(
+        file_cfg.as_ref(),
+        model_override.provider.clone(),
+        model_override.model.clone(),
+    );
 
     // The header states the model this session is actually running, read before the
     // policy moves into the Session below. A hardcoded name would show a frontier model
