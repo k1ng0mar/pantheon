@@ -87,6 +87,12 @@ pub mod setup {
         /// durable - not a string only the wizard remembers. `None` = the
         /// Custom row was never picked.
         pub custom_provider: Option<CustomProviderSpec>,
+        /// Sandbox backend + profile from the wizard's sandbox screen.
+        /// Written to `[sandbox]`; `None` = the screen never ran (the
+        /// flags path, Blank Slate), so the existing section is kept
+        /// and a fresh install gets the bubblewrap / workspace defaults.
+        pub sandbox_backend: Option<String>,
+        pub sandbox_profile: Option<String>,
         /// Tool groups the wizard's Skip row left unconfigured. The wizard
         /// already removed them from `tools`, so no section is written and
         /// the runtime never registers them; this is the done-summary
@@ -467,6 +473,16 @@ pub mod setup {
             gateway: None,
             // Live voice mode stays off unless the user opts in later.
             voice: None,
+            // Only a given backend/profile writes the section: the flags
+            // path and Blank Slate leave it absent, so the defaults
+            // (bubblewrap / workspace) apply.
+            sandbox: match (&answers.sandbox_backend, &answers.sandbox_profile) {
+                (None, None) => None,
+                (backend, profile) => Some(crate::config::SandboxSection {
+                    backend: backend.clone(),
+                    profile: profile.clone(),
+                }),
+            },
         };
 
         // Merge, don't clobber: the wizard manages a fixed set of sections (model, the
@@ -512,6 +528,7 @@ pub mod setup {
             keep("[tui]", cfg.tui.is_some());
             keep("[gateway]", cfg.gateway.is_some());
             keep("[voice]", cfg.voice.is_some());
+            keep("[sandbox]", cfg.sandbox.is_some());
             keep("[agents.*]", !cfg.agents.is_empty());
             keep("[custom_providers.*]", !cfg.custom_providers.is_empty());
             keep("[plugins]", !cfg.plugins.is_empty());
@@ -555,6 +572,11 @@ pub mod setup {
         cfg.server = fresh.server;
         cfg.tools = fresh.tools;
         cfg.skill_deps = fresh.skill_deps;
+        // The sandbox screen ran only in the wizard: a scripted run
+        // leaves the existing section alone, like [mcp] above.
+        if fresh.sandbox.is_some() {
+            cfg.sandbox = fresh.sandbox;
+        }
         // The wizard only adds a custom endpoint row; existing rows are preserved.
         if let Some(spec) = &answers.custom_provider {
             insert_custom_row(&mut cfg, spec);
@@ -590,6 +612,9 @@ pub mod setup {
         }
         if before.skill_deps != cfg.skill_deps {
             changed.push("skill deps");
+        }
+        if before.sandbox != cfg.sandbox {
+            changed.push("sandbox");
         }
         if changed.is_empty() {
             return cfg;
@@ -1111,6 +1136,8 @@ pub mod setup {
             }),
             key: flag("key"),
             custom_provider: None,
+            sandbox_backend: None,
+            sandbox_profile: None,
             // The flags path never skips: skip is a wizard-screen decision.
             skipped_tools: Vec::new(),
             skipped_stt: false,
@@ -1181,6 +1208,7 @@ pub mod setup_wizard {
         Mode,
         Provider,
         Model,
+        Sandbox,
     }
 
     /// Where Esc from `step` goes: `None` on the first screen cancels
@@ -1193,6 +1221,7 @@ pub mod setup_wizard {
             SetupStep::Mode => None,
             SetupStep::Provider => Some(SetupStep::Mode),
             SetupStep::Model => Some(SetupStep::Provider),
+            SetupStep::Sandbox => Some(SetupStep::Model),
         }
     }
 
@@ -1393,6 +1422,8 @@ pub mod setup_wizard {
                 computer: None,
                 key: None,
                 custom_provider: None,
+                sandbox_backend: None,
+                sandbox_profile: None,
                 skipped_tools: Vec::new(),
                 skipped_stt: false,
                 skipped_tts: false,
@@ -1530,6 +1561,11 @@ pub mod setup_wizard {
         let mut mode = Mode::Recommended;
         let mut provider = String::new();
         let mut custom: Option<CustomProviderSpec> = None;
+        let mut model_choice: Option<String> = None;
+        let mut api_key_env_choice: Option<String> = None;
+        // Set by the sandbox screen, the last step before the commit:
+        // the loop cannot reach a commit without passing through it.
+        let sandbox: SandboxChoice;
         // The chosen provider's note (OAuth-only, a missing local runtime).
         // Shown on the next screen instead of printed: a `println!` between two
         // screens is wiped by the next draw.
@@ -1571,18 +1607,9 @@ pub mod setup_wizard {
                         &provider_note,
                     ) {
                         Some(model) => {
-                            if mode == Mode::Recommended {
-                                run_recommended(
-                                    data_dir,
-                                    provider,
-                                    Some(model),
-                                    custom,
-                                    api_key_env,
-                                );
-                            } else {
-                                run_full(data_dir, provider, Some(model), custom, api_key_env);
-                            }
-                            return;
+                            model_choice = Some(model);
+                            api_key_env_choice = api_key_env;
+                            step = SetupStep::Sandbox;
                         }
                         None => match esc_step(step) {
                             Some(prev) => step = prev,
@@ -1590,6 +1617,35 @@ pub mod setup_wizard {
                         },
                     }
                 }
+                SetupStep::Sandbox => match pick_sandbox() {
+                    Some(choice) => {
+                        sandbox = choice;
+                        if mode == Mode::Recommended {
+                            run_recommended(
+                                data_dir,
+                                provider,
+                                model_choice,
+                                custom,
+                                api_key_env_choice,
+                                sandbox,
+                            );
+                        } else {
+                            run_full(
+                                data_dir,
+                                provider,
+                                model_choice,
+                                custom,
+                                api_key_env_choice,
+                                sandbox,
+                            );
+                        }
+                        return;
+                    }
+                    None => match esc_step(step) {
+                        Some(prev) => step = prev,
+                        None => return,
+                    },
+                },
             }
         }
     }
@@ -1719,6 +1775,7 @@ pub mod setup_wizard {
         model: Option<String>,
         custom: Option<CustomProviderSpec>,
         api_key_env: Option<String>,
+        sandbox: SandboxChoice,
     ) {
         // Skip is offered in the follow-ups: a skipped group comes off the toolset, so
         // no section is written and the runtime never registers the tool. A cancelled
@@ -1801,6 +1858,8 @@ pub mod setup_wizard {
                 computer,
                 key: None,
                 custom_provider: custom,
+                sandbox_backend: Some(sandbox.backend),
+                sandbox_profile: sandbox.profile,
                 skipped_tools: skipped,
                 skipped_stt: false,
                 skipped_tts: false,
@@ -1849,6 +1908,7 @@ pub mod setup_wizard {
         model: Option<String>,
         custom: Option<CustomProviderSpec>,
         api_key_env: Option<String>,
+        sandbox: SandboxChoice,
     ) {
         // The branch is computed, not assumed. After the Tools screen it is
         // recomputed, because the tool answers gate the provider screens:
@@ -2021,6 +2081,8 @@ pub mod setup_wizard {
                 computer,
                 key: None,
                 custom_provider: custom,
+                sandbox_backend: Some(sandbox.backend),
+                sandbox_profile: sandbox.profile,
                 skipped_tools: skipped,
                 skipped_stt: voice.skipped_stt,
                 skipped_tts: voice.skipped_tts,
@@ -2055,6 +2117,13 @@ pub mod setup_wizard {
         // without asking the user to go read a TOML file.
         if let Some(m) = &cfg.model {
             println!("pantheon: model is {}/{}", m.provider, m.model);
+        }
+        if let Some(sandbox) = &cfg.sandbox {
+            println!(
+                "pantheon: sandbox: {} ({})",
+                sandbox.backend.as_deref().unwrap_or("bubblewrap"),
+                sandbox.profile.as_deref().unwrap_or("workspace")
+            );
         }
         // Auxiliary model pins are not asked in the wizard: they are managed
         // anytime with `pantheon model`.
@@ -2111,6 +2180,128 @@ pub mod setup_wizard {
             "blank" => Mode::Blank,
             _ => Mode::Recommended,
         })
+    }
+
+    /// The wizard's sandbox screen answer: backend + (for bubblewrap) the
+    /// profile. Defaults are bubblewrap / workspace, the fail-closed
+    /// choice, so an Esc that never reaches this screen changes nothing.
+    #[derive(Debug, Clone)]
+    struct SandboxChoice {
+        backend: String,
+        profile: Option<String>,
+    }
+
+    impl Default for SandboxChoice {
+        fn default() -> Self {
+            Self {
+                backend: "bubblewrap".into(),
+                profile: Some("workspace".into()),
+            }
+        }
+    }
+
+    /// The sandbox screen: backend first, then the profile when the
+    /// backend is bubblewrap. The bwrap probe runs between the two: a
+    /// failing probe names the cause in plain language and offers retry,
+    /// direct, or keep-anyway, so a backend that will fail on first use
+    /// is never set silently. `None` is Esc: step back.
+    fn pick_sandbox() -> Option<SandboxChoice> {
+        use pantheon_exec::sandbox::TerminalBackend;
+        let backend = pick_sandbox_backend()?;
+        if backend == TerminalBackend::Direct.as_str() {
+            return Some(SandboxChoice {
+                backend,
+                profile: None,
+            });
+        }
+        // Probe first, profile second: the profile screen shows whether
+        // the probe passed, and a failed probe gets its own screen.
+        let mut probe = pantheon_exec::sandbox::probe_bubblewrap();
+        let mut kept_anyway = false;
+        while probe.userns_allowed != Some(true) {
+            match pick_sandbox_probe_failed(&probe) {
+                Some(action) if action == "retry" => {
+                    probe = pantheon_exec::sandbox::probe_bubblewrap();
+                }
+                Some(action) if action == "direct" => {
+                    return Some(SandboxChoice {
+                        backend: TerminalBackend::Direct.as_str().to_string(),
+                        profile: None,
+                    });
+                }
+                Some(action) if action == "keep" => {
+                    kept_anyway = true;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let status = if kept_anyway {
+            format!(
+                "{} Keeping bubblewrap anyway: shell calls will fail until it is fixed.",
+                first_sentence(&probe.reason)
+            )
+        } else {
+            probe.reason.clone()
+        };
+        let profile = pick_sandbox_profile(&status)?;
+        Some(SandboxChoice {
+            backend,
+            profile: Some(profile),
+        })
+    }
+
+    /// First sentence of a probe reason, for a status line.
+    fn first_sentence(text: &str) -> &str {
+        let end = text.find(". ").map(|i| i + 1).unwrap_or(text.len());
+        text[..end].trim()
+    }
+
+    fn pick_sandbox_backend() -> Option<String> {
+        use pantheon_exec::sandbox::TerminalBackend;
+        let items = vec![
+            Item::new(
+                "Bubblewrap (sandboxed)",
+                TerminalBackend::Bubblewrap.as_str(),
+            )
+            .desc(TerminalBackend::Bubblewrap.description()),
+            Item::new("Direct (no sandbox)", TerminalBackend::Direct.as_str())
+                .desc(TerminalBackend::Direct.description()),
+        ];
+        let chrome = Chrome::part("Setup")
+            .status("The sandbox is the boundary around shell and terminal commands");
+        crate::prompt::pick_with(chrome, items)
+    }
+
+    fn pick_sandbox_profile(status: &str) -> Option<String> {
+        use pantheon_exec::sandbox::TerminalProfile;
+        let items = vec![
+            Item::new("Restricted", TerminalProfile::Restricted.as_str())
+                .desc(TerminalProfile::Restricted.description()),
+            Item::new("Workspace", TerminalProfile::Workspace.as_str())
+                .desc(TerminalProfile::Workspace.description()),
+            Item::new("Network", TerminalProfile::Network.as_str())
+                .desc(TerminalProfile::Network.description()),
+        ];
+        let chrome = Chrome::part("Setup").status(status.to_string());
+        crate::prompt::pick_with(chrome, items)
+    }
+
+    /// A failed probe: the cause in the status line, the fix on the
+    /// retry row, and an explicit keep-anyway so a broken backend is a
+    /// choice, not an accident.
+    fn pick_sandbox_probe_failed(
+        probe: &pantheon_exec::sandbox::BubblewrapProbe,
+    ) -> Option<String> {
+        let items = vec![
+            Item::new("Fix it and retry the probe", "retry").desc(probe.short_fix()),
+            Item::new("Use the direct backend instead", "direct")
+                .desc("commands run without isolation"),
+            Item::new("Keep bubblewrap anyway", "keep")
+                .desc("shell calls will fail until the sandbox is fixed"),
+        ];
+        let chrome = Chrome::part("Setup").status(first_sentence(&probe.reason).to_string());
+        crate::prompt::pick_with(chrome, items)
     }
 
     /// The provider picker. `router` is filtered out here rather than in the
@@ -3350,6 +3541,81 @@ pub mod setup_wizard {
             assert_eq!(esc_step(SetupStep::Mode), None);
             assert_eq!(esc_step(SetupStep::Provider), Some(SetupStep::Mode));
             assert_eq!(esc_step(SetupStep::Model), Some(SetupStep::Provider));
+            assert_eq!(esc_step(SetupStep::Sandbox), Some(SetupStep::Model));
+        }
+
+        #[test]
+        fn sandbox_choice_defaults_to_bubblewrap_workspace() {
+            use super::SandboxChoice;
+            let choice = SandboxChoice::default();
+            assert_eq!(choice.backend, "bubblewrap");
+            assert_eq!(choice.profile.as_deref(), Some("workspace"));
+        }
+
+        /// A fresh data dir per test, unique per process so parallel
+        /// tests never share a config file. Removed afterwards.
+        fn test_data_dir(name: &str) -> std::path::PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("pantheon-setup-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("test data dir");
+            dir
+        }
+
+        fn sandbox_answers(backend: Option<&str>, profile: Option<&str>) -> super::SetupAnswers {
+            super::SetupAnswers {
+                provider: Some("local".into()),
+                model: Some("default".into()),
+                api_key_env: Some("PANTHEON_KEY_LOCAL".into()),
+                fallback_provider: None,
+                fallback_model: None,
+                // No tool groups on: no provider screens run, no prompts.
+                tools: Some(Vec::new()),
+                websearch: None,
+                browser: None,
+                stt: None,
+                tts: None,
+                memory: None,
+                computer: None,
+                key: None,
+                custom_provider: None,
+                sandbox_backend: backend.map(str::to_string),
+                sandbox_profile: profile.map(str::to_string),
+                skipped_tools: Vec::new(),
+                skipped_stt: false,
+                skipped_tts: false,
+                skill_deps_skipped: Vec::new(),
+                mcp_servers: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn run_setup_writes_the_sandbox_section() {
+            let dir = test_data_dir("sandbox-write");
+            let cfg = crate::setup::run_setup(&dir, sandbox_answers(Some("direct"), None));
+            let saved = cfg.sandbox.clone().expect("[sandbox] is written");
+            assert_eq!(saved.backend.as_deref(), Some("direct"));
+            assert_eq!(saved.profile, None);
+            // The file on disk agrees: a fresh session loads it back.
+            let reloaded = crate::config::Config::load(&dir).expect("config loads");
+            assert_eq!(reloaded.sandbox, cfg.sandbox);
+        }
+
+        #[test]
+        fn run_setup_without_a_sandbox_answer_keeps_the_existing_section() {
+            let dir = test_data_dir("sandbox-keep");
+            let mut existing = crate::config::Config::default();
+            existing.sandbox = Some(crate::config::SandboxSection {
+                backend: Some("bubblewrap".into()),
+                profile: Some("restricted".into()),
+            });
+            existing.save(&dir).expect("seed config saves");
+            let cfg = crate::setup::run_setup(&dir, sandbox_answers(None, None));
+            let kept = cfg
+                .sandbox
+                .expect("[sandbox] survives a run without the screen");
+            assert_eq!(kept.backend.as_deref(), Some("bubblewrap"));
+            assert_eq!(kept.profile.as_deref(), Some("restricted"));
         }
 
         // --- first-run provider picker rows ---------------------------------

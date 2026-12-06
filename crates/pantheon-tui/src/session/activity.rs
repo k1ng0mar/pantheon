@@ -71,40 +71,61 @@ pub fn tool_display_name(name: &str) -> String {
     }
 }
 
+/// The live-activity verb for a tool call: a present-participle label
+/// plus the short human target, from the real call args. This is the
+/// one mapping the activity bar reads, so the bar can never say a
+/// generic "thinking" while a tool is executing:
+/// - `read_file {"path": "src/main.rs"}` -> ("Reading", "src/main.rs")
+/// - `shell {"command": "cargo test -p pantheon-tui"}` -> ("Writing command", "cargo test -p pantheon-tui")
+/// - `write_file {"path": "x.rs"}` -> ("Editing", "x.rs")
+/// - `grep {"pattern": "ripgrep alias"}` -> ("Searching", "ripgrep alias")
+/// - `browser_navigate {"url": "https://example.com"}` -> ("Browsing", "https://example.com")
+/// - plan / todo tools -> ("Planning", None)
+/// - anything else, or no readable target -> ("Running tool", None)
+pub fn verb_for_tool(tool: &str, args: &str) -> (String, Option<String>) {
+    let t = tool.to_ascii_lowercase();
+    let has = |subs: &[&str]| subs.iter().any(|s| t.contains(s));
+    let target = tool_target(args);
+    if has(&["plan", "todo", "planner"]) {
+        ("Planning".to_string(), None)
+    } else if has(&["read", "list_dir"]) {
+        ("Reading".to_string(), target)
+    } else if has(&["shell", "exec", "bash", "command", "terminal"]) {
+        ("Writing command".to_string(), target)
+    } else if has(&[
+        "write", "edit", "apply", "patch", "replace", "create", "delete", "mkdir", "move", "rename",
+    ]) {
+        ("Editing".to_string(), target)
+    } else if has(&["browser"]) {
+        ("Browsing".to_string(), target)
+    } else if has(&["search", "grep", "find", "glob", "lookup", "fetch", "web"]) {
+        ("Searching".to_string(), target)
+    } else if has(&["image"]) {
+        ("Generating image".to_string(), target)
+    } else if has(&["design"]) {
+        ("Updating design".to_string(), target)
+    } else {
+        ("Running tool".to_string(), None)
+    }
+}
+
 /// dynamic footer status string from a real tool call: a verb + the target
 /// taken from the actual call args
 ///
 /// - `read_file {"path": "src/main.rs"}` → `Reading src/main.rs`
-/// - `shell {"command": "cargo test -p pantheon-tui"}` → `Executing cargo test -p pantheon-tui`
+/// - `shell {"command": "cargo test -p pantheon-tui"}` → `Writing command cargo test -p pantheon-tui`
 /// - `write_file {"path": "x.rs"}` → `Editing x.rs`
 /// - `grep {"pattern": "ripgrep alias"}` → `Searching ripgrep alias`
 /// - plan / todo tools → `Planning...`
-/// - anything else, or no readable target → `Working...`
+/// - anything else, or no readable target → `Running tool...`
 ///
 /// describes the current step for the last-activity state; not rendered as a
 /// status line anywhere
 pub fn status_for_tool(tool: &str, args: &str) -> String {
-    let t = tool.to_ascii_lowercase();
-    let has = |subs: &[&str]| subs.iter().any(|s| t.contains(s));
-    let target = tool_target(args);
-    let with_target = |verb: &str| match target {
-        Some(ref s) => format!("{verb} {s}"),
-        None => format!("{verb}..."),
-    };
-    if has(&["plan", "todo", "planner"]) {
-        "Planning...".to_string()
-    } else if has(&["read", "list_dir"]) {
-        with_target("Reading")
-    } else if has(&["shell", "exec", "bash", "command"]) {
-        with_target("Executing")
-    } else if has(&[
-        "write", "edit", "apply", "patch", "replace", "create", "delete", "mkdir", "move", "rename",
-    ]) {
-        with_target("Editing")
-    } else if has(&["search", "grep", "find", "glob", "lookup", "fetch", "web"]) {
-        with_target("Searching")
-    } else {
-        "Working...".to_string()
+    let (verb, target) = verb_for_tool(tool, args);
+    match target {
+        Some(ref s) if !s.is_empty() => format!("{verb} {s}"),
+        _ => format!("{verb}..."),
     }
 }
 
@@ -842,6 +863,46 @@ mod tests {
         assert!(
             text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
             "got: {text}"
+        );
+    }
+
+    #[test]
+    fn verb_for_tool_maps_real_tools_to_human_verbs() {
+        assert_eq!(
+            verb_for_tool("read_file", r#"{"path": "src/main.rs"}"#),
+            ("Reading".to_string(), Some("src/main.rs".to_string()))
+        );
+        assert_eq!(
+            verb_for_tool("shell", r#"{"command": "cargo test"}"#),
+            (
+                "Writing command".to_string(),
+                Some("cargo test".to_string())
+            )
+        );
+        assert_eq!(
+            verb_for_tool("write_file", r#"{"path": "x.rs"}"#),
+            ("Editing".to_string(), Some("x.rs".to_string()))
+        );
+        assert_eq!(
+            verb_for_tool("grep", r#"{"pattern": "ripgrep alias"}"#),
+            ("Searching".to_string(), Some("ripgrep alias".to_string()))
+        );
+        assert_eq!(
+            verb_for_tool("browser_navigate", r#"{"url": "https://example.com"}"#),
+            (
+                "Browsing".to_string(),
+                Some("https://example.com".to_string())
+            )
+        );
+        assert_eq!(verb_for_tool("todo", "{}"), ("Planning".to_string(), None));
+        assert_eq!(
+            verb_for_tool("some_unknown_tool", "{}"),
+            ("Running tool".to_string(), None),
+            "unknown tools fall back to a verb, never generic thinking"
+        );
+        assert_eq!(
+            status_for_tool("shell", r#"{"command": "cargo test"}"#),
+            "Writing command cargo test"
         );
     }
 }

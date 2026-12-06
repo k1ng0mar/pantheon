@@ -2834,14 +2834,20 @@ pub mod transcript {
     /// One unified tool card for shell and non-shell tools (base design).
     ///
     /// Header first, so the existing click-to-toggle on a block's first
-    /// line keeps working. A quiet body: the target line, then a folded
-    /// tail of the output ([`TOOL_VISIBLE_LINES`] when collapsed), then the
-    /// error. Every tool - shell or not - shows its output and its errors,
-    /// and a hidden count names the click target. `ShellView`/`ToolView`
+    /// line keeps working. A quiet body: one short human summary line
+    /// (never the raw JSON args), then a folded tail of the output
+    /// ([`TOOL_VISIBLE_LINES`] when collapsed), then a short human
+    /// error line. Every tool - shell or not - shows its output and its
+    /// errors, and a hidden count names the click target. The full args
+    /// JSON lives behind expand, never printed by default: a Todo call
+    /// used to print its whole `{"todos": [...]}` payload above the
+    /// rendered todo list, duplicating it. `ShellView`/`ToolView`
     /// stay for their own tests; the live transcript path in
     /// `session.rs::render_block` renders through here.
     #[derive(Debug, Clone)]
     pub struct ToolCard {
+        /// Registry id (`todo`, `shell`); the summary is built from it.
+        pub name: String,
         pub display_name: String,
         pub status: ToolStatus,
         pub duration: Option<Duration>,
@@ -2852,6 +2858,107 @@ pub mod transcript {
         pub args: Vec<String>,
         pub output: Vec<String>,
         pub error: Vec<String>,
+    }
+
+    /// One short human line for a tool call, from its registry name and
+    /// raw args. Pure, so the contract is testable without a session.
+    /// Never returns raw JSON: a Todo call reads "11 to-dos · in
+    /// progress: …", a shell call reads "$ <command>", anything else
+    /// reads its most telling string field (`path`, `pattern`, …) or,
+    /// failing that, its first arg line, truncated. Empty args give
+    /// no summary line at all.
+    pub fn tool_call_summary(name: &str, command: Option<&str>, args: &[String]) -> Option<String> {
+        if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
+            let first = cmd.lines().next().unwrap_or("").trim();
+            return Some(format!("$ {}", truncate_words(first, 100)));
+        }
+        let raw = args.join("\n");
+        if raw.trim().is_empty() {
+            return None;
+        }
+        if name == "todo" {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(todos) = v.get("todos").and_then(|t| t.as_array()) {
+                    let total = todos.len();
+                    let done = todos
+                        .iter()
+                        .filter(|t| t.get("status").and_then(|s| s.as_str()) == Some("completed"))
+                        .count();
+                    let active = todos
+                        .iter()
+                        .find(|t| t.get("status").and_then(|s| s.as_str()) == Some("in_progress"));
+                    let summary = match active.and_then(|t| {
+                        t.get("activeForm")
+                            .or_else(|| t.get("content"))
+                            .and_then(|c| c.as_str())
+                    }) {
+                        Some(text) if !text.trim().is_empty() => format!(
+                            "{total} to-dos · in progress: {}",
+                            truncate_words(text.trim(), 48)
+                        ),
+                        _ if done == total && total > 0 => {
+                            format!("{total} to-dos · all done")
+                        }
+                        _ => format!("{total} to-dos · {} pending", total.saturating_sub(done)),
+                    };
+                    return Some(summary);
+                }
+            }
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(obj) = v.as_object() {
+                for key in [
+                    "command", "pattern", "query", "path", "file", "url", "text", "content", "key",
+                    "name",
+                ] {
+                    if let Some(s) = obj.get(key).and_then(|x| x.as_str()) {
+                        if !s.trim().is_empty() {
+                            let first = s.lines().next().unwrap_or("").trim();
+                            return Some(format!("{key}: {}", truncate_words(first, 80)));
+                        }
+                    }
+                }
+            }
+        }
+        let first = raw.lines().next().unwrap_or("").trim();
+        if first.is_empty() {
+            None
+        } else {
+            Some(truncate_words(first, 80).to_string())
+        }
+    }
+
+    /// Truncate to at most `max` chars at a word boundary, with an
+    /// ellipsis. A single overlong word still splits, so nothing
+    /// overflows.
+    fn truncate_words(text: &str, max: usize) -> String {
+        let text = text.trim();
+        if text.chars().count() <= max {
+            return text.to_string();
+        }
+        let mut end = 0usize;
+        for (i, c) in text.char_indices() {
+            if i >= max {
+                break;
+            }
+            if c.is_whitespace() {
+                end = i;
+            }
+        }
+        let cut = if end > 0 { end } else { max };
+        let mut out: String = text.chars().take(cut).collect();
+        out.push('…');
+        out
+    }
+
+    /// Short human form of a tool error for the collapsed card: the
+    /// "tool error " prefix goes, the first clause (up to the first
+    /// `;`) is the error, the rest — remediation, causes — lives
+    /// behind expand. A one-line sandbox error used to print in full.
+    pub fn short_tool_error(line: &str) -> String {
+        let line = line.strip_prefix("tool error ").unwrap_or(line).trim();
+        let first = line.split(';').next().unwrap_or(line).trim();
+        truncate_words(first, 100)
     }
 
     impl ToolCard {
@@ -2896,46 +3003,50 @@ pub mod transcript {
                     Span::styled(text, style),
                 ]));
             };
-            // The target: the shell command, or the first arg of any other
-            // tool. It is what the call is about, so it stays visible.
-            let target = match &self.command {
-                Some(cmd) => Some(format!("$ {cmd}")),
-                None => self.args.first().cloned(),
-            };
-            let has_target = target.is_some();
-            if let Some(target) = target {
-                body(target, Style::default().fg(th.body));
+            // One human summary line, never the raw args: the summary is
+            // what the call is about, and the full JSON lives behind
+            // expand. A Todo card used to print its whole `{"todos": ...}`
+            // payload here, above the rendered todo list.
+            if let Some(summary) =
+                tool_call_summary(&self.name, self.command.as_deref(), &self.args)
+            {
+                body(summary, Style::default().fg(th.body));
             }
             // Every tool folds the same way: collapsed keeps the tail of the
-            // output, expanded shows all of it. Errors are never hidden
-            // behind the fold for the first line, whatever the state.
+            // output, expanded shows all of it. Args are never visible
+            // collapsed — not even the first line — and the error shows
+            // its short human form first, with the full remediation
+            // behind expand.
             let shown = if self.expanded {
                 &self.output[..]
             } else {
                 let hidden = self.output.len().saturating_sub(TOOL_VISIBLE_LINES);
                 &self.output[hidden..]
             };
-            let mut folded = if self.expanded {
-                // An expanded card keeps every arg as well as all the output.
-                for arg in self.args.iter().skip(usize::from(has_target)) {
+            let folded = if self.expanded {
+                for arg in &self.args {
                     body(arg.clone(), Style::default().fg(th.dim));
                 }
                 0
             } else {
                 self.output.len().saturating_sub(shown.len())
-                    + self.args.len().saturating_sub(usize::from(has_target))
+                    + self.args.len()
+                    + self.error.len().saturating_sub(1)
             };
             for line in shown {
                 body(line.clone(), Style::default().fg(th.dim));
             }
             if let Some(first) = self.error.first() {
-                body(format!("✕ {first}"), Style::default().fg(th.failure));
                 if self.expanded {
+                    body(format!("✕ {first}"), Style::default().fg(th.failure));
                     for line in self.error.iter().skip(1) {
                         body(format!("  {line}"), Style::default().fg(th.failure));
                     }
                 } else {
-                    folded += self.error.len().saturating_sub(1);
+                    body(
+                        format!("✕ {}", short_tool_error(first)),
+                        Style::default().fg(th.failure),
+                    );
                 }
             }
             if folded > 0 {
@@ -3028,6 +3139,7 @@ pub mod transcript {
                 (ToolStatus::Interrupted, "■", th.dim),
             ] {
                 let v = ToolCard {
+                    name: "read_file".to_string(),
                     display_name: "read".to_string(),
                     status,
                     duration: None,
@@ -3048,6 +3160,7 @@ pub mod transcript {
         fn tool_card_folds_the_output_tail_and_expands_in_full() {
             let th = theme();
             let mut v = ToolCard {
+                name: "shell".to_string(),
                 display_name: "find_files".to_string(),
                 status: ToolStatus::Succeeded,
                 duration: None,
@@ -3083,6 +3196,7 @@ pub mod transcript {
         fn tool_card_shows_a_shell_error_and_a_non_shell_target() {
             let th = theme();
             let shell = ToolCard {
+                name: "shell".to_string(),
                 display_name: "shell".to_string(),
                 status: ToolStatus::Failed,
                 duration: None,
@@ -3102,6 +3216,7 @@ pub mod transcript {
             assert!(err.content.contains("✕ "), "{err:?}");
             assert_eq!(err.style.fg, Some(th.failure));
             let v = ToolCard {
+                name: "write_file".to_string(),
                 display_name: "write".to_string(),
                 status: ToolStatus::Failed,
                 duration: None,
@@ -3119,7 +3234,106 @@ pub mod transcript {
             let body = text(&v.lines(&th));
             assert!(body.contains("path: a.txt"), "got: {body}");
             assert!(!body.contains("content: ..."), "args must fold: {body}");
-            assert!(body.contains("(2 more lines · click to expand)"), "{body}");
+            // All three arg lines hide behind expand now: the summary
+            // line is not one of them, so the count is 3, not 2.
+            assert!(body.contains("(3 more lines · click to expand)"), "{body}");
+        }
+
+        #[test]
+        fn tool_card_shows_a_human_todo_summary_not_the_json() {
+            let th = theme();
+            let todos: Vec<String> = (0..11)
+                .map(|i| {
+                    let (content, status, active) = if i == 0 {
+                        (
+                            "Survey environment: workspace, shell, terminal, file ops",
+                            "in_progress",
+                            "Surveying environment and file ops",
+                        )
+                    } else {
+                        ("Test code intelligence: grep, glob, LSP, codebase graph", "pending", "")
+                    };
+                    if i == 0 {
+                        format!(
+                            "{{\"content\": \"{content}\", \"status\": \"{status}\", \"activeForm\": \"{active}\"}}"
+                        )
+                    } else {
+                        format!(
+                            "{{\"content\": \"{content} {i}\", \"status\": \"{status}\", \"activeForm\": \"Testing {i}\"}}"
+                        )
+                    }
+                })
+                .collect();
+            let args = format!("{{\"todos\": [{}]}}", todos.join(", "));
+            let mut v = ToolCard {
+                name: "todo".to_string(),
+                display_name: "Todo".to_string(),
+                status: ToolStatus::Succeeded,
+                duration: None,
+                tokens: None,
+                expanded: false,
+                command: None,
+                args: vec![args.clone()],
+                output: vec![],
+                error: vec![],
+            };
+            let body = text(&v.lines(&th));
+            assert!(body.contains("11 to-dos"), "got: {body}");
+            assert!(
+                body.contains("Surveying environment and file ops"),
+                "got: {body}"
+            );
+            assert!(
+                !body.contains("{\"todos\""),
+                "raw JSON must not print: {body}"
+            );
+            assert!(
+                !body.contains("activeForm"),
+                "raw JSON must not print: {body}"
+            );
+            assert!(
+                body.contains("click to expand"),
+                "JSON hides behind expand: {body}"
+            );
+            v.expanded = true;
+            let full = text(&v.lines(&th));
+            assert!(
+                full.contains("{\"todos\""),
+                "expanded shows the JSON: {full}"
+            );
+        }
+
+        #[test]
+        fn tool_card_shows_a_short_error_first_and_the_full_one_expanded() {
+            let th = theme();
+            let error = "tool error SANDBOX_UNAVAILABLE: sandbox wrapper for Container boundary unavailable and direct fallback not opted in (set PANTHEON_SANDBOX_FALLBACK=allow or allow_direct_fallback); refusing to run unsandboxed: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted; remediation: check sandbox profile and system dependencies (bwrap/unshare)".to_string();
+            let mut v = ToolCard {
+                name: "shell".to_string(),
+                display_name: "Execute".to_string(),
+                status: ToolStatus::Failed,
+                duration: None,
+                tokens: None,
+                expanded: false,
+                command: Some("pwd".to_string()),
+                args: vec!["{\"command\": \"pwd\"}".to_string()],
+                output: vec![],
+                error: vec![error.clone()],
+            };
+            let body = text(&v.lines(&th));
+            assert!(body.contains("$ pwd"), "got: {body}");
+            assert!(body.contains("SANDBOX_UNAVAILABLE"), "got: {body}");
+            assert!(
+                !body.contains("remediation:"),
+                "remediation hides behind expand: {body}"
+            );
+            assert!(
+                !body.contains("RTM_NEWADDR"),
+                "cause detail hides behind expand: {body}"
+            );
+            v.expanded = true;
+            let full = text(&v.lines(&th));
+            assert!(full.contains("remediation:"), "expanded shows all: {full}");
+            assert!(full.contains("RTM_NEWADDR"), "expanded shows all: {full}");
         }
 
         #[test]

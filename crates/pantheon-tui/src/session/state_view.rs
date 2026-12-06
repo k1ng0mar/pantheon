@@ -174,34 +174,149 @@ fn settled_row(th: &Theme, interaction: &Interaction) -> Line<'static> {
     ])
 }
 
-/// The running step: a spinner, the phase word, what it is acting on, and the
-/// elapsed time once it has run for a second.
+/// The live activity bar: one row, directly above the composer, and the
+/// only place transient turn state lives. It says what the agent is
+/// doing right now as a human verb plus its target (`Editing file ·
+/// src/tui/composer.rs`), never a generic "thinking" while a tool runs,
+/// with the elapsed time and the Esc interrupt hint on the right. When
+/// the turn finishes the execution phase goes idle and this row is not
+/// pushed at all, so the bar collapses to zero rows instead of going
+/// stale - the footer never carries transient state, so there is nothing
+/// to fall out of sync with.
+///
+/// The verb sweeps a light streak across its characters: a Gaussian
+/// falloff around a centre that glides with the wall clock, lerped from
+/// the theme body colour through the theme primary (the brand purple on
+/// the default theme) to the theme heading colour. The phase is wall
+/// clock, not the frame counter, so the streak glides at the same speed
+/// whatever the event-loop poll rate is, and no extra timer runs while
+/// idle - this row only exists while a turn is live.
 fn execution_row(state: &TuiState, now: u64) -> Line<'static> {
     let th = &state.theme;
-    let center = &state.activity;
+    let (action, target) = live_activity(state);
     let mut spans = vec![Span::styled(
-        format!(" {} ", super::bg::spinner_frame(now)),
-        Style::default().fg(th.primary),
+        "✦ ",
+        Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
     )];
-    spans.push(Span::styled(
-        center.execution().word().to_string(),
-        Style::default().fg(th.body),
-    ));
-    if let Some(subject) = center.execution_subject() {
-        spans.push(Span::styled(
-            format!(" · {subject}"),
-            Style::default().fg(th.body),
-        ));
-    }
-    if let Some(ms) = center.execution_elapsed_ms(now) {
-        if ms >= 1_000 {
+    spans.extend(shimmer_spans(&action, now, th));
+    if let Some(target) = target {
+        if !target.trim().is_empty() {
             spans.push(Span::styled(
-                format!(" · {}", super::fmt_dur(Duration::from_millis(ms))),
+                format!(" · {target}"),
                 Style::default().fg(th.dim),
             ));
         }
     }
-    Line::from(spans)
+    let mut line = Line::from(spans);
+    let width = state.term_width as usize;
+    if width > 0 {
+        let mut right = String::new();
+        if let Some(ms) = state.activity.execution_elapsed_ms(now) {
+            if ms >= 1_000 {
+                right.push_str(&super::fmt_dur(Duration::from_millis(ms)));
+            }
+        }
+        if !right.is_empty() {
+            right.push_str(" · ");
+        }
+        right.push_str("Esc interrupt");
+        let left_w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+        if left_w + right.chars().count() + 1 < width {
+            let pad = width - left_w - right.chars().count();
+            line.spans.push(Span::raw(" ".repeat(pad)));
+            line.spans
+                .push(Span::styled(right, Style::default().fg(th.dim)));
+        }
+    }
+    line
+}
+
+/// What the foreground work is doing, as a verb plus an optional
+/// target. A running tool call maps through the one verb table, so the
+/// bar reads "Reading file · src/main.rs" while the tool runs; with no
+/// tool running the phase itself is the verb.
+fn live_activity(state: &TuiState) -> (String, Option<String>) {
+    let center = &state.activity;
+    if let Some((name, args)) = state.running_tool() {
+        return super::activity::verb_for_tool(&name, &args);
+    }
+    let action = match center.execution() {
+        super::state::ExecutionPhase::Reasoning => "Reasoning",
+        super::state::ExecutionPhase::Generating => "Writing",
+        super::state::ExecutionPhase::Compressing => "Compressing",
+        super::state::ExecutionPhase::Retrying => "Retrying",
+        _ => "Working",
+    };
+    (
+        action.to_string(),
+        center.execution_subject().map(str::to_string),
+    )
+}
+
+/// Sweep a light streak across `text`: each character is coloured by a
+/// Gaussian falloff around a centre gliding with the wall clock, lerped
+/// body -> primary -> heading. Pure, so tests cover it directly.
+fn shimmer_spans(text: &str, now_ms: u64, th: &Theme) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let span = chars.len() + 14;
+    let centre = (now_ms / 60 % span.max(1) as u64) as f32 - 4.0;
+    let radius = 3.8f32;
+    chars
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let dist = (i as f32 - centre).abs();
+            let intensity = (1.0 - (dist / radius)).clamp(0.0, 1.0).powi(2);
+            let rgb = if intensity < 0.55 {
+                lerp_rgb(rgb_of(th.body), rgb_of(th.primary), intensity / 0.55)
+            } else {
+                lerp_rgb(
+                    rgb_of(th.primary),
+                    rgb_of(th.heading),
+                    (intensity - 0.55) / 0.45,
+                )
+            };
+            let mut style = Style::default().fg(Color::Rgb(rgb.0, rgb.1, rgb.2));
+            if intensity > 0.35 {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            Span::styled(ch.to_string(), style)
+        })
+        .collect()
+}
+
+fn rgb_of(color: Color) -> (u8, u8, u8) {
+    match color {
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Black => (0, 0, 0),
+        Color::Red => (255, 0, 0),
+        Color::Green => (0, 255, 0),
+        Color::Yellow => (255, 255, 0),
+        Color::Blue => (0, 0, 255),
+        Color::Magenta => (255, 0, 255),
+        Color::Cyan => (0, 255, 255),
+        Color::Gray => (128, 128, 128),
+        Color::DarkGray => (169, 169, 169),
+        Color::LightRed => (255, 127, 127),
+        Color::LightGreen => (127, 255, 127),
+        Color::LightYellow => (255, 255, 127),
+        Color::LightBlue => (127, 127, 255),
+        Color::LightMagenta => (255, 127, 255),
+        Color::LightCyan => (127, 255, 255),
+        Color::White => (255, 255, 255),
+        // Reset / indexed: no channel to lerp from, so the streak reads
+        // as the theme body colour instead of inventing a hue.
+        Color::Reset | Color::Indexed(_) => (237, 237, 237),
+    }
+}
+
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round() as u8,
+        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round() as u8,
+        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round() as u8,
+    )
 }
 
 /// Delegated and background work, one chip each: the foreground turn can wait
@@ -338,9 +453,78 @@ mod tests {
         });
         state.sync_activity();
         let drawn = text(&state);
-        assert!(drawn.contains("executing"), "{drawn}");
+        assert!(drawn.contains("Writing command"), "{drawn}");
         assert!(drawn.contains("cargo test"), "{drawn}");
         assert!(!drawn.contains('['), "no hints without a prompt: {drawn}");
+    }
+
+    #[test]
+    fn the_activity_bar_is_one_row_with_verb_target_and_esc_hint() {
+        let mut state = state();
+        state.ready = false;
+        state.active_run = Some("s1".to_string());
+        state.blocks.push(super::super::TranscriptBlock {
+            kind: super::super::BlockKind::ToolCall {
+                name: "read_file".to_string(),
+                args: "{\"path\":\"src/main.rs\"}".to_string(),
+                ok: None,
+                call_id: "c1".to_string(),
+                started: None,
+                duration: None,
+                error: None,
+                tokens: None,
+                expanded: false,
+                output: Vec::new(),
+            },
+        });
+        state.sync_activity();
+        assert_eq!(height(&state), 1, "the bar is exactly one row");
+        let drawn = text(&state);
+        assert!(drawn.contains("✦"), "{drawn}");
+        assert!(drawn.contains("Reading"), "{drawn}");
+        assert!(drawn.contains("src/main.rs"), "{drawn}");
+        assert!(drawn.contains("Esc interrupt"), "{drawn}");
+        assert!(!drawn.contains("Thinking"), "{drawn}");
+    }
+
+    #[test]
+    fn the_activity_bar_collapses_when_the_turn_finishes() {
+        let mut state = state();
+        state.ready = false;
+        state.active_run = Some("s1".to_string());
+        state.sync_activity();
+        assert!(height(&state) >= 1, "a live turn shows the bar");
+        state.active_run = None;
+        state.ready = true;
+        state.sync_activity();
+        assert_eq!(height(&state), 0, "idle shows no bar row");
+        assert!(text(&state).is_empty());
+    }
+
+    #[test]
+    fn the_shimmer_moves_with_the_wall_clock() {
+        let th = Theme::pantheon();
+        let early = shimmer_spans("Reading", 0, &th);
+        let later = shimmer_spans("Reading", 600, &th);
+        let colours = |spans: &[Span<'static>]| {
+            spans
+                .iter()
+                .map(|s| s.style.fg.unwrap_or(Color::Reset))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(
+            colours(&early),
+            colours(&later),
+            "the streak must move between ticks"
+        );
+        assert_eq!(early.len(), 7, "one span per character");
+        assert!(
+            colours(&later)
+                .iter()
+                .any(|c| rgb_of(*c) == rgb_of(th.heading)),
+            "the streak reaches the theme heading at its peak: {:?}",
+            colours(&later)
+        );
     }
 
     #[test]

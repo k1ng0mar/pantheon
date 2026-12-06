@@ -1675,7 +1675,15 @@ pub mod manager {
                     Ok(out) => {
                         if let Some(msg) = out.error {
                             self.bump_streak(&pl.manifest.name);
-                            eprintln!("plugin {}: {msg}", pl.manifest.name);
+                            // No raw stderr here: the TUI owns the terminal
+                            // in raw/alternate-screen mode, and an eprintln
+                            // paints straight over Ratatui's buffer in
+                            // terminal green. Queue it instead; the frame
+                            // drains it into the docked error banner.
+                            pantheon_api::logging::notice(
+                                "plugin",
+                                format!("plugin {}: {msg}", pl.manifest.name),
+                            );
                         } else {
                             self.clear_streak(&pl.manifest.name);
                             if let Some(key) = once_key {
@@ -1692,12 +1700,18 @@ pub mod manager {
                     Err(e) => {
                         self.bump_streak(&pl.manifest.name);
                         if self.is_streak_exhausted(&pl.manifest.name) {
-                            eprintln!(
-                            "plugin {}: skipped for the session after {SKIP_AFTER_FAILURES} consecutive failures",
-                            pl.manifest.name
-                        );
+                            pantheon_api::logging::notice(
+                                "plugin",
+                                format!(
+                                    "plugin {}: skipped for the session after {SKIP_AFTER_FAILURES} consecutive failures",
+                                    pl.manifest.name
+                                ),
+                            );
                         } else {
-                            eprintln!("plugin {}: {e}", pl.manifest.name);
+                            pantheon_api::logging::notice(
+                                "plugin",
+                                format!("plugin {}: {e}", pl.manifest.name),
+                            );
                         }
                     }
                 }
@@ -1849,7 +1863,10 @@ pub mod manager {
                         // forever.
                         if let Some(msg) = out.error {
                             self.bump_streak(&pl.manifest.name);
-                            eprintln!("transform {}: {msg} (payload unchanged)", pl.manifest.name);
+                            pantheon_api::logging::notice(
+                                "plugin",
+                                format!("plugin {}: {msg} (payload unchanged)", pl.manifest.name),
+                            );
                         } else {
                             self.clear_streak(&pl.manifest.name);
                             if let Some(rep) = out.directive.and_then(|d| d.replacement) {
@@ -1861,7 +1878,10 @@ pub mod manager {
                     }
                     Err(e) => {
                         self.bump_streak(&pl.manifest.name);
-                        eprintln!("transform {}: {e} (payload unchanged)", pl.manifest.name);
+                        pantheon_api::logging::notice(
+                            "plugin",
+                            format!("plugin {}: {e} (payload unchanged)", pl.manifest.name),
+                        );
                     }
                 }
             }
@@ -1914,10 +1934,16 @@ pub mod manager {
             extra: std::collections::HashMap<String, String>,
         ) {
             if hook.class() != HookClass::Observer {
-                eprintln!(
-                    "notify: '{}' is not an observer hook and needs fire_gate/fire_transform; \
-                 refusing to notify",
-                    hook.name()
+                // Same rule as the fire paths: no raw stderr while a
+                // terminal UI owns the screen. This is a host misuse
+                // warning, not a plugin error, so it queues as a plain
+                // notice for the startup warning toast, not the banner.
+                pantheon_api::logging::notice(
+                    "plugin",
+                    format!(
+                        "notify: '{}' is not an observer hook and needs fire_gate/fire_transform; refusing to notify",
+                        hook.name()
+                    ),
                 );
                 return;
             }
