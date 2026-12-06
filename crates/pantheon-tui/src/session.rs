@@ -1566,9 +1566,9 @@ pub enum BlockKind {
         duration: Option<std::time::Duration>,
     },
     /// tool card, running until the matching completion sets `ok`. `name` is
-    /// the registry id (`shell`), UI shows the display name. `tokens` freezes
-    /// the session count at completion; `expanded` toggles detail; `output`
-    /// holds shell stdout as a collapsible `$ cmd` card.
+    /// the registry id (`shell`), UI shows the display name. `expanded`
+    /// toggles detail; `output` holds shell stdout as a collapsible `$ cmd`
+    /// card. No per-tool token count lives here: the total is in the footer.
     ///
     /// no stall label on purpose: elapsed time doesn't prove a tool is stuck.
     /// the watchdog only advances at turn boundaries and kills on a failed
@@ -1583,7 +1583,6 @@ pub enum BlockKind {
         started: Option<std::time::Instant>,
         duration: Option<std::time::Duration>,
         error: Option<String>,
-        tokens: Option<u32>,
         expanded: bool,
         output: Vec<String>,
     },
@@ -3248,7 +3247,6 @@ mod approval_card_tests {
                     started: None,
                     duration: None,
                     error: None,
-                    tokens: None,
                     expanded: false,
                     output: Vec::new(),
                 },
@@ -3262,7 +3260,6 @@ mod approval_card_tests {
                     started: Some(std::time::Instant::now()),
                     duration: None,
                     error: None,
-                    tokens: None,
                     expanded: false,
                     output: Vec::new(),
                 },
@@ -3793,7 +3790,6 @@ impl TuiState {
                         started: None,
                         duration: None,
                         error: None,
-                        tokens: None,
                         expanded: false,
                         output: Vec::new(),
                     },
@@ -4201,7 +4197,6 @@ mod pending_adoption_tests {
                 started: None,
                 duration: None,
                 error: None,
-                tokens: None,
                 expanded: false,
                 output: Vec::new(),
             },
@@ -4544,7 +4539,6 @@ impl TuiState {
                             started: Some(std::time::Instant::now()),
                             duration: None,
                             error: None,
-                            tokens: None,
                             expanded: false,
                             output: Vec::new(),
                         },
@@ -4554,7 +4548,7 @@ impl TuiState {
             RuntimeErrorEvent::ToolCompleted { call_id, .. } => {
                 // flip the matching still-running card, exact call id only.
                 // falling back to the newest still-running card for this tool
-                // flipped the wrong parallel call's duration/tokens; unmatched
+                // flipped the wrong parallel call's duration; unmatched
                 // completion leaves cards running rather than misattributing.
                 self.tools_used = self.tools_used.saturating_add(1);
                 let target = self.blocks.iter_mut().rev().find(|b| {
@@ -4565,7 +4559,6 @@ impl TuiState {
                         ok,
                         started,
                         duration,
-                        tokens,
                         expanded,
                         ..
                     } = &mut block.kind
@@ -4577,8 +4570,6 @@ impl TuiState {
                         // done cards auto-collapse to their summary; failed
                         // ones expand (see the failure arm)
                         *expanded = false;
-                        // freeze the live token count on the card
-                        *tokens = Some(self.tokens_used + self.turn_estimate);
                     }
                 }
                 // inline diff: compare the pre-tool snapshots with the files
@@ -6231,7 +6222,6 @@ fn switch_to_run(state: &mut TuiState, session: &Arc<Session>, id: &str, verb: &
                     } else {
                         None
                     },
-                    tokens: None,
                     expanded: false,
                     output,
                 },
@@ -10175,9 +10165,6 @@ fn render_transcript(f: &mut Frame, area: Rect, state: &mut TuiState) {
         // the time the scroll math runs.
         let img = &mut state.img;
         let interrupted = state.interrupted;
-        // Live session token count for the tool-card tickers; copied
-        // up front so the blocks borrow below stays shared.
-        let live_tokens = state.tokens_used + state.turn_estimate;
         let agent_label = agent_label(&state.variant);
         for (i, block) in state.blocks.iter().enumerate() {
             block_starts.push(lines.len());
@@ -10192,7 +10179,6 @@ fn render_transcript(f: &mut Frame, area: Rect, state: &mut TuiState) {
                     th,
                     img,
                     term_width: area.width,
-                    live_tokens,
                     agent_label,
                 },
             );
@@ -10449,14 +10435,12 @@ fn zoom_preview(state: &mut TuiState, factor: f32) {
 }
 
 /// The ambient render context a transcript block draws into: the theme,
-/// the shared image paint state, the terminal width, and the live token
-/// count for tool-card tickers. Bundled so `render_block` keeps a
-/// readable signature.
+/// the shared image paint state, and the terminal width. Bundled so
+/// `render_block` keeps a readable signature.
 struct BlockRenderCtx<'a> {
     th: &'a theme::Theme,
     img: &'a mut crate::richtext::ImagePaintState,
     term_width: u16,
-    live_tokens: u32,
     /// Second-speaker label: the active agent profile's name
     /// (`state.variant`, i.e. `profile().name`), or "Pantheon" when
     /// no profile is active: the pre-redesign fallback.
@@ -10721,10 +10705,9 @@ fn render_block(
         th,
         img,
         term_width,
-        live_tokens,
         agent_label,
     } = ctx;
-    let (th, term_width, live_tokens, agent_label) = (*th, *term_width, *live_tokens, *agent_label);
+    let (th, term_width, agent_label) = (*th, *term_width, *agent_label);
     let img = &mut **img;
     match &block.kind {
         BlockKind::UserMessage(text) => {
@@ -10792,16 +10775,14 @@ fn render_block(
             started,
             duration,
             error,
-            tokens,
             expanded,
             output,
         } => {
             // One renderer for shell and non-shell tools, header first so
             // click-to-toggle on the block's first line keeps working. Shell shows
-            // `$ command` + output; others show args + error. The token count ticks
-            // while the call runs and freezes at completion; cards completed before
-            // tracking omit it. Queued reads differently from running, and a running
-            // card shows live elapsed time while duration stays frozen.
+            // `$ command` + output; others show args + error. Queued reads
+            // differently from running, and a running card shows live elapsed
+            // time while duration stays frozen.
             let status = match ok {
                 None if interrupted => crate::transcript::ToolStatus::Interrupted,
                 None if started.is_none() => crate::transcript::ToolStatus::Queued,
@@ -10810,11 +10791,6 @@ fn render_block(
                 Some(false) => crate::transcript::ToolStatus::Failed,
             };
             let effective_duration = (*duration).or_else(|| started.map(|s| s.elapsed()));
-            let count = match (tokens, ok) {
-                (Some(t), _) => Some(statusbar::fmt_count(*t as u64)),
-                (None, None) => Some(statusbar::fmt_count(live_tokens as u64)),
-                (None, Some(_)) => None,
-            };
             // Shell keeps its `$ command` as the summary whatever the
             // output holds; every tool passes its args through, so the
             // full JSON is available behind expand. The card never
@@ -10829,7 +10805,6 @@ fn render_block(
                 display_name: activity::tool_display_name(name),
                 status,
                 duration: effective_duration,
-                tokens: count,
                 expanded: *expanded,
                 command,
                 args: args.lines().map(str::to_string).collect(),
@@ -10839,7 +10814,7 @@ fn render_block(
                     .map(|e| e.lines().map(str::to_string).collect())
                     .unwrap_or_default(),
             };
-            lines.extend(card.lines(th));
+            lines.extend(card.lines(th, term_width as usize));
         }
         BlockKind::Swarm { agents, .. } => {
             // Per-agent rows render ONLY from this block's own agent
@@ -14318,7 +14293,6 @@ fn tui_loop(
                         if let BlockKind::ToolCall {
                             ok,
                             error,
-                            tokens,
                             expanded,
                             ..
                         } = &mut block.kind
@@ -14328,7 +14302,6 @@ fn tui_loop(
                             // Failed cards expand by default so the
                             // failure detail is visible without a click.
                             *expanded = true;
-                            *tokens = Some(state.tokens_used + state.turn_estimate);
                         }
                     }
                     state.ready = true;
@@ -19841,7 +19814,6 @@ mod picker_render_tests {
             th: &th,
             img: &mut img,
             term_width: 84,
-            live_tokens: 0,
             agent_label: "Pantheon",
         };
         let block = TranscriptBlock {
@@ -20001,7 +19973,6 @@ mod picker_render_tests {
                 started: Some(std::time::Instant::now()),
                 duration: None,
                 error: None,
-                tokens: None,
                 expanded: false,
                 output: vec![],
             },
@@ -20131,7 +20102,6 @@ mod picker_render_tests {
                 started: Some(std::time::Instant::now()),
                 duration: None,
                 error: None,
-                tokens: None,
                 expanded: false,
                 output: vec![],
             },
@@ -20230,7 +20200,6 @@ mod picker_render_tests {
                 th: &th,
                 img: &mut img,
                 term_width: 84,
-                live_tokens: 0,
                 agent_label: label,
             };
             let block = TranscriptBlock {
@@ -20599,7 +20568,6 @@ mod picker_render_tests {
             th: &th,
             img: &mut img,
             term_width: 84,
-            live_tokens: 0,
             agent_label: "Pantheon",
         };
         let mut lines: Vec<Line> = Vec::new();
@@ -20697,7 +20665,6 @@ mod picker_render_tests {
             th: &th,
             img: &mut img,
             term_width: 84,
-            live_tokens: 0,
             agent_label: "Pantheon",
         };
         let block = TranscriptBlock {
@@ -20742,7 +20709,6 @@ mod picker_render_tests {
             th: &th,
             img: &mut img,
             term_width: 40,
-            live_tokens: 0,
             agent_label: "Pantheon",
         };
         let block = TranscriptBlock {
@@ -20786,7 +20752,6 @@ mod picker_render_tests {
             th: &th,
             img: &mut img,
             term_width: 84,
-            live_tokens: 0,
             agent_label: "Pantheon",
         };
         for (decision, want) in [
@@ -20836,7 +20801,6 @@ mod picker_render_tests {
                 th: &th,
                 img: &mut img,
                 term_width: width,
-                live_tokens: 0,
                 agent_label: "Pantheon",
             };
             let block = TranscriptBlock {
@@ -21503,7 +21467,6 @@ mod streaming_response_tests {
                 started: Some(std::time::Instant::now()),
                 duration: None,
                 error: None,
-                tokens: None,
                 expanded: false,
                 output: vec![],
             },
@@ -21902,7 +21865,6 @@ mod streaming_response_tests {
                 started: None,
                 duration: None,
                 error: None,
-                tokens: None,
                 expanded: false,
                 output: vec![],
             },
@@ -21973,7 +21935,6 @@ mod streaming_response_tests {
                     "tool error SANDBOX_UNAVAILABLE: sandbox wrapper for Container boundary unavailable and direct fallback not opted in (set PANTHEON_SANDBOX_FALLBACK=allow or allow_direct_fallback); refusing to run unsandboxed: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted; remediation: check sandbox profile and system dependencies (bwrap/unshare)"
                         .to_string(),
                 ),
-                tokens: None,
                 expanded: false,
                 output: vec![],
             },
@@ -24675,7 +24636,6 @@ mod verify_gate_dispatch_tests {
                     started: None,
                     duration: None,
                     error: None,
-                    tokens: None,
                     expanded: false,
                     output: Vec::new(),
                 },
@@ -24698,7 +24658,6 @@ mod verify_gate_dispatch_tests {
                     th: &state.theme,
                     img: &mut img,
                     term_width: 100,
-                    live_tokens: 0,
                     agent_label: "Pantheon",
                 };
                 for b in &state.blocks {
@@ -25194,7 +25153,6 @@ mod agent_note_tests {
             th: &th,
             img: &mut img,
             term_width: 84,
-            live_tokens: 0,
             agent_label: "Pantheon",
         };
         let mut lines: Vec<Line> = Vec::new();

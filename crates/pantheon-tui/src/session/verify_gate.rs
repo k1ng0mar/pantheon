@@ -279,7 +279,6 @@ mod tests {
                         started: None,
                         duration: None,
                         error: None,
-                        tokens: None,
                         expanded: false,
                         output: Vec::new(),
                     },

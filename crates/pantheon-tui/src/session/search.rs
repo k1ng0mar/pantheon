@@ -230,7 +230,6 @@ mod tests {
                     started: None,
                     duration: None,
                     error: None,
-                    tokens: None,
                     expanded: false,
                     output: vec!["parsing 12 records".into()],
                 },

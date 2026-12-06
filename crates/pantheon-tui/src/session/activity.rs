@@ -653,7 +653,6 @@ mod tests {
                 started: Some(Instant::now()),
                 duration: None,
                 error: None,
-                tokens: None,
                 expanded,
                 output,
             },

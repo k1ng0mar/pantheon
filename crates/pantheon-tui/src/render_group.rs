@@ -2851,7 +2851,6 @@ pub mod transcript {
         pub display_name: String,
         pub status: ToolStatus,
         pub duration: Option<Duration>,
-        pub tokens: Option<String>,
         pub expanded: bool,
         /// Shell command, if this is a shell card.
         pub command: Option<String>,
@@ -2962,7 +2961,12 @@ pub mod transcript {
     }
 
     impl ToolCard {
-        fn header(&self, th: &Theme) -> Line<'static> {
+        /// Header, one line: glyph + name left, duration right-aligned
+        /// to `width` when the call has one. No token stamp: the total
+        /// already lives in the footer, and a per-tool count on every
+        /// card was noise. A narrow width never clips the name to make
+        /// room; the duration just follows it with its separator.
+        fn header(&self, th: &Theme, width: usize) -> Line<'static> {
             let (glyph, color) = match self.status {
                 ToolStatus::Queued => ("◐", th.dim),
                 ToolStatus::Running => ("●", th.success),
@@ -2986,16 +2990,19 @@ pub mod transcript {
                 Style::default().fg(th.body).add_modifier(Modifier::BOLD),
             ));
             if let Some(d) = self.duration {
-                header.push(dim_span(th, format!(" · {}", fmt_duration(d))));
-            }
-            if let Some(t) = &self.tokens {
-                header.push(dim_span(th, format!(" · {t}")));
+                let dur = format!(" · {}", fmt_duration(d));
+                let left_w = 2 + state_word.chars().count() + self.display_name.chars().count();
+                let gap = width.saturating_sub(left_w + dur.chars().count());
+                if gap > 0 {
+                    header.push(Span::raw(" ".repeat(gap)));
+                }
+                header.push(dim_span(th, dur));
             }
             Line::from(header)
         }
 
-        pub fn lines(&self, th: &Theme) -> Vec<Line<'static>> {
-            let mut out = vec![self.header(th)];
+        pub fn lines(&self, th: &Theme, width: usize) -> Vec<Line<'static>> {
+            let mut out = vec![self.header(th, width)];
             let border = Style::default().fg(th.dim);
             let mut body = |text: String, style: Style| {
                 out.push(Line::from(vec![
@@ -3143,17 +3150,54 @@ pub mod transcript {
                     display_name: "read".to_string(),
                     status,
                     duration: None,
-                    tokens: None,
                     expanded: false,
                     command: None,
                     args: vec![],
                     output: vec![],
                     error: vec![],
                 };
-                let lines = v.lines(&th);
+                let lines = v.lines(&th, 80);
                 assert_eq!(lines[0].spans[0].content.as_ref(), format!("{glyph} "));
                 assert_eq!(lines[0].spans[0].style.fg, Some(colour), "{status:?}");
             }
+        }
+
+        #[test]
+        fn tool_card_duration_sits_at_the_right_edge_not_mid_line() {
+            let th = theme();
+            let v = ToolCard {
+                name: "shell".to_string(),
+                display_name: "Execute".to_string(),
+                status: ToolStatus::Succeeded,
+                duration: Some(Duration::from_millis(1200)),
+                expanded: false,
+                command: Some("cargo test".to_string()),
+                args: vec![],
+                output: vec![],
+                error: vec![],
+            };
+            let head = text(&v.lines(&th, 40)[..1]);
+            assert!(head.ends_with("· 1.2s"), "got: {head}");
+            assert_eq!(head.chars().count(), 40, "duration right-aligned: {head}");
+            assert!(!head.contains("tok"), "no token stamp on the card: {head}");
+        }
+
+        #[test]
+        fn tool_card_without_a_duration_has_no_trailing_pad() {
+            let th = theme();
+            let v = ToolCard {
+                name: "shell".to_string(),
+                display_name: "Execute".to_string(),
+                status: ToolStatus::Succeeded,
+                duration: None,
+                expanded: false,
+                command: Some("cargo test".to_string()),
+                args: vec![],
+                output: vec![],
+                error: vec![],
+            };
+            let head = text(&v.lines(&th, 40)[..1]);
+            assert_eq!(head, "✓ Execute");
         }
 
         #[test]
@@ -3164,14 +3208,13 @@ pub mod transcript {
                 display_name: "find_files".to_string(),
                 status: ToolStatus::Succeeded,
                 duration: None,
-                tokens: None,
                 expanded: false,
                 command: Some("find .".to_string()),
                 args: vec![],
                 output: (1..=7).map(|i| format!("line {i}")).collect(),
                 error: vec![],
             };
-            let lines = v.lines(&th);
+            let lines = v.lines(&th, 80);
             let body = text(&lines);
             assert!(body.contains("line 5"), "got: {body}");
             assert!(body.contains("line 7"), "got: {body}");
@@ -3187,7 +3230,7 @@ pub mod transcript {
                 .expect("expander");
             assert_eq!(hint.style.fg, Some(th.primary));
             v.expanded = true;
-            let full = text(&v.lines(&th));
+            let full = text(&v.lines(&th, 80));
             assert!(full.contains("line 1") && full.contains("line 7"), "{full}");
             assert!(!full.contains("click to expand"), "{full}");
         }
@@ -3200,14 +3243,13 @@ pub mod transcript {
                 display_name: "shell".to_string(),
                 status: ToolStatus::Failed,
                 duration: None,
-                tokens: None,
                 expanded: false,
                 command: Some("cargo test".to_string()),
                 args: vec![],
                 output: vec![],
                 error: vec!["exit 101".to_string()],
             };
-            let lines = shell.lines(&th);
+            let lines = shell.lines(&th, 80);
             let err = lines
                 .iter()
                 .flat_map(|l| &l.spans)
@@ -3220,7 +3262,6 @@ pub mod transcript {
                 display_name: "write".to_string(),
                 status: ToolStatus::Failed,
                 duration: None,
-                tokens: None,
                 expanded: false,
                 command: None,
                 args: vec![
@@ -3231,7 +3272,7 @@ pub mod transcript {
                 output: vec![],
                 error: vec!["permission denied".to_string()],
             };
-            let body = text(&v.lines(&th));
+            let body = text(&v.lines(&th, 80));
             assert!(body.contains("path: a.txt"), "got: {body}");
             assert!(!body.contains("content: ..."), "args must fold: {body}");
             // All three arg lines hide behind expand now: the summary
@@ -3270,14 +3311,13 @@ pub mod transcript {
                 display_name: "Todo".to_string(),
                 status: ToolStatus::Succeeded,
                 duration: None,
-                tokens: None,
                 expanded: false,
                 command: None,
                 args: vec![args.clone()],
                 output: vec![],
                 error: vec![],
             };
-            let body = text(&v.lines(&th));
+            let body = text(&v.lines(&th, 80));
             assert!(body.contains("11 to-dos"), "got: {body}");
             assert!(
                 body.contains("Surveying environment and file ops"),
@@ -3296,7 +3336,7 @@ pub mod transcript {
                 "JSON hides behind expand: {body}"
             );
             v.expanded = true;
-            let full = text(&v.lines(&th));
+            let full = text(&v.lines(&th, 80));
             assert!(
                 full.contains("{\"todos\""),
                 "expanded shows the JSON: {full}"
@@ -3312,14 +3352,13 @@ pub mod transcript {
                 display_name: "Execute".to_string(),
                 status: ToolStatus::Failed,
                 duration: None,
-                tokens: None,
                 expanded: false,
                 command: Some("pwd".to_string()),
                 args: vec!["{\"command\": \"pwd\"}".to_string()],
                 output: vec![],
                 error: vec![error.clone()],
             };
-            let body = text(&v.lines(&th));
+            let body = text(&v.lines(&th, 80));
             assert!(body.contains("$ pwd"), "got: {body}");
             assert!(body.contains("SANDBOX_UNAVAILABLE"), "got: {body}");
             assert!(
@@ -3331,7 +3370,7 @@ pub mod transcript {
                 "cause detail hides behind expand: {body}"
             );
             v.expanded = true;
-            let full = text(&v.lines(&th));
+            let full = text(&v.lines(&th, 80));
             assert!(full.contains("remediation:"), "expanded shows all: {full}");
             assert!(full.contains("RTM_NEWADDR"), "expanded shows all: {full}");
         }

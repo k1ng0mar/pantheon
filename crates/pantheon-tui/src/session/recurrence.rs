@@ -427,7 +427,6 @@ mod tests {
                     started: None,
                     duration: None,
                     error: Some("exit 101".into()),
-                    tokens: None,
                     expanded: false,
                     output: Vec::new(),
                 },
