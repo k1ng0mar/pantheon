@@ -3891,6 +3891,43 @@ impl Session {
         self.edit_goal_criterion(index, |c| c.evidence = None)
     }
 
+    /// Remove one criterion (1-based, like the other criterion verbs).
+    /// `/goal remove <n>`; removing all of them is `clear_goal_criteria`.
+    pub fn remove_goal_criterion(&self, index: usize) -> Result<(), PantheonError> {
+        let mut g = self.goal.lock().map_err(|_| {
+            PantheonError::new(
+                "SESSION_GOAL_LOCK",
+                Layer::Runtime,
+                false,
+                "goal lock is poisoned".to_string(),
+                "restart pantheon",
+                "",
+            )
+        })?;
+        let Some(goal) = g.as_mut() else {
+            return Err(PantheonError::new(
+                "NO_ACTIVE_GOAL",
+                Layer::Runtime,
+                false,
+                "no active goal".to_string(),
+                "set one with /goal <text>",
+                "",
+            ));
+        };
+        let Some(i) = index.checked_sub(1).filter(|&i| i < goal.criteria.len()) else {
+            return Err(PantheonError::new(
+                "GOAL_BAD_INDEX",
+                Layer::Runtime,
+                false,
+                format!("no criterion {index} (1..={})", goal.criteria.len()),
+                "run /goal subgoals to see the list",
+                "",
+            ));
+        };
+        goal.criteria.remove(i);
+        Ok(())
+    }
+
     /// Turn depth-directive routing on or off for this session. Off unless
     /// the user opts in; the turn-level override never changes
     /// [`Session::reasoning`].
@@ -9020,6 +9057,24 @@ mod goal_continuation_tests {
     fn no_goal_and_no_unfinished_calls_means_no_continuation() {
         let (session, _dir) = test_session();
         assert!(session.goal_continuation("run-1").is_none());
+    }
+
+    #[test]
+    fn remove_goal_criterion_drops_one_and_reports_a_bad_index() {
+        let (session, _dir) = test_session();
+        assert!(session.remove_goal_criterion(1).is_err(), "no goal yet");
+        let mut goal = Goal::new("ship it");
+        goal.criteria
+            .push(GoalCriterion::new("tests pass", "cargo test"));
+        goal.criteria
+            .push(GoalCriterion::new("docs done", "ls README.md"));
+        set_goal(&session, goal);
+        session.remove_goal_criterion(1).expect("remove first");
+        let kept = session.goal().unwrap().criteria;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].claim, "docs done");
+        let err = session.remove_goal_criterion(2).unwrap_err();
+        assert_eq!(err.code, "GOAL_BAD_INDEX");
     }
 
     #[test]
