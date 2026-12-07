@@ -3854,6 +3854,7 @@ dependencies = [
  "pantheon-secrets",
  "pantheon-storage",
  "portable-pty",
+ "rand 0.10.4",
  "regex",
  "rquickjs",
  "serde",
