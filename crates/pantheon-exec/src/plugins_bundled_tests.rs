@@ -358,7 +358,7 @@ fn default_on_hook_plugins_define_register() {
     let pwf_init = bundled_plugins()
         .into_iter()
         .find(|e| {
-            parse_bundled_info(&e)
+            parse_bundled_info(e)
                 .map(|i| i.name == "planning-with-files")
                 .unwrap_or(false)
         })
@@ -373,6 +373,31 @@ fn default_on_hook_plugins_define_register() {
         pwf_init.contains("def register("),
         "planning-with-files must define register(ctx) so enabling it never fires a broken plugin"
     );
+}
+
+/// Every bundled tool manifest passes the same validation a
+/// third-party manifest gets, including the forbidden-capability
+/// denylist: a bundled plugin that claimed `config.write` must fail
+/// here, not at discovery on a fresh install.
+#[test]
+fn bundled_tool_manifests_pass_manifest_validation() {
+    for entry in bundled_plugins() {
+        if entry.kind != "tool" {
+            continue;
+        }
+        let manifest_text = entry
+            .files
+            .iter()
+            .find(|f| f.path == entry.manifest_file)
+            .map(|f| f.content)
+            .expect("tool entry has its manifest");
+        parse_manifest(manifest_text).unwrap_or_else(|e| {
+            panic!(
+                "bundled tool '{}' fails manifest validation: {e:?}",
+                entry.dir_name
+            )
+        });
+    }
 }
 
 /// The shipped-on set is a security decision, not a leftover: only

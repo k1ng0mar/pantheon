@@ -24,7 +24,7 @@
 //! - Plugins never get access to the Pantheon config or API keys.
 //! - Each tool carries its capability requirement; the loop denies calls that
 //!   exceed the session's policy.
-use pantheon_api::capability::{Capability, Decision};
+use pantheon_api::capability::{Capability, Decision, Policy};
 use pantheon_api::error::{Layer, PantheonError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -236,7 +236,29 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, PantheonError> {
             ));
         }
     }
+    check_forbidden_capabilities(&manifest)?;
     Ok(manifest)
+}
+
+/// Reject a manifest that claims a capability Pantheon can never grant.
+/// The hardline list lives in [`Policy::is_forbidden`]: config, policy,
+/// approval, ledger, prompt and audit writes, raw secrets, credential
+/// export, and self-modification. A plugin that needs one of those to
+/// work cannot run under any policy, so the manifest is refused at parse
+/// time instead of surfacing as a tool that can never be called.
+fn check_forbidden_capabilities(manifest: &PluginManifest) -> Result<(), PantheonError> {
+    for cap in &manifest.capabilities {
+        if Policy::is_forbidden(&cap.capability) {
+            return Err(merr(
+                "PLUGIN_MANIFEST_FORBIDDEN_CAPABILITY",
+                format!(
+                    "capability '{}' is forbidden and can never be granted; remove it from the manifest",
+                    cap.capability.token()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A tool the plugin exposes, plus the capability gate it needs.
@@ -1459,6 +1481,10 @@ fn write_catalog_manifest(entry: &CatalogEntry, dest: &Path) -> Result<(), Panth
         provider: None,
         source: Some("catalog".to_string()),
     };
+    // A catalog entry that pins a forbidden capability is refused here,
+    // not at discovery: the install fails fast instead of landing a
+    // manifest the runtime will never load.
+    check_forbidden_capabilities(&manifest)?;
     let yaml = serde_yaml::to_string(&manifest)
         .map_err(|e| merr("PLUGIN_MANIFEST_WRITE", format!("{e}")))?;
     std::fs::write(dest.join("manifest.yaml"), yaml)
@@ -2231,5 +2257,46 @@ mod lifecycle_tests {
         forget_plugin_entry(&dd, "never-installed").unwrap();
         let cfg = std::fs::read_to_string(dd.join("config.toml")).unwrap();
         assert_eq!(cfg, "[model]\nprovider = \"p\"\n");
+    }
+
+    /// One test per hardline name: a manifest claiming a capability
+    /// Pantheon can never grant is refused at parse time.
+    macro_rules! forbidden_capability_test {
+        ($name:ident, $token:literal) => {
+            #[test]
+            fn $name() {
+                let text = format!(
+                    "name: bad-plugin\nversion: \"1.0\"\ndescription: x\ncapabilities:\n  - name: bad-tool\n    capability: !Other {}\n",
+                    $token
+                );
+                let err = parse_manifest(&text)
+                    .expect_err("forbidden capability must be rejected");
+                assert_eq!(err.code, "PLUGIN_MANIFEST_FORBIDDEN_CAPABILITY");
+                assert!(err.cause.contains($token), "cause: {}", err.cause);
+            }
+        };
+    }
+    forbidden_capability_test!(
+        manifest_rejects_filesystem_authority,
+        "filesystem.authority"
+    );
+    forbidden_capability_test!(manifest_rejects_config_write, "config.write");
+    forbidden_capability_test!(manifest_rejects_policy_write, "policy.write");
+    forbidden_capability_test!(manifest_rejects_approval_write, "approval.write");
+    forbidden_capability_test!(manifest_rejects_ledger_write, "ledger.write");
+    forbidden_capability_test!(manifest_rejects_secrets_raw, "secrets.raw");
+    forbidden_capability_test!(manifest_rejects_credentials_export, "credentials.export");
+    forbidden_capability_test!(manifest_rejects_prompt_write, "prompt.write");
+    forbidden_capability_test!(manifest_rejects_audit_write, "audit.write");
+    forbidden_capability_test!(manifest_rejects_shell_forbidden, "shell.forbidden");
+    forbidden_capability_test!(manifest_rejects_agent_self_modify, "agent.self_modify");
+
+    #[test]
+    fn manifest_accepts_grantable_capabilities() {
+        let m = parse_manifest(
+            "name: ok-plugin\nversion: \"1.0\"\ndescription: x\ncapabilities:\n  - name: read\n    capability: FilesystemRead\n  - name: run\n    capability: ShellExecute\n",
+        )
+        .expect("grantable capabilities must parse");
+        assert_eq!(m.capabilities.len(), 2);
     }
 }
