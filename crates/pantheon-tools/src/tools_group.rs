@@ -260,6 +260,15 @@ pub mod builtins {
                 crate::tools_group::pty_tools::register_pty_tools(reg, manager);
             }
         }
+        // harnesses drive outside apps through their own binaries and return
+        // JSON, instead of one MCP server per app. defs load from
+        // <data_dir>/harnesses/, bundled sqlite included when there is none.
+        crate::harness::register_harness_tools(
+            reg,
+            std::sync::Arc::new(crate::harness::HarnessRegistry::load(
+                opts.data_dir.clone().map(|d| d.join("harnesses")),
+            )),
+        );
         let r0 = workspace.clone();
         let ad0 = opts.data_dir.clone();
         if opts.enable_files {
