@@ -1056,6 +1056,19 @@ impl BudgetSection {
 /// spawn an army. hardcoded floor, configurable upward via the key itself.
 pub const DEFAULT_MAX_DELEGATIONS: u32 = 8;
 
+/// default run cap for one `/loop` when `[loops] max_ticks` is unset or `0`.
+pub const DEFAULT_LOOPS_MAX_TICKS: u64 = 100;
+
+/// session loops (`[loops]` in config.toml). every key optional.
+/// `max_ticks = 0` falls back to the default instead of banning loops.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LoopsSection {
+    /// max runs for one `/loop` before it stops on its own. default 100.
+    /// `--forever` removes the cap for that loop, `--times N` sets it.
+    #[serde(default)]
+    pub max_ticks: u64,
+}
+
 /// fallback per-request output cap, only when the session model's max output
 /// is unknown (no catalog entry, no custom-model override). named models
 /// contribute their own cap instead - see [`resolve_max_output_tokens`].
@@ -2530,6 +2543,9 @@ pub struct Config {
     /// tool calls, depth 2, uncapped tokens, 3 pipeline iterations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSection>,
+    /// session loops (`[loops]`). absent = 100-run default cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loops: Option<LoopsSection>,
     /// `/goal` behavior (`[goal]`). absent = 10-iteration default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalSection>,
@@ -2676,6 +2692,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "retention",
     "temporal",
     "budget",
+    "loops",
     "goal",
     "browser",
     "gateway",
@@ -2822,6 +2839,15 @@ impl Config {
             .as_ref()
             .map(BudgetSection::pipeline_iterations)
             .unwrap_or(3)
+    }
+    /// max runs for one `/loop` before it stops on its own. `[loops]
+    /// max_ticks` when set and above zero, else 100.
+    pub fn loops_max_ticks(&self) -> u64 {
+        self.loops
+            .as_ref()
+            .map(|l| l.max_ticks)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_LOOPS_MAX_TICKS)
     }
     /// is bundled plugin `name` enabled? absent entry (or no `enabled`) =
     /// disabled: bundled plugins ship off. unknown names disable too - entries
@@ -3783,6 +3809,20 @@ mod config_budget_delegation_tests {
         );
     }
 
+    /// `[loops] max_ticks` is the `/loop` run cap: it parses, defaults to
+    /// 100 when absent, and `0` falls back to the default instead of
+    /// banning loops.
+    #[test]
+    fn loops_max_ticks_parses_and_defaults_to_100() {
+        let cfg: Config = toml::from_str("[loops]\nmax_ticks = 7\n").expect("config parses");
+        assert_eq!(cfg.loops_max_ticks(), 7);
+        let cfg: Config = toml::from_str("[model]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n")
+            .expect("config parses");
+        assert_eq!(cfg.loops_max_ticks(), 100);
+        let cfg: Config = toml::from_str("[loops]\nmax_ticks = 0\n").expect("config parses");
+        assert_eq!(cfg.loops_max_ticks(), 100);
+    }
+
     /// `[budget].max_goal_turns` is the `/set`-visible goal budget:
     /// it parses, and it is its own key, wired only to the goal loop.
     /// The older `[goal].max_iterations` is superseded and does not
@@ -4638,6 +4678,7 @@ mod fix_pass4_leaf1_tests {
             retention: Some(RetentionSection::default()),
             temporal: Some(TemporalSection::default()),
             budget: Some(BudgetSection::default()),
+            loops: Some(LoopsSection::default()),
             goal: Some(GoalSection::default()),
             browser: Some(BrowserSection::default()),
             gateway: Some(GatewaySection::default()),

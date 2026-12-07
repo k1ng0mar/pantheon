@@ -437,6 +437,7 @@ pub mod setup {
             repair: None,
             temporal: None,
             budget: None,
+            loops: None,
             // Swarm caps (workstream: swarm backend): not configured by the
             // wizard; absent keeps the documented defaults (4/2/4).
             swarm: None,
