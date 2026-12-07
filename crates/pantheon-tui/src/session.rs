@@ -99,7 +99,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Let phrases in a prompt change how hard it thinks",
     ),
     ("/remember [TEXT]", "Remember a fact for later"),
-    ("/goal [TEXT]", "Show or set the session goal (default 50 turns)"),
+    (
+        "/goal [TEXT]",
+        "Show or set the session goal (default 50 turns)",
+    ),
     (
         "/goal start [TEXT]",
         "Set a goal and start it, or resume a paused goal",
@@ -171,7 +174,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/team [<id> [<task>]]", "Show teams or start one on a task"),
     ("/plugins", "Show installed plugins"),
     ("/plugins install <url|slug>", "Install a plugin"),
-    ("/plugins update [name]", "Update one plugin, or every catalog plugin"),
+    (
+        "/plugins update [name]",
+        "Update one plugin, or every catalog plugin",
+    ),
     ("/plugins on <name>", "Enable a plugin"),
     ("/plugins off <name>", "Disable a plugin"),
     ("/plugins list [text]", "List installed plugins"),
@@ -190,14 +196,8 @@ const COMMANDS: &[(&str, &str)] = &[
         "/queue [PROMPT]",
         "Queue a prompt for the next turn; bare lists the queue",
     ),
-    (
-        "/queue list",
-        "List the prompts queued for the next turns",
-    ),
-    (
-        "/queue edit N <prompt>",
-        "Rewrite queued prompt N",
-    ),
+    ("/queue list", "List the prompts queued for the next turns"),
+    ("/queue edit N <prompt>", "Rewrite queued prompt N"),
     ("/queue rm N", "Drop queued prompt N"),
     ("/queue move A B", "Move queued prompt A to position B"),
     ("/queue clear", "Drop every queued prompt"),
@@ -229,7 +229,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/clear-context", "Drop the context and keep the run"),
     ("/export [md|json]", "Save this conversation to a file"),
     ("/yank [N]", "Copy the last answer to the clipboard"),
-    ("/steer <text>", "Steer the running turn (nothing to steer when idle)"),
+    (
+        "/steer <text>",
+        "Steer the running turn (nothing to steer when idle)",
+    ),
     ("/runs [N]", "Show recent runs"),
     ("/resume [ID]", "Reopen a run by id"),
     ("/title [TITLE]", "Show or change this conversation's title"),
@@ -241,7 +244,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "/worktree [move NAME|list|path NAME]",
         "Manage git worktrees",
     ),
-    ("/status [run_id]", "Show this run's status and a session recap"),
+    (
+        "/status [run_id]",
+        "Show this run's status and a session recap",
+    ),
     ("/stats", "Show today's usage"),
     ("/agent [name]", "Show the current agent or switch to one"),
     ("/agent new <name>", "Create an agent profile"),
@@ -379,8 +385,8 @@ fn command_group(name: &str) -> &'static str {
         "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
         "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp" | "/agent"
         | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
-        "/skills" | "/plugins" | "/tools" | "/design" | "/voice" | "/gateway"
-        | "/send" | "/schedule" | "/<skill>" => "Extensions",
+        "/skills" | "/plugins" | "/tools" | "/design" | "/voice" | "/gateway" | "/send"
+        | "/schedule" | "/<skill>" => "Extensions",
         "/doctor" | "/settings" | "/learn" | "/remember" | "/recurrences" | "/nightly"
         | "/reflect" | "/consolidate" | "/migrate" => "Maintenance",
         _ => "Other",
@@ -1255,10 +1261,7 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
             "remove",
         ],
     ),
-    (
-        "/queue",
-        &["list", "edit", "rm", "move", "clear", "add"],
-    ),
+    ("/queue", &["list", "edit", "rm", "move", "clear", "add"]),
     ("/q", &["list", "edit", "rm", "move", "clear", "add"]),
     // `/swarm tree` is a report; `new` and `retry` are the forms that act.
     ("/swarm", &["new", "retry", "tree"]),
@@ -1520,7 +1523,7 @@ const QUEUE_MANAGEMENT_WORDS: &[&str] = &["steer", "followup", "collect", "inter
 /// in the shared queue, including ones another surface queued. `move`
 /// is refused while the gateway is active: prompts the gateway holds
 /// run in order, and reordering under it would break that order.
-pub fn do_queue(
+fn do_queue(
     state: &mut TuiState,
     session: &Arc<Session>,
     tx: &std::sync::mpsc::Sender<TuiEvent>,
@@ -1565,8 +1568,7 @@ pub fn do_queue(
         }
         if crate::gateway::gateway_status().active {
             state.add_status(
-                "gateway is active: prompts here run in order, so /queue move is refused"
-                    .into(),
+                "gateway is active: prompts here run in order, so /queue move is refused".into(),
             );
         }
         if let Some(typed) = state.queued_message() {
@@ -1605,9 +1607,7 @@ pub fn do_queue(
                 Ok(n) if n >= 1 && !text.is_empty() => {
                     match session.supervisor.queue_update_at(&run_id, n - 1, text) {
                         Ok(true) => state.add_status(format!("queued {n} updated")),
-                        Ok(false) => {
-                            state.add_status(format!("no queued prompt {n} (see /queue)"))
-                        }
+                        Ok(false) => state.add_status(format!("no queued prompt {n} (see /queue)")),
                         Err(e) => state.add_status(format!("/queue edit: {e}")),
                     }
                 }
@@ -1644,7 +1644,8 @@ pub fn do_queue(
                             Err(e) => state.add_status(format!("/queue move: {e}")),
                         }
                     }
-                    _ => state.add_status("usage: /queue move <a> <b> (positions are 1-based)".into()),
+                    _ => state
+                        .add_status("usage: /queue move <a> <b> (positions are 1-based)".into()),
                 },
                 _ => state.add_status("usage: /queue move <a> <b> (positions are 1-based)".into()),
             }
@@ -7230,11 +7231,7 @@ fn skill_row_line(
 /// to at most three lines, then its complete lint message, wrapped whole.
 /// A clean skill shows its description only; a skill with no description
 /// and no lint shows nothing, so the list keeps the space.
-fn skill_inspector_lines(
-    row: &PanelRow,
-    inner: usize,
-    th: &theme::Theme,
-) -> Vec<Line<'static>> {
+fn skill_inspector_lines(row: &PanelRow, inner: usize, th: &theme::Theme) -> Vec<Line<'static>> {
     let (_, desc) = split_skill_detail(&row.detail);
     let text_w = inner.saturating_sub(2).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -13012,7 +13009,8 @@ fn show_goal(state: &mut TuiState) {
                 state.add_status(goal_criteria_summary(&g.criteria));
             }
         }
-        None => state.add_status("no active goal - /goal <text> to set one".into()),
+        None => state
+            .add_status("no active goal - /goal <text> to set one (50 turns by default)".into()),
     }
 }
 
@@ -13028,6 +13026,47 @@ fn kick_off_goal(
 ) {
     if !start_turn(state, session, tx, text.to_string()) && state.goal_refusal().is_none() {
         state.add_status("goal queued - starts when the running turn finishes".into());
+    }
+}
+
+/// Resume a paused goal: restart the budget, unpause it on both sides,
+/// announce it, and kick off a turn. Resuming restarts the budget: the
+/// reference loop's resume resets turns used, and without it a goal that
+/// auto-paused at its cap could never keep going, the refusal gate would
+/// block it at once, which contradicts the exhaustion message's
+/// "/goal start to keep going".
+fn resume_goal(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    text: String,
+) {
+    if let Some(g) = state.goal.as_mut() {
+        g.iterations_used = 0;
+        g.paused = false;
+    }
+    session.set_goal_paused(false);
+    state.announce(format!("Resumed the goal: {text}"));
+    kick_off_goal(state, session, tx, &text);
+}
+
+/// End the goal, keeping each spelling's own confirmation:
+/// `clear` clears it, `cancel` cancels it, `stop` stops it.
+fn clear_goal(state: &mut TuiState, session: &Arc<Session>, verb: &str) {
+    match state.goal.take() {
+        Some(g) => {
+            session.set_goal(None);
+            match verb {
+                "cancel" => state.announce(format!("Cancelled the goal: {}", g.text)),
+                "stop" => state.announce(format!("Stopped the goal: {}", g.text)),
+                _ => state.announce("Cleared the goal".into()),
+            }
+        }
+        None => match verb {
+            "cancel" => state.add_status("no active goal - nothing to cancel".into()),
+            "stop" => state.add_status("no active goal - nothing to stop".into()),
+            _ => state.add_status("no active goal - nothing to clear".into()),
+        },
     }
 }
 
@@ -13073,19 +13112,10 @@ fn do_goal(
             state.add_status("goal is already active - /goal <text> to replace it".into());
             return;
         }
-        match state.goal.as_mut() {
+        match state.goal.as_ref() {
             Some(g) => {
-                // Resuming restarts the budget: the reference loop's
-                // resume resets turns used, and without it a goal that
-                // auto-paused at its cap could never keep going, the
-                // refusal gate would block it at once, which contradicts
-                // the exhaustion message's "/goal start to keep going".
-                g.iterations_used = 0;
-                g.paused = false;
                 let text = g.text.clone();
-                session.set_goal_paused(false);
-                state.announce(format!("Resumed the goal: {text}"));
-                kick_off_goal(state, session, tx, &text);
+                resume_goal(state, session, tx, text);
             }
             None => {
                 state.add_status("no paused goal to resume - /goal start <text> to set one".into())
@@ -13093,34 +13123,30 @@ fn do_goal(
         }
         return;
     }
-    if arg == "clear" {
-        state.goal = None;
-        session.set_goal(None);
-        state.announce("Cleared the goal".into());
-        return;
-    }
-    // `/goal cancel` is clear with its own confirmation: it ends the
-    // goal, it never sets a goal literally named "cancel".
-    if arg == "cancel" {
-        match state.goal.take() {
+    // `/goal resume` is the same resume as bare `/goal start`, spelled
+    // out: it never sets a goal literally named "resume".
+    if arg == "resume" {
+        let paused = state.goal.as_ref().is_some_and(|g| g.paused);
+        if state.goal.is_some() && !paused {
+            state.add_status("goal is already active - /goal <text> to replace it".into());
+            return;
+        }
+        match state.goal.as_ref() {
             Some(g) => {
-                session.set_goal(None);
-                state.announce(format!("Cancelled the goal: {}", g.text));
+                let text = g.text.clone();
+                resume_goal(state, session, tx, text);
             }
-            None => state.add_status("no active goal - nothing to cancel".into()),
+            None => state.add_status("no paused goal to resume - /goal <text> to set one".into()),
         }
         return;
     }
-    // `/goal stop` ends the goal, like clear, with its own
-    // confirmation: it never sets a goal literally named "stop".
-    if arg == "stop" {
-        match state.goal.take() {
-            Some(g) => {
-                session.set_goal(None);
-                state.announce(format!("Stopped the goal: {}", g.text));
-            }
-            None => state.add_status("no active goal - nothing to stop".into()),
-        }
+    // `/goal status` shows the goal, same as bare `/goal`.
+    if arg == "status" {
+        show_goal(state);
+        return;
+    }
+    if arg == "clear" || arg == "cancel" || arg == "stop" {
+        clear_goal(state, session, arg);
         return;
     }
     // `/goal pause` keeps the goal stored, criteria intact, and stops
@@ -13143,6 +13169,58 @@ fn do_goal(
                 ));
             }
             None => state.add_status("no active goal - /goal <text> first".into()),
+        }
+        return;
+    }
+    // `/goal add <claim> | <probe>` adds one subgoal, a criterion with
+    // its verification probe, reusing the `criteria add` path so the
+    // two spellings never drift apart.
+    if arg == "add" || arg.starts_with("add ") {
+        let rest = arg.strip_prefix("add").map(str::trim).unwrap_or("");
+        if rest.is_empty() {
+            state.add_status("usage: /goal add <claim> | <probe>".into());
+            return;
+        }
+        let cmd = format!("add {rest}");
+        do_goal_criteria(state, session, &cmd);
+        return;
+    }
+    // `/goal subgoals` lists the goal's subgoals, same as
+    // `/goal criteria` alone.
+    if arg == "subgoals" || arg == "subgoals list" {
+        do_goal_criteria(state, session, "");
+        return;
+    }
+    // `/goal remove <N>` drops one subgoal; `/goal remove all` drops
+    // them all. The runtime drops the criterion from its own copy, so
+    // the TUI and the session loop stay in sync.
+    if arg == "remove" || arg.starts_with("remove ") {
+        let rest = arg.strip_prefix("remove").map(str::trim).unwrap_or("");
+        if rest == "all" {
+            if state.goal.is_none() {
+                state.add_status("no active goal - /goal <text> first".into());
+                return;
+            }
+            let removed = state.goal.as_ref().map(|g| g.criteria.len()).unwrap_or(0);
+            if let Some(g) = state.goal.as_mut() {
+                g.criteria.clear();
+            }
+            session.clear_goal_criteria();
+            state.add_status(format!("removed all {removed} subgoal(s)"));
+            return;
+        }
+        match rest.parse::<usize>() {
+            Ok(n) if n >= 1 => match state.goal.as_mut() {
+                None => state.add_status("no active goal - /goal <text> first".into()),
+                Some(g) => match session.remove_goal_criterion(n) {
+                    Ok(()) => {
+                        g.criteria.remove(n - 1);
+                        state.add_status(format!("removed subgoal {n}"));
+                    }
+                    Err(e) => state.add_status(format!("/goal remove: {e}")),
+                },
+            },
+            _ => state.add_status("usage: /goal remove <n>|all".into()),
         }
         return;
     }
@@ -14137,6 +14215,18 @@ fn drain_queued_message(
     }
     if let Some(msg) = state.take_queued() {
         let _ = start_turn(state, session, tx, msg);
+        return;
+    }
+    // Then the shared ledger queue, oldest first. A goal that cannot run
+    // leaves the head queued instead of popping and losing it; a prompt
+    // whose turn fails to start goes to the tail instead of being lost.
+    if state.goal_refusal().is_none() {
+        if let Ok(Some(text)) = session.supervisor.take_queued_message(&state.session_id) {
+            state.add_user_message(text.clone());
+            if !start_turn(state, session, tx, text.clone()) {
+                let _ = session.supervisor.queue_add(&state.session_id, &text);
+            }
+        }
     }
 }
 
@@ -14775,6 +14865,112 @@ fn attempts_line(attempts: &[pantheon_storage::ModelAttempt]) -> String {
     line
 }
 
+/// The local session recap for bare `/status`: counts and last lines
+/// computed from the in-memory transcript blocks only, no model call,
+/// no prompt-cache impact. Files touched come from tool-call arguments
+/// only (`"path"` fields): a file the model only talked about is not
+/// listed as touched.
+fn session_recap_lines(state: &TuiState) -> Vec<String> {
+    let mut users = 0usize;
+    let mut replies = 0usize;
+    let mut tool_calls = 0usize;
+    let mut tool_results = 0usize;
+    let mut tool_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut latest_prompt: Option<String> = None;
+    let mut latest_reply: Option<String> = None;
+    let first_line = |text: &str| -> String {
+        let first = text.lines().next().unwrap_or("").trim();
+        if first.chars().count() > 120 {
+            format!("{}...", first.chars().take(117).collect::<String>())
+        } else {
+            first.to_string()
+        }
+    };
+    for block in &state.blocks {
+        match &block.kind {
+            BlockKind::UserMessage(text) => {
+                users += 1;
+                latest_prompt = Some(first_line(text));
+            }
+            BlockKind::AssistantMessage(text) => {
+                replies += 1;
+                latest_reply = Some(first_line(text));
+            }
+            BlockKind::ToolCall { name, args, ok, .. } => {
+                tool_calls += 1;
+                if ok.is_some() {
+                    tool_results += 1;
+                }
+                *tool_counts.entry(name.clone()).or_insert(0) += 1;
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
+                    let path = parsed
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            parsed.get("paths").and_then(|v| {
+                                v.as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                            })
+                        });
+                    if let Some(path) = path {
+                        if !files.contains(&path) {
+                            files.push(path);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut top: Vec<(String, usize)> = tool_counts.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    top.truncate(5);
+    let mut lines = vec!["session recap:".to_string()];
+    lines.push(format!(
+        "  turns: {users} user / {replies} assistant  tool calls: {tool_calls}  tool results: {tool_results}"
+    ));
+    if top.is_empty() {
+        lines.push("  top tools: none yet".to_string());
+    } else {
+        lines.push(format!(
+            "  top tools: {}",
+            top.iter()
+                .map(|(n, c)| format!("{n} ({c})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if files.is_empty() {
+        lines.push("  files touched: none yet".to_string());
+    } else {
+        let shown: Vec<String> = files.iter().take(5).cloned().collect();
+        let extra = files.len().saturating_sub(5);
+        lines.push(format!(
+            "  files touched: {}{}",
+            shown.join(", "),
+            if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    lines.push(format!(
+        "  latest prompt: {}",
+        latest_prompt.unwrap_or_else(|| "-".to_string())
+    ));
+    lines.push(format!(
+        "  latest reply: {}",
+        latest_reply.unwrap_or_else(|| "-".to_string())
+    ));
+    lines
+}
+
 fn submit_text(
     state: &mut TuiState,
     session: &Arc<Session>,
@@ -14846,24 +15042,22 @@ fn submit_text(
 /// rewritten - and the discarded user message returns as the input draft
 /// so the turn can be redone. The marker write gates the truncation: if
 /// it fails, the view keeps the turn and says why.
+/// The most recent turn in the ledger's effective history: the turn the
+/// operator sees as last, since replay already honors earlier rewinds.
+fn last_ledger_turn_id(session: &Arc<Session>, run_id: &str) -> Option<String> {
+    session.supervisor.replay(run_id).ok().and_then(|entries| {
+        entries.iter().rev().find_map(|e| match &e.event {
+            RuntimeErrorEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+    })
+}
+
 fn do_rewind(state: &mut TuiState, session: &Arc<Session>) {
     let Some(offer) = state.rewind_offer.take() else {
         return;
     };
-    // Resolve the ledger turn id of the turn being rewound: the most
-    // recent TurnStarted in the effective history is the turn the operator
-    // sees as last (replay already honors earlier rewinds).
-    let turn_id = session
-        .supervisor
-        .replay(&state.session_id)
-        .ok()
-        .and_then(|entries| {
-            entries.iter().rev().find_map(|e| match &e.event {
-                RuntimeErrorEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
-                _ => None,
-            })
-        });
-    let Some(turn_id) = turn_id else {
+    let Some(turn_id) = last_ledger_turn_id(session, &state.session_id) else {
         state.add_status("rewind: no turn in ledger history, turn kept".to_string());
         return;
     };
@@ -14875,6 +15069,68 @@ fn do_rewind(state: &mut TuiState, session: &Arc<Session>) {
         1,
         &format!("turn {}", offer.turn_no),
     );
+}
+
+/// `/retry`: run the last message again. The last turn is rewound first
+/// (ledger marker, live view truncated to just after the last user
+/// message), then the same text is sent as a fresh turn, so the model
+/// gets a second try at it with a clean context.
+fn do_retry(state: &mut TuiState, session: &Arc<Session>, tx: &std::sync::mpsc::Sender<TuiEvent>) {
+    if !state.ready {
+        state.add_status("a turn is already running - wait for it, then /retry".into());
+        return;
+    }
+    let Some(turn_id) = last_ledger_turn_id(session, &state.session_id) else {
+        state.add_status("nothing to retry - no turn yet".into());
+        return;
+    };
+    let Some(user_index) = state
+        .blocks
+        .iter()
+        .rposition(|b| matches!(b.kind, BlockKind::UserMessage(_)))
+    else {
+        state.add_status("nothing to retry - no turn yet".into());
+        return;
+    };
+    let Some(TranscriptBlock {
+        kind: BlockKind::UserMessage(text),
+    }) = state.blocks.get(user_index).cloned()
+    else {
+        state.add_status("nothing to retry - no turn yet".into());
+        return;
+    };
+    rewind_to_turn(state, session, &turn_id, user_index, 1, "turn for retry");
+    state.blocks.pop();
+    state.set_composer_text(String::new());
+    state.add_user_message(text.clone());
+    state.add_status("retrying the last message".into());
+    start_turn(state, session, tx, text);
+}
+
+/// `/stop`: interrupt the running turn, then end this session's running
+/// background processes and background subagents. Nothing is cleared:
+/// the transcript stays, and the next message starts fresh.
+fn do_stop(state: &mut TuiState, session: &Arc<Session>, _tx: &std::sync::mpsc::Sender<TuiEvent>) {
+    if state.ready
+        && state.active_run.is_none()
+        && state.bg_tasks.iter().all(|t| !t.status.is_active())
+    {
+        state.add_status("nothing running to stop".into());
+        return;
+    }
+    // Stop the running turn. The interrupt target is the visible run;
+    // when the view and the runtime disagree, the runtime's epoch gate
+    // refuses a stale id rather than canceling a newer turn.
+    if let Some(id) = state.active_run.clone() {
+        session.cancel_current_run(&id, "stopped by operator");
+    }
+    // Keep the goal loop from auto-continuing into a turn the operator
+    // just stopped: a stop is a stop.
+    state.interrupted = true;
+    for task in &state.bg_tasks {
+        task.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    state.add_status("stopped the running turn and background tasks".into());
 }
 
 /// Shared rewind core for double-Esc rewind and `/restore`.
@@ -14922,7 +15178,7 @@ pub(crate) fn rewind_to_turn(
     state.scroll_to_bottom();
     state.status_line = "ready".into();
     state.add_status(format!(
-        "↩ rewound {label} - hidden from view; ledger keeps full history"
+        "↩ rewound {label} - removed from this conversation; ledger keeps full history"
     ));
 }
 
@@ -18238,31 +18494,6 @@ fn do_send(state: &mut TuiState, arg: &str) {
 /// already understands. Kept out of `COMMANDS` so it never appears in help,
 /// the palette, or Tab completion.
 fn normalize_command_alias(cmd: &str) -> Option<String> {
-    if let Some(rest) = cmd.strip_prefix("/plugin ") {
-        let rest = rest.trim_start();
-        // `install` is an alias for `import` (Claude Code's spelling), so
-        // `/plugin install <url>` must not fall through to the install
-        // shorthand below, which would treat `install` as the target.
-        let rest = if rest == "install" {
-            "import"
-        } else if let Some(r) = rest.strip_prefix("install ") {
-            return Some(format!("/plugins import {}", r.trim_start()));
-        } else {
-            rest
-        };
-        // Import/search keep their old spellings; any other argument is the
-        // install shorthand (`/plugin clawhub:foo` or `/plugin <github-url>`).
-        let normalized = if rest == "import"
-            || rest.starts_with("import ")
-            || rest == "search"
-            || rest.starts_with("search ")
-        {
-            format!("/plugins {rest}")
-        } else {
-            format!("/plugins import {rest}")
-        };
-        return Some(normalized);
-    }
     if cmd == "/quit" {
         return Some("/exit".into());
     }
@@ -18906,18 +19137,76 @@ fn handle_slash_inner(
             .ok()
             .flatten()
             .unwrap_or_else(|| "new".into());
-        match supervisor
+        let (provider, model) = session.default_model();
+        let profile = session
+            .agent()
+            .map(|a| a.profile().name.clone())
+            .unwrap_or_default();
+        let workspace = session.workspace_root().display().to_string();
+        let budget = session.budget_snapshot();
+        let title = supervisor
             .ledger_title(&id)
             .ok()
             .flatten()
-            .filter(|t| !t.is_empty())
-        {
-            Some(title) => state.add_status(format!("run {id} ({status}) - {title}")),
-            None => state.add_status(format!("run {id} ({status})")),
+            .filter(|t| !t.is_empty());
+        let created = supervisor
+            .ledger_list_runs(usize::MAX)
+            .ok()
+            .and_then(|runs| runs.into_iter().find(|r| r.0 == id))
+            .map(|r| r.2);
+        let updated = session
+            .supervisor
+            .replay(&id)
+            .ok()
+            .and_then(|e| e.last().map(|last| last.ts_ms));
+        let tokens_total = state.session_tokens;
+        let cost = state.cost_cents;
+        let running = if state.ready {
+            "idle".to_string()
+        } else {
+            "running".to_string()
+        };
+        state.add_status(format!("session: {id}"));
+        state.add_status(format!(
+            "model: {provider}/{model}  profile: {profile}  agent: {running}"
+        ));
+        if let Some(title) = title {
+            state.add_status(format!("title: {title}"));
         }
+        state.add_status(format!(
+            "working directory: {workspace}  budget: {} max turns, {} max goal turns",
+            budget.max_turns, budget.max_goal_turns
+        ));
+        if let Some(created) = created {
+            state.add_status(format!(
+                "created: {} ({})",
+                fmt_day(created),
+                fmt_age(created)
+            ));
+        }
+        if let Some(updated) = updated {
+            state.add_status(format!(
+                "updated: {} ({})",
+                fmt_day(updated),
+                fmt_age(updated)
+            ));
+        }
+        state.add_status(format!("tokens: {tokens_total} total  cost: {cost} cents"));
+        state.add_status(format!("run {id} ({status})"));
         if let Ok(attempts) = session.supervisor.model_attempts(&id) {
             state.add_status(attempts_line(&attempts));
         }
+        for line in session_recap_lines(state) {
+            state.add_status(line);
+        }
+        // Pantheon has no Docker egress proxy setting: no `[docker]`
+        // block, no proxy bootstrap, only the unrelated `[browser]
+        // proxy_server` and `[egress]` allowlist. Say so plainly rather
+        // than inventing proxy state.
+        state.add_status(
+            "docker egress proxy: not configured (Pantheon has no docker egress proxy setting)"
+                .into(),
+        );
         // Diagnostics live here and only here: health alerts (failing MCP, dead
         // gateway, overdue jobs) and tool-registration diagnostics (unknown providers,
         // registration failures), computed fresh on demand. A missing optional
@@ -19079,17 +19368,15 @@ fn handle_slash_inner(
         refresh_tabs(state, session);
         return;
     }
-    if cmd == "/rewind" || cmd == "/undo" {
-        // `/undo` is the friendly alias: undoing the last response is
-        // exactly what rewind does. Same confirm flow as double-Esc on an
-        // idle session: the ledger is append-only, so rewind hides the
-        // last turn from the live view behind a rewind marker instead of
-        // rewriting history.
+    if cmd == "/rewind" {
+        // Same confirm flow as double-Esc on an idle session: the ledger
+        // is append-only, so rewind hides the last turn from the live
+        // view behind a rewind marker instead of rewriting history.
         if !state.ready || state.active_run.is_some() || state.pending_approval.is_some() {
             // rewind_candidate() also returns None while a turn runs,
             // but "no finished turn to undo" then lies when finished
             // turns exist: say to wait instead.
-            state.add_status("/undo: wait for the running turn to finish".into());
+            state.add_status("/rewind: wait for the running turn to finish".into());
             return;
         }
         match state.rewind_candidate() {
@@ -19097,8 +19384,44 @@ fn handle_slash_inner(
                 state.rewind_offer = Some(offer);
                 state.status_line = "rewind last turn? [y]es [n]o".into();
             }
+            None => state.add_status("/rewind: no finished turn to rewind".into()),
+        }
+        return;
+    }
+    if cmd == "/undo" {
+        // `/undo` removes the last exchange at once, no confirm: the
+        // exchange leaves the model's context (the rewind marker), the
+        // user message comes back as the draft, and the ledger keeps
+        // the full history.
+        if !state.ready || state.active_run.is_some() || state.pending_approval.is_some() {
+            state.add_status("/undo: wait for the running turn to finish".into());
+            return;
+        }
+        let Some(turn_id) = last_ledger_turn_id(session, &state.session_id) else {
+            state.add_status("/undo: no finished turn to undo".into());
+            return;
+        };
+        match state.rewind_candidate() {
+            Some(offer) => {
+                rewind_to_turn(
+                    state,
+                    session,
+                    &turn_id,
+                    offer.block_index,
+                    1,
+                    &format!("turn {}", offer.turn_no),
+                );
+            }
             None => state.add_status("/undo: no finished turn to undo".into()),
         }
+        return;
+    }
+    if cmd == "/retry" {
+        do_retry(state, session, tx);
+        return;
+    }
+    if cmd == "/stop" {
+        do_stop(state, session, tx);
         return;
     }
     if cmd == "/checkpoint" || cmd.starts_with("/checkpoint ") {
@@ -19149,9 +19472,11 @@ fn handle_slash_inner(
         crate::plugin_remote::do_plugins(state, cmd);
         return;
     }
-    if cmd == "/plugin" {
+    if cmd == "/plugin" || cmd.starts_with("/plugin ") {
+        // `/plugin` is removed: `/plugins` is the surface now. Say so
+        // and point at the replacement form, never run anything.
         state.add_status(
-            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] (install is an alias for import; or /plugin <url|slug>)"
+            "/plugin is removed - use /plugins install <url|slug>, /plugins update [name], /plugins on|off <name>, /plugins list [text], /plugins search <query>"
                 .into(),
         );
         return;
@@ -19170,8 +19495,12 @@ fn handle_slash_inner(
         );
         return;
     }
-    if cmd == "/queue" || cmd.starts_with("/queue ") {
-        do_queue(state, cmd.strip_prefix("/queue").unwrap_or(""));
+    if cmd == "/queue" || cmd.starts_with("/queue ") || cmd == "/q" || cmd.starts_with("/q ") {
+        let arg = cmd
+            .strip_prefix("/queue")
+            .or_else(|| cmd.strip_prefix("/q"))
+            .unwrap_or("");
+        do_queue(state, session, tx, arg);
         return;
     }
     if cmd == "/fork" || cmd.starts_with("/fork ") {
@@ -23546,7 +23875,7 @@ mod slash_help_tests {
             "/deny",
             "/oauth",
             "/plugins",
-            "/plugin",
+            "/plugins install",
             "/exit",
             "/sessions",
             "/agent soul",
@@ -24365,6 +24694,259 @@ mod slash_dispatch_tests {
             Some(BlockKind::Status(t)) if t.contains("resumed other-run")
         ));
     }
+    // ---- Phase 1 slash commands -------------------------------------
+
+    #[test]
+    fn plugin_typed_replies_with_the_plugins_form_and_runs_nothing() {
+        let (mut s, sess, tx) = fixture("plugin-removed");
+        for cmd in [
+            "/plugin",
+            "/plugin install clawhub:redis",
+            "/plugin import https://example.com/x",
+        ] {
+            let lines = run(&mut s, &sess, &tx, cmd);
+            let joined = lines.join("\n");
+            assert!(joined.contains("/plugin is removed"), "{cmd}: {joined}");
+            assert!(joined.contains("/plugins install"), "{cmd}: {joined}");
+        }
+    }
+
+    #[test]
+    fn plugins_on_off_unknown_name_says_so() {
+        let (mut s, sess, tx) = fixture("plugins-toggle");
+        let lines = run(&mut s, &sess, &tx, "/plugins off not-a-plugin");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("no plugin named 'not-a-plugin'"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn plugins_list_reports_the_on_disk_view() {
+        let (mut s, sess, tx) = fixture("plugins-list");
+        let lines = run(&mut s, &sess, &tx, "/plugins list");
+        let joined = lines.join("\n");
+        assert!(
+            joined.starts_with("plugins (") || joined.contains("no plugins installed"),
+            "{joined}"
+        );
+    }
+
+    /// A finished turn in the live view and in the ledger, so `/retry`
+    /// and `/undo` have a last exchange to work on.
+    fn finished_exchange(s: &mut TuiState, sess: &Arc<Session>) {
+        s.add_user_message("hello".into());
+        s.blocks.push(TranscriptBlock {
+            kind: BlockKind::AssistantMessage("hi there".into()),
+        });
+        s.turns_completed = 1;
+        sess.supervisor
+            .emit(RuntimeErrorEvent::TurnStarted {
+                run_id: s.session_id.clone(),
+                turn_id: "turn-1".into(),
+            })
+            .expect("ledger turn");
+    }
+
+    #[test]
+    fn retry_resends_the_last_message() {
+        let (mut s, sess, tx) = fixture("retry");
+        finished_exchange(&mut s, &sess);
+        let lines = run(&mut s, &sess, &tx, "/retry");
+        let joined = lines.join("\n");
+        assert!(joined.contains("retrying the last message"), "{joined}");
+        assert!(
+            !s.blocks.iter().any(|b| matches!(
+                &b.kind,
+                BlockKind::AssistantMessage(t) if t == "hi there"
+            )),
+            "the old assistant reply is gone"
+        );
+        assert!(
+            s.blocks.iter().any(|b| matches!(
+                &b.kind,
+                BlockKind::UserMessage(t) if t == "hello"
+            )),
+            "the user message is back as a fresh turn"
+        );
+        assert!(!s.ready, "the retried turn started");
+    }
+
+    #[test]
+    fn retry_with_nothing_to_retry_says_so() {
+        let (mut s, sess, tx) = fixture("retry-none");
+        let lines = run(&mut s, &sess, &tx, "/retry");
+        assert!(lines.join("\n").contains("nothing to retry"), "{lines:?}");
+        s.ready = false;
+        let lines = run(&mut s, &sess, &tx, "/retry");
+        assert!(lines.join("\n").contains("wait for it"), "{lines:?}");
+    }
+
+    #[test]
+    fn undo_removes_the_last_exchange() {
+        let (mut s, sess, tx) = fixture("undo");
+        finished_exchange(&mut s, &sess);
+        let lines = run(&mut s, &sess, &tx, "/undo");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("removed from this conversation"),
+            "{joined}"
+        );
+        assert!(
+            !s.blocks
+                .iter()
+                .any(|b| matches!(&b.kind, BlockKind::AssistantMessage(_))),
+            "the assistant reply is gone"
+        );
+        assert_eq!(s.input, "hello", "the user text comes back as the draft");
+        assert_eq!(s.turns_completed, 0);
+    }
+
+    #[test]
+    fn undo_while_running_says_wait() {
+        let (mut s, sess, tx) = fixture("undo-busy");
+        s.ready = false;
+        let lines = run(&mut s, &sess, &tx, "/undo");
+        assert!(
+            lines.join("\n").contains("wait for the running turn"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn stop_when_idle_says_nothing_running() {
+        let (mut s, sess, tx) = fixture("stop-idle");
+        let lines = run(&mut s, &sess, &tx, "/stop");
+        assert!(
+            lines.join("\n").contains("nothing running to stop"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn stop_cancels_the_running_turn_and_bg_tasks() {
+        let (mut s, sess, tx) = fixture("stop-busy");
+        s.ready = false;
+        s.active_run = Some("test-session".into());
+        let mut task = crate::session::bg::BgTask::new(
+            1,
+            "do the thing",
+            "bg-1".into(),
+            "test-session".into(),
+        );
+        task.mark_running();
+        s.bg_tasks.push(task);
+        let lines = run(&mut s, &sess, &tx, "/stop");
+        assert!(
+            lines.join("\n").contains("stopped the running turn"),
+            "{lines:?}"
+        );
+        assert!(s.interrupted, "a stop is a stop: no auto-continue");
+        assert!(
+            s.bg_tasks[0]
+                .cancel
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "the bg task's own cancel token is set"
+        );
+    }
+
+    #[test]
+    fn queue_round_trip_while_busy() {
+        let (mut s, sess, tx) = fixture("queue-roundtrip");
+        s.ready = false;
+        let lines = run(&mut s, &sess, &tx, "/queue first prompt");
+        assert!(lines.join("\n").contains("queued #1"), "{lines:?}");
+        run(&mut s, &sess, &tx, "/queue second prompt");
+        run(&mut s, &sess, &tx, "/queue");
+        let all = all_lines(&s).join("\n");
+        assert!(all.contains("queued (2):"), "{all}");
+        assert!(all.contains("1. first prompt"), "{all}");
+        assert!(all.contains("2. second prompt"), "{all}");
+        let lines = run(&mut s, &sess, &tx, "/queue edit 2 rewritten");
+        assert!(lines.join("\n").contains("queued 2 updated"), "{lines:?}");
+        let lines = run(&mut s, &sess, &tx, "/queue move 2 1");
+        assert!(
+            lines
+                .join("\n")
+                .contains("moved queued prompt 2 to position 1"),
+            "{lines:?}"
+        );
+        let lines = run(&mut s, &sess, &tx, "/queue rm 2");
+        assert!(
+            lines.join("\n").contains("dropped queued prompt 2"),
+            "{lines:?}"
+        );
+        let lines = run(&mut s, &sess, &tx, "/queue clear");
+        assert!(lines.join("\n").contains("queue cleared"), "{lines:?}");
+        run(&mut s, &sess, &tx, "/queue");
+        assert!(all_lines(&s).join("\n").contains("queue is empty"));
+    }
+
+    #[test]
+    fn queue_add_force_queues_a_management_word() {
+        let (mut s, sess, tx) = fixture("queue-add");
+        s.ready = false;
+        let lines = run(&mut s, &sess, &tx, "/queue add steer left");
+        assert!(lines.join("\n").contains("queued #1"), "{lines:?}");
+        let lines = run(&mut s, &sess, &tx, "/queue steer left");
+        assert!(
+            lines.join("\n").contains("is a management word"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn queue_prompt_while_idle_starts_at_once() {
+        let (mut s, sess, tx) = fixture("queue-idle");
+        let lines = run(&mut s, &sess, &tx, "/queue do it now");
+        assert!(
+            lines.join("\n").contains("queued prompt started"),
+            "{lines:?}"
+        );
+        assert!(!s.ready, "the turn started at once");
+    }
+
+    #[test]
+    fn steer_when_idle_says_nothing_to_steer() {
+        let (mut s, sess, tx) = fixture("steer-idle");
+        let lines = run(&mut s, &sess, &tx, "/steer go left");
+        assert!(lines.join("\n").contains("nothing to steer"), "{lines:?}");
+        assert!(sess.drain_steers().is_empty());
+    }
+
+    #[test]
+    fn steer_while_running_lands_in_the_session() {
+        let (mut s, sess, tx) = fixture("steer-busy");
+        s.ready = false;
+        // Steering sets the status line, not a block: drive the entry
+        // directly instead of through the block-returning helper.
+        handle_slash(&mut s, &sess, "/steer go left", &tx);
+        assert!(
+            s.status_line.contains("steering the running turn"),
+            "{}",
+            s.status_line
+        );
+        assert_eq!(sess.drain_steers(), vec!["go left".to_string()]);
+    }
+
+    #[test]
+    fn status_bare_shows_session_info_recap_and_proxy_line() {
+        let (mut s, sess, tx) = fixture("status-bare");
+        s.add_user_message("hello".into());
+        s.blocks.push(TranscriptBlock {
+            kind: BlockKind::AssistantMessage("hi".into()),
+        });
+        run(&mut s, &sess, &tx, "/status");
+        let all = all_lines(&s).join("\n");
+        assert!(all.contains("session: test-session"), "{all}");
+        assert!(all.contains("model: test/test"), "{all}");
+        assert!(all.contains("session recap:"), "{all}");
+        assert!(all.contains("turns: 1 user / 1 assistant"), "{all}");
+        assert!(all.contains("latest prompt: hello"), "{all}");
+        assert!(all.contains("latest reply: hi"), "{all}");
+        assert!(all.contains("docker egress proxy: not configured"), "{all}");
+    }
 }
 
 #[cfg(test)]
@@ -24672,51 +25254,30 @@ mod palette_tests {
     fn plugin_and_plugins_have_distinct_meanings() {
         let all = palette("").filtered();
         assert!(all.iter().any(|(n, _)| n == "/plugins"));
-        // `/plugin` has no bare entry, so it takes the description of its
-        // only usage form.
-        let plugin = all
-            .iter()
-            .find(|(n, _)| n == "/plugin")
-            .map(|(_, d)| d.as_str());
-        assert_eq!(
-            plugin,
-            Some("Install a plugin from a URL or clawhub slug"),
-            "{all:?}"
-        );
+        // `/plugin` is removed, not aliased: it is not offered anywhere.
+        assert!(all.iter().all(|(n, _)| n != "/plugin"));
+        // The install form is listed in help under `/plugins`.
+        let joined = help_lines(HelpTier::All).join("\n");
+        assert!(joined.contains("/plugins install"), "{joined}");
     }
 
     #[test]
     fn consolidated_aliases_still_resolve() {
+        // `/plugin` is removed, not aliased: no spelling of it resolves.
+        assert_eq!(normalize_command_alias("/plugin search redis"), None);
         assert_eq!(
-            normalize_command_alias("/plugin search redis").as_deref(),
-            Some("/plugins search redis")
+            normalize_command_alias("/plugin import clawhub:redis"),
+            None
         );
         assert_eq!(
-            normalize_command_alias("/plugin import clawhub:redis").as_deref(),
-            Some("/plugins import clawhub:redis")
+            normalize_command_alias("/plugin install https://github.com/obra/superpowers"),
+            None
         );
         assert_eq!(
-            normalize_command_alias("/plugin install https://github.com/obra/superpowers")
-                .as_deref(),
-            Some("/plugins import https://github.com/obra/superpowers")
+            normalize_command_alias("/plugin install clawhub:redis"),
+            None
         );
-        assert_eq!(
-            normalize_command_alias("/plugin install https://github.com/obra/superpowers --ref v1")
-                .as_deref(),
-            Some("/plugins import https://github.com/obra/superpowers --ref v1")
-        );
-        assert_eq!(
-            normalize_command_alias("/plugin install clawhub:redis").as_deref(),
-            Some("/plugins import clawhub:redis")
-        );
-        assert_eq!(
-            normalize_command_alias("/plugin install").as_deref(),
-            Some("/plugins import")
-        );
-        assert_eq!(
-            normalize_command_alias("/plugin clawhub:redis").as_deref(),
-            Some("/plugins import clawhub:redis")
-        );
+        assert_eq!(normalize_command_alias("/plugin clawhub:redis"), None);
         assert_eq!(normalize_command_alias("/plugin"), None);
         assert_eq!(
             normalize_command_alias("/agent soul set be kind").as_deref(),
@@ -25062,31 +25623,29 @@ mod palette_tests {
         let rows = p.filtered();
         assert_eq!(
             rows.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-            vec!["/import", "/plugin", "/migrate"],
-            "the /impor filter must offer exactly these three, in order"
+            vec!["/import", "/migrate"],
+            "the /impor filter must offer exactly these two, in order"
         );
-        // Down once: /plugin, and the composer text follows it.
-        assert_eq!(p.scroll_to(1).as_deref(), Some("/plugin"));
+        // Down once: /migrate, and the composer text follows it.
+        assert_eq!(p.scroll_to(1).as_deref(), Some("/migrate"));
         assert!(p.followed, "scrolling must mark the row as followed");
         assert_eq!(p.sel, 1);
         // The filter is untouched, so the list is still the same
-        // three rows and scrolling back still sees them.
+        // two rows and scrolling back still sees them.
         assert_eq!(
             p.filtered()
                 .iter()
                 .map(|(n, _)| n.as_str())
                 .collect::<Vec<_>>(),
-            vec!["/import", "/plugin", "/migrate"]
+            vec!["/import", "/migrate"]
         );
-        // Down again: /migrate.
-        assert_eq!(p.scroll_to(1).as_deref(), Some("/migrate"));
-        // Up: back to /plugin, not stuck on the narrowed list.
-        assert_eq!(p.scroll_to(-1).as_deref(), Some("/plugin"));
+        // Up: back to /import, not stuck on the narrowed list.
+        assert_eq!(p.scroll_to(-1).as_deref(), Some("/import"));
         // Enter after scrolling runs the row, it does not complete
         // it first: the composer already holds it.
         assert_eq!(
             p.enter_after_scroll(),
-            super::PaletteEnter::Run("/plugin".to_string())
+            super::PaletteEnter::Run("/import".to_string())
         );
         // Typing resumes filtering: the follow lapses.
         p.resume_typing();
@@ -25095,7 +25654,7 @@ mod palette_tests {
 
     #[test]
     fn enter_after_scrolling_runs_the_row_not_the_typed_text() {
-        // Typing `/plugin` and scrolling to `/canvas-plugin` must
+        // Typing `/plugins` and scrolling to `/canvas-plugin` must
         // run the row under the cursor, not the exact typed name.
         // `/canvas-plugin` is a skill row, so the palette under
         // test carries it as an installed skill, as the real one
@@ -25112,10 +25671,9 @@ mod palette_tests {
         let rows = p.filtered();
         assert_eq!(
             rows.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
-            vec!["/plugins", "/plugin", "/canvas-plugin"],
-            "the /plugin filter must offer exactly these three, in order"
+            vec!["/plugins", "/canvas-plugin"],
+            "the /plugin filter must offer exactly these two, in order"
         );
-        assert_eq!(p.scroll_to(1).as_deref(), Some("/plugin"));
         assert_eq!(p.scroll_to(1).as_deref(), Some("/canvas-plugin"));
         assert_eq!(
             p.enter_after_scroll(),
@@ -26159,18 +26717,16 @@ mod goal_criteria_dispatch_tests {
 
     #[test]
     fn unlisted_verbs_are_rejected_not_set_as_goal_text() {
-        // Umar's list is exactly: /goal, /goal start, clear, pause,
-        // stop, cancel (plus pre-existing criteria and iterations).
-        // gate and draft were never asked for; resume, status, show,
-        // continue, unpause and -- were not asked for either. None of
-        // them may become a goal literally named after the verb.
+        // The goal verbs are: /goal, /goal start, resume, status, clear,
+        // pause, stop, cancel, add, subgoals, remove (plus pre-existing
+        // criteria and iterations). gate, draft, show, continue, unpause
+        // and -- were never asked for. None of them may become a goal
+        // literally named after the verb.
         let (mut s, sess, tx) = fixture("unlisted");
         run(&mut s, &sess, &tx, "/goal ship the feature");
         for cmd in [
             "/goal gate add cargo test",
             "/goal draft ship it",
-            "/goal resume",
-            "/goal status",
             "/goal show",
             "/goal continue",
             "/goal unpause",
@@ -26374,17 +26930,86 @@ mod goal_criteria_dispatch_tests {
         let verbs = super::arg_completion_candidates("/goal", None);
         for verb in [
             "start",
+            "resume",
+            "status",
             "cancel",
             "pause",
             "stop",
             "clear",
             "iterations",
             "criteria",
+            "add",
+            "subgoals",
+            "remove",
         ] {
             assert!(
                 verbs.contains(&verb.to_string()),
                 "{verb} must be a Tab completion for /goal: {verbs:?}"
             );
+        }
+    }
+
+    #[test]
+    fn goal_status_resume_add_subgoals_remove_round_trip() {
+        let (mut s, sess, tx) = fixture("goal-verbs");
+        let text = run(&mut s, &sess, &tx, "/goal status");
+        assert!(text.contains("no active goal"), "{text}");
+        run(&mut s, &sess, &tx, "/goal ship the feature");
+        let text = run(&mut s, &sess, &tx, "/goal status");
+        assert!(text.contains("goal: ship the feature"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/goal add tests pass | cargo test");
+        assert!(text.contains("criterion 1 added"), "{text}");
+        assert_eq!(s.goal.as_ref().unwrap().criteria.len(), 1);
+        assert_eq!(sess.goal().unwrap().criteria.len(), 1);
+        let text = run(&mut s, &sess, &tx, "/goal subgoals");
+        assert!(text.contains("tests pass"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/goal add docs updated | ls README.md");
+        assert!(text.contains("criterion 2 added"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/goal remove 1");
+        assert!(text.contains("removed subgoal 1"), "{text}");
+        assert_eq!(s.goal.as_ref().unwrap().criteria.len(), 1);
+        assert_eq!(sess.goal().unwrap().criteria.len(), 1);
+        assert_eq!(
+            sess.goal().unwrap().criteria[0].claim,
+            "docs updated",
+            "the runtime and the TUI stay in sync"
+        );
+        let text = run(&mut s, &sess, &tx, "/goal remove 9");
+        assert!(text.contains("/goal remove"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/goal remove all");
+        assert!(text.contains("removed all 1 subgoal(s)"), "{text}");
+        assert!(s.goal.as_ref().unwrap().criteria.is_empty());
+        assert!(sess.goal().unwrap().criteria.is_empty());
+    }
+
+    #[test]
+    fn goal_resume_restarts_a_paused_goal() {
+        let (mut s, sess, tx) = fixture("goal-resume");
+        run(&mut s, &sess, &tx, "/goal ship the feature");
+        run(&mut s, &sess, &tx, "/goal pause");
+        assert!(s.goal.as_ref().unwrap().paused);
+        let text = run(&mut s, &sess, &tx, "/goal resume");
+        assert!(
+            text.contains("Resumed the goal: ship the feature"),
+            "{text}"
+        );
+        assert!(!s.goal.as_ref().unwrap().paused);
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 0);
+    }
+
+    #[test]
+    fn goal_clear_cancel_stop_all_end_the_goal() {
+        for (verb, expect) in [
+            ("clear", "Cleared the goal"),
+            ("cancel", "Cancelled the goal: ship the feature"),
+            ("stop", "Stopped the goal: ship the feature"),
+        ] {
+            let (mut s, sess, tx) = fixture(&format!("goal-{verb}"));
+            run(&mut s, &sess, &tx, "/goal ship the feature");
+            let text = run(&mut s, &sess, &tx, &format!("/goal {verb}"));
+            assert!(text.contains(expect), "{verb}: {text}");
+            assert!(s.goal.is_none());
+            assert!(sess.goal().is_none());
         }
     }
 }
@@ -27404,5 +28029,4 @@ mod skills_panel_tabs_tests {
             })
             .collect()
     }
-
 }
