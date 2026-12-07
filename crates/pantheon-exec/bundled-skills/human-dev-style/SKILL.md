@@ -46,4 +46,5 @@ Pitfalls:
 - A history rewrite keeps the code style untouched and the sole author intact, backed up with `git bundle` before the rewrite and verified after.
 
 ## Anti-criteria
-- Never push a commit with an essay body or an AI-sounding conventional-plus-body message, and never reformat code as part of a message rewrite.
+- Never push a commit with an essay body or an AI-sounding conventional-plus-body message
+- Never reformat code as part of a message rewrite.

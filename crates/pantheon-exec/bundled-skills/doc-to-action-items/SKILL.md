@@ -51,4 +51,5 @@ file tools and pull those out. The reading is real; the judgment is yours.
 - A second reader with the same document can check each extracted item against its cited source line and find it there.
 
 ## Anti-criteria
-- Never invent an obligation, deadline, or owner the document does not state, and never soften binding language ("shall", "must") into a target or aim.
+- Never invent an obligation, deadline, or owner the document does not state
+- Never soften binding language ("shall", "must") into a target or aim.

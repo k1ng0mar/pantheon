@@ -21,4 +21,5 @@ Report cause and proof. Make no fix unless task authorizes implementation.
 - No product code is edited until one credible mechanism explains the observed evidence, and the report separates observed symptom from inferred cause.
 
 ## Anti-criteria
-- Never edit product code before the evidence names a cause, and never present an inferred cause as an observed fact.
+- Never edit product code before the evidence names a cause
+- Never present an inferred cause as an observed fact.

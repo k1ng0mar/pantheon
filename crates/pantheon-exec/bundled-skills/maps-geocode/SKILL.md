@@ -61,4 +61,5 @@ surveyed or a route time as guaranteed.
 - Nominatim is queried at most once per second with a real User-Agent identifying Pantheon, and an address is geocoded once and its coordinates reused.
 
 ## Anti-criteria
-- Never bulk-geocode or hammer the public Nominatim/OSRM/GeoNames servers, and never retry in a loop after a 429 or 403; stop and report it.
+- Never bulk-geocode or hammer the public Nominatim/OSRM/GeoNames servers
+- Never retry in a loop after a 429 or 403; stop and report it.

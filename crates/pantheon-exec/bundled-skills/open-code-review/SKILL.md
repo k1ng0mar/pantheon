@@ -1,5 +1,6 @@
 ---
 name: open-code-review
+origin: bundled
 description: "AI-powered code review with deterministic engineering and LLM hybrid. Reviews git diffs, scans entire files, and produces structured line-level comments. Use when reviewing code changes, auditing unfamiliar codebases, or performing security reviews. Supports delegation mode where the host agent performs the review itself."
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion, Agent, WebFetch
 ---

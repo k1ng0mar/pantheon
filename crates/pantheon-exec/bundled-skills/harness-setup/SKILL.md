@@ -61,4 +61,5 @@ End with the one recommendation worth doing first, and why that one.
 - Nothing is installed, enabled, approved, or written during the pass; the repo is unchanged afterwards.
 
 ## Anti-criteria
-- Never install, enable, approve, or write config on the strength of a recommendation, and never claim an automation is running when it has only been proposed.
+- Never install, enable, approve, or write config on the strength of a recommendation
+- Never claim an automation is running when it has only been proposed.

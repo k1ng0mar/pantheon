@@ -1,5 +1,6 @@
 ---
 name: reverse-engineer-anything
+origin: bundled
 description: "Reverse engineer binaries, applications, and runtime behavior with agents. Connects to Hopper, Ghidra, or IDA Pro for native binary analysis, and supports JavaScript/Electron app inspection, .NET assembly analysis, and website investigation. Use when you need to understand how a feature works without source code, analyze a binary or app, or investigate runtime behavior."
 ---
 

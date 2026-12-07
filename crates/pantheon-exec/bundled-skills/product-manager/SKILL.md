@@ -1,5 +1,6 @@
 ---
 name: product-manager
+origin: bundled
 description: Interview the user, write a product requirements document, then hold the build to it. Use before any code is written, when someone says "before we build", "write a PRD", "write a spec", "what are we actually building", or "scope this", and whenever a brief is vague enough that two people would build different things from it. Produces non-goals, numbered falsifiable acceptance criteria, and a change log so scope cannot grow in silence.
 ---
 

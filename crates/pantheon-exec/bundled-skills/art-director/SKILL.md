@@ -1,5 +1,6 @@
 ---
 name: art-director
+origin: bundled
 description: Art-directs web pages the way an editorial designer would, with real typographic scale contrast, a committed grid, one accent colour and one signature motion. Use when designing or redesigning a page, building a landing page, hero or marketing section, choosing type, grid, colour or animation, or when someone says the layout looks generic, looks like a template, looks like Bootstrap, feels flat, or needs art direction. Not for backend or component logic.
 ---
 

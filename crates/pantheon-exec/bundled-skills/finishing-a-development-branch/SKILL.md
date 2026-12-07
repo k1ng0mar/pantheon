@@ -95,4 +95,5 @@ them. Never `--force` on your own initiative.
 - A discarded branch is deleted only after the operator typed the exact word `discard` against a list of what will be removed.
 
 ## Anti-criteria
-- Never merge, push, open a PR, force-push, or discard work on the operator's behalf without their explicit choice, and never `--force` a cleanup on your own initiative.
+- Never merge, push, open a PR, force-push, or discard work on the operator's behalf without their explicit choice
+- Never `--force` a cleanup on your own initiative.

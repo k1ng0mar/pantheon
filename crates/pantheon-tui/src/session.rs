@@ -918,6 +918,11 @@ pub struct PanelState {
     /// look at `rows`.
     pub tabs: Vec<PanelTab>,
     pub active_tab: usize,
+    /// Live filter text for the skills panel, lowercased. `rows` is the
+    /// active tab's rows narrowed by it; `tabs` keeps the unfiltered rows,
+    /// so switching tabs re-applies the filter instead of losing it.
+    /// Empty for every other panel.
+    pub filter: String,
 }
 
 impl PanelState {
@@ -940,6 +945,78 @@ impl PanelState {
         self.active_tab = (self.active_tab as isize + n).rem_euclid(len) as usize;
         self.rows = self.tabs[self.active_tab].rows.clone();
         self.sel = 0;
+        self.apply_skill_filter();
+    }
+
+    /// The skills footer: keybinds only, never a diagnostic count. The
+    /// inspector carries the lint message for the selected skill.
+    fn skills_footer() -> String {
+        "← → tab · ↑↓ move · Enter run · Esc close".to_string()
+    }
+
+    /// Whether a skills row matches the live filter: the name or the
+    /// description contains it. `filter` is already lowercased.
+    fn skill_filter_matches(row: &PanelRow, filter: &str) -> bool {
+        filter.is_empty()
+            || row.label.to_lowercase().contains(filter)
+            || row.detail.to_lowercase().contains(filter)
+    }
+
+    /// Narrow `rows` to the active tab's rows matching `filter`. Only the
+    /// skills panel filters; other panels have no tabs worth narrowing and
+    /// an empty filter. With a filter set the footer says so when nothing
+    /// matches, so the empty list is never silent.
+    fn apply_skill_filter(&mut self) {
+        if self.kind != PanelKind::Skills || self.tabs.is_empty() {
+            return;
+        }
+        let tab_rows = self.tabs[self.active_tab].rows.clone();
+        self.rows = if self.filter.is_empty() {
+            tab_rows
+        } else {
+            tab_rows
+                .into_iter()
+                .filter(|r| Self::skill_filter_matches(r, &self.filter))
+                .collect()
+        };
+        if self.sel >= self.rows.len() {
+            self.sel = self.rows.len().saturating_sub(1);
+        }
+        if !self.filter.is_empty() {
+            self.status = if self.rows.is_empty() {
+                format!("no skill matches '{}' · Esc closes", self.filter)
+            } else {
+                Self::skills_footer()
+            };
+        }
+    }
+
+    /// Replace the live filter and show the narrowed list from the top.
+    fn set_skill_filter(&mut self, filter: String) {
+        self.filter = filter.to_lowercase();
+        self.sel = 0;
+        self.apply_skill_filter();
+    }
+
+    /// Type one character into the live filter. Skills only; other panels
+    /// ignore the keystroke.
+    fn push_skill_filter(&mut self, c: char) {
+        if self.kind != PanelKind::Skills {
+            return;
+        }
+        let mut next = self.filter.clone();
+        next.push(c);
+        self.set_skill_filter(next);
+    }
+
+    /// Delete the last filter character. Skills only.
+    fn pop_skill_filter(&mut self) {
+        if self.kind != PanelKind::Skills || self.filter.is_empty() {
+            return;
+        }
+        let mut next = self.filter.clone();
+        next.pop();
+        self.set_skill_filter(next);
     }
 }
 
@@ -952,17 +1029,23 @@ fn panel_tab_text(tab: &PanelTab) -> String {
 /// phone-width bar never pushes the list off screen. Returns tab indices
 /// in display order.
 fn panel_tab_window(tabs: &[PanelTab], active: usize, width: usize) -> Vec<usize> {
-    if tabs.is_empty() {
-        return Vec::new();
-    }
     let widths: Vec<usize> = tabs
         .iter()
         .map(|t| panel_tab_text(t).chars().count())
         .collect();
+    panel_tab_window_widths(&widths, active, width)
+}
+
+/// The same window over precomputed tab widths, so a filtered skills bar
+/// (whose counts are the narrowed ones) windows on what it shows.
+fn panel_tab_window_widths(widths: &[usize], active: usize, width: usize) -> Vec<usize> {
+    if widths.is_empty() {
+        return Vec::new();
+    }
     let sep = 3usize; // " · " between tabs
-    let total: usize = widths.iter().sum::<usize>() + sep.saturating_mul(tabs.len() - 1);
+    let total: usize = widths.iter().sum::<usize>() + sep.saturating_mul(widths.len() - 1);
     if total <= width {
-        return (0..tabs.len()).collect();
+        return (0..widths.len()).collect();
     }
     // Grow outwards from the active tab, left first, while the window fits.
     let mut start = active;
@@ -976,7 +1059,7 @@ fn panel_tab_window(tabs: &[PanelTab], active: usize, width: usize) -> Vec<usize
             used += sep + widths[start];
             progressed = true;
         }
-        if end < tabs.len() && used + sep + widths[end] <= width {
+        if end < widths.len() && used + sep + widths[end] <= width {
             used += sep + widths[end];
             end += 1;
             progressed = true;
@@ -6474,6 +6557,7 @@ fn plugin_panel() -> PanelState {
         total: 0,
         tabs: Vec::new(),
         active_tab: 0,
+        filter: String::new(),
     }
 }
 
@@ -6510,6 +6594,7 @@ fn tool_panel(session: &Arc<Session>) -> PanelState {
         total: 0,
         tabs: Vec::new(),
         active_tab: 0,
+        filter: String::new(),
     }
 }
 
@@ -6558,6 +6643,7 @@ fn import_sources_panel_at(session: &Arc<Session>, home: &std::path::Path) -> Pa
         total,
         tabs: Vec::new(),
         active_tab: 0,
+        filter: String::new(),
     }
 }
 
@@ -6619,6 +6705,7 @@ fn import_sessions_panel_at(
         total,
         tabs: Vec::new(),
         active_tab: 0,
+        filter: String::new(),
     }
 }
 
@@ -6671,12 +6758,16 @@ fn skill_tabs(rows: &[PanelRow], origins: &[String]) -> Vec<PanelTab> {
 }
 
 /// `/skills`: installed skills as a navigable read-only panel. Enter puts
-/// `/<name> ` in the composer, so running one is exactly typing it.
+/// `/<name> ` in the composer, so running one is exactly typing it. One
+/// row per skill: name, source, and a warning marker only where the skill
+/// is flagged. The full description and the complete lint message live in
+/// the inspector under the list, for the selected skill only.
 ///
 /// `filter` is already lowercased by the caller; `lint` narrows the list to
-/// the skills missing `## Ideal State` or `## Anti-criteria`, with the
-/// issues in the note column. Missing anatomy never stops a skill from
-/// running, so this is a marker and a lint view, never a refusal.
+/// the bundled skills missing `## Ideal State` or `## Anti-criteria`, with
+/// the issues in the note column. External skills do not require intent
+/// anatomy, so they are never flagged here. Missing anatomy never stops a
+/// skill from running, so this is a marker and a lint view, never a refusal.
 fn skills_panel(filter: &str) -> PanelState {
     let dd = crate::terminal::data_dir();
     let roots = crate::skills::extra_roots();
@@ -6685,25 +6776,17 @@ fn skills_panel(filter: &str) -> PanelState {
     let lint = filter == "lint";
     let mut rows: Vec<PanelRow> = Vec::new();
     let mut origins: Vec<String> = Vec::new();
-    let mut flagged = 0usize;
+    let bundled = skills.iter().filter(|s| s.meta.origin == "bundled").count();
     for s in &skills {
         let issues = pantheon_exec::skills::anatomy_issues(s);
-        if !issues.is_empty() {
-            flagged += 1;
-        }
         if lint && issues.is_empty() {
             continue;
         }
-        if !lint
-            && !filter.is_empty()
-            && !s.meta.name.to_lowercase().contains(filter)
-            && !s.meta.description.to_lowercase().contains(filter)
-        {
-            continue;
-        }
-        // The full description travels in `detail` now; the renderer wraps
-        // it to the panel width, at most three lines, instead of the old
-        // 70-character cut that clipped long descriptions mid-word.
+        // The full description travels in `detail`; the renderer shows it
+        // in the inspector, wrapped to at most three lines, instead of the
+        // old 70-character cut that clipped long descriptions mid-word.
+        // The lint text travels in `note` the same way: one warning marker
+        // on the row, the whole message in the inspector.
         let desc = s.meta.description.clone();
         let note = if !issues.is_empty() {
             issues
@@ -6725,39 +6808,26 @@ fn skills_panel(filter: &str) -> PanelState {
         });
     }
     let tabs = skill_tabs(&rows, &origins);
+    // The footer is keybinds only: the flagged count used to repeat here
+    // what every row already said, and the inspector now carries the lint
+    // message for the selected skill. Empty states keep their own line.
     let status = if rows.is_empty() {
         if lint {
-            format!(
-                "all {} skill(s) carry intent anatomy · Esc closes",
-                skills.len()
-            )
+            format!("all {bundled} bundled skill(s) carry intent anatomy · Esc closes")
         } else if skills.is_empty() {
             "no skills installed · Esc closes".to_string()
         } else {
             format!("no skill matches '{filter}' · Esc closes")
         }
-    } else if lint {
-        format!(
-            "{flagged} of {} skill(s) need intent anatomy · Esc closes",
-            skills.len()
-        )
-    } else if flagged > 0 {
-        format!(
-            "{} skill(s); {flagged} need intent anatomy (/skills lint) · ← → tabs · Esc closes",
-            rows.len()
-        )
     } else {
-        format!(
-            "enter fills /<name> · {} skill(s) · ← → tabs · Esc closes",
-            rows.len()
-        )
+        PanelState::skills_footer()
     };
-    PanelState {
+    let mut panel = PanelState {
         kind: PanelKind::Skills,
         title: if lint {
             "Skill anatomy".to_string()
         } else {
-            format!("Skills ({})", skills.len())
+            "Skills".to_string()
         },
         rows,
         sel: 0,
@@ -6765,7 +6835,14 @@ fn skills_panel(filter: &str) -> PanelState {
         total: 0,
         tabs,
         active_tab: 0,
+        filter: String::new(),
+    };
+    // An argument filter (`/skills <text>`) starts as the live filter, so
+    // typing on from there narrows the same list instead of rebuilding it.
+    if !lint && !filter.is_empty() {
+        panel.set_skill_filter(filter.to_string());
     }
+    panel
 }
 
 /// A skill description wrapped to `width` cells, at most three lines.
@@ -6802,46 +6879,77 @@ fn skill_desc_lines(desc: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// One skills-panel row as lines: the name and source tag on the first
-/// line, the description wrapped below it, at most three lines, then the
-/// lint note on its own dim line when the skill has one. `detail` is
-/// `[origin] description`, as `skills_panel` builds it.
-fn skill_row_lines(
+/// Split a skills row's `detail`, `[origin] description`, into its two
+/// halves. A row without the tag has no origin and the whole detail is
+/// the description.
+fn split_skill_detail(detail: &str) -> (&str, &str) {
+    match detail.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((origin, desc)) => (origin, desc.trim()),
+            None => ("", detail),
+        },
+        None => ("", detail),
+    }
+}
+
+/// One skills-panel row, one line: name, source tag, and a single amber
+/// warning marker when the skill carries a lint note. The description and
+/// the lint text moved to the inspector, so rows stop stacking on each
+/// other and eight or more fit on screen at once.
+fn skill_row_line(
     row: &PanelRow,
     inner: usize,
     selected: bool,
     th: &theme::Theme,
-) -> Vec<Line<'static>> {
+) -> Line<'static> {
     let marker = if selected { "›" } else { " " };
     let style = if selected {
         Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(th.body)
     };
-    let (origin, desc) = match row.detail.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((origin, desc)) => (origin, desc.trim()),
-            None => ("", row.detail.as_str()),
-        },
-        None => ("", row.detail.as_str()),
-    };
+    let (origin, _) = split_skill_detail(&row.detail);
+    let warn = !row.note.is_empty();
+    let head_w = inner.saturating_sub(if warn { 2 } else { 0 }).max(1);
     let header = if origin.is_empty() {
         format!("{marker} {}", row.label)
     } else {
         format!("{marker} {} [{origin}]", row.label)
     };
-    let mut lines = vec![Line::from(Span::styled(
-        clip_to_width(&header, inner),
-        style,
-    ))];
-    for chunk in skill_desc_lines(desc, inner.saturating_sub(2)) {
-        lines.push(Line::from(Span::styled(format!("  {chunk}"), style)));
+    let mut spans = vec![Span::styled(clip_to_width(&header, head_w), style)];
+    if warn {
+        spans.push(Span::styled(" ⚠", Style::default().fg(th.warning)));
+    }
+    Line::from(spans)
+}
+
+/// The inspector under the list: the selected skill's description, wrapped
+/// to at most three lines, then its complete lint message, wrapped whole.
+/// A clean skill shows its description only; a skill with no description
+/// and no lint shows nothing, so the list keeps the space.
+fn skill_inspector_lines(
+    row: &PanelRow,
+    inner: usize,
+    th: &theme::Theme,
+) -> Vec<Line<'static>> {
+    let (_, desc) = split_skill_detail(&row.detail);
+    let text_w = inner.saturating_sub(2).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for chunk in skill_desc_lines(desc, text_w) {
+        lines.push(Line::from(Span::styled(
+            format!("  {chunk}"),
+            Style::default().fg(th.body),
+        )));
     }
     if !row.note.is_empty() {
-        lines.push(Line::from(Span::styled(
-            clip_to_width(&format!("  {}", row.note), inner),
-            Style::default().fg(th.dim),
-        )));
+        let chunks = wrap_words(&row.note, text_w);
+        for (i, chunk) in chunks.iter().enumerate() {
+            let prefix = if i == 0 { "⚠ " } else { "  " };
+            lines.push(Line::from(Span::styled(
+                clip_to_width(&format!("{prefix}{chunk}"), inner),
+                Style::default().fg(th.warning),
+            )));
+        }
     }
     lines
 }
@@ -26338,6 +26446,7 @@ mod skills_panel_tabs_tests {
             total: 0,
             tabs,
             active_tab: 0,
+            filter: String::new(),
         }
     }
 
@@ -26479,6 +26588,7 @@ mod skills_panel_tabs_tests {
             total: 0,
             tabs,
             active_tab: 0,
+            filter: String::new(),
         };
         let lines = render_panel_at(p.clone(), 40, 24);
         let text = lines.join("\n");

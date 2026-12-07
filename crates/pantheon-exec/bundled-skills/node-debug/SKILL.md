@@ -64,4 +64,5 @@ the sandbox does not provide. This skill does not pretend otherwise.
 - Memory issues are diagnosed from a heap snapshot taken with `--heapsnapshot-near-heap-limit` and a SIGUSR2 trigger, naming the retainer.
 
 ## Anti-criteria
-- Never start `--inspect` or `--inspect-brk` and wait for a DevTools client that does not exist in the sandbox, and never trust step-debugger timing for async bugs.
+- Never start `--inspect` or `--inspect-brk` and wait for a DevTools client that does not exist in the sandbox
+- Never trust step-debugger timing for async bugs.

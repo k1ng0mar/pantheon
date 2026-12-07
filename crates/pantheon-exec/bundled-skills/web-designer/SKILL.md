@@ -1,5 +1,6 @@
 ---
 name: web-designer
+origin: bundled
 description: >
   Design and build websites, web apps and single components that look
   crafted by a top studio instead of AI slop, that move like award-winning

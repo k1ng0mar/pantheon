@@ -1,5 +1,6 @@
 ---
 name: app-designer
+origin: bundled
 description: >
   Design iPhone apps that look and feel like Apple Design Award work instead of
   AI slop. Interviews for the concept, explores three genuinely different

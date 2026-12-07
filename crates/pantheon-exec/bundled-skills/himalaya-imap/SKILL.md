@@ -59,4 +59,5 @@ so and stop rather than trying workarounds.
 - Every sent message was first shown to the user as a draft as text.
 
 ## Anti-criteria
-- Never send, flag, move, or delete mail without the user's explicit approval for that exact message and action, and never paste full message bodies into other tools or logs.
+- Never send, flag, move, or delete mail without the user's explicit approval for that exact message and action
+- Never paste full message bodies into other tools or logs.

@@ -48,4 +48,6 @@ anchored to something you can point at.
 - A reader can open each cited source and find the claim there.
 
 ## Anti-criteria
-- Never cite a source that was not opened, never cite a search-result snippet as a source, and never state an unverifiable claim as sourced fact.
+- Never cite a source that was not opened
+- Never cite a search-result snippet as a source
+- Never state an unverifiable claim as sourced fact.

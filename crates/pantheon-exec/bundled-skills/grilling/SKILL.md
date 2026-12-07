@@ -92,4 +92,6 @@ Decisions are the user's. Facts are yours.
 - Any fact needed for a question is looked up from the environment rather than asked of the user.
 
 ## Anti-criteria
-- Never act on the plan before the user confirms shared understanding, never treat silence as agreement, and never ask a question whose answer depends on a question still open in the same round.
+- Never act on the plan before the user confirms shared understanding
+- Never treat silence as agreement
+- Never ask a question whose answer depends on a question still open in the same round.

@@ -1,5 +1,6 @@
 ---
 name: code-reviewer
+origin: bundled
 description: Audits a codebase along seven named dimensions, proves every finding against a concrete failing input before reporting it, then fixes the survivors one at a time with a verification step after each. Use when asked to audit this codebase, find and fix what is broken, review before shipping, clean this up before release, or say what is wrong with this project.
 ---
 

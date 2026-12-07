@@ -68,4 +68,6 @@ builder could have answered in writing, the handoff failed.
 - The handoff covers exactly one task and lives with the task, not in a chat thread.
 
 ## Anti-criteria
-- Never write a handoff mid-task as a status update, never leave a section empty by omission, and never bundle multiple tasks into one handoff.
+- Never write a handoff mid-task as a status update
+- Never leave a section empty by omission
+- Never bundle multiple tasks into one handoff.

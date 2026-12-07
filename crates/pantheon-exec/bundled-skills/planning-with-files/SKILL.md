@@ -81,4 +81,5 @@ saves the next agent an hour.
 - Every error is logged to `progress.md` with what was tried and what happened, and no identical failure is retried a third time.
 
 ## Anti-criteria
-- Never edit the plan to match what happened instead of recording that it diverged, and never maintain planning files for a task small enough to hold in one context.
+- Never edit the plan to match what happened instead of recording that it diverged
+- Never maintain planning files for a task small enough to hold in one context.

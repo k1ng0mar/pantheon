@@ -63,4 +63,5 @@ should know about. A shortcut is fine; a silent shortcut is not.
 - Validation at a trust boundary, error handling, secret handling, the capability gate, and `--json` on read verbs all survive the shortcut.
 
 ## Anti-criteria
-- Never cut validation, error handling, secret handling, the capability gate, or `--json` on read verbs to make a change smaller, and never take a shortcut without reading the code it touches first.
+- Never cut validation, error handling, secret handling, the capability gate, or `--json` on read verbs to make a change smaller
+- Never take a shortcut without reading the code it touches first.

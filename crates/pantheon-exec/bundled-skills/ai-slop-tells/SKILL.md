@@ -73,4 +73,5 @@ Umar called this a 20 point list. The list he sent contains 19 items.
 
 ## Anti-criteria
 
-- Never add a tell while fixing another, and never invent statistics or claims to fill copy.
+- Never add a tell while fixing another
+- Never invent statistics or claims to fill copy.

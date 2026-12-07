@@ -842,7 +842,16 @@ pub mod skills {
     /// `check_anatomy` over an installed skill. An unreadable body is an
     /// issue of its own; discovery already dropped unparseable files, so this
     /// only catches a file deleted or chmod'ed after discovery.
+    ///
+    /// Intent anatomy is a Pantheon authoring standard, so it only applies
+    /// to Pantheon bundled skills (`origin: bundled`). External skills
+    /// discovered in other harnesses' folders are not Pantheon's to grade:
+    /// they carry no Ideal State requirement and are never flagged, counted,
+    /// or warned for missing it.
     pub fn anatomy_issues(skill: &Skill) -> Vec<AnatomyIssue> {
+        if skill.meta.origin != "bundled" {
+            return Vec::new();
+        }
         match skill_body(skill) {
             Ok(body) => check_anatomy(&body),
             Err(e) => vec![AnatomyIssue {
@@ -2192,6 +2201,51 @@ pub mod skills {
             let issues = check_anatomy(body);
             assert_eq!(issues.len(), 1, "{issues:?}");
             assert_eq!(issues[0].section, "Ideal State");
+        }
+
+        fn write_anatomy_skill(dir: &Path, name: &str, origin: &str, body: &str) -> Skill {
+            std::fs::create_dir_all(dir).unwrap();
+            let path = dir.join("SKILL.md");
+            std::fs::write(
+                &path,
+                format!("---\nname: {name}\ndescription: Test skill {name}.\norigin: {origin}\n---\n\n{body}\n"),
+            )
+            .unwrap();
+            parse_skill(&std::fs::read_to_string(&path).unwrap(), &path).unwrap()
+        }
+
+        #[test]
+        fn anatomy_issues_apply_only_to_bundled_skills() {
+            let d = tempfile::tempdir().unwrap();
+            // A bundled skill with no sections is flagged.
+            let bundled = write_anatomy_skill(
+                &d.path().join("bundled"),
+                "bundled-one",
+                "bundled",
+                "Just a body with no sections.",
+            );
+            assert_eq!(anatomy_issues(&bundled).len(), 2);
+            // The same body from an external skill is not flagged at all.
+            for origin in ["hermes", "openclaw", "claude", "opencode", "cline", "user"] {
+                let external = write_anatomy_skill(
+                    &d.path().join(origin),
+                    "external-one",
+                    origin,
+                    "Just a body with no sections.",
+                );
+                assert!(
+                    anatomy_issues(&external).is_empty(),
+                    "origin {origin} must not require intent anatomy"
+                );
+            }
+            // A bundled skill carrying both sections passes.
+            let good = write_anatomy_skill(
+                &d.path().join("good"),
+                "bundled-good",
+                "bundled",
+                "## Ideal State\n\n- one outcome\n- another outcome\n\n## Anti-criteria\n\n- never drop a user message\n- never invent a source\n",
+            );
+            assert!(anatomy_issues(&good).is_empty());
         }
 
         fn write_skill(dir: &Path, name: &str) {

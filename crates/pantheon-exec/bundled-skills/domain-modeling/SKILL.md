@@ -92,4 +92,5 @@ suspicions, not decisions.
 - A reader can check any claim about how the system works against the code and see whether the code agrees or contradicts it.
 
 ## Anti-criteria
-- Never manufacture ambiguity to look thorough, and never let a term that conflicts with GLOSSARY.md pass unchallenged.
+- Never manufacture ambiguity to look thorough
+- Never let a term that conflicts with GLOSSARY.md pass unchallenged.

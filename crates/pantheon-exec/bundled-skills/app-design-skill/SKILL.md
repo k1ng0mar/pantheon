@@ -1,5 +1,6 @@
 ---
 name: app-design-skill
+origin: bundled
 description: Build benchmark-quality UI screens for any platform. Use when designing or implementing any UI, screens, flows, onboarding, paywalls, tab bars, sheets, settings, empty states, or when polishing motion, navigation, typography, dark mode, or perceived performance. Enforces semantic colors, native controls, anti-slop discipline, navigation semantics (push vs replace, modal vs sheet vs overlay, the one-way doors where back must not exist), purposeful motion, a full-motion verified iteration loop, and a study-real-apps-first workflow. Trigger on "build a screen", "make this screen better", "design the onboarding", "wire up this flow", "polish the UI", "make it feel native", or any design/implementation task.
 license: MIT
 metadata:
