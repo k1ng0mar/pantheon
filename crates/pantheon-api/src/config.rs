@@ -1832,7 +1832,8 @@ pub struct PluginEntry {
     /// own `enabled` - the config file is the single enablement state (config
     /// file, dashboard, mobile app, or the agent proposing through approval).
     /// when the entry is absent, the bundled manifest's `enabled` is the
-    /// default (false for every bundled plugin except noisegate).
+    /// default (false for every bundled plugin except noisegate,
+    /// security-guidance, and harness).
     #[serde(default)]
     pub enabled: bool,
     /// catalog kind (`tool` / `hook`), stamped when written through a pantheon

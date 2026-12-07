@@ -91,7 +91,7 @@ capabilities:
           type: string
           description: Absolute path to the .pptx file.
 runner: run.sh
-enabled: true
+enabled: false
 sandbox:
   level: high
   network: false

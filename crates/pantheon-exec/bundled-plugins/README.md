@@ -50,9 +50,13 @@ mismatch, so what ships in the binary is exactly what lands on disk.
 
 Seeding is inert: an existing target directory is **never**
 overwritten, and most bundled plugins ship disabled. A few ship on
-because they are useless unless present from the start: `noisegate`,
-`hookify`, `security-guidance`, `self-improving-agent`,
-`planning-with-files`, `doc-pack`, `skill-vetter`, and `harness`. The
+because they are useless unless present from the start: `noisegate`
+(compacts noisy tool output), `security-guidance` (advisory review of
+tool calls, never blocks), and `harness` (the CLI harness tools).
+Everything else ships off, including plugins that write files, fetch
+URLs, or persist session logs (`doc-pack`, `skill-vetter`,
+`planning-with-files`, `self-improving-agent`, `hookify`): turning one
+on is the operator's explicit consent to run its code. The
 manifest's `enabled` is the default; the config file's
 `[plugins.<name>]` table is the single enablement state
 (`pantheon plugins enable <name>`, the dashboard, the TUI toggle

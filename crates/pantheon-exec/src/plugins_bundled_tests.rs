@@ -313,7 +313,9 @@ fn bundled_plugin_kind_tokens_round_trip() {
 /// gate fail-closes to Deny - so the plugin denies every tool call
 /// out of the box. (planning-with-files shipped exactly that way:
 /// 287 lines of standalone handlers, no register. It has since gained
-/// a register(ctx) wiring those handlers, and ships enabled again.)
+/// a register(ctx) wiring those handlers, and now ships disabled, but
+/// the wiring is still required so enabling it never fires a broken
+/// plugin.)
 #[test]
 fn default_on_hook_plugins_define_register() {
     for entry in bundled_plugins() {
@@ -340,16 +342,18 @@ fn default_on_hook_plugins_define_register() {
     }
     // The regression itself, named: planning-with-files once shipped
     // default-on with no register(ctx) and errored on every fire, so
-    // it was parked at enabled:false. It now defines register(ctx) and
-    // ships enabled again; if the wiring is ever lost, this must fail
-    // rather than silently parking it again.
+    // it was parked at enabled:false. It now defines register(ctx), so
+    // re-enabling it can never fire a broken plugin - but it ships
+    // disabled like every other file-writing plugin, so the wiring is
+    // asserted here instead of the default. If the wiring is ever lost,
+    // this must fail rather than silently parking it again.
     let pwf = bundled_plugin_infos()
         .into_iter()
         .find(|p| p.name == "planning-with-files")
         .expect("planning-with-files stays in the registry");
     assert!(
-        pwf.enabled,
-        "planning-with-files defines register(ctx) and must ship enabled:true"
+        !pwf.enabled,
+        "planning-with-files writes planning files, so it ships disabled; the operator enables it"
     );
     let pwf_init = bundled_plugins()
         .into_iter()
@@ -367,7 +371,27 @@ fn default_on_hook_plugins_define_register() {
         .unwrap_or("");
     assert!(
         pwf_init.contains("def register("),
-        "planning-with-files ships enabled:true so its __init__.py must define register(ctx)"
+        "planning-with-files must define register(ctx) so enabling it never fires a broken plugin"
+    );
+}
+
+/// The shipped-on set is a security decision, not a leftover: only
+/// read-only advisory plugins and the operator-approved harness ship on.
+/// Anything that writes files, fetches URLs, or persists session logs
+/// ships off, and a manifest that flips one on must fail here so the
+/// change is deliberate and reviewed, not a drive-by edit.
+#[test]
+fn shipped_on_set_is_exactly_the_read_only_advisory_plugins_and_harness() {
+    let mut shipped_on: Vec<String> = bundled_plugin_infos()
+        .into_iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.name)
+        .collect();
+    shipped_on.sort();
+    assert_eq!(
+        shipped_on,
+        vec!["harness", "noisegate", "security-guidance"],
+        "shipped-on set changed: only noisegate, security-guidance and harness ship on"
     );
 }
 

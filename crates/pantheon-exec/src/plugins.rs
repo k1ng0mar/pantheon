@@ -1557,9 +1557,9 @@ struct BundledHookManifest {
     #[serde(default)]
     description: String,
     /// Enabled by default after install. True only for the shipped-on set
-    /// (`noisegate`, `hookify`, `security-guidance`, `self-improving-agent`):
-    /// each one is fail-open and only helps if it runs before the operator
-    /// thinks about it.
+    /// (`noisegate`, `security-guidance`): each one is read-only advisory
+    /// and only helps if it runs before the operator thinks about it.
+    /// Hook plugins that write files or persist session logs ship off.
     #[serde(default)]
     enabled: bool,
 }

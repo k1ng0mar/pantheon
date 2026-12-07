@@ -13,7 +13,8 @@ pub mod plugins {
     //! mobile app (which calls these same endpoints), the TUI, and the
     //! agent's `enable_plugin` tool. The config entry wins when present;
     //! when absent, the bundled manifest's own `enabled` flag is the default
-    //! (on only for noisegate, off for the rest), exactly as the runtime,
+    //! (on only for noisegate, security-guidance, and harness, off for the
+    //! rest), exactly as the runtime,
     //! TUI, and CLI resolve it. For a third-party plugin the approval store
     //! remains the gate and the manifest flag is a per-install switch. `bundled: true` in the list
     //! output tells the UI which semantics apply.
@@ -62,8 +63,8 @@ pub mod plugins {
     /// Config-derived enablement for a bundled plugin: the `[plugins.<name>]`
     /// config entry wins when present; when absent, the bundled manifest's
     /// own `enabled` flag is the default (true only for plugins that ship
-    /// on, like noisegate). A missing config counts as empty, so manifest
-    /// defaults apply on a fresh install; an unparsable config fails closed
+    /// on, like noisegate and security-guidance). A missing config counts as
+    /// empty, so manifest defaults apply on a fresh install; an unparsable config fails closed
     /// (disabled). This is the config-defaults layer only, not the approval
     /// gate: third-party plugins still need a live approval regardless of
     /// any flag. This is the same resolution the runtime, TUI, and CLI
@@ -599,7 +600,7 @@ pub mod plugins {
         }
 
         /// Fresh install (no `[plugins]` entries): a plugin that ships on
-        /// (`noisegate`, `doc-pack`, ...) is on and the rest are off -
+        /// (`noisegate`, `security-guidance`, ...) is on and the rest are off -
         /// matching the runtime, TUI, and CLI resolution.
         #[test]
         fn bundled_enabled_honors_manifest_default_on_fresh_config() {
@@ -607,8 +608,8 @@ pub mod plugins {
             write_config(&dir, "# empty pantheon config\n");
             let app = scratch_app(dir.clone());
             assert!(bundled_enabled(&app, "noisegate", true));
-            assert!(!bundled_enabled(&app, "security-guidance", false));
-            assert!(bundled_enabled(&app, "doc-pack", true));
+            assert!(bundled_enabled(&app, "security-guidance", true));
+            assert!(!bundled_enabled(&app, "doc-pack", false));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -626,7 +627,7 @@ pub mod plugins {
             assert!(!bundled_enabled(&app, "noisegate", true));
             assert!(bundled_enabled(&app, "security-guidance", false));
             // Untouched plugins still follow their manifest default.
-            assert!(bundled_enabled(&app, "doc-pack", true));
+            assert!(!bundled_enabled(&app, "doc-pack", false));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -643,7 +644,7 @@ pub mod plugins {
             let dir = fresh_dir("missing");
             let app = scratch_app(dir.clone());
             assert!(bundled_enabled(&app, "noisegate", true));
-            assert!(!bundled_enabled(&app, "security-guidance", false));
+            assert!(bundled_enabled(&app, "security-guidance", true));
             let _ = std::fs::remove_dir_all(&dir);
         }
 

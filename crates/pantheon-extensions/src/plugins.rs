@@ -5,12 +5,15 @@ pub mod bundled {
     //! MCP servers are different: Pantheon talks to them over MCP and does
     //! not run their code. Bundled entries skip third-party approval because
     //! they ship here, but they still start disabled unless config enables
-    //! them.
+    //! them - except the shipped-on set (`noisegate`, `security-guidance`,
+    //! `harness`), which is on from install.
     //!
     //! [`seed`] writes the bundled files under `<ext_dir>/bundled/<name>/`.
     //! Existing directories are left alone. The catalog is currently empty;
     //! the embedded registry in `pantheon-exec` owns the shipped tool and hook
-    //! plugins.
+    //! plugins. Most of them start disabled; only `noisegate` and
+    //! `security-guidance` (hooks) and `harness` (tool) ship on, so a
+    //! manifest default of `true` anywhere else is a bug, not a choice.
     //!
     //! The setup wizard and `enable_plugin` use the stable helpers in this
     //! module. Agent requests still go through approval and accept bundled
@@ -161,9 +164,9 @@ pub mod bundled {
     /// The `[plugins.<name>]` config entry wins when present - an explicit
     /// operator choice always overrides the shipped default. When the entry
     /// is absent, the bundled manifest's own `enabled` flag is the default
-    /// (true only for plugins that ship on, like noisegate; false for the
-    /// rest). Unknown names are false too - inert entries never enable
-    /// anything.
+    /// (true only for plugins that ship on, like noisegate and
+    /// security-guidance; false for the rest). Unknown names are false too
+    /// - inert entries never enable anything.
     pub fn is_enabled_with_default(config: &Config, name: &str, manifest_default: bool) -> bool {
         if config.plugins.contains_key(name) {
             config.plugin_enabled(name)
@@ -176,14 +179,14 @@ pub mod bundled {
     /// [`Config::load_or_report`]'s process-exit behavior: a library must
     /// never `exit(2)` the host because the config has a typo. A missing
     /// config counts as an EMPTY config, so the shipped manifest defaults
-    /// apply on a fresh install (a plugin that ships on, like noisegate,
-    /// is on; the rest are off) - exactly as if the file existed but had
-    /// no `[plugins.<name>]` entry. A config that exists but does not
-    /// parse is reported on stderr and fails closed (`None`, and callers
-    /// map `None` to disabled) - a typo must never silently flip a plugin
-    /// on. This is the config-defaults layer only: it does not relax the
-    /// approval gate, which is a separate layer (third-party plugins still
-    /// need a live approval no matter what any flag says).
+    /// apply on a fresh install (a plugin that ships on, like noisegate or
+    /// security-guidance, is on; the rest are off) - exactly as if the file
+    /// existed but had no `[plugins.<name>]` entry. A config that exists but
+    /// does not parse is reported on stderr and fails closed (`None`, and
+    /// callers map `None` to disabled) - a typo must never silently flip a
+    /// plugin on. This is the config-defaults layer only: it does not relax
+    /// the approval gate, which is a separate layer (third-party plugins
+    /// still need a live approval no matter what any flag says).
     pub fn load_config(data_dir: &Path) -> Option<Config> {
         match Config::load(data_dir) {
             Ok(c) => Some(c),
@@ -1552,9 +1555,9 @@ pub mod manager {
                 // mobile app, and the agent - and it wins when present. When
                 // absent, the bundled manifest's own `enabled` flag is the
                 // default (true only for plugins that ship on, like
-                // noisegate). An unparsable config fails closed (disabled);
-                // a missing config counts as empty, so manifest defaults
-                // apply (see [`crate::bundled::load_config`]).
+                // noisegate and security-guidance). An unparsable config fails
+                // closed (disabled); a missing config counts as empty, so
+                // manifest defaults apply (see [`crate::bundled::load_config`]).
                 let data_dir = self
                     .data_dir
                     .clone()
@@ -2246,7 +2249,8 @@ pub mod manifest {
         pub once_per_session: bool,
         /// Enabled by default after install. The `[plugins.<name>]` config
         /// entry wins when present; when absent this flag is the default
-        /// (false for every bundled plugin except noisegate).
+        /// (false for every bundled hook plugin except noisegate and
+        /// security-guidance).
         #[serde(default)]
         pub enabled: bool,
         /// True when `plugin.yaml` explicitly sets `enabled` (set by
