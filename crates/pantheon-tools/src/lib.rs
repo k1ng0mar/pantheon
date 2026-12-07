@@ -12,6 +12,7 @@
 
 pub mod arg_repair;
 pub mod design_tools;
+pub mod harness;
 pub mod image_tool;
 pub mod profiles;
 pub mod schedule_tool;
