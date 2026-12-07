@@ -3328,6 +3328,29 @@ pub mod worktree {
             Ok(entry)
         }
 
+        /// The freshly-fetched remote tip to branch a new worktree from:
+        /// `git fetch origin`, then `origin/HEAD`, falling back to the
+        /// current branch's upstream, then `HEAD` when the repo has no
+        /// remote at all. A failed fetch is an error, not a silent
+        /// stale base: a worktree branched from yesterday's tip looks
+        /// fresh and is not.
+        pub fn remote_tip(&self) -> Result<String, PantheonError> {
+            self.git(&["fetch", "origin"])?;
+            if let Ok(tip) = self.git(&["rev-parse", "origin/HEAD"]) {
+                let tip = tip.trim().to_string();
+                if !tip.is_empty() {
+                    return Ok(tip);
+                }
+            }
+            if let Ok(tip) = self.git(&["rev-parse", "@{u}"]) {
+                let tip = tip.trim().to_string();
+                if !tip.is_empty() {
+                    return Ok(tip);
+                }
+            }
+            Ok(self.git(&["rev-parse", "HEAD"])?.trim().to_string())
+        }
+
         fn git(&self, args: &[&str]) -> Result<String, PantheonError> {
             let out = self.git_status(args).ok_or_else(|| {
                 err(

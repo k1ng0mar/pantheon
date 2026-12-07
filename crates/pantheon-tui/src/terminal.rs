@@ -2530,6 +2530,33 @@ timeout_ms = 5000
         "gateway" => {
             crate::gateway::cmd_gateway(&args);
         }
+        "handoff" => {
+            // Not built yet: handing a live session to a messaging
+            // platform needs the gateway to rebind the destination to
+            // this session id, replay the transcript, and forge the
+            // confirming turn, plus a home channel per platform
+            // (`/sethome` from the destination chat). None of that
+            // exists, so refuse mid-turn or not, loudly and plainly,
+            // instead of faking a move.
+            let platform = args.get(2).map(String::as_str).unwrap_or("");
+            const PLATFORMS: [&str; 6] = [
+                "telegram", "discord", "slack", "whatsapp", "signal", "matrix",
+            ];
+            if matches!(platform, "--help" | "-h" | "help") || platform.is_empty() {
+                eprintln!(
+                    "usage: pantheon handoff <telegram|discord|slack|whatsapp|signal|matrix>"
+                );
+                eprintln!("hands the current session to a messaging platform; the gateway picks it up there.");
+                std::process::exit(2);
+            }
+            if !PLATFORMS.contains(&platform) {
+                eprintln!("handoff: unknown platform '{platform}' (use telegram, discord, slack, whatsapp, signal, or matrix)");
+                std::process::exit(2);
+            }
+            eprintln!("handoff: {platform} is not available yet - the gateway cannot rebind this session to {platform}, no home channel is configured for it, and /sethome does not exist yet.");
+            eprintln!("handoff: nothing moved; this session is still here. Resume it locally any time with /resume.");
+            std::process::exit(1);
+        }
         "oauth" => {
             crate::oauth::cmd_oauth(&args);
         }

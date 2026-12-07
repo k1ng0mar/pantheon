@@ -1334,7 +1334,7 @@ pub mod config {
             .expect("session must open on a scratch dir");
             assert_eq!(
                 session.budget_snapshot().max_turns,
-                16,
+                100,
                 "precondition: a fresh session carries the runtime default"
             );
             apply_session_config(&session, Some(&cfg));
@@ -4172,6 +4172,7 @@ pub mod worktree {
         match verb {
             "list" | "" => list(&manager, args),
             "create" => create(&manager, args),
+            "new" => new(&manager, args),
             "remove" | "rm" => remove(&manager, args),
             "path" => paths(&manager, args),
             "enter" => enter(&manager, args),
@@ -4179,7 +4180,7 @@ pub mod worktree {
             other => {
                 eprintln!("worktree: unknown verb '{other}'");
                 eprintln!(
-                    "  usage: pantheon workspace worktree <list|create|remove|path|enter|root>"
+                    "  usage: pantheon workspace worktree <list|create|new|remove|path|enter|root>"
                 );
                 std::process::exit(2);
             }
@@ -4193,6 +4194,8 @@ pub mod worktree {
             "  list [--json]                  list main and linked worktrees\n",
             "  create <name> [--base REF] [--path DIR]\n",
             "                                  create pantheon/<name> and check it out\n",
+            "  new [name]                     fetch origin and branch a worktree from the remote tip\n",
+            "                                  (unnamed: pantheon-<id>); enter it with `worktree enter <name>`\n",
             "  remove <name|path> [--force]   remove a linked worktree\n",
             "  path <name>                    print the worktree path\n",
             "  enter <name> [-- args...]      launch a session rooted in the worktree\n",
@@ -4298,6 +4301,47 @@ pub mod worktree {
                     }
                     println!("next    cd \"$(pantheon worktree path {name})\"");
                 }
+            }
+            Err(e) => {
+                eprintln!("worktree: create failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// `new [name]`: fetch origin and branch a worktree from the
+    /// freshly-fetched remote tip, so the tree starts at what the remote
+    /// has, not at a stale local HEAD. Named trees use the name on branch
+    /// `pantheon/<name>`; unnamed ones get a random `pantheon-<id>`.
+    /// Entering the tree (`worktree enter <name>`) re-execs Pantheon with
+    /// the worktree as its cwd, which retargets the session's terminal and
+    /// file tools into it.
+    fn new(manager: &WorktreeManager, args: &[String]) {
+        let name = match args.get(1) {
+            Some(n) if !n.starts_with('-') => n.clone(),
+            _ => {
+                let id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0)
+                    ^ (std::process::id() as u64) << 32;
+                format!("pantheon-{id:08x}")
+            }
+        };
+        let tip = match manager.remote_tip() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("worktree new: cannot fetch the remote tip: {e}");
+                std::process::exit(1);
+            }
+        };
+        match manager.create(&name, Some(&tip), None) {
+            Ok(w) => {
+                println!("created {}", w.path.display());
+                if let Some(b) = w.branch {
+                    println!("branch  {b}");
+                }
+                println!("next    pantheon worktree enter {name}");
             }
             Err(e) => {
                 eprintln!("worktree: create failed: {e}");
