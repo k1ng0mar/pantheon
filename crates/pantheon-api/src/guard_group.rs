@@ -1438,10 +1438,20 @@ pub mod capability {
         /// Every fixed capability starts on `Approval`: a fresh install asks
         /// before anything acts. Selecting a group promotes only its normal
         /// operations to `Allow`. Dangerous operations in a selected group
-        /// stay `Approval` (file delete, shell going online, git push, browser
-        /// acts, media generation, schedule writes), and harness boundaries are
+        /// stay `Approval` (file delete, git push, browser acts, media
+        /// generation, schedule writes), and harness boundaries are
         /// `Forbidden` regardless of selection. A group that is not selected
         /// never permits its operation: it parks for a human instead.
+        ///
+        /// Basic operations ride their group: a selected Terminal group
+        /// allows a shell call to go online (`shell.network`), because
+        /// package installs, `git fetch`, and curl are ordinary commands,
+        /// not sensitive ones. The sandbox still caps that network by
+        /// terminal profile, credential locations stay masked, and the
+        /// dangerous-pattern pre-gate still blocks destructive commands.
+        /// A selected CodeIntel group likewise allows `git.write`:
+        /// snapshot/restore/worktree calls are confined to the repo, and
+        /// restore refuses when the tree has diverged. Pushing still asks.
         pub fn from_tool_selection(selected: &[crate::config::ToolGroup]) -> Self {
             use crate::config::ToolGroup;
             let mut policy = Self::default();
@@ -1457,6 +1467,9 @@ pub mod capability {
                 Capability::Other("shell.dangerous".into()),
                 Decision::Approval,
             );
+            // Default for shell network: park, not deny, so an operator
+            // without the Terminal group is asked instead of blocked
+            // outright. The Terminal arm below promotes it to Allow.
             policy.rules.insert(
                 Capability::Other("shell.network".into()),
                 Decision::Approval,
@@ -1484,7 +1497,10 @@ pub mod capability {
                 match group {
                     ToolGroup::WebSearch => allow(&mut policy, Capability::NetworkOutbound),
                     ToolGroup::Browser => allow(&mut policy, Capability::Browser),
-                    ToolGroup::Terminal => allow(&mut policy, Capability::ShellExecute),
+                    ToolGroup::Terminal => {
+                        allow(&mut policy, Capability::ShellExecute);
+                        allow(&mut policy, Capability::Other("shell.network".into()));
+                    }
                     ToolGroup::Files => {
                         allow(&mut policy, Capability::FilesystemRead);
                         allow(&mut policy, Capability::FilesystemWrite);
@@ -1514,7 +1530,10 @@ pub mod capability {
                     ToolGroup::Plugins => {
                         allow(&mut policy, Capability::Browser);
                     }
-                    ToolGroup::CodeIntel => allow(&mut policy, Capability::GitRead),
+                    ToolGroup::CodeIntel => {
+                        allow(&mut policy, Capability::GitRead);
+                        allow(&mut policy, Capability::GitWrite);
+                    }
                     // Design Studio writes artboards and exports inside the
                     // project. The rendered gate needs a browser and the
                     // system imports need network, and the group grants
@@ -1634,6 +1653,96 @@ pub mod capability {
                 Capability::MediaGenerate
             );
             assert!(Capability::all_fixed().contains(&Capability::MediaGenerate));
+        }
+    }
+
+    /// Complaint 50: basic operations run on the configured tool policy,
+    /// permissions are reserved for genuinely sensitive operations.
+    #[cfg(test)]
+    mod basic_operations_tiering_tests {
+        use super::*;
+
+        fn shell_network() -> Capability {
+            Capability::Other("shell.network".into())
+        }
+
+        #[test]
+        fn basic_operations_run_without_approval_in_the_baseline() {
+            let p = Policy::baseline();
+            for cap in [
+                Capability::FilesystemRead,
+                Capability::FilesystemWrite,
+                Capability::ShellExecute,
+                shell_network(),
+                Capability::GitRead,
+                Capability::GitWrite,
+                Capability::NetworkOutbound,
+                Capability::MemoryRead,
+                Capability::MemoryWrite,
+            ] {
+                assert_eq!(
+                    p.check(&cap),
+                    Decision::Allow,
+                    "{} is a basic operation and must not park",
+                    cap.token()
+                );
+            }
+        }
+
+        #[test]
+        fn sensitive_operations_still_park_for_approval_in_the_baseline() {
+            let p = Policy::baseline();
+            for cap in [
+                Capability::GitPush,
+                Capability::Other("filesystem.delete".into()),
+                Capability::Other("shell.dangerous".into()),
+                Capability::BrowserAct,
+                Capability::BrowserFillLogin,
+                Capability::ComputerUse,
+                Capability::BinaryTrace,
+                Capability::MemoryConfirm,
+                Capability::MediaGenerate,
+                Capability::SecretsUse,
+                Capability::PluginEnable,
+                Capability::McpEnable,
+                Capability::McpUnclassified,
+                Capability::Other("cloudflare.write".into()),
+                Capability::Other("cloudflare.destroy".into()),
+                Capability::Other("schedule.write".into()),
+            ] {
+                assert_eq!(
+                    p.check(&cap),
+                    Decision::Approval,
+                    "{} is genuinely sensitive and must still park",
+                    cap.token()
+                );
+            }
+        }
+
+        #[test]
+        fn an_unselected_group_still_parks_its_basic_operations() {
+            // No group selected: nothing rides a group it was not given.
+            let p = Policy::from_tool_selection(&[]);
+            assert_eq!(p.check(&shell_network()), Decision::Approval);
+            assert_eq!(p.check(&Capability::GitWrite), Decision::Approval);
+            assert_eq!(p.check(&Capability::ShellExecute), Decision::Approval);
+        }
+
+        #[test]
+        fn the_hardline_denylist_still_beats_every_mode() {
+            for cap in [
+                Capability::Other("config.write".into()),
+                Capability::Other("secrets.raw".into()),
+                Capability::Other("shell.forbidden".into()),
+            ] {
+                assert_eq!(Policy::baseline().check(&cap), Decision::Forbidden);
+                assert_eq!(
+                    crate::permission_mode::PermissionMode::AllowAll
+                        .resolve(Decision::Forbidden, None),
+                    Decision::Forbidden,
+                    "even YOLO cannot widen a harness boundary"
+                );
+            }
         }
     }
 

@@ -2121,7 +2121,7 @@ pub mod skills {
 
         /// Audit F1: the skill_exec profile must not inherit `High`'s
         /// network-on, unmasked defaults. Without this, a skill executable
-        /// egressed without the `shell.network` approval and read the data dir
+        /// egressed without the `shell.network` capability and read the data dir
         /// and `~/.ssh`, which the shell tool masks.
         #[test]
         fn skill_exec_profile_is_offline_and_masked_by_default() {
@@ -2963,7 +2963,7 @@ pub mod skill_exec {
     /// granted `other.shell.network`), and the credential locations the shell tool
     /// masks are masked here too. Inheriting `network: true` and an empty
     /// `hidden_paths` from [`SandboxLevel::High`] would make `skill_exec` a second
-    /// execution path that skips the shell tool's network approval and can read
+    /// execution path that skips the shell tool's network capability gate and can read
     /// `~/.ssh` and the data dir.
     pub fn skill_exec_profile(exec: &SkillExec, network: bool) -> SandboxProfile {
         let mut p = SandboxProfile::from(SandboxLevel::High);

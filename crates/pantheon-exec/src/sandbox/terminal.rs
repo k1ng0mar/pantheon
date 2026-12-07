@@ -21,8 +21,8 @@
 //! * profile `workspace` (default): writable, loopback only. Network
 //!   only when the call asks for it (cap-gated, as before).
 //! * profile `network`: writable, host network. Shell calls get network
-//!   by default; the shell.network approval gate still applies, and a
-//!   session grant covers later calls.
+//!   by default; the shell.network capability gate still applies, and a
+//!   session grant covers later calls under a policy that gates it.
 //!
 //! Resolution order: `PANTHEON_SANDBOX_BACKEND` /
 //! `PANTHEON_SANDBOX_PROFILE` env vars win, then the value the session

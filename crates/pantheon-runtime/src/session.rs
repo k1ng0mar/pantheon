@@ -10797,9 +10797,18 @@ mod session_grant_tests {
     /// One approval of a networked shell call clears the shell network
     /// capability for the rest of the session (decision D1), and only
     /// that capability: GitPush still asks every time.
+    ///
+    /// The baseline now allows `shell.network` outright (complaint 50),
+    /// so this test uses a policy that explicitly gates it, to keep
+    /// exercising the grant mechanism for operators who do.
     #[test]
     fn approving_shell_network_once_grants_it_for_the_session() {
-        let (s, _d) = session(Policy::baseline());
+        let mut gated = Policy::baseline();
+        gated.set_decision(
+            Capability::Other("shell.network".into()),
+            pantheon_api::capability::Decision::Approval,
+        );
+        let (s, _d) = session(gated);
         let net = Capability::Other("shell.network".into());
         assert!(!s.session_granted(&net));
         s.remember_session_grants(&[

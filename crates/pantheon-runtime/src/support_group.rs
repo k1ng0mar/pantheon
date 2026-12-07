@@ -1079,7 +1079,7 @@ pub mod skill_exec_tool {
                         },
                         "network": {
                             "type": "boolean",
-                            "description": "Allow outbound network for this run. Needs the same other.shell.network approval as the shell tool; omit for an offline run."
+                            "description": "Allow outbound network for this run. Needs the same other.shell.network capability as the shell tool; omit for an offline run."
                         }
                     },
                     "required": ["skill", "name"]
@@ -1122,11 +1122,11 @@ pub mod skill_exec_tool {
     /// the tool's nature.
     fn extra_capabilities(_skills: &[Skill], args: &str) -> Vec<Capability> {
         let mut caps = vec![Capability::ShellExecute];
-        // Network is a separate grant on the shell path (`shell.network`), and it stays
+        // Network is a separate capability on the shell path (`shell.network`), and it stays
         // separate here: `skill_exec` must not inherit `network: true` from the High
-        // profile, or any skill executable could egress without approval. Ask for the
-        // same capability when the call asks for the network, whatever the declaration
-        // says.
+        // profile, or any skill executable could egress without the caller asking for
+        // network. Ask for the same capability when the call asks for the network,
+        // whatever the declaration says.
         if pantheon_exec::skill_exec::skill_exec_network_requested(args) {
             caps.push(Capability::Other(
                 pantheon_tools::tools_group::builtins::SHELL_NETWORK_CAP.into(),
