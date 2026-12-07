@@ -99,16 +99,21 @@ const COMMANDS: &[(&str, &str)] = &[
         "Let phrases in a prompt change how hard it thinks",
     ),
     ("/remember [TEXT]", "Remember a fact for later"),
-    ("/goal [TEXT]", "Show or set the session goal"),
+    ("/goal [TEXT]", "Show or set the session goal (default 50 turns)"),
     (
         "/goal start [TEXT]",
         "Set a goal and start it, or resume a paused goal",
     ),
+    ("/goal status", "Show the session goal"),
+    ("/goal resume", "Resume a paused goal"),
     ("/goal clear", "Clear the session goal"),
     ("/goal cancel", "Cancel the session goal"),
     ("/goal pause", "Pause the session goal"),
     ("/goal stop", "Stop the session goal"),
     ("/goal iterations N", "Set how many attempts the goal gets"),
+    ("/goal add <claim> | <probe>", "Add a subgoal to the goal"),
+    ("/goal subgoals", "List the goal's subgoals"),
+    ("/goal remove <N>|all", "Remove one subgoal, or all of them"),
     ("/goal criteria", "List the goal's success criteria"),
     (
         "/goal criteria add C | P",
@@ -151,7 +156,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new conversation"),
     ("/temp", "Restart without saving this conversation"),
     ("/rewind", "Roll back the last turn"),
-    ("/undo", "Undo the last reply"),
+    ("/undo", "Remove the last exchange from this conversation"),
     ("/checkpoint [NAME]", "Save a checkpoint of this turn"),
     ("/checkpoints", "Show saved checkpoints"),
     ("/restore NAME", "Return to a saved checkpoint"),
@@ -165,11 +170,12 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/swarm tree", "Show this session's delegation tree"),
     ("/team [<id> [<task>]]", "Show teams or start one on a task"),
     ("/plugins", "Show installed plugins"),
+    ("/plugins install <url|slug>", "Install a plugin"),
+    ("/plugins update [name]", "Update one plugin, or every catalog plugin"),
+    ("/plugins on <name>", "Enable a plugin"),
+    ("/plugins off <name>", "Disable a plugin"),
+    ("/plugins list [text]", "List installed plugins"),
     ("/plugins search <query>", "Find plugins in the registry"),
-    (
-        "/plugin import URL|slug",
-        "Install a plugin from a URL or clawhub slug",
-    ),
     (
         "/btw PROMPT",
         "run a task in the background (result lands here)",
@@ -181,9 +187,27 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/fork [TURN]", "Branch this conversation into a new run"),
     ("/theme [name]", "Change the color theme"),
     (
-        "/queue [steer|followup|collect|interrupt]",
-        "Choose what a mid-turn message does",
+        "/queue [PROMPT]",
+        "Queue a prompt for the next turn; bare lists the queue",
     ),
+    (
+        "/queue list",
+        "List the prompts queued for the next turns",
+    ),
+    (
+        "/queue edit N <prompt>",
+        "Rewrite queued prompt N",
+    ),
+    ("/queue rm N", "Drop queued prompt N"),
+    ("/queue move A B", "Move queued prompt A to position B"),
+    ("/queue clear", "Drop every queued prompt"),
+    (
+        "/queue add <prompt>",
+        "Queue a prompt, even one starting with a command word",
+    ),
+    ("/q [PROMPT]", "Queue a prompt for the next turn"),
+    ("/retry", "Send the last message to the agent again"),
+    ("/stop", "Stop the running turn and background tasks"),
     (
         "/nightly [on|off|status]",
         "Run maintenance now or change the schedule",
@@ -205,7 +229,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/clear-context", "Drop the context and keep the run"),
     ("/export [md|json]", "Save this conversation to a file"),
     ("/yank [N]", "Copy the last answer to the clipboard"),
-    ("/steer <text>", "Redirect the running turn"),
+    ("/steer <text>", "Steer the running turn (nothing to steer when idle)"),
     ("/runs [N]", "Show recent runs"),
     ("/resume [ID]", "Reopen a run by id"),
     ("/title [TITLE]", "Show or change this conversation's title"),
@@ -217,7 +241,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "/worktree [move NAME|list|path NAME]",
         "Manage git worktrees",
     ),
-    ("/status [run_id]", "Show this run's status"),
+    ("/status [run_id]", "Show this run's status and a session recap"),
     ("/stats", "Show today's usage"),
     ("/agent [name]", "Show the current agent or switch to one"),
     ("/agent new <name>", "Create an agent profile"),
@@ -349,13 +373,13 @@ fn command_group(name: &str) -> &'static str {
         "/secrets" => "Access and safety",
         "/help" | "/exit" | "/new" | "/temp" | "/sessions" | "/resume" | "/runs" | "/title"
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
-        | "/export" | "/yank" | "/queue" | "/steer" | "/undo" | "/rewind" | "/checkpoint"
-        | "/checkpoints" | "/restore" | "/import" | "/project" | "/worktree" | "/status"
-        | "/stats" => "Conversation",
+        | "/export" | "/yank" | "/queue" | "/q" | "/steer" | "/undo" | "/rewind" | "/retry"
+        | "/stop" | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project"
+        | "/worktree" | "/status" | "/stats" => "Conversation",
         "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
         "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp" | "/agent"
         | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
-        "/skills" | "/plugins" | "/plugin" | "/tools" | "/design" | "/voice" | "/gateway"
+        "/skills" | "/plugins" | "/tools" | "/design" | "/voice" | "/gateway"
         | "/send" | "/schedule" | "/<skill>" => "Extensions",
         "/doctor" | "/settings" | "/learn" | "/remember" | "/recurrences" | "/nightly"
         | "/reflect" | "/consolidate" | "/migrate" => "Maintenance",
@@ -1207,8 +1231,10 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
             "claude", "codex", "opencode", "openclaw", "hermes", "omp", "codebuff", "aider",
         ],
     ),
-    ("/plugins", &["search", "import"]),
-    ("/plugin", &["import", "search"]),
+    (
+        "/plugins",
+        &["search", "import", "install", "update", "on", "off", "list"],
+    ),
     ("/project", &["new", "set", "clear", "list", "move"]),
     // The criteria and iteration forms left the palette, so the verbs are
     // reachable by typing the command and pressing Tab.
@@ -1216,14 +1242,24 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
         "/goal",
         &[
             "start",
+            "resume",
+            "status",
             "clear",
             "cancel",
             "pause",
             "stop",
             "iterations",
             "criteria",
+            "add",
+            "subgoals",
+            "remove",
         ],
     ),
+    (
+        "/queue",
+        &["list", "edit", "rm", "move", "clear", "add"],
+    ),
+    ("/q", &["list", "edit", "rm", "move", "clear", "add"]),
     // `/swarm tree` is a report; `new` and `retry` are the forms that act.
     ("/swarm", &["new", "retry", "tree"]),
     ("/worktree", &["move", "list", "path"]),
@@ -1470,29 +1506,195 @@ pub fn do_theme(state: &mut TuiState, arg: &str, data_dir: &std::path::Path) {
     }
 }
 
-/// `/queue [mode]`: say or set what a message sent mid-turn does.
+/// Words that start a `/queue` subcommand or an old queue-mode setting,
+/// never a prompt on their own: `/queue steer ...` is not a prompt to
+/// queue, it is a management word, so it needs `/queue add` to force it.
+const QUEUE_MANAGEMENT_WORDS: &[&str] = &["steer", "followup", "collect", "interrupt"];
+
+/// The run's shared prompt queue: the ledger FIFO the dashboard and the
+/// gateway write to, oldest first, run in order after the current turn.
 ///
-/// `arg` is what follows `/queue`. Bare is a report and announces nothing; a
-/// mode is a change, and says what it now is.
-pub fn do_queue(state: &mut TuiState, arg: &str) {
+/// Bare `/queue <prompt>` appends for the next turn; with nothing
+/// running the next turn is now, so it starts at once. Bare `/queue`
+/// lists what is pending. `list`/`rm`/`edit`/`clear` act on every prompt
+/// in the shared queue, including ones another surface queued. `move`
+/// is refused while the gateway is active: prompts the gateway holds
+/// run in order, and reordering under it would break that order.
+pub fn do_queue(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    arg: &str,
+) {
     let arg = arg.trim();
-    if arg.is_empty() {
-        state.add_status(format!("queue mode: {}", state.queue_mode.as_str()));
-        state.add_status(
-            "steer folds text into the running turn; followup queues the newest (replacing); collect merges a burst into one turn; interrupt cancels and runs this next"
-                .to_string(),
-        );
-        return;
+    let run_id = state.session_id.clone();
+    // The queue lives on the run row: a never-chatted run has none yet,
+    // and appending to a missing row writes nothing.
+    if session
+        .supervisor
+        .ledger_status(&run_id)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        let _ = session.supervisor.start_run(&run_id);
     }
-    match pantheon_api::config::QueueMode::parse(arg) {
-        Some(mode) => {
-            state.queue_mode = mode;
-            state.announce(format!(
-                "Set the queue mode to {} (this session)",
-                mode.as_str()
+    let queued = || {
+        session
+            .supervisor
+            .queued_messages(&run_id)
+            .unwrap_or_default()
+    };
+    let preview = |text: &str| -> String {
+        let first = text.lines().next().unwrap_or("").trim();
+        if first.chars().count() > 80 {
+            format!("{}...", first.chars().take(77).collect::<String>())
+        } else {
+            first.to_string()
+        }
+    };
+    let list = |state: &mut TuiState| {
+        let items = queued();
+        if items.is_empty() {
+            state.add_status("queue is empty - /queue <prompt> to add one".into());
+        } else {
+            state.add_status(format!("queued ({}):", items.len()));
+            for (i, item) in items.iter().enumerate() {
+                state.add_status(format!("  {}. {}", i + 1, preview(item)));
+            }
+        }
+        if crate::gateway::gateway_status().active {
+            state.add_status(
+                "gateway is active: prompts here run in order, so /queue move is refused"
+                    .into(),
+            );
+        }
+        if let Some(typed) = state.queued_message() {
+            state.add_status(format!(
+                "one typed message is also queued (runs first): {}",
+                preview(typed)
             ));
         }
-        None => state.add_status("usage: /queue steer|followup|collect|interrupt".to_string()),
+    };
+    let (verb, rest) = match arg.split_once(char::is_whitespace) {
+        Some((v, r)) => (v, r.trim()),
+        None => (arg, ""),
+    };
+    match verb {
+        "" => list(state),
+        "list" => {
+            if !rest.is_empty() {
+                state.add_status("usage: /queue list".into());
+            } else {
+                list(state);
+            }
+        }
+        "add" => {
+            if rest.is_empty() {
+                state.add_status("usage: /queue add <prompt>".into());
+            } else {
+                queue_prompt(state, session, tx, rest, &preview);
+            }
+        }
+        "edit" => {
+            let (n, text) = match rest.split_once(char::is_whitespace) {
+                Some((n, t)) => (n, t.trim()),
+                None => (rest, ""),
+            };
+            match n.parse::<usize>() {
+                Ok(n) if n >= 1 && !text.is_empty() => {
+                    match session.supervisor.queue_update_at(&run_id, n - 1, text) {
+                        Ok(true) => state.add_status(format!("queued {n} updated")),
+                        Ok(false) => {
+                            state.add_status(format!("no queued prompt {n} (see /queue)"))
+                        }
+                        Err(e) => state.add_status(format!("/queue edit: {e}")),
+                    }
+                }
+                _ => state.add_status("usage: /queue edit <n> <new prompt>".into()),
+            }
+        }
+        "rm" => match rest.parse::<usize>() {
+            Ok(n) if n >= 1 => match session.supervisor.queue_remove_at(&run_id, n - 1) {
+                Ok(true) => state.add_status(format!("dropped queued prompt {n}")),
+                Ok(false) => state.add_status(format!("no queued prompt {n} (see /queue)")),
+                Err(e) => state.add_status(format!("/queue rm: {e}")),
+            },
+            _ => state.add_status("usage: /queue rm <n>".into()),
+        },
+        "move" => {
+            if crate::gateway::gateway_status().active {
+                state.add_status(
+                    "/queue move refused: the gateway is active and holds prompts in this queue in order - use /queue rm and /queue add to reorder instead"
+                        .into(),
+                );
+                return;
+            }
+            let mut parts = rest.split_whitespace();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(a), Some(b), None) => match (a.parse::<usize>(), b.parse::<usize>()) {
+                    (Ok(a), Ok(b)) if a >= 1 && b >= 1 => {
+                        match session.supervisor.queue_move(&run_id, a - 1, b - 1) {
+                            Ok(true) => {
+                                state.add_status(format!("moved queued prompt {a} to position {b}"))
+                            }
+                            Ok(false) => state.add_status(format!(
+                                "no queued prompt at position {a} or {b} (see /queue)"
+                            )),
+                            Err(e) => state.add_status(format!("/queue move: {e}")),
+                        }
+                    }
+                    _ => state.add_status("usage: /queue move <a> <b> (positions are 1-based)".into()),
+                },
+                _ => state.add_status("usage: /queue move <a> <b> (positions are 1-based)".into()),
+            }
+        }
+        "clear" => match session.supervisor.queue_clear(&run_id) {
+            Ok(()) => state.add_status("queue cleared".into()),
+            Err(e) => state.add_status(format!("/queue clear: {e}")),
+        },
+        _ if QUEUE_MANAGEMENT_WORDS.contains(&verb) => {
+            state.add_status(format!(
+                "'{verb}' is a management word, not a prompt - queue it literally with /queue add {arg}"
+            ));
+        }
+        _ => queue_prompt(state, session, tx, arg, &preview),
+    }
+}
+
+/// Append `prompt` to the shared queue, or start it at once when nothing
+/// is running: the next turn is now, so queueing it would only wait for a
+/// turn that never comes. A goal with no budget left never starts a turn,
+/// so its prompt stays queued instead of being lost to a refusal.
+fn queue_prompt(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    prompt: &str,
+    preview: &dyn Fn(&str) -> String,
+) {
+    let run_id = state.session_id.clone();
+    if state.ready && state.active_run.is_none() && state.goal_refusal().is_none() {
+        let text = prompt.to_string();
+        state.add_user_message(text.clone());
+        if start_turn(state, session, tx, text) {
+            state.add_status("queued prompt started - nothing was running".into());
+            return;
+        }
+        // The turn did not start after all: drop the echoed message
+        // rather than showing a prompt with no turn behind it.
+        state.blocks.pop();
+    }
+    match session.supervisor.queue_add(&run_id, prompt) {
+        Ok(()) => {
+            let n = session
+                .supervisor
+                .queued_messages(&run_id)
+                .map(|q| q.len())
+                .unwrap_or(0);
+            state.add_status(format!("queued #{n}: {}", preview(prompt)));
+        }
+        Err(e) => state.add_status(format!("/queue: {e}")),
     }
 }
 
@@ -12840,20 +13042,21 @@ fn do_goal(
         show_goal(state);
         return;
     }
-    // Verbs Umar listed, and only these: bare `/goal` shows status,
-    // `start` sets or resumes, `clear` / `cancel` / `stop` end it,
-    // `pause` pauses it. `criteria` and `iterations` predate the
-    // loop rework and stay. Anything else that reads as a verb -
-    // `gate`, `draft`, `resume`, `status`, `show`, `continue`,
-    // `unpause`, `--` - is rejected as unknown, never set as goal
-    // text: a goal literally named "gate" is not a goal.
+    // Verbs, and only these: bare `/goal` shows status, `start` sets or
+    // resumes, `resume` resumes, `status` shows, `clear` / `cancel` /
+    // `stop` end it, `pause` pauses it, `add` / `subgoals` / `remove`
+    // edit the subgoals (the ideal-state criteria). `criteria` and
+    // `iterations` predate the loop rework and stay. Anything else that
+    // reads as a verb - `gate`, `draft`, `show`, `continue`, `unpause`,
+    // `--` - is rejected as unknown, never set as goal text: a goal
+    // literally named "gate" is not a goal.
     let first = arg.split(char::is_whitespace).next().unwrap_or("");
     if matches!(
         first,
-        "gate" | "draft" | "resume" | "status" | "show" | "continue" | "unpause" | "--"
+        "gate" | "draft" | "show" | "continue" | "unpause" | "--"
     ) {
         state.add_status(
-            "unknown /goal verb - use /goal, /goal start, /goal clear, /goal pause, /goal stop, /goal cancel"
+            "unknown /goal verb - use /goal, /goal start, /goal resume, /goal status, /goal clear, /goal pause, /goal stop, /goal cancel, /goal add, /goal subgoals, /goal remove"
                 .into(),
         );
         return;
@@ -12872,6 +13075,12 @@ fn do_goal(
         }
         match state.goal.as_mut() {
             Some(g) => {
+                // Resuming restarts the budget: the reference loop's
+                // resume resets turns used, and without it a goal that
+                // auto-paused at its cap could never keep going, the
+                // refusal gate would block it at once, which contradicts
+                // the exhaustion message's "/goal start to keep going".
+                g.iterations_used = 0;
                 g.paused = false;
                 let text = g.text.clone();
                 session.set_goal_paused(false);
@@ -17597,14 +17806,15 @@ fn persist_reasoning(
 /// Best-effort: reports which backend was used, or that none is installed.
 /// `/steer <guidance>`: redirect the running turn without canceling it. The
 /// guidance lands at the next boundary as a `SteeringProvided` event the model
-/// reads on its next step.
+/// reads on its next step, after the tool call in flight has settled.
 ///
-/// With no turn running there's nothing to redirect, so it's sent as an ordinary
-/// message. Steering never queues - a queued message waits for the turn to end.
+/// With no turn running there is nothing to steer, so it says so instead of
+/// sending the text as an ordinary message: steering is a mid-turn note, not
+/// a new user turn.
 fn do_steer(
     state: &mut TuiState,
     session: &Arc<Session>,
-    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    _tx: &std::sync::mpsc::Sender<TuiEvent>,
     arg: &str,
 ) {
     if arg.is_empty() {
@@ -17612,15 +17822,11 @@ fn do_steer(
         return;
     }
     if state.ready {
-        // Idle: steer degrades to a normal message.
-        let msg = arg.to_string();
-        state.add_user_message(msg.clone());
-        state.add_status("no turn running - sent as a normal message".into());
-        start_turn(state, session, tx, msg);
-    } else {
-        session.steer(arg);
-        state.status_line = "steering the running turn...".into();
+        state.add_status("nothing to steer: no turn is running".into());
+        return;
     }
+    session.steer(arg);
+    state.status_line = "steering the running turn...".into();
 }
 
 /// `/pin <message-id>`: pin a message for quick access.
@@ -25881,10 +26087,12 @@ mod goal_criteria_dispatch_tests {
         assert!(!s.goal.as_ref().unwrap().paused);
         assert!(!sess.goal().unwrap().paused);
         // Resume kicks off a turn, but one is already running from the
-        // set kickoff, so it queues instead of consuming; the manual
-        // consume below is the second used iteration.
+        // set kickoff, so it queues instead of consuming. Resuming also
+        // restarts the budget, so the used count is 0 here, not 1, and
+        // the manual consume below is the first used iteration.
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 0);
         s.consume_goal_iteration();
-        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 2);
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 1);
     }
 
     #[test]
@@ -25991,6 +26199,32 @@ mod goal_criteria_dispatch_tests {
         assert!(text.contains("Resumed the goal"), "{text}");
         assert!(!s.goal.as_ref().unwrap().paused);
         assert!(!sess.goal().unwrap().paused);
+    }
+
+    #[test]
+    fn resuming_a_goal_that_hit_its_cap_restarts_the_budget() {
+        // A goal that auto-paused at its cap must be able to keep going
+        // on resume: the reference loop's resume resets turns used, and
+        // without the reset the refusal gate blocks the resumed goal at
+        // once, so "/goal start to keep going" would be a lie.
+        let (mut s, sess, tx) = fixture("resume-cap");
+        run(&mut s, &sess, &tx, "/set max_goal_turns 2");
+        run(&mut s, &sess, &tx, "/goal ship the feature");
+        // The kickoff used one iteration; one more exhausts the cap.
+        s.consume_goal_iteration();
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 2);
+        assert!(s.goal_refusal().is_some());
+        run(&mut s, &sess, &tx, "/goal pause");
+        let text = run(&mut s, &sess, &tx, "/goal start");
+        assert!(text.contains("Resumed the goal"), "{text}");
+        // The reset leaves 0 used, and the refusal gate is clear, so the
+        // goal can actually run again. The resume kickoff queues behind
+        // the set kickoff's still-running turn in this fixture, so it
+        // consumes nothing here; a manual consume is the first iteration.
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 0);
+        assert!(s.goal_refusal().is_none());
+        s.consume_goal_iteration();
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 1);
     }
 
     #[test]
