@@ -2415,7 +2415,9 @@ pub mod python_runner {
         /// byte-identical to the shipped registry. Its enablement was already
         /// decided by the operator's config/manifest, so the per-spawn
         /// `plugin.enable` gate (which exists to stop the *agent* switching
-        /// code on) must not re-park it.
+        /// code on) must not re-park it. `fire_hook_full` still re-reads
+        /// the config on every fire: a plugin the operator disabled after
+        /// load stops firing, it just never waits on agent approval.
         pub bundled: bool,
     }
 
@@ -2733,6 +2735,33 @@ print(json.dumps(result))
         input: &HookInput,
         cfg: &RunnerConfig,
     ) -> Result<HookOutput, PantheonError> {
+        // Bundled hooks re-check enablement on every fire, not just at
+        // load: the operator can toggle a plugin in config after the
+        // manager loaded it, and a disabled plugin must stop firing on
+        // the next hook, not the next session. Config wins over the
+        // manifest default; an unparsable config fails closed. No data
+        // dir (standalone/test use) keeps the old behaviour: the plugin
+        // was loaded enabled and there is nothing to re-check against.
+        if plugin.bundled {
+            if let Some(data_dir) = &cfg.data_dir {
+                let enabled = crate::bundled::load_config(data_dir)
+                    .map(|c| {
+                        crate::bundled::is_enabled_with_default(
+                            &c,
+                            &plugin.manifest.name,
+                            plugin.manifest.enabled,
+                        )
+                    })
+                    .unwrap_or(false);
+                if !enabled {
+                    return Err(xerr(
+                        "EXT_DISABLED",
+                        format!("bundled plugin '{}' is disabled", plugin.manifest.name),
+                        false,
+                    ));
+                }
+            }
+        }
         let payload = serde_json::to_string(input)
             .map_err(|e| xerr("EXT_INPUT_ENCODE", e.to_string(), false))?;
         // Sandbox enforcement: the capability policy owns *whether* the
@@ -3209,6 +3238,70 @@ print(json.dumps(result))
             let err = out.expect_err("env fallback must not downgrade a plugin spawn");
             assert_eq!(err.code, "EXT_SANDBOX", "unexpected error: {err:?}");
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Bundled enablement is re-checked on every fire, not just at
+        /// load: a plugin the operator disables in config after load
+        /// stops firing on the next hook.
+        fn toggle_fixture_dir() -> (PathBuf, PathBuf) {
+            let root = std::env::temp_dir().join(format!(
+                "pantheon-ext-toggle-test-{}-{}",
+                std::process::id(),
+                FIXTURE_SEQ.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let dir = root.join("plugin");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("plugin.yaml"),
+                "name: toggle-fixture\nprovides_hooks: [pre_llm_call]\nenabled: true\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("__init__.py"),
+                "def register(ctx):\n    def pre_llm_call(**kw):\n        return {'context': 'toggle-hi'}\n    ctx.register_hook('pre_llm_call', pre_llm_call)\n",
+            )
+            .unwrap();
+            (root, dir)
+        }
+
+        #[test]
+        fn bundled_hook_refuses_to_fire_once_config_disables_it() {
+            let (root, dir) = toggle_fixture_dir();
+            let mut plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
+            plugin.bundled = true;
+            let dd = root.join("data");
+            std::fs::create_dir_all(&dd).unwrap();
+            std::fs::write(
+                dd.join("config.toml"),
+                "[plugins.toggle-fixture]\nenabled = false\n",
+            )
+            .unwrap();
+            let cfg = RunnerConfig {
+                data_dir: Some(dd.clone()),
+                ..RunnerConfig::default()
+            };
+            let err = fire_hook_full(&plugin, Hook::PreLlmCall, &hook_input(), &cfg)
+                .expect_err("disabled bundled plugin must not fire");
+            assert_eq!(err.code, "EXT_DISABLED", "unexpected error: {err:?}");
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn bundled_hook_fires_when_config_has_no_entry_for_it() {
+            let (root, dir) = toggle_fixture_dir();
+            let mut plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
+            plugin.bundled = true;
+            let dd = root.join("data");
+            std::fs::create_dir_all(&dd).unwrap();
+            let cfg = RunnerConfig {
+                data_dir: Some(dd.clone()),
+                ..RunnerConfig::default()
+            };
+            let out = fire_hook_full(&plugin, Hook::PreLlmCall, &hook_input(), &cfg)
+                .expect("no config entry means the manifest default applies");
+            assert_eq!(out.context.as_deref(), Some("toggle-hi"));
+            std::fs::remove_dir_all(&root).ok();
         }
     }
 }
