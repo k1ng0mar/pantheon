@@ -5668,6 +5668,16 @@ Extracted:
                 // proposal tool; the config file is the single enablement
                 // state it writes to, so it needs the data dir.
                 enable_plugins: tools.plugins,
+                // Harness plugin: the `[plugins.harness]` config entry
+                // wins when present; when absent the bundled manifest
+                // ships on, so a fresh install has the tools. An
+                // unparsable config fails closed (off). Same read as the
+                // per-turn plugin spawn path below.
+                enable_harness: pantheon_extensions::bundled::load_config(
+                    self.supervisor.data_dir(),
+                )
+                .map(|c| pantheon_extensions::bundled::is_enabled_with_default(&c, "harness", true))
+                .unwrap_or(false),
                 data_dir: Some(self.supervisor.data_dir().to_path_buf()),
                 shell_child_hook: Some(shell_child_hook),
                 // Cloudflare token injection: the hook resolves through
@@ -6483,6 +6493,13 @@ Extracted:
                     plugin.manifest.enabled
                 };
                 if !enabled {
+                    continue;
+                }
+                // Native bundled plugins (harness): the tools live
+                // in-process in pantheon-tools, registered by
+                // `register_builtins_with` when the plugin is enabled.
+                // Never spawned: there is no runner to spawn.
+                if plugin.manifest.native {
                     continue;
                 }
                 let timeout = self.plugin_timeout();

@@ -48,8 +48,10 @@ fn tool_manifest(name: &str) -> PluginManifest {
         env_vars: Vec::<EnvVarDecl>::new(),
         runner: "run.sh".into(),
         enabled: true,
+        native: false,
         sandbox: PluginSandbox::default(),
         provider: None,
+        source: None,
     }
 }
 

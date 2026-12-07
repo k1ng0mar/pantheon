@@ -65,6 +65,11 @@ pub mod builtins {
         /// Plugins group toggle. off = agent can't even *propose* plugin
         /// enablement.
         pub enable_plugins: bool,
+        /// Harness plugin toggle. off = the `harness_*` tools are not
+        /// registered and no harness defs are loaded. the host reads the
+        /// effective `[plugins.harness]` state (config wins, manifest
+        /// default is on) and passes it here.
+        pub enable_harness: bool,
         /// dir holding `config.toml`. needed for `enable_plugin`: the config
         /// file IS the enablement state, so the tool has to know where it lives.
         /// `None` = report a config error instead of guessing.
@@ -96,6 +101,7 @@ pub mod builtins {
                 .field("enable_files", &self.enable_files)
                 .field("enable_ask_user", &self.enable_ask_user)
                 .field("enable_plugins", &self.enable_plugins)
+                .field("enable_harness", &self.enable_harness)
                 .field("data_dir", &self.data_dir)
                 .field("shell_child_hook", &self.shell_child_hook.is_some())
                 .field("shell_env_hook", &self.shell_env_hook.is_some())
@@ -116,6 +122,7 @@ pub mod builtins {
                 enable_files: true,
                 enable_ask_user: true,
                 enable_plugins: true,
+                enable_harness: true,
                 data_dir: None,
                 shell_child_hook: None,
                 shell_env_hook: None,
@@ -175,8 +182,8 @@ pub mod builtins {
             name: "shell".into(),
             description: "Run a shell command with a timeout. Returns compacted stdout+stderr. \
                 The command runs offline in a sandbox; set \"network\": true when it needs the \
-                network (package installs, git fetch, curl). Network access may need operator \
-                approval, which is remembered for the rest of the session.".into(),
+                network (package installs, git fetch, curl). Network follows the Terminal tool \
+                policy; a policy that gates it asks once and remembers it for the session.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -263,12 +270,16 @@ pub mod builtins {
         // harnesses drive outside apps through their own binaries and return
         // JSON, instead of one MCP server per app. defs load from
         // <data_dir>/harnesses/, bundled sqlite included when there is none.
-        crate::harness::register_harness_tools(
-            reg,
-            std::sync::Arc::new(crate::harness::HarnessRegistry::load(
-                opts.data_dir.clone().map(|d| d.join("harnesses")),
-            )),
-        );
+        // gated on the harness plugin: off means the tools are not
+        // registered at all, so nothing loads defs or runs.
+        if opts.enable_harness {
+            crate::harness::register_harness_tools(
+                reg,
+                std::sync::Arc::new(crate::harness::HarnessRegistry::load(
+                    opts.data_dir.clone().map(|d| d.join("harnesses")),
+                )),
+            );
+        }
         let r0 = workspace.clone();
         let ad0 = opts.data_dir.clone();
         if opts.enable_files {
@@ -1027,7 +1038,7 @@ pub mod builtins {
     /// request, capped by the terminal profile (restricted drops it,
     /// network defaults it on). The capability gate must use this, not
     /// the raw request, or the network profile would grant network
-    /// without the shell.network approval.
+    /// without the shell.network capability check.
     pub fn shell_network_effective(v: &serde_json::Value) -> bool {
         pantheon_exec::sandbox::effective_shell_network(shell_network_requested(v))
     }
@@ -1562,6 +1573,76 @@ pub mod builtins {
                 false,
                 TerminalProfile::Workspace
             ));
+        }
+
+        /// Harness plugin off: the three tools are absent from the
+        /// registry and calls refuse with TOOL_UNKNOWN. No defs load:
+        /// the registry is built without ever touching the harness dir.
+        #[test]
+        fn harness_tools_absent_when_plugin_off() {
+            let mut reg = ToolRegistry::new();
+            register_builtins_with(
+                &mut reg,
+                BuiltinOptions {
+                    enable_harness: false,
+                    ..Default::default()
+                },
+            );
+            for name in ["harness_list", "harness_session", "harness_run"] {
+                assert!(reg.get(name).is_none(), "{name} must not be registered");
+                let err = reg.execute(name, "{}").expect_err("call must refuse");
+                assert_eq!(err.code, "TOOL_UNKNOWN", "got: {err}");
+            }
+        }
+
+        /// Harness plugin on (the default): the sqlite proof harness
+        /// works through the builtin registry exactly as before.
+        #[test]
+        fn harness_tools_work_when_plugin_on() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = dir.path().join("test.db");
+            let mut reg = ToolRegistry::new();
+            register_builtins_with(&mut reg, BuiltinOptions::default());
+            for name in ["harness_list", "harness_session", "harness_run"] {
+                assert!(reg.get(name).is_some(), "{name} must be registered");
+            }
+            let list: serde_json::Value =
+                serde_json::from_str(&call(&reg, "harness_list", "{}").expect("list"))
+                    .expect("list json");
+            assert_eq!(list["harnesses"][0]["name"], "sqlite");
+            let opened: serde_json::Value = serde_json::from_str(
+                &call(
+                    &reg,
+                    "harness_session",
+                    &format!(
+                        "{{\"action\": \"open\", \"harness\": \"sqlite\", \"target\": \"{}\"}}",
+                        db.display()
+                    ),
+                )
+                .expect("open"),
+            )
+            .expect("open json");
+            let session = opened["session"].as_str().expect("session id").to_string();
+            call(
+                &reg,
+                "harness_run",
+                &format!(
+                    "{{\"harness\": \"sqlite\", \"tool\": \"exec\", \"session\": \"{session}\", \"input\": \"CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (3);\"}}"
+                ),
+            )
+            .expect("exec");
+            let out: serde_json::Value = serde_json::from_str(
+                &call(
+                    &reg,
+                    "harness_run",
+                    &format!(
+                        "{{\"harness\": \"sqlite\", \"tool\": \"query\", \"session\": \"{session}\", \"input\": \"SELECT n FROM t;\"}}"
+                    ),
+                )
+                .expect("query"),
+            )
+            .expect("run json");
+            assert_eq!(out["output"][0]["n"], 3);
         }
     }
 }

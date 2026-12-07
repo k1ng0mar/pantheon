@@ -423,3 +423,40 @@ fn discover_plugins_dedups_same_name_loudly() {
     assert_eq!(demos.len(), 1, "same-name plugins must not both surface");
     let _ = std::fs::remove_dir_all(&dd);
 }
+
+/// The harness is a native bundled plugin: it ships on, its manifest
+/// marks it native, and it is the only bundled tool plugin with no
+/// runner. The session spawn path skips native plugins; if this ever
+/// gains a runner or loses the flag, the spawn path and the registry
+/// disagree and the plugin either spawns nothing or never runs.
+#[test]
+fn harness_is_native_and_ships_on() {
+    let info = bundled_plugin_infos()
+        .into_iter()
+        .find(|p| p.name == "harness")
+        .expect("harness stays in the registry");
+    assert!(info.enabled, "harness ships enabled");
+    let entry = bundled_plugins()
+        .into_iter()
+        .find(|e| e.dir_name == "harness")
+        .expect("harness registry entry");
+    let manifest_text = entry
+        .files
+        .iter()
+        .find(|f| f.path == entry.manifest_file)
+        .map(|f| f.content)
+        .expect("harness manifest");
+    let manifest: PluginManifest =
+        serde_yaml::from_str(manifest_text).expect("harness manifest parses");
+    assert!(manifest.native, "harness manifest must set native: true");
+    assert!(
+        !entry.files.iter().any(|f| f.path == "run.sh"),
+        "a native plugin ships no runner"
+    );
+    // Toggling goes through the same `[plugins]` config table as every
+    // other bundled plugin: disable then re-enable round-trips.
+    let dd = scratch_data_dir("harness-toggle");
+    set_bundled_enabled(&dd, "harness", false).expect("disable harness");
+    set_bundled_enabled(&dd, "harness", true).expect("re-enable harness");
+    let _ = std::fs::remove_dir_all(&dd);
+}

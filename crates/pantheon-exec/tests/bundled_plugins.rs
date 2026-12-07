@@ -3,12 +3,13 @@
 //!
 //! These cover the plugin contract, not the runtime wiring (the bundle
 //! mechanism is built by a separate workstream):
-//! - every manifest parses against the real schema; six ship enabled and
+//! - every manifest parses against the real schema; eight ship enabled and
 //!   the rest are opt-in (`enabled: false`). The shipped-on hooks are
-//!   `noisegate`, `hookify`, `security-guidance` and `self-improving-agent`
-//!   (each fail-open, and useful only before the operator thinks about it);
-//!   the shipped-on tools are `doc-pack` and `skill-vetter` (each useless
-//!   unless the model already has it when the work arrives)
+//!   `noisegate`, `hookify`, `security-guidance`, `self-improving-agent` and
+//!   `planning-with-files` (each fail-open, and useful only before the
+//!   operator thinks about it); the shipped-on tools are `doc-pack`,
+//!   `skill-vetter` and `harness` (each useless unless the model already
+//!   has it when the work arrives)
 //! - doc-pack: real document round-trips through the Python libraries
 //!   when installed, and the missing-dependency error path otherwise
 //! - skill-vetter: flags a fixture evil plugin, passes a clean one,
@@ -136,6 +137,29 @@ fn doc_pack_manifest_parses_and_ships_enabled() {
         plugin_dir("doc-pack").join("runner.py").is_file(),
         "runner must exist"
     );
+}
+
+#[test]
+fn harness_manifest_parses_and_ships_enabled() {
+    let m = parse_tool_manifest("harness");
+    assert_eq!(m.name, "harness");
+    // Enabled by default: the harness tools are useless unless the model
+    // already has them when the work arrives.
+    assert!(m.enabled, "harness ships enabled");
+    // Native: the tools are implemented in-process, there is no runner
+    // to spawn, so the runtime must never try.
+    assert!(m.native, "harness is a native plugin");
+    let names: Vec<&str> = m.capabilities.iter().map(|c| c.name.as_str()).collect();
+    for want in ["harness_list", "harness_session", "harness_run"] {
+        assert!(names.contains(&want), "missing capability {want}");
+    }
+    for c in &m.capabilities {
+        let want = match c.name.as_str() {
+            "harness_run" => Capability::ShellExecute,
+            _ => Capability::FilesystemRead,
+        };
+        assert_eq!(c.capability, want, "wrong capability for {}", c.name);
+    }
 }
 
 #[test]

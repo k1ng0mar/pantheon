@@ -116,11 +116,13 @@ fn registry_wires_plugin_tool() {
         env_vars: vec![],
         runner: "run.sh".into(),
         enabled: true,
+        native: false,
         sandbox: PluginSandbox {
             allow_direct_fallback: true,
             ..PluginSandbox::default()
         },
         provider: None,
+        source: None,
     };
     // Plugin fixtures test the supervisor protocol, not host namespace
     // policy. Pin wrapper lookup to an empty dir so the manifest's explicit
@@ -166,11 +168,13 @@ fn register_plugin_tools_rejects_squat() {
         env_vars: vec![],
         runner: "run.sh".into(),
         enabled: true,
+        native: false,
         sandbox: PluginSandbox {
             allow_direct_fallback: true,
             ..PluginSandbox::default()
         },
         provider: None,
+        source: None,
     };
 
     // For the full registration path we need an Arc<Mutex<PluginSupervisor>>

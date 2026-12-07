@@ -1529,6 +1529,14 @@ pub mod nightly_repair {
                 let mut reg = ToolRegistry::new();
                 let file_cfg = crate::config::Config::load_or_report(&self.data_dir);
                 let tools = crate::config::tool_enablement(file_cfg.as_ref());
+                // Harness plugin, same read as the session registry:
+                // `[plugins.harness]` wins, manifest default is on,
+                // unparsable config fails closed.
+                let harness_enabled = pantheon_extensions::bundled::load_config(&self.data_dir)
+                    .map(|c| {
+                        pantheon_extensions::bundled::is_enabled_with_default(&c, "harness", true)
+                    })
+                    .unwrap_or(false);
                 register_builtins_with(
                     &mut reg,
                     BuiltinOptions {
@@ -1540,6 +1548,7 @@ pub mod nightly_repair {
                         enable_files: tools.files,
                         enable_ask_user: tools.ask_user,
                         enable_plugins: tools.plugins,
+                        enable_harness: harness_enabled,
                         data_dir: Some(self.data_dir.clone()),
                         // None matches `BuiltinOptions`' Default.
                         shell_child_hook: None,

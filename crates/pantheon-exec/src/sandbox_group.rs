@@ -4429,6 +4429,7 @@ pub mod supervisor {
                     env_vars: Vec::new(),
                     runner: "runner.sh".to_string(),
                     enabled: true,
+                    native: false,
                     sandbox: crate::plugins::PluginSandbox::default(),
                     provider: None,
                     source: None,

@@ -24,7 +24,10 @@ Each directory holds **either**:
   `name`, `description`, `version`, `capabilities`, `env_vars`,
   `runner` default `run.sh`, `enabled`). Its tools are projected into
   the agent's tool registry behind the capability gate. Seeds to
-  `<data_dir>/plugins/bundled/<name>/`.
+  `<data_dir>/plugins/bundled/<name>/`. A tool plugin whose tools are
+  implemented in-process sets `native: true` and has no runner; the
+  runtime never spawns it, it only reads the manifest for the registry
+  entry, the toggle, and the tool list.
 - `plugin.yaml` - a **hook plugin** (extensions shape: `name`,
   `version`, `description`, `provides_hooks` and/or `hooks`). Fired
   per hook point as a child process with a scrubbed environment
@@ -46,12 +49,12 @@ mismatch, so what ships in the binary is exactly what lands on disk.
 ## Enablement
 
 Seeding is inert: an existing target directory is **never**
-overwritten, and every bundled plugin ships disabled - with one
-exception: `noisegate` ships with `enabled: true` in its manifest,
-because it is deterministic, network-free, fail-open and only compacts
-tool output, so it carries no risk worth an opt-in. Do not "normalize"
-it back to `false`. The config
-file's `[plugins.<name>]` table is the single enablement state
+overwritten, and most bundled plugins ship disabled. A few ship on
+because they are useless unless present from the start: `noisegate`,
+`hookify`, `security-guidance`, `self-improving-agent`,
+`planning-with-files`, `doc-pack`, `skill-vetter`, and `harness`. The
+manifest's `enabled` is the default; the config file's
+`[plugins.<name>]` table is the single enablement state
 (`pantheon plugins enable <name>`, the dashboard, the TUI toggle
 screen, the agent's `enable_plugin` tool). For bundled plugins it
 wins over the manifest's own `enabled` flag.

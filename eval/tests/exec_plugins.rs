@@ -274,8 +274,10 @@ fn write_plugin(dir: &Path, name: &str, runner: &str, caps: Vec<ToolCapability>)
         env_vars: vec![],
         runner: runner.into(),
         enabled: false,
+        native: false,
         sandbox: PluginSandbox::default(),
         provider: None,
+        source: None,
     };
     std::fs::write(
         p.join("manifest.yaml"),
@@ -312,8 +314,10 @@ fn plugin_with_runner(root: &Path, runner: &str) -> DiscoveredPlugin {
             env_vars: vec![],
             runner: runner.into(),
             enabled: false,
+            native: false,
             sandbox: PluginSandbox::default(),
             provider: None,
+            source: None,
         },
         location: PluginLocation::User,
         root: proot,

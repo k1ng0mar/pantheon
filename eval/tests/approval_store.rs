@@ -142,8 +142,10 @@ fn write_exec_plugin(dir: &Path, name: &str) {
         env_vars: vec![],
         runner: "run.sh".into(),
         enabled: false,
+        native: false,
         sandbox: PluginSandbox::default(),
         provider: None,
+        source: None,
     };
     std::fs::write(
         p.join("manifest.yaml"),

@@ -127,11 +127,13 @@ fn live_call_round_trip() {
         env_vars: vec![],
         runner: "run.sh".into(),
         enabled: true,
+        native: false,
         sandbox: PluginSandbox {
             allow_direct_fallback: true,
             ..PluginSandbox::default()
         },
         provider: None,
+        source: None,
     };
     let mut sup = spawn_plugin(&dir, &manifest, &data_dir, Duration::from_secs(5), &[]);
     let out = sup.call("ping", serde_json::json!({})).unwrap();
@@ -177,11 +179,13 @@ fn timeout_kills_wedged_plugin() {
         env_vars: vec![],
         runner: "run.sh".into(),
         enabled: true,
+        native: false,
         sandbox: PluginSandbox {
             allow_direct_fallback: true,
             ..PluginSandbox::default()
         },
         provider: None,
+        source: None,
     };
     let mut sup = spawn_plugin(&dir, &manifest, &data_dir, Duration::from_millis(300), &[]);
     let t0 = Instant::now();
@@ -262,11 +266,13 @@ fn manifest_env_needs_allowlist_hit() {
         ],
         runner: "run.sh".into(),
         enabled: true,
+        native: false,
         sandbox: PluginSandbox {
             allow_direct_fallback: true,
             ..PluginSandbox::default()
         },
         provider: None,
+        source: None,
     };
     let allowlist = vec!["PANTHEON_SUP_TEST_ALLOWED".to_string()];
     let mut sup = spawn_plugin(

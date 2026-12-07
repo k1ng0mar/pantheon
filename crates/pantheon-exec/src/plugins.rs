@@ -151,6 +151,12 @@ pub struct PluginManifest {
     /// Whether the plugin is enabled by default after install.
     #[serde(default)]
     pub enabled: bool,
+    /// Native plugin: the tools are implemented in-process by Pantheon
+    /// itself, not by a subprocess runner. The runtime never spawns this
+    /// plugin; the manifest is only the registry entry, the toggle, and
+    /// the tool list. False for every plugin with a runner.
+    #[serde(default)]
+    pub native: bool,
     /// Sandbox declaration. Defaults to high, network denied, work dir only.
     #[serde(default)]
     pub sandbox: PluginSandbox,
@@ -525,6 +531,7 @@ fn load_package_json(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugi
                 .collect(),
             runner,
             enabled: extra.enabled,
+            native: false,
             sandbox: PluginSandbox::default(),
             provider: None,
             source: None,
@@ -947,6 +954,7 @@ pub fn install_github(spec: &str, data_dir: &Path) -> Result<(), PantheonError> 
             env_vars: vec![],
             runner: "run.sh".into(),
             enabled: false,
+            native: false,
             sandbox: PluginSandbox::default(),
             provider: None,
             source: Some(source),
@@ -1446,6 +1454,7 @@ fn write_catalog_manifest(entry: &CatalogEntry, dest: &Path) -> Result<(), Panth
         env_vars: vec![],
         runner: "run.sh".into(),
         enabled: false,
+        native: false,
         sandbox: PluginSandbox::default(),
         provider: None,
         source: Some("catalog".to_string()),

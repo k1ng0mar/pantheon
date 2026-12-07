@@ -1,0 +1,58 @@
+name: harness
+description: "Drive outside apps through their own binaries and get JSON back, one harness per app, instead of one MCP server per app. Three tools: list harnesses, open sessions against a target, run a harness tool against a session."
+version: "1.0.0"
+maintainer: Pantheon
+capabilities:
+  - name: harness_list
+    capability: FilesystemRead
+    description: List the CLI harnesses installed in Pantheon and the tools each one offers. A harness drives one outside app through its own binary and returns JSON.
+    parameters:
+      type: object
+      properties: {}
+  - name: harness_session
+    capability: FilesystemRead
+    description: Open, list, or close a harness session. Open needs a harness name and a target path; list needs nothing; close needs the session id.
+    parameters:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          description: open, list, or close
+        harness:
+          type: string
+          description: Harness name, for open
+        target:
+          type: string
+          description: Target path the session points at, for open
+        session:
+          type: string
+          description: Session id, for close
+  - name: harness_run
+    capability: ShellExecute
+    description: Run one tool from a harness against an open session. Returns the JSON envelope {ok, harness, tool, output}.
+    parameters:
+      type: object
+      required: [harness, tool, session]
+      properties:
+        harness:
+          type: string
+          description: Harness name
+        tool:
+          type: string
+          description: Tool name inside the harness
+        session:
+          type: string
+          description: Session id from harness_session
+        input:
+          type: string
+          description: Input string for the tool, such as a SQL statement
+# Native plugin: the three tools are implemented in-process by Pantheon
+# itself (pantheon-tools), not by a subprocess runner. There is no
+# runner to spawn, so the runtime never spawns this plugin; it only
+# reads this manifest for the registry entry, the toggle, and the tool
+# list. Disabling it unregisters the tools and loads no harness defs.
+native: true
+# Ships on: the harness is approved, and the tools are useless unless
+# the model already has them when the work arrives.
+enabled: true
