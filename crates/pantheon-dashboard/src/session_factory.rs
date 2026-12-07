@@ -189,13 +189,21 @@ fn model_policy(cfg: Option<&Config>) -> ModelPolicy {
 /// sync.
 fn budget_for(cfg: Option<&Config>) -> pantheon_agent::Budget {
     let nz = |v: Option<u32>, d: u32| v.filter(|&v| v > 0).unwrap_or(d);
+    // Goal cap comes from `[budget].max_goal_turns` alone, through
+    // `goal_iterations()`; the older `[goal].max_iterations` key is
+    // superseded and not consulted.
+    let goal_turns = cfg.map(|c| c.goal_iterations()).unwrap_or(10);
     match cfg.and_then(|c| c.budget.as_ref()) {
-        None => pantheon_agent::Budget::default(),
+        None => pantheon_agent::Budget {
+            max_goal_turns: goal_turns,
+            ..pantheon_agent::Budget::default()
+        },
         Some(b) => pantheon_agent::Budget {
             max_turns: nz(b.max_turns, 16),
             max_tool_calls: nz(b.max_tool_calls, 32),
             max_tokens: b.max_tokens.filter(|&v| v > 0),
             max_delegate_depth: nz(b.max_delegate_depth, 2),
+            max_goal_turns: goal_turns,
             allow_child_spawn: true,
             max_consecutive_tool_failures: b.max_consecutive_tool_failures.unwrap_or(5),
             warn_consecutive_tool_failures: 3,

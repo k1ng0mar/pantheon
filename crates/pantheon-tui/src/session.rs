@@ -1184,6 +1184,7 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
             "max_tool_calls",
             "max_delegate_depth",
             "max_tokens",
+            "max_goal_turns",
         ],
     ),
     ("/nightly", &["on", "off", "status"]),
@@ -12786,9 +12787,11 @@ fn set_goal_and_kick_off(
     tx: &std::sync::mpsc::Sender<TuiEvent>,
     text: &str,
 ) {
-    let max_iterations = crate::config::Config::load_or_report(&crate::terminal::data_dir())
-        .map(|c| c.goal_iterations())
-        .unwrap_or(10);
+    // The session budget is the effective goal cap: startup applies
+    // `config_budget`, which reads `[budget].max_goal_turns` (default
+    // 10), and `/set max_goal_turns N` retunes the live budget, so a
+    // goal set after `/set` picks it up.
+    let max_iterations = session.budget_snapshot().max_goal_turns;
     let text = text.to_string();
     session.set_goal(Some(text.clone()));
     state.goal = Some(ActiveGoal {
@@ -12917,6 +12920,7 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
             "  max_delegate_depth = {}",
             budget.max_delegate_depth
         ));
+        state.add_status(format!("  max_goal_turns = {}", budget.max_goal_turns));
         state.add_status(format!(
             "  max_tokens = {}",
             budget
@@ -12950,6 +12954,8 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
                     | "depth"
                     | "max_tokens"
                     | "tokens"
+                    | "max_goal_turns"
+                    | "goal_turns"
                     | "pantheon_telegram_bot_token"
                     | "pantheon_discord_token"
                     | "pantheon_discord_bot_token"
@@ -12976,7 +12982,7 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
                 }
             } else {
                 state.add_status(format!(
-                    "unknown key: {arg} (max_turns, max_tool_calls, max_delegate_depth, max_tokens)"
+                    "unknown key: {arg} (max_turns, max_tool_calls, max_delegate_depth, max_tokens, max_goal_turns)"
                 ));
             }
             return;
@@ -13037,9 +13043,22 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
             budget.max_tokens = if n == 0 { None } else { Some(n) };
             "max_tokens"
         }
+        "max_goal_turns" | "goal_turns" => {
+            if n == 0 {
+                state.add_status("max_goal_turns must be >= 1".into());
+                return;
+            }
+            budget.max_goal_turns = n;
+            // Retune the active goal too, so `/goal` shows the new cap
+            // at once, the same as `/goal iterations N` does.
+            if let Some(g) = state.goal.as_mut() {
+                g.max_iterations = n;
+            }
+            "max_goal_turns"
+        }
         _ => {
             state.add_status(format!(
-                "unknown key: {key} (max_turns, max_tool_calls, max_delegate_depth, max_tokens)"
+                "unknown key: {key} (max_turns, max_tool_calls, max_delegate_depth, max_tokens, max_goal_turns)"
             ));
             return;
         }
@@ -25499,6 +25518,41 @@ mod goal_criteria_dispatch_tests {
             s.goal.as_ref().unwrap().iterations_used,
             1,
             "the kickoff is a goal turn"
+        );
+    }
+
+    /// `/set max_goal_turns N` is the session goal budget: a goal set
+    /// after it starts with that cap, retuning it mid-goal updates the
+    /// active goal at once, and the goal then pauses at the new cap.
+    #[test]
+    fn set_max_goal_turns_controls_the_goal_loop_budget() {
+        let (mut s, sess, tx) = fixture("goal-turns");
+        let text = run(&mut s, &sess, &tx, "/set max_goal_turns 3");
+        assert!(text.contains("max_goal_turns = 3 (this session)"), "{text}");
+        assert_eq!(sess.budget_snapshot().max_goal_turns, 3);
+        let text = run(&mut s, &sess, &tx, "/goal ship the feature");
+        assert!(text.contains("Set the goal (3 iterations)"), "{text}");
+        assert_eq!(s.goal.as_ref().unwrap().max_iterations, 3);
+        // Retune mid-goal, like `/goal iterations N` does.
+        let text = run(&mut s, &sess, &tx, "/set max_goal_turns 2");
+        assert!(text.contains("max_goal_turns = 2 (this session)"), "{text}");
+        assert_eq!(s.goal.as_ref().unwrap().max_iterations, 2);
+        // The kickoff already used one iteration; one more exhausts it.
+        s.consume_goal_iteration();
+        assert_eq!(s.goal.as_ref().unwrap().iterations_used, 2);
+        assert!(
+            s.goal_refusal().is_some(),
+            "the goal must pause at the new cap"
+        );
+        // Bare `/set` shows the new cap, and bad values are rejected.
+        let text = run(&mut s, &sess, &tx, "/set");
+        assert!(text.contains("max_goal_turns = 2"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/set max_goal_turns 0");
+        assert!(text.contains("max_goal_turns must be >= 1"), "{text}");
+        let text = run(&mut s, &sess, &tx, "/set max_goal_turns abc");
+        assert!(
+            text.contains("usage: /set max_goal_turns <number>"),
+            "{text}"
         );
     }
 

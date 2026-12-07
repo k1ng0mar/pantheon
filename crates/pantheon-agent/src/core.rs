@@ -329,6 +329,15 @@ pub mod engine {
         /// so keep this default in sync with the swarm module; the runtime
         /// may override it per session from real swarm caps.
         pub max_delegate_depth: u32,
+        /// Maximum goal turns on one `/goal` before the goal auto-pauses.
+        /// One turn under a goal consumes one turn: the goal loop, not
+        /// the run loop, owns this cap, so it never bounds a plain turn.
+        /// Default 10. `/set max_goal_turns N` retunes it for the
+        /// session. This is the goal-loop twin of `max_turns`: in the
+        /// reference harness the same split exists, `agent.max_turns`
+        /// is the per-conversation-turn tool-calling iteration cap and
+        /// `goals.max_turns` is the goal continuation-turn cap.
+        pub max_goal_turns: u32,
         /// When false, a loop running at depth >= 1 (a child) may not
         /// delegate at all: the Delegate branch refuses with
         /// `SWARM_CHILD_SPAWN_DENIED` before any spawner is consulted.
@@ -371,6 +380,7 @@ pub mod engine {
                 max_cost_cents: None,
                 max_tokens: None,
                 max_delegate_depth: 2,
+                max_goal_turns: 10,
                 allow_child_spawn: true,
                 max_consecutive_tool_failures: 5,
                 warn_consecutive_tool_failures: 3,

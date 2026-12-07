@@ -990,6 +990,14 @@ pub struct BudgetSection {
     /// max delegation depth. default 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_delegate_depth: Option<u32>,
+    /// max goal turns on one `/goal` before the goal auto-pauses.
+    /// default 10. this is the goal-loop budget, one turn under a
+    /// goal consumes one turn: it is not the per-run `max_turns` cap,
+    /// and not the `max_iterations` pipeline cap below (`pantheon
+    /// pipeline` only). the older `[goal].max_iterations` key is
+    /// superseded and is not consulted for this cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_goal_turns: Option<u32>,
     /// max pipeline iterations (`pantheon pipeline`). default 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iterations: Option<u32>,
@@ -2786,11 +2794,15 @@ impl Config {
             .map(|r| r.keep_days)
             .unwrap_or(DEFAULT_RETENTION_DAYS)
     }
-    /// max `/goal` iterations. absent `[goal]` = 10.
+    /// max `/goal` turns. `[budget].max_goal_turns` when set, else
+    /// 10. turns are separate from goal turns: `max_turns` is the
+    /// per-run turn budget, this is the separate goal-loop budget.
+    /// the older `[goal].max_iterations` key is superseded and is
+    /// not consulted here.
     pub fn goal_iterations(&self) -> u32 {
-        self.goal
+        self.budget
             .as_ref()
-            .and_then(|g| g.max_iterations)
+            .and_then(|b| b.max_goal_turns)
             .filter(|&v| v > 0)
             .unwrap_or(10)
     }
@@ -3769,6 +3781,34 @@ mod config_budget_delegation_tests {
                 .unwrap_or(DEFAULT_MAX_DELEGATIONS),
             8
         );
+    }
+
+    /// `[budget].max_goal_turns` is the `/set`-visible goal budget:
+    /// it parses, and it is its own key, wired only to the goal loop.
+    /// The older `[goal].max_iterations` is superseded and does not
+    /// affect the goal cap. `max_iterations` in `[budget]` is
+    /// untouched: it is the pipeline cap only.
+    #[test]
+    fn max_goal_turns_parses_and_ignores_superseded_goal_max_iterations() {
+        let cfg: Config =
+            toml::from_str(&budget_toml("max_goal_turns = 7\n")).expect("config parses");
+        assert!(cfg.validate().is_empty(), "no validation problems");
+        assert_eq!(cfg.budget.as_ref().unwrap().max_goal_turns, Some(7));
+        assert_eq!(cfg.goal_iterations(), 7);
+        // Pipeline cap is a different key in the same section.
+        assert_eq!(cfg.pipeline_iterations(), 3);
+
+        // A superseded `[goal].max_iterations` must not move the cap.
+        let cfg: Config =
+            toml::from_str("[budget]\nmax_goal_turns = 4\n[goal]\nmax_iterations = 20\n")
+                .expect("config parses");
+        assert_eq!(cfg.goal_iterations(), 4);
+        let cfg: Config = toml::from_str("[goal]\nmax_iterations = 20\n").expect("config parses");
+        assert_eq!(cfg.goal_iterations(), 10);
+
+        let cfg: Config = toml::from_str("[model]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n")
+            .expect("config parses");
+        assert_eq!(cfg.goal_iterations(), 10);
     }
 
     /// `[model] timeout_ms` parses when present, is absent when the

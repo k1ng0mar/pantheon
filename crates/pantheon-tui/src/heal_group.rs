@@ -2704,6 +2704,7 @@ pub mod schedule_self_heal {
             max_tool_calls: 24,
             max_tokens: Some(32_000),
             max_delegate_depth: 0,
+            max_goal_turns: 10,
             allow_child_spawn: false,
             max_consecutive_tool_failures: 5,
             warn_consecutive_tool_failures: 3,
