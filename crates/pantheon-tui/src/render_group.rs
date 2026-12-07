@@ -139,9 +139,20 @@ pub mod render {
 
     /// One row on one line: the marker, the label padded to the window's widest
     /// label, the description, the tag, then the `meta` as a trailing dim
-    /// column, so every description starts on the same column and a row never
-    /// costs two lines.
+    /// column, so every description starts on the same column. A header is
+    /// a bold section title with no marker, no description, no tag. Long
+    /// rows wrap at the panel width instead of clipping mid-word; the
+    /// paragraph that draws them wraps, so a wrapped row costs two
+    /// lines on a narrow terminal and one on a wide one.
     fn row_line(r: &Row, label_width: usize) -> Line<'static> {
+        if r.header {
+            return Line::from(Span::styled(
+                format!("─ {} ─", r.label),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         let dim = Style::default().fg(Color::DarkGray);
         let mut head: Vec<Span<'static>> = Vec::new();
         if !r.marker.is_empty() {
@@ -232,14 +243,19 @@ pub mod render {
                 body,
             );
         } else {
+            // The label column is at most 28 wide, and at most the body
+            // width minus 20, so on a phone the description still gets
+            // room instead of being squeezed into the last few columns.
             let label_width = rows
                 .iter()
+                .filter(|r| !r.header)
                 .map(|r| r.label.chars().count())
                 .max()
                 .unwrap_or(0)
-                .min(28);
+                .min(28)
+                .min(body.width.saturating_sub(20).max(8) as usize);
             let lines: Vec<Line> = rows.iter().map(|r| row_line(r, label_width)).collect();
-            f.render_widget(Paragraph::new(lines), body);
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
         }
         if status.height > 0 {
             f.render_widget(
@@ -440,6 +456,82 @@ pub mod render {
             assert_eq!(body_rect(area, Some(&plain)).height, 8);
         }
     }
+
+    #[cfg(test)]
+    mod header_row_tests {
+        use super::*;
+        use crate::widget::{rows_for, Item, ListState, Select};
+
+        fn grouped() -> ListState {
+            ListState::new(vec![
+                Item::new("Direct API providers", "__header__").header(),
+                Item::new("DeepSeek", "deepseek").desc("DeepSeek reasoning and coding models"),
+                Item::new("Aggregators and gateways", "__header__").header(),
+                Item::new("OpenRouter", "openrouter").desc("Access hundreds of models"),
+            ])
+        }
+
+        #[test]
+        fn cursor_starts_on_the_first_provider_not_the_header() {
+            let mut state = grouped();
+            state.clamp();
+            assert_eq!(state.current().map(|i| i.value.as_str()), Some("deepseek"));
+        }
+
+        #[test]
+        fn moving_down_skips_headers() {
+            let mut state = grouped();
+            state.clamp();
+            state.move_by(1);
+            assert_eq!(
+                state.current().map(|i| i.value.as_str()),
+                Some("openrouter")
+            );
+            state.move_by(-1);
+            assert_eq!(state.current().map(|i| i.value.as_str()), Some("deepseek"));
+        }
+
+        #[test]
+        fn enter_on_a_header_is_refused() {
+            let mut select = Select::new("provider", grouped().items().to_vec());
+            // The cursor starts on the first provider, not the header.
+            assert_eq!(
+                select.selected_value().as_deref(),
+                Some("deepseek"),
+                "cursor must skip the header"
+            );
+            select.list.move_to(0);
+            assert_eq!(
+                select.selected_value().as_deref(),
+                Some("deepseek"),
+                "move_to(0) must skip the header too"
+            );
+        }
+
+        #[test]
+        fn filtering_hides_headers_and_flattens_the_list() {
+            let mut state = grouped();
+            state.set_filter("openrouter");
+            assert_eq!(state.visible_len(), 1);
+            assert_eq!(
+                state.current().map(|i| i.value.as_str()),
+                Some("openrouter")
+            );
+            state.set_filter("providers");
+            assert_eq!(state.visible_len(), 0, "group names are not matches");
+        }
+
+        #[test]
+        fn header_rows_render_as_titles_not_selectable_rows() {
+            let rows = rows_for(&grouped(), None);
+            assert!(rows[0].header, "first row is the group header");
+            assert!(!rows[0].selected, "a header is never the selected row");
+            assert!(!rows[1].header);
+            assert!(rows[1].selected, "first provider is selected");
+            let line = row_line(&rows[0], 10);
+            assert_eq!(line.spans.len(), 1, "header line has no desc or tag");
+        }
+    }
 }
 
 pub mod widget {
@@ -589,6 +681,11 @@ pub mod widget {
         /// not" is rendered without pretending: the row is there, and choosing it
         /// is refused.
         pub enabled: bool,
+        /// A section header: drawn as a title line, never under the cursor,
+        /// never submitted, hidden while a filter is active so a search
+        /// shows a flat list of matches. Only the provider picker uses
+        /// headers today; every other list passes plain rows.
+        pub header: bool,
     }
 
     impl Item {
@@ -603,7 +700,16 @@ pub mod widget {
                 // made every row in the product unsubmittable, and the failure was
                 // silent: Enter on a provider list did nothing.
                 enabled: true,
+                header: false,
             }
+        }
+        /// A section header row. Value is never submitted: the cursor
+        /// skips headers, and `Select` refuses them on Enter too.
+        pub fn header(mut self) -> Self {
+            self.header = true;
+            self.enabled = false;
+            self.value = "__header__".to_string();
+            self
         }
         pub fn desc(mut self, d: impl Into<String>) -> Self {
             self.desc = d.into();
@@ -694,11 +800,16 @@ pub mod widget {
 
     impl ListState {
         pub fn new(items: Vec<Item>) -> Self {
-            Self {
+            let mut state = Self {
                 items,
                 visible_rows: 12,
                 ..Default::default()
-            }
+            };
+            // The cursor starts at 0, which is a header when the list
+            // opens on a group title. Clamp it onto the first
+            // selectable row so no draw ever highlights a header.
+            state.clamp();
+            state
         }
 
         pub fn items(&self) -> &[Item] {
@@ -724,13 +835,36 @@ pub mod widget {
         }
 
         /// Rows matching the current filter, as indices into `items`.
+        /// Headers show only with no filter: a search shows a flat list
+        /// of matches, not a section title with nothing under it.
         pub fn visible(&self) -> Vec<usize> {
             self.items
                 .iter()
                 .enumerate()
-                .filter(|(_, it)| it.matches(&self.filter))
+                .filter(|(_, it)| {
+                    it.matches(&self.filter) && (self.filter.is_empty() || !it.header)
+                })
                 .map(|(i, _)| i)
                 .collect()
+        }
+
+        /// First selectable position at or after `start` in the visible
+        /// list, or before it when `dir` is negative. Headers are never
+        /// selectable, so the cursor must skip them in either direction.
+        fn selectable_from(&self, start: usize, dir: isize) -> Option<usize> {
+            let visible = self.visible();
+            if visible.is_empty() {
+                return None;
+            }
+            let mut idx = start as isize;
+            while idx >= 0 && (idx as usize) < visible.len() {
+                let item = &self.items[visible[idx as usize]];
+                if !item.header {
+                    return Some(idx as usize);
+                }
+                idx += dir;
+            }
+            None
         }
 
         pub fn visible_len(&self) -> usize {
@@ -740,7 +874,12 @@ pub mod widget {
         /// The item under the cursor, if any.
         pub fn current(&self) -> Option<&Item> {
             let v = self.visible();
-            v.get(self.cursor).and_then(|i| self.items.get(*i))
+            // The cursor never rests on a header, but a list built with
+            // one first still has to answer: the next selectable row.
+            let at = self
+                .selectable_from(self.cursor, 1)
+                .or_else(|| self.selectable_from(self.cursor, -1))?;
+            v.get(at).and_then(|i| self.items.get(*i))
         }
 
         pub fn cursor(&self) -> usize {
@@ -773,6 +912,14 @@ pub mod widget {
             if self.cursor >= len {
                 self.cursor = len - 1;
             }
+            // A header is never a resting place: land on the next
+            // selectable row, or the previous one at the end of the list.
+            if let Some(at) = self
+                .selectable_from(self.cursor, 1)
+                .or_else(|| self.selectable_from(self.cursor, -1))
+            {
+                self.cursor = at;
+            }
             // Keep the cursor inside the window without letting the window run
             // past the end of the list.
             if self.cursor < self.scroll {
@@ -793,6 +940,15 @@ pub mod widget {
             }
             let next = self.cursor as isize + delta;
             self.cursor = next.clamp(0, len as isize - 1) as usize;
+            // Stepping onto a header keeps going in the same direction;
+            // at the end of the list the step falls back the other way.
+            let dir = if delta >= 0 { 1 } else { -1 };
+            if let Some(at) = self
+                .selectable_from(self.cursor, dir)
+                .or_else(|| self.selectable_from(self.cursor, -dir))
+            {
+                self.cursor = at;
+            }
             self.clamp();
         }
 
@@ -802,6 +958,12 @@ pub mod widget {
                 return;
             }
             self.cursor = idx.min(len - 1);
+            if let Some(at) = self
+                .selectable_from(self.cursor, 1)
+                .or_else(|| self.selectable_from(self.cursor, -1))
+            {
+                self.cursor = at;
+            }
             self.clamp();
         }
 
@@ -922,7 +1084,11 @@ pub mod widget {
                     // Submitting a disabled row is refused, not silently accepted
                     // and not silently ignored: the user pressed enter on
                     // something and deserves to know it cannot be chosen.
-                    Some(it) if it.enabled => KeyResult::Submit(Selection::One(it.value.clone())),
+                    // Headers are refused the same way; the cursor skips
+                    // them, so this is a belt-and-braces guard.
+                    Some(it) if it.enabled && !it.header => {
+                        KeyResult::Submit(Selection::One(it.value.clone()))
+                    }
                     Some(_) => KeyResult::Redraw,
                     None => KeyResult::Submit(Selection::None),
                 },
@@ -1301,6 +1467,8 @@ pub mod widget {
         pub meta: String,
         pub selected: bool,
         pub enabled: bool,
+        /// A section header: drawn as a title line, never selected.
+        pub header: bool,
     }
 
     /// Build the drawable rows for any list-backed widget.
@@ -1334,6 +1502,7 @@ pub mod widget {
                     // offset. Comparing the two is what marks exactly one row.
                     selected: start + row_offset == state.cursor(),
                     enabled: it.enabled,
+                    header: it.header,
                 }
             })
             .collect()

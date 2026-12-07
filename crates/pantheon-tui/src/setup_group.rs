@@ -2304,25 +2304,10 @@ pub mod setup_wizard {
         crate::prompt::pick_with(chrome, items)
     }
 
-    /// The provider picker. `router` is filtered out here rather than in the
-    /// widget, because "development endpoints are not offered" is a product
-    /// decision and belongs where a reader can see why.
-    /// Picker order for model providers: recommended first, stable for the
-    /// rest. Defensive pin for Nous Research - Umar's designated recommended
-    /// model provider - in case the catalog hasn't landed its marker yet; a
-    /// catalog marker always wins when present.
-    fn order_model_providers(
-        mut providers: Vec<pantheon_providers::catalog::ProviderMeta>,
-    ) -> Vec<pantheon_providers::catalog::ProviderMeta> {
-        if !providers.iter().any(|p| p.recommended) {
-            if let Some(n) = providers.iter_mut().find(|p| p.id == "nous") {
-                n.recommended = true;
-            }
-        }
-        providers.sort_by_key(|p| !p.recommended);
-        providers
-    }
-
+    /// The provider picker. `router` is filtered out of the selectable
+    /// list in the catalog, because "development endpoints are not
+    /// offered" is a product decision. Nous is the recommended provider
+    /// by the catalog marker; the shortlist pins it first by id.
     /// A post-selection note for a provider, if one applies. Kept separate
     /// from the picker so the wording is unit-testable without the TUI.
     fn provider_note(provider: &str) -> Option<&'static str> {
@@ -2345,9 +2330,9 @@ pub mod setup_wizard {
     }
 
     /// What key a provider needs, for the picker's description line. Local
-    /// needs none; everyone else names their env var. This plus the cost
-    /// tier is the only per-row info that helps at setup time, which is why
-    /// the old "[Chinese lab]" / "no curated models" blurbs are gone.
+    /// needs none; everyone else names their env var. Test-only now:
+    /// the live rows carry the key env var in their meta column instead.
+    #[cfg(test)]
     fn provider_key_hint(m: &pantheon_providers::catalog::ProviderMeta) -> String {
         if m.id == "local" || m.id == "lmstudio" {
             "no key needed".to_string()
@@ -2358,42 +2343,166 @@ pub mod setup_wizard {
         }
     }
 
-    /// A free/cheap/paid tier derived from the provider's curated model
-    /// costs, never invented. Local is free; otherwise the cheapest curated
-    /// input price decides. No curated cost data means no claim at all.
-    fn provider_tier(m: &pantheon_providers::catalog::ProviderMeta) -> Option<String> {
-        if m.id == "local" || m.id == "lmstudio" {
-            return Some("free · local".to_string());
-        }
-        let min_input = m
-            .models
-            .iter()
-            .filter_map(|mm| mm.cost.input_per_mtok_usd)
-            .fold(f64::INFINITY, f64::min);
-        if min_input.is_infinite() {
-            None
-        } else if min_input == 0.0 {
-            Some("free tier".to_string())
-        } else if min_input < 1.0 {
-            Some("cheap".to_string())
-        } else {
-            Some("paid".to_string())
+    /// The provider's one-line description, in Umar's words where he
+    /// gave them. The rest are short and factual, from the catalog tag
+    /// where one exists, never a price claim: the old [paid] / [cheap] /
+    /// [free] tags are gone, the description says what the provider is.
+    fn provider_blurb(id: &str) -> &'static str {
+        match id {
+            "nous" => "Hosted models and agent-ready inference",
+            "openrouter" => "Access hundreds of models through one account",
+            "anthropic" => "Claude models with API access",
+            "openai" => "GPT models and Codex integration",
+            "local" => "Run AI models locally on your machine",
+            "google" => "Gemini models through Google's API",
+            "vertex" => "Gemini and enterprise model access",
+            "deepseek" => "DeepSeek reasoning and coding models",
+            "xai" => "Grok models through direct API access",
+            "qwen" => "Qwen models and Coding Plan",
+            "moonshot" => "Kimi models and Coding Plan",
+            "minimax" => "MiniMax models and subscription access",
+            "zhipu" => "GLM models and coding capabilities",
+            "mimo" => "MiMo reasoning and general-purpose models",
+            "upstage" => "Solar language models",
+            "huggingface" => "Inference across supported model providers",
+            "fireworks" => "High-performance hosted model inference",
+            "together" => "Hosted open-source models",
+            "novita" => "Model APIs and cloud inference",
+            "nvidia-nim" => "NVIDIA-optimized model inference",
+            "deepinfra" => "Hosted open-source model APIs",
+            "nebius" => "Hosted foundation models",
+            "gmi" => "Multi-model cloud inference",
+            "bedrock" => "Models through Amazon Web Services",
+            "azure" => "Models through Microsoft Azure",
+            "lmstudio" => "Local inference through a desktop interface",
+            "groq" => "Fast hosted inference",
+            "mistral" => "Mistral models through direct API access",
+            "cerebras" => "Fast hosted inference",
+            "sambanova" => "Hosted model inference",
+            "cohere" => "Command models through direct API access",
+            "perplexity" => "Search-grounded models",
+            "cloudflare" => "Hosted model inference on Workers AI",
+            "tokenrouter" => "Multi-provider model routing",
+            "bai" => "Hosted model inference",
+            "experiential" => "Hosted model inference",
+            "agnes" => "Hosted model inference",
+            "xkiro" => "Hosted model inference",
+            _ => "Hosted model inference",
         }
     }
 
-    /// One provider row: label, cost tier as the right tag, and the key
-    /// requirement (plus a recommended marker) as the description. No lab
-    /// blurb, no curated-model count.
+    /// Which group a provider belongs to in the full list. The groups
+    /// are Umar's: Direct API providers, Aggregators and gateways, Cloud
+    /// and inference infrastructure, Local and self-hosted. No provider
+    /// Pantheon supports is in the Subscription and OAuth group: GitHub
+    /// Copilot, OpenAI Codex, Qwen Coding Plan, MiniMax Coding Plan and
+    /// OpenCode Go are not in the catalog, so that group is not shown
+    /// at all rather than shown empty.
+    fn provider_group(id: &str) -> &'static str {
+        match id {
+            "google" | "vertex" | "deepseek" | "xai" | "qwen" | "moonshot" | "minimax"
+            | "zhipu" | "mimo" | "upstage" | "groq" | "mistral" | "cohere" | "perplexity" => {
+                "Direct API providers"
+            }
+            "openrouter" | "huggingface" | "tokenrouter" => "Aggregators and gateways",
+            "fireworks" | "together" | "novita" | "nvidia-nim" | "deepinfra" | "nebius" | "gmi"
+            | "bedrock" | "azure" | "cloudflare" | "cerebras" | "sambanova" | "bai"
+            | "experiential" | "agnes" | "xkiro" => "Cloud and inference infrastructure",
+            "local" | "lmstudio" => "Local and self-hosted",
+            _ => "Direct API providers",
+        }
+    }
+
+    /// The order providers appear inside a group: Umar's order first,
+    /// then the rest of the catalog alphabetically by label, so a
+    /// provider he did not name still shows up instead of being hidden.
+    fn provider_group_order(id: &str) -> usize {
+        match id {
+            "google" => 0,
+            "vertex" => 1,
+            "deepseek" => 2,
+            "xai" => 3,
+            "qwen" => 4,
+            "moonshot" => 5,
+            "minimax" => 6,
+            "zhipu" => 7,
+            "mimo" => 8,
+            "upstage" => 9,
+            "openrouter" => 0,
+            "huggingface" => 1,
+            "fireworks" => 0,
+            "together" => 1,
+            "novita" => 2,
+            "nvidia-nim" => 3,
+            "deepinfra" => 4,
+            "nebius" => 5,
+            "gmi" => 6,
+            "bedrock" => 7,
+            "azure" => 8,
+            "local" => 0,
+            "lmstudio" => 1,
+            _ => 100,
+        }
+    }
+
+    /// Short auth kind for the row's tag. The exact env var rides in
+    /// the row's meta column, so the key requirement stays visible
+    /// without the old price tags.
+    fn provider_auth_tag(m: &pantheon_providers::catalog::ProviderMeta) -> &'static str {
+        if m.id == "local" || m.id == "lmstudio" || m.key_env.is_empty() {
+            "no key"
+        } else {
+            "API key"
+        }
+    }
+
+    /// One provider row: the label, Umar's description, the auth kind
+    /// as the right tag, and the exact key env var as the trailing
+    /// column. The recommended provider's description carries the
+    /// marker, so it reads as a recommendation, not a price.
     fn provider_item(m: &pantheon_providers::catalog::ProviderMeta) -> Item {
-        let mut item = Item::new(m.label.clone(), m.id.clone());
-        if let Some(t) = provider_tier(m) {
-            item = item.tag(t);
+        let mut item = Item::new(m.label.clone(), m.id.clone())
+            .desc(provider_blurb(&m.id))
+            .tag(provider_auth_tag(m));
+        if !m.key_env.is_empty() {
+            item = item.meta(m.key_env.clone());
         }
-        let mut hint = provider_key_hint(m);
         if m.recommended {
-            hint = format!("recommended · {hint}");
+            item = item.desc(format!("recommended · {}", provider_blurb(&m.id)));
         }
-        item.desc(hint)
+        item
+    }
+
+    /// The full provider list, grouped with headers: Umar's groups in
+    /// his order, providers in group order inside each, then the Custom
+    /// endpoint row at the end. Every selectable provider in the catalog
+    /// appears exactly once.
+    fn provider_group_items(providers: &[pantheon_providers::catalog::ProviderMeta]) -> Vec<Item> {
+        const GROUPS: [&str; 4] = [
+            "Direct API providers",
+            "Aggregators and gateways",
+            "Cloud and inference infrastructure",
+            "Local and self-hosted",
+        ];
+        let mut items = Vec::new();
+        for group in GROUPS {
+            let mut group_providers: Vec<&pantheon_providers::catalog::ProviderMeta> = providers
+                .iter()
+                .filter(|p| provider_group(&p.id) == group)
+                .collect();
+            if group_providers.is_empty() {
+                continue;
+            }
+            group_providers.sort_by_key(|p| (provider_group_order(&p.id), p.label.clone()));
+            items.push(Item::new(group, "__header__").header());
+            items.extend(group_providers.iter().map(|p| provider_item(p)));
+        }
+        items.push(
+            Item::new("Custom endpoint", "custom")
+                .desc("An OpenAI-shaped endpoint you provide")
+                .tag("API key"),
+        );
+        items
     }
 
     /// Pick a model provider. Returns the provider id plus, for the Custom row or an
@@ -2423,7 +2532,7 @@ pub mod setup_wizard {
                 .collect();
             items.push(
                 Item::new("Show all providers…", "__show_all__")
-                    .desc("every provider Pantheon knows"),
+                    .desc("every provider Pantheon supports"),
             );
             items.push(
                 Item::new("Custom endpoint", "custom")
@@ -2527,15 +2636,15 @@ pub mod setup_wizard {
         }
     }
 
-    /// The expanded provider list: every selectable provider, same row shape as
-    /// the shortlist, plus Custom. Esc returns to the shortlist.
+    /// The expanded provider list: every selectable provider, grouped
+    /// with headers, plus Custom endpoint at the end. Esc returns to
+    /// the shortlist. Typing filters the flat list, headers hidden.
     fn pick_provider_full() -> Option<(String, Option<CustomProviderSpec>, String)> {
-        let providers = order_model_providers(pantheon_providers::catalog::selectable_providers());
-        let mut items: Vec<Item> = providers.iter().map(provider_item).collect();
-        items.push(Item::new("Custom", "custom").desc("an OpenAI-shaped endpoint you provide"));
+        let providers = pantheon_providers::catalog::selectable_providers();
+        let items = provider_group_items(&providers);
         let chrome = Chrome::part("Agent")
             .answer("part", "provider")
-            .status("every provider Pantheon knows  ·  esc goes back to the shortlist");
+            .status("every provider Pantheon supports  ·  esc goes back to the shortlist");
         let chosen = crate::prompt::pick_with(chrome, items)?;
         if chosen == "custom" {
             return pick_custom_provider();
@@ -3622,8 +3731,8 @@ pub mod setup_wizard {
 
         // --- first-run provider picker rows ---------------------------------
 
-        use super::{provider_key_hint, provider_tier};
-        use pantheon_providers::catalog::{ApiMode, ModelCost, ModelMeta, ProviderMeta};
+        use super::{provider_blurb, provider_group, provider_group_items, provider_key_hint};
+        use pantheon_providers::catalog::{ApiMode, ProviderMeta};
 
         fn provider(id: &str, key_env: &str, recommended: bool) -> ProviderMeta {
             ProviderMeta {
@@ -3649,26 +3758,6 @@ pub mod setup_wizard {
             }
         }
 
-        fn model_with_cost(input: Option<f64>) -> ModelMeta {
-            ModelMeta {
-                provider: "p".into(),
-                model: "m".into(),
-                context_limit: None,
-                max_output_tokens: None,
-                tools: true,
-                vision: false,
-                video: false,
-                reasoning: false,
-                streaming: true,
-                cost: ModelCost {
-                    input_per_mtok_usd: input,
-                    output_per_mtok_usd: None,
-                },
-                cache_cost: None,
-                aliases: vec![],
-            }
-        }
-
         #[test]
         fn key_hint_names_the_env_var_or_says_none() {
             assert_eq!(
@@ -3683,31 +3772,95 @@ pub mod setup_wizard {
         }
 
         #[test]
-        fn tier_is_free_for_local() {
+        fn blurbs_use_umars_words_for_the_top_five() {
             assert_eq!(
-                provider_tier(&provider("local", "", false)).as_deref(),
-                Some("free · local")
+                provider_blurb("nous"),
+                "Hosted models and agent-ready inference"
+            );
+            assert_eq!(
+                provider_blurb("openrouter"),
+                "Access hundreds of models through one account"
+            );
+            assert_eq!(provider_blurb("anthropic"), "Claude models with API access");
+            assert_eq!(provider_blurb("openai"), "GPT models and Codex integration");
+            assert_eq!(
+                provider_blurb("local"),
+                "Run AI models locally on your machine"
             );
         }
 
         #[test]
-        fn tier_derives_from_cheapest_curated_input() {
-            let mut cheap = provider("p", "K", false);
-            cheap.models = vec![model_with_cost(Some(0.15)), model_with_cost(Some(10.0))];
-            assert_eq!(provider_tier(&cheap).as_deref(), Some("cheap"));
-
-            let mut pricey = provider("p", "K", false);
-            pricey.models = vec![model_with_cost(Some(3.0))];
-            assert_eq!(provider_tier(&pricey).as_deref(), Some("paid"));
+        fn groups_are_umars_four_with_no_subscription_group() {
+            assert_eq!(provider_group("deepseek"), "Direct API providers");
+            assert_eq!(provider_group("openrouter"), "Aggregators and gateways");
+            assert_eq!(
+                provider_group("fireworks"),
+                "Cloud and inference infrastructure"
+            );
+            assert_eq!(provider_group("local"), "Local and self-hosted");
+            // No catalog provider maps to a subscription group: that
+            // group is not shown at all, never shown empty.
+            for id in [
+                "openai",
+                "anthropic",
+                "google",
+                "qwen",
+                "minimax",
+                "lmstudio",
+            ] {
+                assert_ne!(provider_group(id), "Subscription and OAuth integrations");
+            }
         }
 
         #[test]
-        fn tier_is_none_without_cost_data() {
-            // No curated cost means no claim, never an invented "paid".
+        fn grouped_list_covers_every_selectable_provider_once() {
+            let providers = pantheon_providers::catalog::selectable_providers();
+            let items = provider_group_items(&providers);
+            let rows: Vec<&str> = items
+                .iter()
+                .filter(|i| !i.header && i.value != "custom")
+                .map(|i| i.value.as_str())
+                .collect();
+            assert_eq!(rows.len(), providers.len(), "one row per provider");
+            let mut sorted = rows.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), rows.len(), "no provider listed twice");
+            let headers: Vec<&str> = items
+                .iter()
+                .filter(|i| i.header)
+                .map(|i| i.label.as_str())
+                .collect();
             assert_eq!(
-                provider_tier(&provider("openrouter", "OPENROUTER_API_KEY", false)),
-                None
+                headers,
+                [
+                    "Direct API providers",
+                    "Aggregators and gateways",
+                    "Cloud and inference infrastructure",
+                    "Local and self-hosted",
+                ]
             );
+            assert_eq!(items.last().map(|i| i.value.as_str()), Some("custom"));
+        }
+
+        #[test]
+        fn grouped_list_rows_carry_blurb_and_key_env() {
+            let providers = pantheon_providers::catalog::selectable_providers();
+            let items = provider_group_items(&providers);
+            let openai = items
+                .iter()
+                .find(|i| i.value == "openai")
+                .expect("openai row");
+            assert_eq!(openai.desc, "GPT models and Codex integration");
+            assert_eq!(openai.tag, "API key");
+            assert_eq!(openai.meta, "OPENAI_API_KEY");
+            assert!(!openai.desc.contains("paid") && !openai.desc.contains("cheap"));
+            let local = items
+                .iter()
+                .find(|i| i.value == "local")
+                .expect("local row");
+            assert_eq!(local.tag, "no key");
+            assert!(local.meta.is_empty());
         }
 
         /// Complaint 4: a custom endpoint's display name must survive
