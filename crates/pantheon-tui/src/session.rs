@@ -568,16 +568,23 @@ pub enum PaletteEnter {
 
 /// `/` palette: filter by name/description, Up/Down, Enter, Esc, Tab to
 /// insert. Enter is two-stage: the first press completes the selected
-/// command into the composer, the second runs it. A suggestion list,
-/// not a mode: while its filter still names a command it takes the
-/// keys, and otherwise the typed text goes back to the composer so
-/// ordinary typing never gets stuck behind it.
+/// command into the composer, the second runs it. Scrolling is the
+/// exception: Up/Down puts the highlighted command in the composer as
+/// it moves, so once the operator scrolled to a row the box already
+/// holds it and a single Enter runs it. A suggestion list, not a mode:
+/// while its filter still names a command it takes the keys, and
+/// otherwise the typed text goes back to the composer so ordinary
+/// typing never gets stuck behind it.
 #[derive(Debug, Default)]
 pub struct PaletteState {
     /// filter text, no leading `/`
     pub input: String,
     /// into the *filtered* list
     pub sel: usize,
+    /// the composer already holds the highlighted row: set by
+    /// scrolling, cleared by typing or by completing. While set,
+    /// Enter runs the highlighted row instead of completing it.
+    pub followed: bool,
     /// installed skills as `/<name>` plus a one-line description, read once
     /// when the palette opens so typing never touches the disk.
     pub skills: Vec<(String, String)>,
@@ -590,6 +597,7 @@ impl PaletteState {
         Self {
             input: String::new(),
             sel: 0,
+            followed: false,
             skills: skill_entries(),
         }
     }
@@ -709,6 +717,54 @@ impl PaletteState {
         }
         let sel = self.sel as isize + n;
         self.sel = sel.clamp(0, len as isize - 1) as usize;
+    }
+
+    /// Bare name of the highlighted row, if the list is not empty.
+    /// Rows are one bare command each, so this is the command the
+    /// row runs.
+    pub fn selected_bare(&self) -> Option<String> {
+        self.filtered().get(self.sel).map(|(name, _)| {
+            name.split_whitespace()
+                .next()
+                .unwrap_or(name.as_str())
+                .to_string()
+        })
+    }
+
+    /// Scroll the selection and hand back the composer text for it:
+    /// the highlighted command's bare name. The filter itself is
+    /// untouched, so the list the operator scrolls through stays
+    /// the same and scrolling back still sees the same rows.
+    pub fn scroll_to(&mut self, n: isize) -> Option<String> {
+        self.move_sel(n);
+        let bare = self.selected_bare()?;
+        self.followed = true;
+        // Rows already carry their leading `/`; only add one when
+        // a row somehow does not.
+        Some(if bare.starts_with('/') {
+            bare
+        } else {
+            format!("/{bare}")
+        })
+    }
+
+    /// Typing resumes filtering: the scroll-follow lapses and the
+    /// composer goes back to mirroring the filter.
+    pub fn resume_typing(&mut self) {
+        self.followed = false;
+    }
+
+    /// What Enter does once the operator scrolled to a row: the
+    /// composer already holds the highlighted command, so Enter
+    /// runs it outright instead of completing it first. The
+    /// highlighted row wins here, not the typed text: typing
+    /// `/plugin` and scrolling to `/canvas-plugin` must run the
+    /// row under the cursor.
+    pub fn enter_after_scroll(&self) -> PaletteEnter {
+        match self.selected_bare() {
+            Some(cmd) => PaletteEnter::Run(cmd),
+            None => PaletteEnter::None,
+        }
     }
 
     /// The text the palette must hand back to the composer once its filter
@@ -15639,11 +15695,13 @@ fn tui_loop(
                 }
                 if state.palette.is_some() {
                     // The `/` command palette suggests over what was typed:
-                    // Up/Down move, Enter completes the selected command
-                    // and a second Enter runs it, Tab inserts it into the
-                    // composer, Esc dismisses, and text that cannot name a
-                    // command goes back to the composer below instead of
-                    // being filtered on.
+                    // Up/Down move and put the highlighted command in
+                    // the composer as they go, so Enter after scrolling
+                    // runs it; Enter without scrolling completes the
+                    // selected command and a second Enter runs it, Tab
+                    // inserts it into the composer, Esc dismisses, and
+                    // text that cannot name a command goes back to the
+                    // composer below instead of being filtered on.
                     let mut run_cmd: Option<String> = None;
                     let mut insert_cmd: Option<String> = None;
                     let mut esc_typed: Option<String> = None;
@@ -15667,37 +15725,55 @@ fn tui_loop(
                                 state.palette = None;
                             }
                             KeyCode::Enter => {
-                                match PaletteState::enter_action(&p.input, &p.filtered(), p.sel) {
-                                    PaletteEnter::Run(cmd) => {
-                                        run_cmd = Some(cmd);
-                                        state.palette = None;
-                                    }
-                                    PaletteEnter::Complete(bare) => {
-                                        // First Enter: the completed name
-                                        // lands in the filter and the
-                                        // composer, and the palette stays
-                                        // open on it. The selection
-                                        // re-points at the completed row in
-                                        // the re-filtered list, so the
-                                        // second Enter runs exactly what
-                                        // the box shows.
-                                        p.input = bare.trim_start_matches('/').to_string();
-                                        let again = p.filtered();
-                                        p.sel = again
-                                            .iter()
-                                            .position(|(n, _)| {
-                                                n.split_whitespace()
-                                                    .next()
-                                                    .unwrap_or(n.as_str())
-                                                    .eq_ignore_ascii_case(&bare)
-                                            })
-                                            .unwrap_or(0);
-                                        if mirror {
-                                            sync_text = Some(format!("/{}", p.input));
+                                // Scrolled to a row, the composer already
+                                // holds it: one Enter runs it. Typing
+                                // without scrolling keeps the two-stage
+                                // complete-then-run behaviour below.
+                                if p.followed {
+                                    match p.enter_after_scroll() {
+                                        PaletteEnter::Run(cmd) => {
+                                            run_cmd = Some(cmd);
+                                            state.palette = None;
+                                        }
+                                        _ => {
+                                            state.palette = None;
                                         }
                                     }
-                                    PaletteEnter::None => {
-                                        state.palette = None;
+                                } else {
+                                    match PaletteState::enter_action(&p.input, &p.filtered(), p.sel)
+                                    {
+                                        PaletteEnter::Run(cmd) => {
+                                            run_cmd = Some(cmd);
+                                            state.palette = None;
+                                        }
+                                        PaletteEnter::Complete(bare) => {
+                                            // First Enter: the completed name
+                                            // lands in the filter and the
+                                            // composer, and the palette stays
+                                            // open on it. The selection
+                                            // re-points at the completed row in
+                                            // the re-filtered list, so the
+                                            // second Enter runs exactly what
+                                            // the box shows.
+                                            p.input = bare.trim_start_matches('/').to_string();
+                                            p.followed = false;
+                                            let again = p.filtered();
+                                            p.sel = again
+                                                .iter()
+                                                .position(|(n, _)| {
+                                                    n.split_whitespace()
+                                                        .next()
+                                                        .unwrap_or(n.as_str())
+                                                        .eq_ignore_ascii_case(&bare)
+                                                })
+                                                .unwrap_or(0);
+                                            if mirror {
+                                                sync_text = Some(format!("/{}", p.input));
+                                            }
+                                        }
+                                        PaletteEnter::None => {
+                                            state.palette = None;
+                                        }
                                     }
                                 }
                             }
@@ -15720,8 +15796,19 @@ fn tui_loop(
                                     state.palette = None;
                                 }
                             }
-                            KeyCode::Up => p.move_sel(-1),
-                            KeyCode::Down => p.move_sel(1),
+                            KeyCode::Up => {
+                                // Scrolling puts the highlighted command
+                                // in the composer as it moves, so the box
+                                // follows the row: the filter itself is
+                                // untouched, so the list stays the same.
+                                // A scroll is an explicit pick, so it
+                                // writes the composer even when a paste
+                                // landed there mid-filter.
+                                sync_text = p.scroll_to(-1);
+                            }
+                            KeyCode::Down => {
+                                sync_text = p.scroll_to(1);
+                            }
                             KeyCode::Backspace => {
                                 if p.input.is_empty() {
                                     // The empty filter is the browse list;
@@ -15731,6 +15818,7 @@ fn tui_loop(
                                 } else {
                                     p.input.pop();
                                     p.sel = 0;
+                                    p.resume_typing();
                                     if mirror {
                                         sync_text = Some(format!("/{}", p.input));
                                     }
@@ -15739,6 +15827,7 @@ fn tui_loop(
                             KeyCode::Char(c) => {
                                 p.input.push(c);
                                 p.sel = 0;
+                                p.resume_typing();
                                 if mirror {
                                     sync_text = Some(format!("/{}", p.input));
                                 }
@@ -23775,6 +23864,7 @@ mod palette_tests {
         PaletteState {
             input: input.to_string(),
             sel: 0,
+            followed: false,
             skills: Vec::new(),
         }
     }
@@ -24195,6 +24285,7 @@ mod palette_tests {
         state.palette = Some(PaletteState {
             input: String::new(),
             sel: 30,
+            followed: false,
             skills: Vec::new(),
         });
         let (lines, list) = drawn_palette(&state, 100, 40);
@@ -24262,6 +24353,7 @@ mod palette_tests {
         state.palette = Some(PaletteState {
             input: String::new(),
             sel: 0,
+            followed: false,
             skills: Vec::new(),
         });
         let (lines, list) = drawn_palette(&state, 100, 40);
@@ -24358,6 +24450,82 @@ mod palette_tests {
     }
 
     #[test]
+    fn scrolling_puts_the_highlighted_command_in_the_composer() {
+        // The video: `/impor` in the box, scroll down, the box must
+        // follow the row under the cursor instead of staying `/impor`.
+        let mut p = palette("impor");
+        let rows = p.filtered();
+        assert_eq!(
+            rows.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["/import", "/plugin", "/migrate"],
+            "the /impor filter must offer exactly these three, in order"
+        );
+        // Down once: /plugin, and the composer text follows it.
+        assert_eq!(p.scroll_to(1).as_deref(), Some("/plugin"));
+        assert!(p.followed, "scrolling must mark the row as followed");
+        assert_eq!(p.sel, 1);
+        // The filter is untouched, so the list is still the same
+        // three rows and scrolling back still sees them.
+        assert_eq!(
+            p.filtered()
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/import", "/plugin", "/migrate"]
+        );
+        // Down again: /migrate.
+        assert_eq!(p.scroll_to(1).as_deref(), Some("/migrate"));
+        // Up: back to /plugin, not stuck on the narrowed list.
+        assert_eq!(p.scroll_to(-1).as_deref(), Some("/plugin"));
+        // Enter after scrolling runs the row, it does not complete
+        // it first: the composer already holds it.
+        assert_eq!(
+            p.enter_after_scroll(),
+            super::PaletteEnter::Run("/plugin".to_string())
+        );
+        // Typing resumes filtering: the follow lapses.
+        p.resume_typing();
+        assert!(!p.followed);
+    }
+
+    #[test]
+    fn enter_after_scrolling_runs_the_row_not_the_typed_text() {
+        // Typing `/plugin` and scrolling to `/canvas-plugin` must
+        // run the row under the cursor, not the exact typed name.
+        // `/canvas-plugin` is a skill row, so the palette under
+        // test carries it as an installed skill, as the real one
+        // does in the video.
+        let mut p = PaletteState {
+            input: "plugin".to_string(),
+            sel: 0,
+            followed: false,
+            skills: vec![(
+                "/canvas-plugin".to_string(),
+                "Use when creating deliverables for the Canvas page.".to_string(),
+            )],
+        };
+        let rows = p.filtered();
+        assert_eq!(
+            rows.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["/plugins", "/plugin", "/canvas-plugin"],
+            "the /plugin filter must offer exactly these three, in order"
+        );
+        assert_eq!(p.scroll_to(1).as_deref(), Some("/plugin"));
+        assert_eq!(p.scroll_to(1).as_deref(), Some("/canvas-plugin"));
+        assert_eq!(
+            p.enter_after_scroll(),
+            super::PaletteEnter::Run("/canvas-plugin".to_string())
+        );
+        // Without scrolling, the same Enter completes first: the
+        // typed case is untouched.
+        let mo = palette("mo").filtered();
+        assert_eq!(
+            super::PaletteState::enter_action("mo", &mo, 0),
+            super::PaletteEnter::Complete("/model".to_string())
+        );
+    }
+
+    #[test]
     fn first_enter_fills_the_composer_and_keeps_the_palette_open() {
         // The state after the first Enter on `/mo`: the composer
         // holds `/model` and the palette is still open on it, so
@@ -24369,6 +24537,7 @@ mod palette_tests {
         state.palette = Some(PaletteState {
             input: "model".to_string(),
             sel: 0,
+            followed: false,
             skills: Vec::new(),
         });
         let lines = draw_input_block(&state, 84, 24);
@@ -24402,6 +24571,7 @@ mod palette_tests {
         typing.palette = Some(PaletteState {
             input: "mo".to_string(),
             sel: 0,
+            followed: false,
             skills: Vec::new(),
         });
         let typed = draw_input_block(&typing, 84, 24);
@@ -24424,6 +24594,7 @@ mod palette_tests {
         state.palette = Some(PaletteState {
             input: String::new(),
             sel: rows.len() - 1,
+            followed: false,
             skills: Vec::new(),
         });
         let (lines, list) = drawn_palette(&state, 60, 24);
@@ -25524,6 +25695,7 @@ mod goal_criteria_dispatch_tests {
         let p = super::PaletteState {
             input: "cancel".to_string(),
             sel: 0,
+            followed: false,
             skills: Vec::new(),
         };
         assert!(
