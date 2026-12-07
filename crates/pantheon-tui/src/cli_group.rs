@@ -1631,8 +1631,8 @@ pub mod commands {
     /// and the standalone persona files) stay runnable as silent aliases in
     /// `session.rs`; they are deliberately absent here so they are not
     /// suggested as built-ins. `/name` is a silent alias of `/title`.
-    /// `/plugin` installs; `/plugins` lists, and is not an alias.
-    /// /<skill> is dynamic and is not a built-in.
+    /// `/plugin` is removed, not aliased: `/plugins` installs, updates,
+    /// enables, disables and lists. /<skill> is dynamic and is not a built-in.
     pub fn registry() -> BTreeMap<&'static str, CommandMeta> {
         let mut m = BTreeMap::new();
         for c in [
@@ -1697,6 +1697,16 @@ pub mod commands {
                 category: "session",
             },
             CommandMeta {
+                name: "retry",
+                desc: "send the last message to the agent again",
+                category: "session",
+            },
+            CommandMeta {
+                name: "stop",
+                desc: "stop the running turn and background tasks",
+                category: "session",
+            },
+            CommandMeta {
                 name: "undo",
                 desc: "undo the last response (same as /rewind)",
                 category: "session",
@@ -1733,7 +1743,12 @@ pub mod commands {
             },
             CommandMeta {
                 name: "queue",
-                desc: "what a mid-turn message does (steer/followup/collect/interrupt)",
+                desc: "queue a prompt for the next turn",
+                category: "session",
+            },
+            CommandMeta {
+                name: "q",
+                desc: "queue a prompt for the next turn",
                 category: "session",
             },
             CommandMeta {
@@ -1764,11 +1779,6 @@ pub mod commands {
             CommandMeta {
                 name: "tasks",
                 desc: "that agent's open tasks",
-                category: "agent",
-            },
-            CommandMeta {
-                name: "plugin",
-                desc: "install a plugin by URL or clawhub slug",
                 category: "agent",
             },
             CommandMeta {
