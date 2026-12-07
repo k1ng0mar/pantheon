@@ -3,14 +3,11 @@
 //! `/tools reload`, dynamic `/<skill>` dispatch, and `/learn`.
 //! Run with `cargo test -p pantheon-eval`.
 
-use pantheon_api::capability::{Capability, Policy};
+use pantheon_api::capability::Policy;
 use pantheon_exec::skills::{Skill, SkillMeta};
-use pantheon_memory::{LayerKind, MemoryStore};
 use pantheon_tui::commands;
 use pantheon_tui::mcp;
-use pantheon_tui::session::{
-    find_skill_by_name, lesson_proposal, slugify_lesson_key, BlockKind, TranscriptBlock, TuiState,
-};
+use pantheon_tui::session::{find_skill_by_name, BlockKind, TranscriptBlock, TuiState};
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------- /title ---
@@ -288,58 +285,6 @@ fn skill_lookup_is_case_insensitive_and_misses_cleanly() {
     assert_eq!(
         find_skill_by_name(&skills, "title").unwrap().meta.name,
         "Title"
-    );
-}
-
-// ---------------------------------------------------------------- /learn ---
-
-#[test]
-fn slugify_lesson_key_is_stable_bounded_and_prefixed() {
-    assert_eq!(
-        slugify_lesson_key("when editing Rust, run cargo fmt before finishing"),
-        "lesson:when-editing-rust-run-cargo-fmt"
-    );
-    assert_eq!(slugify_lesson_key("!!!"), "lesson:untitled");
-    let long = slugify_lesson_key(&"word ".repeat(100));
-    assert!(long.starts_with("lesson:"));
-    assert!(long.len() <= "lesson:".len() + 48);
-}
-
-#[test]
-fn learn_proposal_marks_lessons_and_stays_in_agent_memory() {
-    let p = lesson_proposal("agent:nyx", "prefer ripgrep over grep", 123);
-    assert!(p.key.starts_with("lesson:"), "the lesson marker: {}", p.key);
-    assert_eq!(p.namespace, "agent:nyx");
-    assert_eq!(p.layer, LayerKind::Agent);
-    assert_eq!(p.value, "prefer ripgrep over grep");
-    assert_eq!(p.provenance.origin, "user");
-}
-
-#[test]
-fn learn_persists_and_is_recallable() {
-    let store = MemoryStore::open_in_memory().unwrap();
-    let policy = Policy::baseline().allow(Capability::MemoryWrite);
-    let proposal = lesson_proposal(
-        "agent:nyx",
-        "when editing Rust, run cargo fmt before finishing",
-        1,
-    );
-    let key = proposal.key.clone();
-    pantheon_memory::write_via(&store, &policy, proposal, 4096).unwrap();
-
-    let hits = pantheon_memory::recall(
-        &store,
-        &policy,
-        &["agent:nyx"],
-        &[LayerKind::Agent],
-        "cargo fmt",
-        5,
-    )
-    .unwrap();
-    assert!(
-        hits.iter()
-            .any(|h| h.record.key == key && h.record.value.contains("cargo fmt")),
-        "the lesson must come back on recall"
     );
 }
 

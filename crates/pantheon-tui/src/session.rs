@@ -6529,7 +6529,7 @@ fn import_sources_panel(session: &Arc<Session>) -> PanelState {
 
 fn import_sources_panel_at(session: &Arc<Session>, home: &std::path::Path) -> PanelState {
     let cwd = session.workspace_root();
-    let sources = import::available_sources(&home, &cwd);
+    let sources = import::available_sources(home, &cwd);
     let total: usize = sources.iter().map(|(_, count)| count).sum();
     let rows: Vec<PanelRow> = sources
         .iter()
@@ -6578,8 +6578,8 @@ fn import_sessions_panel_at(
     home: &std::path::Path,
 ) -> PanelState {
     let cwd = session.workspace_root();
-    let total = import::count_for_source(source, &home, &cwd);
-    let sessions = import::find_for_source(source, &home, &cwd, import::LIST_LIMIT);
+    let total = import::count_for_source(source, home, &cwd);
+    let sessions = import::find_for_source(source, home, &cwd, import::LIST_LIMIT);
     let rows: Vec<PanelRow> = sessions
         .iter()
         .enumerate()
@@ -6631,7 +6631,7 @@ fn skill_tab_order(origins: &[String]) -> Vec<String> {
         .filter(|o| o.as_str() != "bundled" && o.as_str() != "user")
         .cloned()
         .collect();
-    rest.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    rest.sort_by_key(|a| a.to_lowercase());
     let mut ordered = Vec::new();
     for first in ["bundled", "user"] {
         if origins.iter().any(|o| o == first) {
@@ -23431,7 +23431,7 @@ mod slash_dispatch_tests {
         );
         assert!(
             pantheon_secrets::gateway_token(
-                &sess.supervisor.data_dir(),
+                sess.supervisor.data_dir(),
                 pantheon_secrets::TELEGRAM_TOKEN_NAME,
             )
             .is_none(),

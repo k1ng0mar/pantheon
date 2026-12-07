@@ -5639,7 +5639,7 @@ pub mod safewrite {
             std::fs::write(&file, b"hello").unwrap();
             let w = writer(tmp.path());
 
-            let cp = w.checkpoint(&[file.clone()], 1).unwrap();
+            let cp = w.checkpoint(std::slice::from_ref(&file), 1).unwrap();
             let hash = fnv1a_hex(b"hello");
             assert_eq!(cp.files[0].blob, hash);
             assert_eq!(cp.files[0].hash, hash);
@@ -5657,7 +5657,7 @@ pub mod safewrite {
                 .join("blobs")
                 .exists());
             // Identical content in a second checkpoint shares the one object.
-            let cp2 = w.checkpoint(&[file.clone()], 2).unwrap();
+            let cp2 = w.checkpoint(std::slice::from_ref(&file), 2).unwrap();
             assert_eq!(cp2.files[0].blob, hash);
             let objects: Vec<_> = std::fs::read_dir(tmp.path().join("state/checkpoints/objects"))
                 .unwrap()
@@ -5720,7 +5720,7 @@ pub mod safewrite {
             let file = tmp.path().join("a.txt");
             std::fs::write(&file, b"v1").unwrap();
             let w = writer(tmp.path());
-            let cp = w.checkpoint(&[file.clone()], 1).unwrap();
+            let cp = w.checkpoint(std::slice::from_ref(&file), 1).unwrap();
 
             std::fs::write(&file, b"v2").unwrap();
             let err = w.restore_checkpoint(&cp.id).unwrap_err();

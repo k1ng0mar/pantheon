@@ -1411,9 +1411,7 @@ pub mod swarm_remote {
     fn bare_task(rest: &str) -> Option<String> {
         let mut words = rest.split_whitespace();
         let first = words.next()?;
-        if words.next().is_none() {
-            return None;
-        }
+        words.next()?;
         if let Ok(n) = first.parse::<u32>() {
             let task = rest[first.len()..].trim();
             return Some(format!("{task} --count {n}"));
@@ -2828,17 +2826,16 @@ pub mod plugin_remote {
         }
     }
 
+    // The argument after an import verb, or `None` when `rest` starts
+    // with another verb. `install` is an alias for `import`, so
+    // `/plugins install <url>` imports exactly like `/plugins import
+    // <url>`; a glued spelling (`importx`) is not a verb.
     /// `/plugin import <url|clawhub:slug> [--ref <ref>]` and
     /// `/plugins search <query>`. Anything else prints usage. Quarantine
     /// notes: the local `pantheon plugins list` shows approval state from
     /// the on-disk manifests, which carry no scan verdict; the dashboard
     /// `GET /api/plugins` list shape likewise has no verdict field - per
     /// the task, no scan-verdict display was added there.
-
-    // The argument after an import verb, or `None` when `rest` starts
-    // with another verb. `install` is an alias for `import`, so
-    // `/plugins install <url>` imports exactly like `/plugins import
-    // <url>`; a glued spelling (`importx`) is not a verb.
     fn import_args(rest: &str) -> Option<&str> {
         for verb in ["import", "install"] {
             if let Some(r) = rest.strip_prefix(verb) {

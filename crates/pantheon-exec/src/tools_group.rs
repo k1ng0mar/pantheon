@@ -2993,6 +2993,12 @@ pub mod gitundo {
             git(&repo, &["init", "-q"]);
             git(&repo, &["config", "user.name", "test"]);
             git(&repo, &["config", "user.email", "test@example.com"]);
+            // Deterministic line endings: on Windows git defaults to
+            // autocrlf, which rewrites the test files to CRLF and makes
+            // the byte-exact restore assertions fail for reasons that
+            // have nothing to do with undo.
+            git(&repo, &["config", "core.autocrlf", "false"]);
+            git(&repo, &["config", "core.eol", "lf"]);
             std::fs::write(repo.join("a.txt"), b"one\n").unwrap();
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-qm", "base"]);

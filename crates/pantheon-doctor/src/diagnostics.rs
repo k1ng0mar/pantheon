@@ -2348,11 +2348,13 @@ pub mod checks {
         #[test]
         fn exec_sandbox_reports_the_configured_backend_and_profile() {
             let dir = temp_dir("sandbox-config");
-            let mut cfg = pantheon_api::config::Config::default();
-            cfg.sandbox = Some(pantheon_api::config::SandboxSection {
-                backend: Some("direct".into()),
-                profile: Some("workspace".into()),
-            });
+            let cfg = pantheon_api::config::Config {
+                sandbox: Some(pantheon_api::config::SandboxSection {
+                    backend: Some("direct".into()),
+                    profile: Some("workspace".into()),
+                }),
+                ..Default::default()
+            };
             cfg.save(&dir).expect("seed config saves");
             let f = check_exec_sandbox(&ctx_in(&dir));
             assert_eq!(f.len(), 1);

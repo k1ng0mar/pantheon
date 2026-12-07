@@ -55,6 +55,8 @@ fn native_memory_needs_no_followups_and_leaves_working_state() {
             ..Default::default()
         }),
         computer: None,
+        sandbox_backend: None,
+        sandbox_profile: None,
         key: None,
         custom_provider: None,
         skipped_tools: Vec::new(),

@@ -229,6 +229,9 @@ struct Delivery {
     format: OutputFormat,
 }
 
+// 8 args: one entry point, every arg used; a params struct would only
+// move the same list one level down.
+#[allow(clippy::too_many_arguments)]
 fn run_delivered_task(
     task_id: &Option<String>,
     say: &Option<String>,
@@ -737,7 +740,7 @@ fn run_worktree(rest: &[String]) -> ! {
         i += 1;
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let manager = match pantheon_exec::worktree::WorktreeManager::new(&cwd, &data_dir()) {
+    let manager = match pantheon_exec::worktree::WorktreeManager::new(&cwd, data_dir()) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("pantheon: worktree: {e}");

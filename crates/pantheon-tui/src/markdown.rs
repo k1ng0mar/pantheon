@@ -1883,7 +1883,7 @@ impl<'a> Renderer<'a> {
             // Wrap each cell to its fitted column first, then stack the
             // wrapped lines: a row is as tall as its longest cell.
             let mut wrapped: Vec<Vec<Line<'static>>> = Vec::new();
-            for c in 0..cols_used {
+            for (c, width) in widths.iter().enumerate().take(cols_used) {
                 let cell = row.get(c).map(String::as_str).unwrap_or("");
                 let mut cell_spans = inline(cell, self.th, self.defs);
                 if ri == 0 {
@@ -1894,7 +1894,7 @@ impl<'a> Renderer<'a> {
                 }
                 let cell_line = Line::from(cell_spans);
                 let cell_lines = if self.width.is_some() {
-                    wrap_line(cell_line, widths[c], 0)
+                    wrap_line(cell_line, *width, 0)
                 } else {
                     vec![cell_line]
                 };
@@ -1903,16 +1903,21 @@ impl<'a> Renderer<'a> {
             let height = wrapped.iter().map(|v| v.len()).max().unwrap_or(0);
             for k in 0..height {
                 let mut spans: Vec<Span<'static>> = Vec::new();
-                for c in 0..cols_used {
+                for (c, ((cell_lines, width), align)) in wrapped
+                    .iter()
+                    .zip(widths.iter())
+                    .zip(col_align.iter())
+                    .enumerate()
+                {
                     if c > 0 {
                         spans.push(Span::styled("  ", Style::default()));
                     }
-                    let line = wrapped[c].get(k);
+                    let line = cell_lines.get(k);
                     let cell_w: usize = line
                         .map(|l| l.spans.iter().map(|s| s.content.chars().count()).sum())
                         .unwrap_or(0);
-                    let pad = widths[c].saturating_sub(cell_w);
-                    match col_align[c] {
+                    let pad = width.saturating_sub(cell_w);
+                    match align {
                         Align::Left => {
                             if let Some(l) = line {
                                 spans.extend(l.spans.iter().cloned());

@@ -3604,11 +3604,13 @@ pub mod setup_wizard {
         #[test]
         fn run_setup_without_a_sandbox_answer_keeps_the_existing_section() {
             let dir = test_data_dir("sandbox-keep");
-            let mut existing = crate::config::Config::default();
-            existing.sandbox = Some(crate::config::SandboxSection {
-                backend: Some("bubblewrap".into()),
-                profile: Some("restricted".into()),
-            });
+            let existing = crate::config::Config {
+                sandbox: Some(crate::config::SandboxSection {
+                    backend: Some("bubblewrap".into()),
+                    profile: Some("restricted".into()),
+                }),
+                ..Default::default()
+            };
             existing.save(&dir).expect("seed config saves");
             let cfg = crate::setup::run_setup(&dir, sandbox_answers(None, None));
             let kept = cfg

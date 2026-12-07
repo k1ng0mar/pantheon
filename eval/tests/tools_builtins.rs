@@ -33,6 +33,7 @@ fn write_file_routes_through_safewrite_when_state_dir_given() {
             enable_files: true,
             enable_ask_user: true,
             enable_plugins: true,
+            enable_harness: true,
             data_dir: None,
             safewrite_state_dir: Some(state.clone()),
             workspace: Some(std::sync::Arc::new(
@@ -74,6 +75,7 @@ fn write_file_stale_check_rejects_mismatch() {
             enable_files: true,
             enable_ask_user: true,
             enable_plugins: true,
+            enable_harness: true,
             data_dir: None,
             safewrite_state_dir: Some(state.clone()),
             workspace: Some(std::sync::Arc::new(
@@ -118,6 +120,7 @@ fn write_file_unsafe_fallback_when_no_state_dir() {
             enable_files: true,
             enable_ask_user: true,
             enable_plugins: true,
+            enable_harness: true,
             data_dir: None,
             safewrite_state_dir: None,
             workspace: Some(std::sync::Arc::new(
@@ -216,6 +219,7 @@ fn reg_in(work: &std::path::Path) -> ToolRegistry {
             enable_files: true,
             enable_ask_user: true,
             enable_plugins: true,
+            enable_harness: true,
             data_dir: None,
             safewrite_state_dir: None,
             workspace: Some(std::sync::Arc::new(
@@ -279,6 +283,7 @@ fn write_file_rejects_deny_globs_and_escapes() {
             enable_files: true,
             enable_ask_user: true,
             enable_plugins: true,
+            enable_harness: true,
             data_dir: None,
             safewrite_state_dir: Some(state),
             workspace: Some(std::sync::Arc::new(

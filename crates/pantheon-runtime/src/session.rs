@@ -9099,7 +9099,7 @@ mod goal_continuation_tests {
     }
 
     impl Judge for StubJudge {
-        fn decide(&self, req: &DecisionRequest) -> Result<DecisionAnswer, PantheonError> {
+        fn decide(&self, _req: &DecisionRequest) -> Result<DecisionAnswer, PantheonError> {
             match &self.choice {
                 Some(choice) => Ok(DecisionAnswer::Route {
                     choice: choice.clone(),

@@ -33,9 +33,10 @@
 use std::sync::RwLock;
 
 /// Which backend runs a model-issued shell/terminal command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalBackend {
     /// bwrap sandbox, fail closed when it cannot start.
+    #[default]
     Bubblewrap,
     /// Run on the host without isolation. Explicit operator opt-in only.
     Direct,
@@ -72,18 +73,13 @@ impl TerminalBackend {
     }
 }
 
-impl Default for TerminalBackend {
-    fn default() -> Self {
-        Self::Bubblewrap
-    }
-}
-
 /// How much a sandboxed command may touch: the profiles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalProfile {
     /// Read-only, loopback only.
     Restricted,
     /// Writable, loopback only.
+    #[default]
     Workspace,
     /// Writable, host network.
     Network,
@@ -114,12 +110,6 @@ impl TerminalProfile {
             Self::Workspace => "writable, loopback only",
             Self::Network => "writable, host network",
         }
-    }
-}
-
-impl Default for TerminalProfile {
-    fn default() -> Self {
-        Self::Workspace
     }
 }
 
@@ -289,8 +279,9 @@ pub fn probe_bubblewrap() -> BubblewrapProbe {
             version: None,
             userns_allowed: None,
             reason: format!(
-                "bubblewrap is Linux-only; there is no sandbox backend on {}. \
-                 Choose the direct backend to run commands without a sandbox.",
+                "bubblewrap is not installed on {} (Linux-only, so there is no \
+                 sandbox backend on this platform). Choose the direct backend to \
+                 run commands without a sandbox.",
                 std::env::consts::OS
             ),
         };

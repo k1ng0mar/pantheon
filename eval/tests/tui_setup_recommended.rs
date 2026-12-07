@@ -111,6 +111,8 @@ fn recommended_answers() -> SetupAnswers {
         tts: None,
         memory: Some(memory),
         computer: Some(computer),
+        sandbox_backend: None,
+        sandbox_profile: None,
         key: None,
         custom_provider: None,
         skipped_tools: Vec::new(),

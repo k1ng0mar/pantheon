@@ -139,6 +139,8 @@ fn goal(text: &str, used: u32, max: u32) -> ActiveGoal {
         iterations_used: used,
         max_iterations: max,
         criteria: Vec::new(),
+        paused: false,
+        fallback_announced: false,
     }
 }
 

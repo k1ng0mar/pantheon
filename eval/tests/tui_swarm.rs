@@ -17,6 +17,7 @@ fn spawn(ledger: &Ledger, run: &str, agent: &str) {
             agent: agent.into(),
             child_run_id: None,
             call_id: None,
+            task: String::new(),
         })
         .unwrap();
 }
@@ -28,6 +29,7 @@ fn complete(ledger: &Ledger, run: &str, agent: &str) {
             agent: agent.into(),
             child_run_id: None,
             call_id: None,
+            status: "ok".into(),
         })
         .unwrap();
 }
