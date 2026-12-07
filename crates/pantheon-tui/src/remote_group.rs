@@ -2551,10 +2551,10 @@ pub mod plugin_remote {
     }
 
     // ---------------------------------------------------------------------------
-    // /plugin import
+    // /plugins install <url|clawhub:slug> [--ref <ref>]
     // ---------------------------------------------------------------------------
 
-    const IMPORT_USAGE: &str = "usage: /plugin import <url|clawhub:slug> [--ref <ref>]";
+    const IMPORT_USAGE: &str = "usage: /plugins install <url|clawhub:slug> [--ref <ref>]";
 
     /// Parsed `/plugins import` invocation.
     #[derive(Debug, PartialEq)]
@@ -2731,11 +2731,11 @@ pub mod plugin_remote {
         let args = match parse_import(rest) {
             Ok(a) => a,
             Err(e) => {
-                state.add_status(format!("/plugin import: {e}"));
+                state.add_status(format!("/plugins install: {e}"));
                 return;
             }
         };
-        let base = match base_or_note(state, "/plugin import") {
+        let base = match base_or_note(state, "/plugins install") {
             Some(b) => b,
             None => return,
         };
@@ -2750,7 +2750,7 @@ pub mod plugin_remote {
                     state.add_status(line);
                 }
             }
-            Err(e) => render_err(state, "/plugin import", e),
+            Err(e) => render_err(state, "/plugins install", e),
         }
     }
 
@@ -2793,7 +2793,7 @@ pub mod plugin_remote {
             };
             lines.push(format!("{}. {slug} - {name} v{version}: {desc}", i + 1));
         }
-        lines.push("install one with: /plugin import clawhub:<slug>".to_string());
+        lines.push("install one with: /plugins install clawhub:<slug>".to_string());
         lines
     }
 
@@ -2830,7 +2830,7 @@ pub mod plugin_remote {
     // with another verb. `install` is an alias for `import`, so
     // `/plugins install <url>` imports exactly like `/plugins import
     // <url>`; a glued spelling (`importx`) is not a verb.
-    /// `/plugin import <url|clawhub:slug> [--ref <ref>]` and
+    /// `/plugins install <url|clawhub:slug> [--ref <ref>]` and
     /// `/plugins search <query>`. Anything else prints usage. Quarantine
     /// notes: the local `pantheon plugins list` shows approval state from
     /// the on-disk manifests, which carry no scan verdict; the dashboard
@@ -2845,6 +2845,127 @@ pub mod plugin_remote {
             }
         }
         None
+    }
+
+    /// `/plugins list [text]`: the on-disk plugin view, same rows as the
+    /// panel and the `pantheon plugins list` verb. No dashboard needed.
+    fn do_list(state: &mut TuiState, terms: &str) {
+        let terms: Vec<String> = terms.split_whitespace().map(|t| t.to_lowercase()).collect();
+        let rows: Vec<_> = crate::plugins_verb::collect_rows(&data_dir())
+            .into_iter()
+            .filter(|r| {
+                let hay = format!("{} {} {}", r.name, r.kind, r.description).to_lowercase();
+                terms.iter().all(|t| hay.contains(t.as_str()))
+            })
+            .collect();
+        if rows.is_empty() {
+            state.add_status(if terms.is_empty() {
+                "no plugins installed".to_string()
+            } else {
+                format!("no plugin matches '{}'", terms.join(" "))
+            });
+            return;
+        }
+        state.add_status(format!("plugins ({}):", rows.len()));
+        for r in &rows {
+            state.add_status(format!(
+                "  {:<26} {:<4} {:<10} {}{}",
+                r.name,
+                r.kind,
+                if r.version.is_empty() {
+                    "-"
+                } else {
+                    &r.version
+                },
+                if r.enabled { "enabled" } else { "disabled" },
+                if r.bundled { " [bundled]" } else { "" },
+            ));
+        }
+    }
+
+    /// `/plugins on|off <name>`: toggle one plugin through the same
+    /// toggle the panel and the CLI verb use.
+    fn do_toggle(state: &mut TuiState, name: &str, enabled: bool) {
+        let verb = if enabled { "on" } else { "off" };
+        if name.is_empty() {
+            state.add_status(format!("usage: /plugins {verb} <name>"));
+            return;
+        }
+        let rows = crate::plugins_verb::collect_rows(&data_dir());
+        match rows.iter().find(|r| r.name == name) {
+            Some(row) => match crate::plugins_verb::apply_toggle(&data_dir(), row, enabled) {
+                Ok(msg) => state.add_status(msg),
+                Err(e) => state.add_status(format!("/plugins {verb}: {e}")),
+            },
+            None => state.add_status(format!(
+                "no plugin named '{name}' - /plugins list to see them"
+            )),
+        }
+    }
+
+    /// `/plugins update [name]`: re-install a catalog plugin at the sha
+    /// the catalog pins today. Bare updates every catalog plugin, like
+    /// the CLI's `--all`. A plugin that did not come from the catalog is
+    /// not touched: its own repository is the source of truth.
+    fn do_update(state: &mut TuiState, arg: &str) {
+        let dd = data_dir();
+        let project_root = std::env::current_dir().unwrap_or_else(|_| dd.clone());
+        let found = pantheon_exec::plugins::discover_plugins(&dd, &project_root);
+        let targets: Vec<String> = match arg {
+            "" | "--all" => found
+                .iter()
+                .filter(|p| {
+                    p.manifest.sha.is_some() && !pantheon_exec::plugin_approval::is_bundled(p)
+                })
+                .map(|p| p.manifest.name.clone())
+                .collect(),
+            name => vec![name.to_string()],
+        };
+        if targets.is_empty() {
+            state.add_status("no catalog-installed plugins to update".into());
+            return;
+        }
+        let mut failed = 0usize;
+        for target in &targets {
+            let installed = found.iter().find(|p| p.manifest.name == *target);
+            let Some(installed) = installed else {
+                state.add_status(format!("plugins update: no plugin named '{target}'"));
+                failed += 1;
+                continue;
+            };
+            if installed
+                .manifest
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("github:"))
+            {
+                match pantheon_exec::plugins::update_github(target, &dd) {
+                    Ok(msg) => state.add_status(msg),
+                    Err(e) => {
+                        state.add_status(format!("plugins update: '{target}': {e}"));
+                        failed += 1;
+                    }
+                }
+                continue;
+            }
+            if installed.manifest.sha.is_none() {
+                state.add_status(format!(
+                    "plugins update: '{target}' did not come from the catalog; update it in its own repository"
+                ));
+                failed += 1;
+                continue;
+            }
+            match pantheon_exec::plugins::update_catalog(target, &dd) {
+                Ok(msg) => state.add_status(msg),
+                Err(e) => {
+                    state.add_status(format!("plugins update: '{target}': {e}"));
+                    failed += 1;
+                }
+            }
+        }
+        if failed > 0 {
+            state.add_status(format!("{failed} update(s) failed"));
+        }
     }
 
     pub fn do_plugins(state: &mut TuiState, cmd: &str) {
@@ -2863,8 +2984,32 @@ pub mod plugin_remote {
                 return;
             }
         }
+        if rest == "list" || rest.starts_with("list ") {
+            do_list(state, rest.strip_prefix("list").unwrap_or("").trim());
+            return;
+        }
+        if let Some(name) = rest.strip_prefix("on ") {
+            do_toggle(state, name.trim(), true);
+            return;
+        }
+        if rest == "on" {
+            do_toggle(state, "", true);
+            return;
+        }
+        if let Some(name) = rest.strip_prefix("off ") {
+            do_toggle(state, name.trim(), false);
+            return;
+        }
+        if rest == "off" {
+            do_toggle(state, "", false);
+            return;
+        }
+        if rest == "update" || rest.starts_with("update ") {
+            do_update(state, rest.strip_prefix("update").unwrap_or("").trim());
+            return;
+        }
         state.add_status(
-            "usage: /plugin import <url|clawhub:slug> [--ref <ref>] (install is an alias) | /plugins search <query>"
+            "usage: /plugins install <url|slug> [--ref <ref>] | /plugins search <query> | /plugins list [text] | /plugins update [name] | /plugins on|off <name>"
                 .to_string(),
         );
     }
