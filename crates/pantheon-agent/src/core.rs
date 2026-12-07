@@ -332,7 +332,7 @@ pub mod engine {
         /// Maximum goal turns on one `/goal` before the goal auto-pauses.
         /// One turn under a goal consumes one turn: the goal loop, not
         /// the run loop, owns this cap, so it never bounds a plain turn.
-        /// Default 10. `/set max_goal_turns N` retunes it for the
+        /// Default 50. `/set max_goal_turns N` retunes it for the
         /// session. This is the goal-loop twin of `max_turns`: in the
         /// reference harness the same split exists, `agent.max_turns`
         /// is the per-conversation-turn tool-calling iteration cap and
@@ -375,12 +375,12 @@ pub mod engine {
     impl Default for Budget {
         fn default() -> Self {
             Self {
-                max_turns: 16,
+                max_turns: 100,
                 max_tool_calls: 32,
                 max_cost_cents: None,
                 max_tokens: None,
                 max_delegate_depth: 2,
-                max_goal_turns: 10,
+                max_goal_turns: 50,
                 allow_child_spawn: true,
                 max_consecutive_tool_failures: 5,
                 warn_consecutive_tool_failures: 3,

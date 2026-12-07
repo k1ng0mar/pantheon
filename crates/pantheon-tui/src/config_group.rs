@@ -167,11 +167,11 @@ pub mod config {
     /// Absent section = the runtime defaults.
     pub fn resolve_budget_section(s: &BudgetSection) -> pantheon_agent::Budget {
         pantheon_agent::Budget {
-            max_turns: nz(s.max_turns, 16),
+            max_turns: nz(s.max_turns, 100),
             max_tool_calls: nz(s.max_tool_calls, 32),
             max_tokens: s.max_tokens.filter(|&v| v > 0),
             max_delegate_depth: nz(s.max_delegate_depth, 2),
-            max_goal_turns: nz(s.max_goal_turns, 10),
+            max_goal_turns: nz(s.max_goal_turns, 50),
             allow_child_spawn: true,
             // Not `nz`: `0` is a meaningful value here (explicitly disable the
             // cap), so only an absent key falls back to the default.
@@ -185,7 +185,7 @@ pub mod config {
     }
 
     /// Effective run budget for a config. Absent `[budget]` = the runtime
-    /// defaults (16 turns, 32 tool calls, depth 2, uncapped tokens).
+    /// defaults (100 turns, 32 tool calls, depth 2, uncapped tokens).
     /// The goal cap comes from `[budget].max_goal_turns` alone,
     /// through [`Config::goal_iterations`]; the older
     /// `[goal].max_iterations` key is superseded and not consulted.

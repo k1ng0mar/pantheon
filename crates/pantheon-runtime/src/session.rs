@@ -1156,7 +1156,7 @@ fn verify_delegation(
 /// child loop runs one level deeper. This is what the engine's
 /// `Budget::max_delegate_depth` cap binds against: a child rebuilt at
 /// depth 0 would never hit the cap, so delegation could recurse without
-/// bound. The turn bound stays the default `Budget` (16 turns / 32 calls)
+/// bound. The turn bound stays the default `Budget` (100 turns / 32 calls)
 /// at every level - depth limits nesting, never the work a level may do.
 ///
 /// `parent_goal` is the delegating session's active `/goal`, if any. The

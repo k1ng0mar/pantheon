@@ -975,7 +975,7 @@ pub struct RetentionSection {
 /// default instead of silently bricking the session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct BudgetSection {
-    /// max agent turns per run. default 16.
+    /// max agent turns per run. default 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
     /// max tool calls per run. default 32.
@@ -991,7 +991,7 @@ pub struct BudgetSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_delegate_depth: Option<u32>,
     /// max goal turns on one `/goal` before the goal auto-pauses.
-    /// default 10. this is the goal-loop budget, one turn under a
+    /// default 50. this is the goal-loop budget, one turn under a
     /// goal consumes one turn: it is not the per-run `max_turns` cap,
     /// and not the `max_iterations` pipeline cap below (`pantheon
     /// pipeline` only). the older `[goal].max_iterations` key is
@@ -2526,7 +2526,7 @@ pub struct Config {
     /// (2h gap, date-rollover hints, system local timezone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporal: Option<TemporalSection>,
-    /// run budgets (`[budget]`). absent = runtime defaults (16 turns, 32
+    /// run budgets (`[budget]`). absent = runtime defaults (100 turns, 32
     /// tool calls, depth 2, uncapped tokens, 3 pipeline iterations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSection>,
@@ -2795,7 +2795,7 @@ impl Config {
             .unwrap_or(DEFAULT_RETENTION_DAYS)
     }
     /// max `/goal` turns. `[budget].max_goal_turns` when set, else
-    /// 10. turns are separate from goal turns: `max_turns` is the
+    /// 50. turns are separate from goal turns: `max_turns` is the
     /// per-run turn budget, this is the separate goal-loop budget.
     /// the older `[goal].max_iterations` key is superseded and is
     /// not consulted here.
@@ -2804,7 +2804,7 @@ impl Config {
             .as_ref()
             .and_then(|b| b.max_goal_turns)
             .filter(|&v| v > 0)
-            .unwrap_or(10)
+            .unwrap_or(50)
     }
     /// effective live voice-mode settings. absent `[voice]` = defaults
     /// (live mode disabled; see [`LiveVoiceSection`]).
@@ -3804,11 +3804,11 @@ mod config_budget_delegation_tests {
                 .expect("config parses");
         assert_eq!(cfg.goal_iterations(), 4);
         let cfg: Config = toml::from_str("[goal]\nmax_iterations = 20\n").expect("config parses");
-        assert_eq!(cfg.goal_iterations(), 10);
+        assert_eq!(cfg.goal_iterations(), 50);
 
         let cfg: Config = toml::from_str("[model]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n")
             .expect("config parses");
-        assert_eq!(cfg.goal_iterations(), 10);
+        assert_eq!(cfg.goal_iterations(), 50);
     }
 
     /// `[model] timeout_ms` parses when present, is absent when the

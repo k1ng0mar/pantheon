@@ -13189,7 +13189,7 @@ fn set_goal_and_kick_off(
 ) {
     // The session budget is the effective goal cap: startup applies
     // `config_budget`, which reads `[budget].max_goal_turns` (default
-    // 10), and `/set max_goal_turns N` retunes the live budget, so a
+    // 50), and `/set max_goal_turns N` retunes the live budget, so a
     // goal set after `/set` picks it up.
     let max_iterations = session.budget_snapshot().max_goal_turns;
     let text = text.to_string();

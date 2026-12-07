@@ -192,14 +192,14 @@ fn budget_for(cfg: Option<&Config>) -> pantheon_agent::Budget {
     // Goal cap comes from `[budget].max_goal_turns` alone, through
     // `goal_iterations()`; the older `[goal].max_iterations` key is
     // superseded and not consulted.
-    let goal_turns = cfg.map(|c| c.goal_iterations()).unwrap_or(10);
+    let goal_turns = cfg.map(|c| c.goal_iterations()).unwrap_or(50);
     match cfg.and_then(|c| c.budget.as_ref()) {
         None => pantheon_agent::Budget {
             max_goal_turns: goal_turns,
             ..pantheon_agent::Budget::default()
         },
         Some(b) => pantheon_agent::Budget {
-            max_turns: nz(b.max_turns, 16),
+            max_turns: nz(b.max_turns, 100),
             max_tool_calls: nz(b.max_tool_calls, 32),
             max_tokens: b.max_tokens.filter(|&v| v > 0),
             max_delegate_depth: nz(b.max_delegate_depth, 2),
@@ -357,7 +357,7 @@ mod budget_tiering_tests {
         let dir = scratch_dir("defaults");
         let session = open_maintenance_session(&dir).expect("open maintenance session");
         assert_eq!(session.budget_snapshot().max_tokens, None);
-        assert_eq!(session.budget_snapshot().max_turns, 16);
+        assert_eq!(session.budget_snapshot().max_turns, 100);
         assert_eq!(
             session
                 .budget_max_tokens
