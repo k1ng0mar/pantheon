@@ -13,8 +13,8 @@ Open a session before running any tool, and pass its id to every run:
 
 ```
 harness_session {"action": "open", "harness": "sqlite", "target": "/path/to/target"}
-harness_run {"harness": "sqlite", "tool": "query", "session": "sqlite-1", "input": "..."}
-harness_session {"action": "close", "session": "sqlite-1"}
+harness_run {"harness": "sqlite", "tool": "query", "session": "sqlite-<id>", "input": "..."}
+harness_session {"action": "close", "session": "sqlite-<id>"}
 ```
 
 ## Tools
@@ -26,6 +26,6 @@ harness_session {"action": "close", "session": "sqlite-1"}
 ## Rules
 
 - Read before writing. Run a read tool and look at what came back before any write tool.
-- The read-only tools refuse input that does not start with a read statement. Use the write tool for the rest.
+- The read-only tools refuse any statement that writes, wherever the write word sits. Use the write tool for the rest.
 - Check the result by reading it back. A call that returns without an error has not necessarily done what you asked.
 - Close the session when done.

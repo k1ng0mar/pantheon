@@ -271,13 +271,17 @@ pub mod builtins {
         // JSON, instead of one MCP server per app. defs load from
         // <data_dir>/harnesses/, bundled sqlite included when there is none.
         // gated on the harness plugin: off means the tools are not
-        // registered at all, so nothing loads defs or runs.
+        // registered at all, so nothing loads defs or runs. session targets
+        // are confined to the workspace, like every other file tool.
         if opts.enable_harness {
             crate::harness::register_harness_tools(
                 reg,
-                std::sync::Arc::new(crate::harness::HarnessRegistry::load(
-                    opts.data_dir.clone().map(|d| d.join("harnesses")),
-                )),
+                std::sync::Arc::new(
+                    crate::harness::HarnessRegistry::load(
+                        opts.data_dir.clone().map(|d| d.join("harnesses")),
+                    )
+                    .with_workspace_root(workspace.clone()),
+                ),
             );
         }
         let r0 = workspace.clone();
@@ -1155,6 +1159,8 @@ pub mod builtins {
     mod tests {
         use super::{register_builtins_with, BuiltinOptions};
         use crate::tools::ToolRegistry;
+        use pantheon_api::workspace::WorkspaceRoot;
+        use std::sync::Arc;
 
         fn enable_mcp_registry(data_dir: &std::path::Path) -> ToolRegistry {
             let mut reg = ToolRegistry::new();
@@ -1596,13 +1602,22 @@ pub mod builtins {
         }
 
         /// Harness plugin on (the default): the sqlite proof harness
-        /// works through the builtin registry exactly as before.
+        /// works through the builtin registry exactly as before. The
+        /// registry's workspace is the temp dir, so the session target
+        /// sits inside it: harness targets are confined like every
+        /// other file tool.
         #[test]
         fn harness_tools_work_when_plugin_on() {
             let dir = tempfile::tempdir().expect("tempdir");
             let db = dir.path().join("test.db");
             let mut reg = ToolRegistry::new();
-            register_builtins_with(&mut reg, BuiltinOptions::default());
+            register_builtins_with(
+                &mut reg,
+                BuiltinOptions {
+                    workspace: Some(Arc::new(WorkspaceRoot::new(dir.path()))),
+                    ..BuiltinOptions::default()
+                },
+            );
             for name in ["harness_list", "harness_session", "harness_run"] {
                 assert!(reg.get(name).is_some(), "{name} must be registered");
             }
@@ -2023,6 +2038,9 @@ globalThis.tools = {
     /// deadline, run the snippet as a script, render the outcome.
     /// `redaction`, when given, scrubs the text that leaves (result and
     /// error alike).
+    // 8 args: one private helper, two callers, every arg used; a params
+    // struct would only move the same list one level down.
+    #[allow(clippy::too_many_arguments)]
     fn eval_in_context(
         rt: &Runtime,
         ctx: &Context,

@@ -4,7 +4,7 @@ Drives SQLite through its own `sqlite3` binary. The binary is a hard requirement
 
 ## Sessions
 
-Open a session against a target first, run tools against it, close it when done. The target file on disk holds the state; the session is only the handle that points at it. Session ids look like `sqlite-1`.
+Open a session against a target first, run tools against it, close it when done. The target file on disk holds the state; the session is only the handle that points at it. Session ids look like `sqlite-` plus 32 random hex characters: unguessable, one per open. Targets are confined to the workspace.
 
 ## Tools
 
@@ -21,5 +21,5 @@ Every call returns one JSON object: `{"ok": true, "harness", "tool", "output"}`.
 - Run the probe command first. If the app is not installed, stop and say how to install it.
 - Inspect before changing: run a read tool before a write tool.
 - Verify the result by reading it back. An exit code of zero does not prove the output is right.
-- The read-only guard checks the first word of the input only. It catches mistakes, it is not a parser and not a sandbox.
-- Session targets are not confined to the workspace in this version. The capability gate is the boundary: a write tool needs FilesystemWrite, every run needs ShellExecute.
+- The read-only guard scans the whole input for words that write, and the database opens read-only, so a write buried in a CTE body or after a semicolon still fails. The scan is not a full SQL parser; the read-only open is the enforcement.
+- Session targets are confined to the workspace. The capability gate is the second boundary: a write tool needs FilesystemWrite, every run needs ShellExecute.

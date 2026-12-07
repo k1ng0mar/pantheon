@@ -23,6 +23,94 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Wall-clock budget for one harness binary invocation. A harness binary
+/// that hangs must not hang the run with it: the child is killed and the
+/// call fails.
+const HARNESS_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Per-stream output cap, in bytes. A harness binary that floods stdout
+/// must not grow the parent without limit.
+const HARNESS_OUTPUT_CAP_BYTES: usize = 1024 * 1024;
+
+/// Run a command to completion with a timeout and a per-stream output
+/// cap. Returns the process `Output` with each stream truncated to the
+/// cap. Spawn failures surface with their own io error kind (a missing
+/// binary stays `NotFound`); a run that outlives the timeout is killed
+/// and surfaces as `TimedOut`.
+fn run_capped(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    cap: usize,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    // Drain both pipes on threads from the moment of spawn, capping what
+    // is kept: a child that fills the pipe buffer while the parent only
+    // waits wedges forever, and an uncapped drain lets a chatty binary
+    // grow the parent without limit.
+    let drain = |pipe: Box<dyn Read + Send>| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf2 = Arc::clone(&buf);
+        let handle = std::thread::spawn(move || {
+            let mut pipe = pipe;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut kept) = buf2.lock() {
+                            let room = cap.saturating_sub(kept.len());
+                            kept.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+        });
+        (handle, buf)
+    };
+    let (out_h, out_buf) = drain(Box::new(child.stdout.take().expect("piped stdout")));
+    let (err_h, err_buf) = drain(Box::new(child.stderr.take().expect("piped stderr")));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {timeout:?}"),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    // The pipes close when the child exits, but a grandchild that
+    // inherited them can hold them open: bound the wait for the drainers
+    // and keep whatever was captured.
+    let grace = std::time::Instant::now() + Duration::from_secs(5);
+    while !out_h.is_finished() || !err_h.is_finished() {
+        if std::time::Instant::now() >= grace {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stdout = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// one operation a harness offers. argv entries are literal except for the
 /// `{target}` and `{input}` placeholders.
@@ -58,15 +146,31 @@ impl Harness {
     /// the binary is on PATH and answers. fails loudly when it is not: a
     /// harness without its app is useless, and a fallback would only hide it.
     pub fn probe(&self) -> Result<(), HarnessError> {
-        let out = std::process::Command::new(&self.binary)
-            .args(&self.probe_args)
-            .output()
-            .map_err(|e| {
+        let out = run_capped(
+            {
+                let mut cmd = std::process::Command::new(&self.binary);
+                cmd.args(&self.probe_args);
+                cmd
+            },
+            HARNESS_COMMAND_TIMEOUT,
+            HARNESS_OUTPUT_CAP_BYTES,
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                HarnessError::new(
+                    format!(
+                        "{} binary '{}' timed out after {:?}",
+                        self.app, self.binary, HARNESS_COMMAND_TIMEOUT
+                    ),
+                    self.install_hint.clone(),
+                )
+            } else {
                 HarnessError::new(
                     format!("{} binary '{}' not found: {e}", self.app, self.binary),
                     self.install_hint.clone(),
                 )
-            })?;
+            }
+        })?;
         if out.status.success() {
             Ok(())
         } else {
@@ -107,24 +211,120 @@ impl fmt::Display for HarnessError {
 
 impl std::error::Error for HarnessError {}
 
-/// words a read-only tool accepts as the first word of its input. this is a
-/// statement-start check, not a SQL parser: `WITH ... DELETE` and friends
-/// still get through, so it is a guard against mistakes, not a sandbox.
-const READ_STATEMENTS: &[&str] = &["select", "with", "explain", "pragma"];
+/// Words that change database state. A read-only tool must never run
+/// input containing one as a statement word, even buried in a CTE body
+/// (`WITH ... DELETE`) or after a semicolon. This is a word scan, not a
+/// full SQL parser: the read-only open of the database is the
+/// enforcement, this check is the early refusal with a clear error.
+const WRITE_STATEMENT_WORDS: &[&str] = &[
+    "insert",
+    "update",
+    "delete",
+    "drop",
+    "create",
+    "alter",
+    "attach",
+    "detach",
+    "replace",
+    "vacuum",
+    "reindex",
+    "analyze",
+    "pragma",
+    "savepoint",
+    "release",
+    "begin",
+    "commit",
+    "rollback",
+    "transaction",
+];
+
+/// Split SQL into lowercase words, skipping string literals, quoted
+/// identifiers, line comments and block comments, so a keyword inside
+/// `'delete'` or `"update"` never trips the check and a keyword outside
+/// one always does.
+fn sql_words(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+    let flush = |current: &mut String, words: &mut Vec<String>| {
+        if !current.is_empty() {
+            words.push(std::mem::take(current));
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            // Line comment: -- to end of line.
+            '-' if i + 1 < chars.len() && chars[i + 1] == '-' => {
+                flush(&mut current, &mut words);
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            // Block comment: /* ... */.
+            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                flush(&mut current, &mut words);
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            // String literal or quoted identifier: '...', "...", `...`,
+            // [...] - a doubled quote character inside is an escape.
+            '\'' | '"' | '`' => {
+                flush(&mut current, &mut words);
+                let quote = c;
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == quote {
+                        if i + 1 < chars.len() && chars[i + 1] == quote {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            '[' => {
+                flush(&mut current, &mut words);
+                i += 1;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ if c.is_ascii_alphanumeric() || c == '_' || c == '$' => {
+                current.push(c.to_ascii_lowercase());
+                i += 1;
+            }
+            _ => {
+                flush(&mut current, &mut words);
+                i += 1;
+            }
+        }
+    }
+    flush(&mut current, &mut words);
+    words
+}
 
 fn check_read_only(input: Option<&str>) -> Result<(), HarnessError> {
     let Some(input) = input else {
         return Ok(());
     };
-    let first = input.split_whitespace().next().unwrap_or("").to_lowercase();
-    if READ_STATEMENTS.contains(&first.as_str()) {
-        Ok(())
-    } else {
-        Err(HarnessError::new(
-            format!("read-only tool refuses input starting with '{first}'"),
-            "use the exec tool for statements that change the database".to_string(),
-        ))
+    for word in sql_words(input) {
+        if WRITE_STATEMENT_WORDS.contains(&word.as_str()) {
+            return Err(HarnessError::new(
+                format!("read-only tool refuses statement containing '{word}'"),
+                "use the exec tool for statements that change the database".to_string(),
+            ));
+        }
     }
+    Ok(())
 }
 
 /// run one harness tool against a session target. returns the JSON envelope:
@@ -154,15 +354,31 @@ pub fn run_tool(
                 .replace("{input}", input.unwrap_or(""))
         })
         .collect();
-    let out = std::process::Command::new(&harness.binary)
-        .args(&argv)
-        .output()
-        .map_err(|e| {
+    let out = run_capped(
+        {
+            let mut cmd = std::process::Command::new(&harness.binary);
+            cmd.args(&argv);
+            cmd
+        },
+        HARNESS_COMMAND_TIMEOUT,
+        HARNESS_OUTPUT_CAP_BYTES,
+    )
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            HarnessError::new(
+                format!(
+                    "{} tool '{}' timed out after {:?}",
+                    harness.name, tool.name, HARNESS_COMMAND_TIMEOUT
+                ),
+                harness.install_hint.clone(),
+            )
+        } else {
             HarnessError::new(
                 format!("{} binary '{}' not found: {e}", harness.app, harness.binary),
                 harness.install_hint.clone(),
             )
-        })?;
+        }
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stderr = stderr.trim();
@@ -208,7 +424,6 @@ pub struct HarnessSession {
 
 #[derive(Default)]
 struct SessionStore {
-    next: u64,
     sessions: HashMap<String, HarnessSession>,
 }
 
@@ -221,6 +436,23 @@ pub struct HarnessRegistry {
     harnesses: HashMap<String, Harness>,
     sessions: Mutex<SessionStore>,
     pub skipped: usize,
+    /// Workspace root session targets are confined to, when set. `None`
+    /// (standalone/test use) leaves targets unconfined.
+    workspace_root: Option<Arc<pantheon_api::workspace::WorkspaceRoot>>,
+}
+
+/// An open session id: `{harness}-` plus 32 hex chars from 16 random
+/// bytes. Unguessable and unique per open: guessing another run's
+/// session id must not let a caller drive its target.
+fn new_session_id(harness_name: &str) -> String {
+    use rand::Rng;
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut id = format!("{harness_name}-");
+    for b in bytes {
+        id.push_str(&format!("{b:02x}"));
+    }
+    id
 }
 
 impl HarnessRegistry {
@@ -234,7 +466,19 @@ impl HarnessRegistry {
             harnesses,
             sessions: Mutex::new(SessionStore::default()),
             skipped: 0,
+            workspace_root: None,
         }
+    }
+
+    /// Confine session targets to this workspace root. The root is read
+    /// at open time, so a worktree move re-roots later opens the way it
+    /// re-roots every other tool.
+    pub fn with_workspace_root(
+        mut self,
+        root: Arc<pantheon_api::workspace::WorkspaceRoot>,
+    ) -> Self {
+        self.workspace_root = Some(root);
+        self
     }
 
     pub fn from_dir(dir: &Path) -> Self {
@@ -275,8 +519,9 @@ impl HarnessRegistry {
         out
     }
 
-    /// open a session against a target. probes the binary first, and refuses
-    /// a target whose parent directory does not exist.
+    /// open a session against a target. probes the binary first, confines
+    /// the target to the workspace when one is set, and refuses a target
+    /// whose parent directory does not exist.
     pub fn open_session(
         &self,
         harness_name: &str,
@@ -289,6 +534,24 @@ impl HarnessRegistry {
             )
         })?;
         harness.probe()?;
+        // Confine before anything else touches the path, and keep the
+        // confined (canonical) path as the session target, so the check
+        // and the use agree. A target outside the workspace is refused
+        // outright: a session is a handle on a file the run can write.
+        let target = if let Some(root) = &self.workspace_root {
+            pantheon_exec::confine::confine(target, &root.path()).map_err(|e| {
+                HarnessError::new(
+                    format!(
+                        "target '{}' is outside the workspace: {}",
+                        target.display(),
+                        e.cause
+                    ),
+                    "open the session against a target inside the workspace".to_string(),
+                )
+            })?
+        } else {
+            target.to_path_buf()
+        };
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() && !parent.is_dir() {
                 return Err(HarnessError::new(
@@ -298,11 +561,10 @@ impl HarnessRegistry {
             }
         }
         let mut store = self.sessions.lock().expect("session store lock");
-        store.next += 1;
         let session = HarnessSession {
-            id: format!("{}-{}", harness_name, store.next),
+            id: new_session_id(harness_name),
             harness: harness_name.to_string(),
-            target: target.to_path_buf(),
+            target,
         };
         store.sessions.insert(session.id.clone(), session.clone());
         Ok(session)
@@ -349,7 +611,8 @@ pub fn render_harness_md(harness: &Harness) -> String {
         "Open a session against a target first, run tools against it, close \
          it when done. The target file on disk holds the state; the session \
          is only the handle that points at it. Session ids look like \
-         `sqlite-1`.\n\n",
+         `sqlite-` plus 32 random hex characters: unguessable, one per open. \
+         Targets are confined to the workspace.\n\n",
     );
     out.push_str("## Tools\n\n");
     for tool in &harness.tools {
@@ -378,10 +641,12 @@ pub fn render_harness_md(harness: &Harness) -> String {
          - Inspect before changing: run a read tool before a write tool.\n\
          - Verify the result by reading it back. An exit code of zero does \
          not prove the output is right.\n\
-         - The read-only guard checks the first word of the input only. It \
-         catches mistakes, it is not a parser and not a sandbox.\n\
-         - Session targets are not confined to the workspace in this \
-         version. The capability gate is the boundary: a write tool needs \
+         - The read-only guard scans the whole input for words that write, \
+         and the database opens read-only, so a write buried in a CTE body \
+         or after a semicolon still fails. The scan is not a full SQL \
+         parser; the read-only open is the enforcement.\n\
+         - Session targets are confined to the workspace. The capability \
+         gate is the second boundary: a write tool needs \
          FilesystemWrite, every run needs ShellExecute.\n",
     );
     out
@@ -414,8 +679,8 @@ pub fn render_skill_md(harness: &Harness) -> String {
         "harness_session {{\"action\": \"open\", \"harness\": \"{}\", \
          \"target\": \"/path/to/target\"}}\n\
          harness_run {{\"harness\": \"{}\", \"tool\": \"{}\", \
-         \"session\": \"{}-1\", \"input\": \"...\"}}\n\
-         harness_session {{\"action\": \"close\", \"session\": \"{}-1\"}}\n```\n\n",
+         \"session\": \"{}-<id>\", \"input\": \"...\"}}\n\
+         harness_session {{\"action\": \"close\", \"session\": \"{}-<id>\"}}\n```\n\n",
         harness.name,
         harness.name,
         harness.tools.first().map(|t| t.name.as_str()).unwrap_or(""),
@@ -439,8 +704,8 @@ pub fn render_skill_md(harness: &Harness) -> String {
     out.push_str(
         "- Read before writing. Run a read tool and look at what came back \
          before any write tool.\n\
-         - The read-only tools refuse input that does not start with a read \
-         statement. Use the write tool for the rest.\n\
+         - The read-only tools refuse any statement that writes, wherever \
+         the write word sits. Use the write tool for the rest.\n\
          - Check the result by reading it back. A call that returns without \
          an error has not necessarily done what you asked.\n\
          - Close the session when done.\n",
@@ -740,9 +1005,170 @@ mod tests {
     fn bad_sql_is_an_error_not_a_panic() {
         let (_dir, db) = temp_db();
         let h = sqlite();
+        // The read-only open cannot create the database, so the db must
+        // exist before a query can run against it.
+        run(&h, "exec", &db, Some("CREATE TABLE t (n INTEGER);"));
         let tool = h.find_tool("query").expect("query tool");
         let err = run_tool(&h, tool, &db, Some("SELECT * FROM nope;")).unwrap_err();
         assert!(err.message.contains("no such table"), "{}", err.message);
+    }
+
+    #[test]
+    fn query_refuses_a_write_buried_in_a_cte_body() {
+        let (_dir, db) = temp_db();
+        let h = sqlite();
+        run(&h, "exec", &db, Some("CREATE TABLE t (n INTEGER);"));
+        let tool = h.find_tool("query").expect("query tool");
+        let err = run_tool(&h, tool, &db, Some("WITH x AS (SELECT 1) DELETE FROM t;")).unwrap_err();
+        assert!(err.message.contains("read-only"), "{}", err.message);
+        assert!(err.message.contains("delete"), "{}", err.message);
+    }
+
+    #[test]
+    fn query_allows_a_write_word_inside_a_string_literal() {
+        let (_dir, db) = temp_db();
+        let h = sqlite();
+        run(&h, "exec", &db, Some("CREATE TABLE t (n INTEGER);"));
+        let out = run(&h, "query", &db, Some("SELECT 'delete' AS word;"));
+        assert_eq!(out["output"][0]["word"], "delete");
+    }
+
+    #[test]
+    fn query_allows_a_read_cte() {
+        let (_dir, db) = temp_db();
+        let h = sqlite();
+        run(&h, "exec", &db, Some("CREATE TABLE t (n INTEGER);"));
+        let out = run(
+            &h,
+            "query",
+            &db,
+            Some("WITH x AS (SELECT 41 AS n) SELECT n + 1 AS m FROM x;"),
+        );
+        assert_eq!(out["output"][0]["m"], 42);
+    }
+
+    #[test]
+    fn readonly_flag_in_the_bundled_def_refuses_writes_at_the_engine() {
+        // The statement check above is the early refusal; this is the
+        // enforcement behind it: the bundled query argv opens the
+        // database read-only, so a write that somehow reached the binary
+        // still fails inside SQLite.
+        let (_dir, db) = temp_db();
+        let h = sqlite();
+        run(&h, "exec", &db, Some("CREATE TABLE t (n INTEGER);"));
+        let tool = h.find_tool("query").expect("query tool");
+        assert!(
+            tool.argv.contains(&"-readonly".to_string()),
+            "bundled query argv must open the database read-only: {:?}",
+            tool.argv
+        );
+        let argv: Vec<String> = tool
+            .argv
+            .iter()
+            .map(|a| {
+                a.replace("{target}", &db.to_string_lossy())
+                    .replace("{input}", "DELETE FROM t;")
+            })
+            .collect();
+        let out = run_capped(
+            {
+                let mut cmd = std::process::Command::new(&h.binary);
+                cmd.args(&argv);
+                cmd
+            },
+            Duration::from_secs(10),
+            HARNESS_OUTPUT_CAP_BYTES,
+        )
+        .expect("spawn works");
+        assert!(
+            !out.status.success(),
+            "write through a read-only open must fail"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("readonly"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn run_capped_times_out_and_kills_the_child() {
+        let err = run_capped(
+            {
+                let mut cmd = std::process::Command::new("sleep");
+                cmd.arg("30");
+                cmd
+            },
+            Duration::from_millis(100),
+            HARNESS_OUTPUT_CAP_BYTES,
+        )
+        .expect_err("a 30s sleep must not survive a 100ms budget");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn run_capped_caps_output() {
+        let out = run_capped(
+            {
+                let mut cmd = std::process::Command::new("seq");
+                cmd.args(["1", "100000"]);
+                cmd
+            },
+            Duration::from_secs(10),
+            100,
+        )
+        .expect("seq runs");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 100, "output past the cap is dropped");
+    }
+
+    #[test]
+    fn session_ids_are_unguessable_and_unique() {
+        let (_dir, db) = temp_db();
+        let reg = HarnessRegistry::bundled();
+        let a = reg.open_session("sqlite", &db).expect("open first");
+        let b = reg.open_session("sqlite", &db).expect("open second");
+        assert_ne!(a.id, b.id, "two opens must not share an id");
+        for id in [&a.id, &b.id] {
+            assert!(id.starts_with("sqlite-"), "id: {id}");
+            assert_eq!(id.len(), "sqlite-".len() + 32, "id: {id}");
+            assert_ne!(id, "sqlite-1", "ids are not sequential");
+        }
+    }
+
+    #[test]
+    fn session_targets_are_confined_to_the_workspace() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let root = Arc::new(pantheon_api::workspace::WorkspaceRoot::new(ws.path()));
+        let reg = HarnessRegistry::bundled().with_workspace_root(root);
+        let inside_db = ws.path().join("inside.db");
+        let s = reg
+            .open_session("sqlite", &inside_db)
+            .expect("inside target opens");
+        assert_eq!(s.target, inside_db);
+        let outside_db = outside.path().join("outside.db");
+        let err = reg
+            .open_session("sqlite", &outside_db)
+            .expect_err("outside target must be refused");
+        assert!(
+            err.message.contains("outside the workspace"),
+            "{}",
+            err.message
+        );
+        let escape = ws
+            .path()
+            .join("..")
+            .join(outside.path().file_name().expect("outside dir has a name"))
+            .join("outside.db");
+        let err = reg
+            .open_session("sqlite", &escape)
+            .expect_err("a .. escape must be refused");
+        assert!(
+            err.message.contains("outside the workspace"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
