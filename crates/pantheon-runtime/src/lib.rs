@@ -1009,6 +1009,45 @@ impl Supervisor {
         self.ledger().queued_messages(run_id)
     }
 
+    /// Append one prompt to the run's shared queue: the same FIFO the
+    /// dashboard and the gateway write to, so `/queue` in the TUI and a
+    /// message delivered from another surface are one list, run in order.
+    /// The caller must ensure the run row exists first (`start_run`):
+    /// appending to a run with no row writes nothing.
+    pub fn queue_add(&self, run_id: &str, message: &str) -> Result<(), PantheonError> {
+        self.ledger().set_queued_message(run_id, Some(message))
+    }
+
+    /// Drop every queued prompt for the run.
+    pub fn queue_clear(&self, run_id: &str) -> Result<(), PantheonError> {
+        self.ledger().set_queued_message(run_id, None)
+    }
+
+    /// Remove the queued prompt at `index` (0 = oldest). Returns `false`
+    /// when the index is out of range.
+    pub fn queue_remove_at(&self, run_id: &str, index: usize) -> Result<bool, PantheonError> {
+        self.ledger().remove_queued_at(run_id, index)
+    }
+
+    /// Replace the queued prompt at `index` (0 = oldest) with new text.
+    /// Returns `false` when the index is out of range.
+    pub fn queue_update_at(
+        &self,
+        run_id: &str,
+        index: usize,
+        text: &str,
+    ) -> Result<bool, PantheonError> {
+        self.ledger().update_queued_at(run_id, index, text)
+    }
+
+    /// Move the queued prompt at `from` to position `to` (0-based, both
+    /// ends counted on the same list). Returns `false` when either index
+    /// is out of range. Atomic in the ledger, so a concurrent append
+    /// cannot lose a prompt mid-move.
+    pub fn queue_move(&self, run_id: &str, from: usize, to: usize) -> Result<bool, PantheonError> {
+        self.ledger().move_queued_at(run_id, from, to)
+    }
+
     /// One replay-scan for the approval surface. Returns `(requested,
     /// resolved)`: every `ApprovalRequested` scope in request order, and
     /// the set of scopes that have since been granted or denied. A scope
