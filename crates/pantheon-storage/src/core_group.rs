@@ -1971,6 +1971,28 @@ pub mod ledger {
             })
         }
 
+        /// Move the queued message at `from` to position `to` (0-based,
+        /// both ends counted on the same list). Returns `false` when
+        /// either index is out of range. Atomic across processes via
+        /// [`Self::with_queue`]: the reorder is one transaction, so a
+        /// prompt appended by another surface mid-move is kept, in place.
+        pub fn move_queued_at(
+            &self,
+            run_id: &str,
+            from: usize,
+            to: usize,
+        ) -> Result<bool, PantheonError> {
+            self.with_queue(run_id, |mut queue| {
+                if from >= queue.len() || to >= queue.len() {
+                    (None, false)
+                } else {
+                    let msg = queue.remove(from);
+                    queue.insert(to, msg);
+                    (Some(queue), true)
+                }
+            })
+        }
+
         /// Replace the queued message at `index` (0 = oldest) with new
         /// text. Returns `false` when the index is out of range. An empty
         /// `text` is a validation error (`QUEUE_EMPTY`), not a removal
@@ -3682,6 +3704,48 @@ pub mod ledger {
         /// `set_queued_message` runs inside an IMMEDIATE transaction (via
         /// `with_queue`), so a second handle cannot interleave its SELECT
         /// between our read and write and silently drop the first append.
+        #[test]
+        fn move_queued_at_reorders_and_rejects_bad_indices() {
+            let dir = std::env::temp_dir()
+                .join(format!("pantheon-ledger-move-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("move.db");
+            let _ = std::fs::remove_file(&db);
+            let ledger = Ledger::open(&db).expect("open ledger");
+            ledger
+                .append(&Event::RunStarted {
+                    run_id: "mv".to_string(),
+                })
+                .expect("RunStarted");
+            for msg in ["first", "second", "third"] {
+                ledger
+                    .set_queued_message("mv", Some(msg))
+                    .expect("append works");
+            }
+            assert!(ledger.move_queued_at("mv", 0, 2).expect("move works"));
+            assert_eq!(
+                ledger.queued_messages("mv").expect("read back"),
+                vec![
+                    "second".to_string(),
+                    "third".to_string(),
+                    "first".to_string()
+                ]
+            );
+            assert!(!ledger.move_queued_at("mv", 5, 0).expect("bad from"));
+            assert!(!ledger.move_queued_at("mv", 0, 5).expect("bad to"));
+            assert_eq!(
+                ledger
+                    .queued_messages("mv")
+                    .expect("unchanged after bad move"),
+                vec![
+                    "second".to_string(),
+                    "third".to_string(),
+                    "first".to_string()
+                ]
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
         #[test]
         fn concurrent_appends_lose_nothing() {
             const N: usize = 40;
