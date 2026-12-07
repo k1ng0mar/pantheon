@@ -6701,7 +6701,10 @@ fn skills_panel(filter: &str) -> PanelState {
         {
             continue;
         }
-        let desc: String = s.meta.description.chars().take(70).collect();
+        // The full description travels in `detail` now; the renderer wraps
+        // it to the panel width, at most three lines, instead of the old
+        // 70-character cut that clipped long descriptions mid-word.
+        let desc = s.meta.description.clone();
         let note = if !issues.is_empty() {
             issues
                 .iter()
@@ -6765,6 +6768,84 @@ fn skills_panel(filter: &str) -> PanelState {
     }
 }
 
+/// A skill description wrapped to `width` cells, at most three lines.
+/// A description that still does not fit ends the third line with `…`,
+/// so a long description never pushes other rows off screen or clips
+/// mid-word. Reuses `wrap_words`, which never cuts a word; an overlong
+/// single word is clipped to the width with an ellipsis.
+const SKILL_DESC_MAX_LINES: usize = 3;
+
+fn skill_desc_lines(desc: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let desc = desc.trim();
+    if desc.is_empty() {
+        return Vec::new();
+    }
+    let wrapped: Vec<String> = wrap_words(desc, width)
+        .into_iter()
+        .map(|l| clip_to_width(&l, width))
+        .collect();
+    if wrapped.len() <= SKILL_DESC_MAX_LINES {
+        return wrapped;
+    }
+    let mut out: Vec<String> = wrapped.into_iter().take(SKILL_DESC_MAX_LINES).collect();
+    let last = out.pop().unwrap_or_default();
+    let used: usize = last.chars().map(crate::markdown::char_width).sum();
+    let third = if used < width {
+        format!("{last}…")
+    } else {
+        let mut t: String = last.chars().take(width.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    };
+    out.push(third);
+    out
+}
+
+/// One skills-panel row as lines: the name and source tag on the first
+/// line, the description wrapped below it, at most three lines, then the
+/// lint note on its own dim line when the skill has one. `detail` is
+/// `[origin] description`, as `skills_panel` builds it.
+fn skill_row_lines(
+    row: &PanelRow,
+    inner: usize,
+    selected: bool,
+    th: &theme::Theme,
+) -> Vec<Line<'static>> {
+    let marker = if selected { "›" } else { " " };
+    let style = if selected {
+        Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(th.body)
+    };
+    let (origin, desc) = match row.detail.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((origin, desc)) => (origin, desc.trim()),
+            None => ("", row.detail.as_str()),
+        },
+        None => ("", row.detail.as_str()),
+    };
+    let header = if origin.is_empty() {
+        format!("{marker} {}", row.label)
+    } else {
+        format!("{marker} {} [{origin}]", row.label)
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        clip_to_width(&header, inner),
+        style,
+    ))];
+    for chunk in skill_desc_lines(desc, inner.saturating_sub(2)) {
+        lines.push(Line::from(Span::styled(format!("  {chunk}"), style)));
+    }
+    if !row.note.is_empty() {
+        lines.push(Line::from(Span::styled(
+            clip_to_width(&format!("  {}", row.note), inner),
+            Style::default().fg(th.dim),
+        )));
+    }
+    lines
+}
+
 /// Full-screen panel: a titled, scrollable list with the selected row marked.
 fn render_panel(f: &mut Frame, area: Rect, state: &TuiState) {
     let Some(panel) = state.panel.as_ref() else {
@@ -6813,30 +6894,59 @@ fn render_panel(f: &mut Frame, area: Rect, state: &TuiState) {
         }
         body.push(Line::from(spans));
     }
-    let lines: Vec<Line> = panel
-        .rows
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible)
-        .map(|(i, row)| {
-            let marker = if i == panel.sel { "›" } else { " " };
-            let style = if i == panel.sel {
-                Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(th.body)
-            };
-            let suffix = if row.note.is_empty() {
-                row.detail.clone()
-            } else {
-                format!("{} · {}", row.detail, row.note)
-            };
-            Line::from(Span::styled(
-                format!("{marker} {:<30} {}", row.label, suffix),
-                style,
-            ))
-        })
-        .collect();
+    // Skills rows are variable height: name and tag on the first line,
+    // the description wrapped below it, at most three lines. The window
+    // is counted in lines, not rows, so the selected row always fits.
+    let lines: Vec<Line> = if panel.kind == PanelKind::Skills {
+        let inner = area.width.saturating_sub(2) as usize;
+        let all: Vec<Vec<Line>> = panel
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| skill_row_lines(row, inner, i == panel.sel, th))
+            .collect();
+        let mut start = panel.sel;
+        let mut used = all.get(panel.sel).map_or(0, |r| r.len());
+        while start > 0 && used + all[start - 1].len() <= visible {
+            start -= 1;
+            used += all[start].len();
+        }
+        let mut out: Vec<Line> = Vec::new();
+        let mut budget = visible;
+        for row_lines in all.into_iter().skip(start) {
+            if row_lines.len() > budget {
+                break;
+            }
+            budget -= row_lines.len();
+            out.extend(row_lines);
+        }
+        out
+    } else {
+        panel
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+            .map(|(i, row)| {
+                let marker = if i == panel.sel { "›" } else { " " };
+                let style = if i == panel.sel {
+                    Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(th.body)
+                };
+                let suffix = if row.note.is_empty() {
+                    row.detail.clone()
+                } else {
+                    format!("{} · {}", row.detail, row.note)
+                };
+                Line::from(Span::styled(
+                    format!("{marker} {:<30} {}", row.label, suffix),
+                    style,
+                ))
+            })
+            .collect()
+    };
     let empty = if panel.rows.is_empty() {
         vec![Line::from(Span::styled(
             "nothing here yet",
@@ -26303,6 +26413,106 @@ mod skills_panel_tabs_tests {
             panel_tab_window(&p.tabs, 0, 200).len(),
             p.tabs.len(),
             "wide bar shows every tab"
+        );
+    }
+
+    #[test]
+    fn long_descriptions_wrap_to_at_most_three_lines_with_an_ellipsis() {
+        let desc = "one two three four five six seven eight nine ten eleven twelve";
+        let lines = skill_desc_lines(desc, 20);
+        assert_eq!(lines.len(), 3, "four wrapped lines cap at three: {lines:?}");
+        assert!(
+            lines[2].ends_with('…'),
+            "third line ends with an ellipsis: {lines:?}"
+        );
+        let words: Vec<&str> = desc.split_whitespace().collect();
+        for line in &lines {
+            for w in line.trim_end_matches('…').split_whitespace() {
+                assert!(words.contains(&w), "cut word in {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_descriptions_stay_on_one_line_with_no_ellipsis() {
+        assert_eq!(skill_desc_lines("a short skill", 20), vec!["a short skill"]);
+        assert!(skill_desc_lines("", 20).is_empty());
+    }
+
+    fn render_panel_at(panel: PanelState, width: u16, height: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut s = TuiState::new("test-session".to_string(), "test-model".to_string(), 0);
+        s.panel = Some(panel);
+        let backend = TestBackend::new(width, height);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_panel(f, f.area(), &s)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skills_panel_wraps_long_descriptions_at_phone_width() {
+        let desc = "This skill does a very long list of things for the user, far more \
+            than fits on one line of a phone screen, and keeps going past that";
+        let rows = vec![
+            PanelRow {
+                label: "wordy".to_string(),
+                detail: format!("[bundled] {desc}"),
+                note: String::new(),
+                action: Some("skill:wordy".to_string()),
+            },
+            row("alpha", "bundled"),
+        ];
+        let tabs = skill_tabs(&rows, &["bundled".to_string()]);
+        let p = PanelState {
+            kind: PanelKind::Skills,
+            title: "Skills (2)".to_string(),
+            rows,
+            sel: 0,
+            status: "enter fills /<name> · 2 skill(s) · Esc closes".to_string(),
+            total: 0,
+            tabs,
+            active_tab: 0,
+        };
+        let lines = render_panel_at(p.clone(), 40, 24);
+        let text = lines.join("\n");
+        assert!(text.contains("wordy [bundled]"), "header missing:\n{text}");
+        assert!(
+            text.contains('…'),
+            "third desc line needs an ellipsis:\n{text}"
+        );
+        let header = lines
+            .iter()
+            .position(|l| l.contains("wordy [bundled]"))
+            .expect("header row");
+        assert!(
+            lines[header + 1].contains("This skill"),
+            "description starts under the header:\n{text}"
+        );
+        assert!(
+            lines[header + 3].contains('…'),
+            "description is exactly three lines, third ends with …:\n{text}"
+        );
+        assert!(
+            lines[header + 4].contains("alpha"),
+            "second row follows the wrapped description:\n{text}"
+        );
+        // Wide enough to fit: no ellipsis, no clipped words.
+        let wide = render_panel_at(p, 84, 24);
+        let wide_text = wide.join("\n");
+        assert!(
+            !wide_text.contains('…'),
+            "wide panel needs no ellipsis:\n{wide_text}"
+        );
+        assert!(
+            wide_text.contains("keeps going past that"),
+            "wide panel shows the whole description:\n{wide_text}"
         );
     }
 }
