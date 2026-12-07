@@ -124,13 +124,12 @@ fn python_has(module: &str) -> bool {
 // ------------------------------------------------------------ manifests ---
 
 #[test]
-fn doc_pack_manifest_parses_and_ships_enabled() {
+fn doc_pack_manifest_parses_and_ships_disabled() {
     let m = parse_tool_manifest("doc-pack");
     assert_eq!(m.name, "doc-pack");
-    // Enabled by default: a document task arrives without warning, and the
-    // tool schemas are the only way the model knows it can write one. A
-    // missing Python library fails that one tool with a named pip package.
-    assert!(m.enabled, "doc-pack ships enabled");
+    // Disabled by default: it writes office documents, so the operator
+    // enables it. Only noisegate, security-guidance and harness ship on.
+    assert!(!m.enabled, "doc-pack ships disabled");
     assert_eq!(m.runner, "run.sh");
     let names: Vec<&str> = m.capabilities.iter().map(|c| c.name.as_str()).collect();
     for want in [
@@ -219,12 +218,12 @@ fn harness_manifest_parses_and_ships_enabled() {
 }
 
 #[test]
-fn skill_vetter_manifest_parses_and_ships_enabled() {
+fn skill_vetter_manifest_parses_and_ships_disabled() {
     let m = parse_tool_manifest("skill-vetter");
     assert_eq!(m.name, "skill-vetter");
-    // Enabled by default: vetting is a check you run *before* installing
-    // someone else's code, so it has to be reachable without a detour.
-    assert!(m.enabled, "skill-vetter ships enabled");
+    // Disabled by default: it fetches user-supplied URLs, so the operator
+    // enables it. Only noisegate, security-guidance and harness ship on.
+    assert!(!m.enabled, "skill-vetter ships disabled");
     assert_eq!(m.runner, "run.sh");
     assert_eq!(m.capabilities.len(), 1);
     assert_eq!(m.capabilities[0].name, "vet_target");
@@ -233,13 +232,12 @@ fn skill_vetter_manifest_parses_and_ships_enabled() {
 }
 
 #[test]
-fn self_improving_agent_hook_manifest_ships_enabled() {
+fn self_improving_agent_hook_manifest_ships_disabled() {
     let m = parse_hook_manifest("self-improving-agent");
     assert_eq!(m.name, "self-improving-agent");
-    // Enabled by default: the logging protocol only helps if it reaches the
-    // model before the first mistake, and the hook is fail-open - an
-    // unreadable log dir yields no context, never a blocked turn.
-    assert!(m.enabled, "self-improving-agent ships enabled");
+    // Disabled by default: it persists session logs, so the operator
+    // enables it. Only noisegate, security-guidance and harness ship on.
+    assert!(!m.enabled, "self-improving-agent ships disabled");
     let all = hook_names(&m);
     assert!(all.contains(&"on_session_start"));
     assert!(all.contains(&"on_session_end"));
@@ -968,13 +966,13 @@ fn security_guidance_python_tests() {
 // ----------------------------------------------------------------- hookify ---
 
 #[test]
-fn hookify_hook_manifest_is_enabled_by_default() {
+fn hookify_hook_manifest_is_disabled_by_default() {
     let m = parse_hook_manifest("hookify");
     assert_eq!(m.name, "hookify");
-    // Its shipped rules are pure guards (a dangerous rm is blocked, a
-    // curl-pipe-shell and a sensitive-file write warn): they only help if
-    // they are on before the mistake.
-    assert!(m.enabled, "hookify ships enabled");
+    // Disabled by default: the session-end suggester drafts rule files
+    // from session patterns, so the operator enables it. Only noisegate,
+    // security-guidance and harness ship on.
+    assert!(!m.enabled, "hookify ships disabled");
     let hooks = hook_names(&m);
     assert!(hooks.contains(&"pre_tool_call"), "hooks: {hooks:?}");
     assert!(hooks.contains(&"transform_tool_result"), "hooks: {hooks:?}");
