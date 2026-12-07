@@ -72,6 +72,7 @@ pub mod files;
 pub mod git;
 pub mod import;
 pub mod live;
+pub mod loop_cmd;
 pub mod recurrence;
 pub mod search;
 pub mod state;
@@ -230,6 +231,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/export [md|json]", "Save this conversation to a file"),
     ("/yank [N]", "Copy the last answer to the clipboard"),
     (
+        "/loop [interval] <prompt>",
+        "Re-run a prompt on a fixed cadence, or as fast as turns finish",
+    ),
+    ("/loop status", "Show the loops running in this session"),
+    ("/loop pause [id]", "Pause one loop, or all of them"),
+    ("/loop resume [id]", "Resume a paused loop, or all of them"),
+    ("/loop stop [id]", "Stop one loop, or all of them"),
+    (
         "/steer <text>",
         "Steer the running turn (nothing to steer when idle)",
     ),
@@ -239,10 +248,6 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "/project [new|set|clear|list|move]",
         "Manage project folders",
-    ),
-    (
-        "/worktree [move NAME|list|path NAME]",
-        "Manage git worktrees",
     ),
     (
         "/status [run_id]",
@@ -263,7 +268,8 @@ const COMMANDS: &[(&str, &str)] = &[
         "/agent agents [set TEXT]",
         "Show or change the agent's instructions",
     ),
-    ("/agents", "Show agent profiles"),
+    ("/agents", "Show active agents and running tasks"),
+    ("/tasks", "Show active agents and running tasks"),
     ("/tasks <agent>", "Show an agent's open tasks"),
     ("/inbox", "Show messages sent to this agent"),
     ("/approvals", "Show pending approvals"),
@@ -381,7 +387,7 @@ fn command_group(name: &str) -> &'static str {
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
         | "/export" | "/yank" | "/queue" | "/q" | "/steer" | "/undo" | "/rewind" | "/retry"
         | "/stop" | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project"
-        | "/worktree" | "/status" | "/stats" => "Conversation",
+        | "/loop" | "/status" | "/stats" => "Conversation",
         "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
         "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp" | "/agent"
         | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
@@ -1265,7 +1271,7 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
     ("/q", &["list", "edit", "rm", "move", "clear", "add"]),
     // `/swarm tree` is a report; `new` and `retry` are the forms that act.
     ("/swarm", &["new", "retry", "tree"]),
-    ("/worktree", &["move", "list", "path"]),
+    ("/loop", &["status", "pause", "resume", "stop", "off"]),
     ("/oauth", &["status", "logout", "login"]),
     ("/mcp", &["reload"]),
     ("/tools", &["reload"]),
@@ -2794,6 +2800,17 @@ pub struct TuiState {
     pub bg_tasks: Vec<bg::BgTask>,
     /// monotonic id source for background tasks
     pub bg_seq: u64,
+    /// session loops (`/loop`): re-run a prompt on a fixed cadence, or as
+    /// fast as turns finish when no interval is given. die with the session.
+    pub loops: Vec<loop_cmd::SessionLoop>,
+    /// monotonic id source for loops
+    pub loop_seq: u64,
+    /// loop whose turn is currently running, if any: the TurnComplete arm
+    /// uses it for the self-paced reschedule and the `--until` check.
+    pub active_loop: Option<u64>,
+    /// transcript block index where the active loop's turn started, so the
+    /// `--until` check reads only that run's reply.
+    pub active_loop_start_block: usize,
     /// subagent records fed by `AgentSpawned`/`AgentMessage`/`AgentCompleted`.
     /// the sidebar timeline renders the ones whose parent run is the visible
     /// session, so background tabs keep their own.
@@ -2964,6 +2981,10 @@ impl Default for TuiState {
             git_checked_at: Instant::now(),
             bg_tasks: Vec::new(),
             bg_seq: 0,
+            loops: Vec::new(),
+            loop_seq: 0,
+            active_loop: None,
+            active_loop_start_block: 0,
             subagents: Vec::new(),
             checkpoint_names: Vec::new(),
             img: crate::richtext::ImagePaintState::new(),
@@ -3853,6 +3874,10 @@ impl TuiState {
             git_checked_at: Instant::now(),
             bg_tasks: Vec::new(),
             bg_seq: 0,
+            loops: Vec::new(),
+            loop_seq: 0,
+            active_loop: None,
+            active_loop_start_block: 0,
             subagents: Vec::new(),
             checkpoint_names: Vec::new(),
             img: crate::richtext::ImagePaintState::new(),
@@ -14190,6 +14215,210 @@ fn do_bg(state: &mut TuiState, cmd: &str) {
     }
 }
 
+/// `/loop`: re-run a prompt on a fixed cadence, or as fast as turns
+/// finish when no interval is given. Session-scoped: loops die with the
+/// session. Durable recurrence across sessions stays `pantheon schedule`.
+fn do_loop(
+    state: &mut TuiState,
+    _session: &Arc<Session>,
+    _tx: &std::sync::mpsc::Sender<TuiEvent>,
+    cmd: &str,
+) {
+    let rest = cmd.strip_prefix("/loop").map(str::trim).unwrap_or("");
+    let default_max = crate::config::Config::load(&crate::terminal::data_dir())
+        .map(|c| c.loops_max_ticks())
+        .unwrap_or(loop_cmd::DEFAULT_MAX_RUNS);
+    let parsed = match loop_cmd::parse_loop_command(rest, default_max) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    let now = pantheon_api::logging::now_ms() as u64;
+    match parsed {
+        loop_cmd::LoopCommand::Status => {
+            if state.loops.is_empty() {
+                state.add_status("no loops running".into());
+                return;
+            }
+            state.add_status(format!("{} loop(s):", state.loops.len()));
+            let lines: Vec<String> = state.loops.iter().map(|l| l.describe(now)).collect();
+            for line in lines {
+                state.add_status(line);
+            }
+        }
+        loop_cmd::LoopCommand::Pause(id) => {
+            let mut changed = 0;
+            for l in state.loops.iter_mut() {
+                if id.is_none_or(|wanted| l.id == wanted) && !l.paused {
+                    l.paused = true;
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                state.add_status("no running loop matched".into());
+            } else {
+                state.add_status(format!("paused {changed} loop(s)"));
+            }
+        }
+        loop_cmd::LoopCommand::Resume(id) => {
+            let mut changed = 0;
+            for l in state.loops.iter_mut() {
+                if id.is_none_or(|wanted| l.id == wanted) && l.paused {
+                    l.paused = false;
+                    // A paused fixed-cadence loop resumes from now, not
+                    // from the fire time it missed while paused.
+                    if let Some(every) = l.interval_ms {
+                        l.next_fire_ms = now.saturating_add(every);
+                    } else {
+                        l.next_fire_ms = now;
+                    }
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                state.add_status("no paused loop matched".into());
+            } else {
+                state.add_status(format!("resumed {changed} loop(s)"));
+            }
+        }
+        loop_cmd::LoopCommand::Stop(id) => {
+            let before = state.loops.len();
+            if let Some(wanted) = id {
+                state.loops.retain(|l| l.id != wanted);
+                if state.active_loop == Some(wanted) {
+                    state.active_loop = None;
+                }
+            } else {
+                state.loops.clear();
+                state.active_loop = None;
+            }
+            let stopped = before - state.loops.len();
+            if stopped == 0 {
+                state.add_status("no loop matched".into());
+            } else {
+                state.add_status(format!("stopped {stopped} loop(s)"));
+            }
+        }
+        loop_cmd::LoopCommand::Create {
+            interval_ms,
+            prompt,
+            max_runs,
+            later,
+            until,
+        } => {
+            state.loop_seq += 1;
+            let id = state.loop_seq;
+            let cadence = match interval_ms {
+                Some(every) => format!("every {}", loop_cmd::format_duration(every)),
+                None => "self-paced".to_string(),
+            };
+            let cap = match max_runs {
+                Some(n) => format!("{n} runs"),
+                None => "no cap".to_string(),
+            };
+            let l =
+                loop_cmd::SessionLoop::new(id, prompt, interval_ms, max_runs, until, now, later);
+            state.loops.push(l);
+            state.add_status(format!(
+                "loop-{id} started: {cadence} · {cap} (first run {})",
+                if later { "after one interval" } else { "now" }
+            ));
+        }
+    }
+}
+
+/// Fire any due loops. Called from the main loop after each tick, so a loop
+/// fires within ~100ms of its time. Only when idle: a loop never interrupts
+/// a running turn, and a fixed-cadence loop whose turn ran long skips the
+/// missed fires instead of bursting.
+fn maybe_fire_loops(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+) {
+    if !state.ready || state.active_run.is_some() || state.pending_approval.is_some() {
+        return;
+    }
+    if state.shutting_down {
+        return;
+    }
+    let now = pantheon_api::logging::now_ms() as u64;
+    let due: Vec<u64> = state
+        .loops
+        .iter()
+        .filter(|l| l.due(now))
+        .map(|l| l.id)
+        .collect();
+    for id in due {
+        // Firing one loop starts a turn; the next due loop waits for it.
+        if !state.ready || state.active_run.is_some() {
+            break;
+        }
+        let Some(pos) = state.loops.iter().position(|l| l.id == id) else {
+            continue;
+        };
+        let prompt = state.loops[pos].prompt.clone();
+        let is_slash = prompt.starts_with('/');
+        state.loops[pos].advance_after_fire(now);
+        let finished = state.loops[pos].finished();
+        if is_slash {
+            // Another slash command, run in place: no turn starts, so the
+            // loop is complete at once rather than waiting on TurnComplete.
+            handle_slash(state, session, &prompt, tx);
+            if let Some(l) = state.loops.iter_mut().find(|l| l.id == id) {
+                l.note_turn_complete(now);
+            }
+        } else {
+            state.active_loop = Some(id);
+            state.active_loop_start_block = state.blocks.len();
+            if !start_turn(state, session, tx, prompt) {
+                // Refused (goal cap, for example): pause instead of
+                // spinning on a turn that will never start.
+                state.active_loop = None;
+                if let Some(l) = state.loops.iter_mut().find(|l| l.id == id) {
+                    l.paused = true;
+                }
+                state.add_status(format!("loop-{id} paused: the turn was refused"));
+            }
+        }
+        if finished {
+            state.loops.retain(|l| l.id != id);
+            state.add_status(format!("loop-{id} finished"));
+        }
+    }
+}
+
+/// A loop's turn completed: reschedule a self-paced loop, and stop a loop
+/// whose `--until` condition appears in the run's reply. Runs on the
+/// visible session's completion only; background tabs never own a loop.
+fn loop_turn_complete(state: &mut TuiState) {
+    let Some(id) = state.active_loop.take() else {
+        return;
+    };
+    let Some(pos) = state.loops.iter().position(|l| l.id == id) else {
+        return;
+    };
+    let start = state.active_loop_start_block.min(state.blocks.len());
+    let reply: String = state.blocks[start..]
+        .iter()
+        .filter_map(|b| match &b.kind {
+            BlockKind::AssistantMessage(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if state.loops[pos].until_met(&reply) {
+        let condition = state.loops[pos].until.clone().unwrap_or_default();
+        state.loops.remove(pos);
+        state.add_status(format!("loop-{id} stopped: condition met ({condition:?})"));
+        return;
+    }
+    let now = pantheon_api::logging::now_ms() as u64;
+    state.loops[pos].note_turn_complete(now);
+}
+
 /// Fire a message queued while a turn was running, now that the turn is
 /// over. Skipped while an approval is pending: the parked run must be
 /// resolved first, and the queue waits for the turn that follows it.
@@ -15386,6 +15615,7 @@ fn tui_loop(
                         refresh_tabs(state, &session);
                     } else {
                         state.on_turn_complete(true);
+                        loop_turn_complete(state);
                         // Verification gate: a finished turn that claims a
                         // result no tool in this turn produced gets an amber
                         // note under its answer. Text-only, no extra model
@@ -15583,6 +15813,7 @@ fn tui_loop(
         }
 
         state.tick();
+        maybe_fire_loops(state, &session, tx);
         // Real terminal size before any layout decision: the sidebar
         // split, the inline todo card, and the transcript tail hint all
         // read `state.term_width`.
@@ -17391,6 +17622,80 @@ fn agent_profiles(session: &Arc<Session>) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// `/agents` (and bare `/tasks`): active agents and running tasks
+/// across the current session. Declared profiles first (current marked),
+/// then background tasks (`/btw`) still running, then each profile's open
+/// collaboration tasks. A profile with nothing running still shows, so the
+/// list never reads as empty when agents exist but are idle.
+fn do_agents(state: &mut TuiState, session: &Arc<Session>) {
+    let profiles = agent_profiles(session);
+    if profiles.is_empty() {
+        state.add_status("no agent profiles declared (add [agents.<name>])".into());
+    } else {
+        state.add_status("agent profiles:".into());
+        for (n, current) in &profiles {
+            state.add_status(format!("  {}{n}", if *current { " (current)" } else { "" }));
+        }
+    }
+    let running_bg: Vec<String> = state
+        .bg_tasks
+        .iter()
+        .filter(|t| t.status.is_active())
+        .map(|t| format!("  bg-{} {} {}", t.id, t.status.word(), t.label))
+        .collect();
+    if running_bg.is_empty() {
+        state.add_status("running tasks: none".into());
+    } else {
+        state.add_status("running tasks:".into());
+        for line in running_bg {
+            state.add_status(line);
+        }
+    }
+    // No profiles, nothing to list per profile: skip opening the store
+    // entirely, so `/agents` on a fresh install touches no database.
+    if profiles.is_empty() {
+        state.add_status("open collaboration tasks: none".into());
+        return;
+    }
+    let Ok(store) = collaboration_store() else {
+        return;
+    };
+    let mut any_open = false;
+    for (name, _) in &profiles {
+        let Ok(tasks) = store.tasks_for_agent(name, None) else {
+            continue;
+        };
+        let open: Vec<_> = tasks
+            .into_iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    pantheon_storage::TaskStatus::Pending
+                        | pantheon_storage::TaskStatus::Assigned
+                        | pantheon_storage::TaskStatus::Running
+                        | pantheon_storage::TaskStatus::Blocked
+                )
+            })
+            .collect();
+        if open.is_empty() {
+            continue;
+        }
+        any_open = true;
+        state.add_status(format!("open tasks for {name}:"));
+        for t in open {
+            state.add_status(format!(
+                "  {} [{}] {}",
+                t.task_id,
+                t.status,
+                t.objective.chars().take(70).collect::<String>()
+            ));
+        }
+    }
+    if !any_open {
+        state.add_status("open collaboration tasks: none".into());
+    }
+}
+
 /// One agent's open tasks.
 fn show_tasks(state: &mut TuiState, agent: &str) {
     let store = match collaboration_store() {
@@ -18581,18 +18886,11 @@ fn handle_slash_inner(
         return;
     }
     if cmd == "/agents" {
-        // List the declared profiles and mark the current one. Names come
-        // from the registry, so an agent that exists at runtime is exactly
-        // an agent declared in config.
-        let profiles = agent_profiles(session);
-        if profiles.is_empty() {
-            state.add_status("no agent profiles declared (add [agents.<name>])".into());
-        } else {
-            state.add_status("agent profiles:".into());
-            for (n, current) in profiles {
-                state.add_status(format!("  {}{n}", if current { " (current)" } else { "" }));
-            }
-        }
+        // Active agents and their running work: declared profiles (current
+        // marked), background tasks, and open collaboration tasks per
+        // profile. `/tasks` bare is the same view; `/tasks <agent>` still
+        // scopes to one agent's open tasks.
+        do_agents(state, session);
         return;
     }
     // Profile files are grouped under `/agent`; the old standalone spellings
@@ -18611,7 +18909,9 @@ fn handle_slash_inner(
         return;
     }
     if cmd == "/tasks" {
-        state.add_status("usage: /tasks <agent> - that agent's open tasks".into());
+        // Bare `/tasks` is the `/agents` view: active agents and running
+        // tasks across the session. `/tasks <agent>` scopes to one agent.
+        do_agents(state, session);
         return;
     }
     if let Some(agent) = cmd.strip_prefix("/tasks ") {
@@ -18652,6 +18952,37 @@ fn handle_slash_inner(
     }
     if cmd == "/bg" || cmd.starts_with("/bg ") {
         do_bg(state, cmd);
+        return;
+    }
+    if cmd == "/loop" || cmd.starts_with("/loop ") {
+        do_loop(state, session, tx, cmd);
+        return;
+    }
+    // `/worktree` is CLI only: the TUI no longer manages worktrees in
+    // place. Point at the CLI forms instead of running anything here.
+    if cmd == "/worktree" || cmd.starts_with("/worktree ") {
+        state.add_status(
+            "/worktree is CLI only - use `pantheon worktree list`, `pantheon worktree new [name]`, `pantheon worktree create <name>`, `pantheon worktree enter <name>`, or `pantheon worktree remove <name>`"
+                .into(),
+        );
+        return;
+    }
+    // `/handoff` is CLI only, and the gateway side is not built yet: no
+    // platform rebind, no home channel, no `/sethome`. Say so plainly
+    // instead of pretending the session moved.
+    if cmd == "/handoff" || cmd.starts_with("/handoff ") {
+        let platform = cmd.strip_prefix("/handoff").map(str::trim).unwrap_or("");
+        let platform = platform.split_whitespace().next().unwrap_or("");
+        if platform.is_empty() {
+            state.add_status(
+                "usage: pantheon handoff <telegram|discord|slack|whatsapp|signal|matrix> (run it from the CLI, not the TUI)"
+                    .into(),
+            );
+        } else {
+            state.add_status(format!(
+                "/handoff {platform} is not available yet: the gateway cannot rebind this session to {platform} - no home channel is configured for it (set one with /sethome from the destination chat once handoff exists)"
+            ));
+        }
         return;
     }
     // Nightly: bare /nightly runs a manual pass; on/off/status manage
@@ -18936,96 +19267,6 @@ fn handle_slash_inner(
                 state.add_status(
                     "usage: /project [new <name>|set <name>|clear|list|move <run> <name>]".into(),
                 );
-                return;
-            }
-        }
-    }
-
-    if cmd == "/worktree" || cmd.starts_with("/worktree ") {
-        let rest = cmd.strip_prefix("/worktree").unwrap_or("").trim();
-        let (sub, arg) = match rest.split_once(char::is_whitespace) {
-            Some((s, a)) => (s, a.trim()),
-            None => (rest, ""),
-        };
-        let cwd = session.workspace_root();
-        let manager =
-            match pantheon_exec::worktree::WorktreeManager::new(cwd, crate::terminal::data_dir()) {
-                Ok(m) => m,
-                Err(e) => {
-                    state.add_status(format!("/worktree: {e}"));
-                    return;
-                }
-            };
-        match sub {
-            "" | "list" => {
-                match manager.list() {
-                    Ok(items) if items.is_empty() => {
-                        state.add_status(
-                            "no worktrees; create one with `pantheon worktree create <name>`"
-                                .into(),
-                        );
-                    }
-                    Ok(items) => {
-                        for w in items {
-                            let branch = w.branch.as_deref().unwrap_or("(detached)");
-                            state.add_status(format!("  {branch:<28} {}", w.path.display()));
-                        }
-                    }
-                    Err(e) => state.add_status(format!("/worktree list: {e}")),
-                }
-                return;
-            }
-            "path" => {
-                if arg.is_empty() {
-                    state.add_status("usage: /worktree path <name>".into());
-                    return;
-                }
-                match manager.find(arg) {
-                    Ok(Some(w)) => state.add_status(w.path.display().to_string()),
-                    Ok(None) => state.add_status(format!("no worktree named '{arg}'")),
-                    Err(e) => state.add_status(format!("/worktree path: {e}")),
-                }
-                return;
-            }
-            "move" => {
-                if arg.is_empty() {
-                    state.add_status("usage: /worktree move <name>".into());
-                    return;
-                }
-                let path = match manager.find(arg) {
-                    Ok(Some(w)) => w.path,
-                    Ok(None) => {
-                        state.add_status(format!(
-                            "no worktree named '{arg}'; create it with `pantheon worktree create {arg}`"
-                        ));
-                        return;
-                    }
-                    Err(e) => {
-                        state.add_status(format!("/worktree move: {e}"));
-                        return;
-                    }
-                };
-                if !path.is_dir() {
-                    state.add_status(format!(
-                        "/worktree move: {} is missing; recreate the worktree",
-                        path.display()
-                    ));
-                    return;
-                }
-                match session.set_workspace_root(&path) {
-                    Ok(()) => {
-                        state.refresh_git();
-                        state.add_status(format!(
-                            "moved session to {}; new tool calls use this workspace",
-                            path.display()
-                        ));
-                    }
-                    Err(e) => state.add_status(format!("/worktree move: {e}")),
-                }
-                return;
-            }
-            _ => {
-                state.add_status("usage: /worktree [list|path <name>|move <name>]".into());
                 return;
             }
         }
@@ -24694,7 +24935,174 @@ mod slash_dispatch_tests {
             Some(BlockKind::Status(t)) if t.contains("resumed other-run")
         ));
     }
-    // ---- Phase 1 slash commands -------------------------------------
+    // ---- Phase 2 slash commands -------------------------------------
+
+    #[test]
+    fn loop_create_status_pause_resume_stop_round_trip() {
+        let (mut s, sess, tx) = fixture("loop-round-trip");
+        let lines = run(
+            &mut s,
+            &sess,
+            &tx,
+            "/loop 10m check the deploy --later --forever",
+        );
+        assert!(lines.join("\n").contains("loop-1 started"), "{lines:?}");
+        let lines = run(&mut s, &sess, &tx, "/loop status");
+        let joined = lines.join("\n");
+        assert!(joined.contains("loop-1"), "{joined}");
+        assert!(joined.contains("every 10m"), "{joined}");
+        assert!(joined.contains("0/∞"), "{joined}");
+        let lines = run(&mut s, &sess, &tx, "/loop pause");
+        assert!(lines.join("\n").contains("paused 1 loop(s)"), "{lines:?}");
+        let lines = run(&mut s, &sess, &tx, "/loop resume");
+        assert!(lines.join("\n").contains("resumed 1 loop(s)"), "{lines:?}");
+        let lines = run(&mut s, &sess, &tx, "/loop stop");
+        assert!(lines.join("\n").contains("stopped 1 loop(s)"), "{lines:?}");
+        let lines = run(&mut s, &sess, &tx, "/loop status");
+        assert!(lines.join("\n").contains("no loops running"), "{lines:?}");
+    }
+
+    #[test]
+    fn loop_rejects_bad_forms() {
+        let (mut s, sess, tx) = fixture("loop-bad-forms");
+        for (cmd, want) in [
+            ("/loop", "usage: /loop"),
+            (
+                "/loop check the deploy --times 0",
+                "--times must be greater than zero",
+            ),
+            ("/loop /status", "needs an interval"),
+            ("/loop 5m /loop check", "cannot loop itself"),
+            ("/loop 5m --forever --times 2 check", "conflict"),
+        ] {
+            let lines = run(&mut s, &sess, &tx, cmd);
+            assert!(lines.join("\n").contains(want), "{cmd}: {lines:?}");
+        }
+        assert!(s.loops.is_empty(), "a rejected form must not start a loop");
+    }
+
+    #[test]
+    fn loop_fires_a_due_slash_prompt_and_stops_at_its_cap() {
+        let (mut s, sess, tx) = fixture("loop-fires");
+        s.ready = true;
+        let _ = run(&mut s, &sess, &tx, "/loop 1ms /status --times 1");
+        assert_eq!(s.loops.len(), 1, "the loop must be registered");
+        // Not due yet when the clock has not reached the fire time.
+        let mut l = s.loops[0].clone();
+        l.next_fire_ms = u64::MAX;
+        s.loops[0] = l;
+        super::maybe_fire_loops(&mut s, &sess, &tx);
+        assert_eq!(s.loops.len(), 1, "a loop fires only when due");
+        // Due now: the slash runs in place and the cap ends the loop.
+        s.loops[0].next_fire_ms = 0;
+        super::maybe_fire_loops(&mut s, &sess, &tx);
+        assert!(s.loops.is_empty(), "a --times 1 loop ends after its run");
+        assert!(
+            s.blocks.iter().any(|b| matches!(
+                &b.kind,
+                BlockKind::Status(t) if t.contains("loop-1 finished")
+            )),
+            "the cap finish must be reported"
+        );
+    }
+
+    #[test]
+    fn loop_does_not_fire_while_a_turn_runs() {
+        let (mut s, sess, tx) = fixture("loop-busy");
+        s.ready = false;
+        let _ = run(&mut s, &sess, &tx, "/loop 1ms /status --times 1");
+        super::maybe_fire_loops(&mut s, &sess, &tx);
+        assert_eq!(s.loops.len(), 1, "a busy session must not fire loops");
+    }
+
+    #[test]
+    fn loop_until_stops_on_the_run_reply() {
+        let (mut s, _sess, _tx) = fixture("loop-until");
+        s.loop_seq = 1;
+        s.loops.push(crate::session::loop_cmd::SessionLoop::new(
+            1,
+            "check the deploy".into(),
+            None,
+            Some(100),
+            Some("deploy is green".into()),
+            0,
+            false,
+        ));
+        s.active_loop = Some(1);
+        s.active_loop_start_block = s.blocks.len();
+        s.blocks.push(TranscriptBlock {
+            kind: BlockKind::AssistantMessage("deploy is GREEN now".into()),
+        });
+        super::loop_turn_complete(&mut s);
+        assert!(s.loops.is_empty(), "the condition met must stop the loop");
+        assert!(
+            s.blocks.iter().any(|b| matches!(
+                &b.kind,
+                BlockKind::Status(t) if t.contains("condition met")
+            )),
+            "the stop must be reported"
+        );
+    }
+
+    #[test]
+    fn agents_and_bare_tasks_show_the_same_view() {
+        let (mut s, sess, tx) = fixture("agents-view");
+        for cmd in ["/agents", "/tasks"] {
+            let lines = run(&mut s, &sess, &tx, cmd);
+            let joined = lines.join("\n");
+            assert!(
+                joined.contains("no agent profiles declared"),
+                "{cmd}: {joined}"
+            );
+            assert!(joined.contains("running tasks: none"), "{cmd}: {joined}");
+            assert!(
+                joined.contains("open collaboration tasks: none"),
+                "{cmd}: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn agents_lists_a_running_background_task() {
+        let (mut s, sess, tx) = fixture("agents-bg");
+        let mut task = crate::session::bg::BgTask::new(
+            1,
+            "check the deploy",
+            "bg-1".into(),
+            "test-session".into(),
+        );
+        task.mark_running();
+        s.bg_tasks.push(task);
+        let lines = run(&mut s, &sess, &tx, "/agents");
+        let joined = lines.join("\n");
+        assert!(joined.contains("bg-1 running"), "{joined}");
+        assert!(joined.contains("check the deploy"), "{joined}");
+    }
+
+    #[test]
+    fn worktree_answers_cli_only_and_runs_nothing() {
+        let (mut s, sess, tx) = fixture("worktree-cli-only");
+        for cmd in ["/worktree", "/worktree list", "/worktree move review"] {
+            let lines = run(&mut s, &sess, &tx, cmd);
+            let joined = lines.join("\n");
+            assert!(joined.contains("/worktree is CLI only"), "{cmd}: {joined}");
+            assert!(joined.contains("pantheon worktree list"), "{cmd}: {joined}");
+        }
+    }
+
+    #[test]
+    fn handoff_says_not_available_instead_of_faking_a_move() {
+        let (mut s, sess, tx) = fixture("handoff-unavailable");
+        let lines = run(&mut s, &sess, &tx, "/handoff telegram");
+        let joined = lines.join("\n");
+        assert!(joined.contains("not available yet"), "{joined}");
+        assert!(joined.contains("no home channel"), "{joined}");
+        let lines = run(&mut s, &sess, &tx, "/handoff");
+        assert!(
+            lines.join("\n").contains("usage: pantheon handoff"),
+            "{lines:?}"
+        );
+    }
 
     #[test]
     fn plugin_typed_replies_with_the_plugins_form_and_runs_nothing() {

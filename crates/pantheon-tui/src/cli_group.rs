@@ -119,6 +119,7 @@ pub mod cli_surface {
         "extensions",
         "fallback",
         "gateway",
+        "handoff",
         "hook",
         "init",
         "logs",
@@ -160,6 +161,7 @@ pub mod cli_surface {
         "extensions",
         "fallback",
         "gateway",
+        "handoff",
         "hook",
         "init",
         "logs",
@@ -459,7 +461,7 @@ pub mod cli_surface {
     pantheon workspace <command> [args]
 
     Commands:
-      worktree <list|create|remove|path|enter|root>  isolated git worktrees
+      worktree <list|create|new|remove|path|enter|root>  isolated git worktrees
       codebase <index|search|callers|callees|overview> native symbol/call graph
 
     The legacy top-level spellings (worktree, codebase) still work.
@@ -1632,7 +1634,9 @@ pub mod commands {
     /// `session.rs`; they are deliberately absent here so they are not
     /// suggested as built-ins. `/name` is a silent alias of `/title`.
     /// `/plugin` is removed, not aliased: `/plugins` installs, updates,
-    /// enables, disables and lists. /<skill> is dynamic and is not a built-in.
+    /// enables, disables and lists. `/worktree` and `/handoff` are CLI
+    /// only: the TUI answers them with a pointer and runs nothing, so they
+    /// are absent here too. /<skill> is dynamic and is not a built-in.
     pub fn registry() -> BTreeMap<&'static str, CommandMeta> {
         let mut m = BTreeMap::new();
         for c in [
@@ -1773,12 +1777,12 @@ pub mod commands {
             },
             CommandMeta {
                 name: "agents",
-                desc: "show agent profiles",
+                desc: "show active agents and running tasks",
                 category: "agent",
             },
             CommandMeta {
                 name: "tasks",
-                desc: "that agent's open tasks",
+                desc: "show active agents and running tasks, or one agent's open tasks",
                 category: "agent",
             },
             CommandMeta {
@@ -1812,8 +1816,8 @@ pub mod commands {
                 category: "session",
             },
             CommandMeta {
-                name: "worktree",
-                desc: "managed git worktrees; move re-roots this live session",
+                name: "loop",
+                desc: "re-run a prompt on a fixed cadence, or as fast as turns finish",
                 category: "session",
             },
             CommandMeta {

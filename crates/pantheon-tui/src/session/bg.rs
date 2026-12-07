@@ -174,3 +174,82 @@ pub fn result_header(task: &BgTask) -> String {
         _ => format!("● background task bg-{} · \"{}\"", task.id, task.label),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: u64, status: BgStatus) -> BgTask {
+        let mut t = BgTask::new(id, "check the deploy", format!("run-{id}"), "parent".into());
+        t.status = status;
+        t
+    }
+
+    #[test]
+    fn label_is_the_first_line_capped_and_never_empty() {
+        assert_eq!(
+            task_label("check the deploy\nsecond line"),
+            "check the deploy"
+        );
+        assert_eq!(task_label(""), "(empty prompt)");
+        let long = "x".repeat(200);
+        let label = task_label(&long);
+        assert!(label.ends_with("..."), "{label}");
+        assert_eq!(label.chars().count(), LABEL_CHARS);
+    }
+
+    #[test]
+    fn spawn_cap_is_four_active_tasks() {
+        let mut tasks: Vec<BgTask> = (0..4).map(|i| task(i, BgStatus::Running)).collect();
+        assert_eq!(active_count(&tasks), 4);
+        assert!(!can_spawn(&tasks));
+        tasks[0].finish("done".into());
+        assert_eq!(active_count(&tasks), 3);
+        assert!(can_spawn(&tasks));
+        tasks.push(task(9, BgStatus::Queued));
+        assert_eq!(active_count(&tasks), 4);
+        assert!(!can_spawn(&tasks));
+    }
+
+    #[test]
+    fn finish_and_fail_settle_the_task_and_its_output() {
+        let mut t = task(1, BgStatus::Running);
+        assert!(t.status.is_active());
+        t.finish("all green".into());
+        assert_eq!(t.status, BgStatus::Done);
+        assert_eq!(t.output.as_deref(), Some("all green"));
+        assert!(!t.status.is_active());
+        let mut f = task(2, BgStatus::Running);
+        f.fail("boom".into());
+        assert_eq!(f.status, BgStatus::Failed);
+        assert_eq!(
+            result_header(&f),
+            "× background task bg-2 failed · \"check the deploy\""
+        );
+        assert!(result_header(&t).starts_with("◈ background result bg-1"));
+    }
+
+    #[test]
+    fn status_segment_is_quiet_with_nothing_alive() {
+        assert_eq!(status_segment(&[]), None);
+        let tasks = vec![task(1, BgStatus::Done)];
+        assert_eq!(status_segment(&tasks), None);
+        let tasks = vec![task(1, BgStatus::Running)];
+        let seg = status_segment(&tasks).expect("segment");
+        assert!(seg.starts_with("bg 1 "), "{seg}");
+    }
+
+    #[test]
+    fn summary_is_the_first_line_capped() {
+        assert_eq!(summary_line("first\nsecond"), "first");
+        assert_eq!(summary_line(""), "");
+        assert_eq!(summary_line(&"y".repeat(200)).chars().count(), 120);
+    }
+
+    #[test]
+    fn spinner_cycles_frames() {
+        assert_eq!(spinner_frame(0), '⠋');
+        assert_eq!(spinner_frame(200), '⠙');
+        assert_eq!(spinner_frame(2000), '⠋');
+    }
+}
