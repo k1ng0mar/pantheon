@@ -1477,6 +1477,23 @@ mod sandbox_escape_tests {
         ENV_FALLBACK_WARNED.store(false, Ordering::SeqCst);
     }
 
+    /// A profile that opts out of the env fallback ignores
+    /// PANTHEON_SANDBOX_FALLBACK entirely: plugin and hook spawns set
+    /// this, so ambient environment can never downgrade their isolation.
+    /// No env var is set here on purpose: the opt-out short-circuits
+    /// before the variable is even read.
+    #[test]
+    fn env_fallback_is_ignored_when_the_profile_opts_out() {
+        let mut profile = crate::sandbox::level::profile_for(SandboxLevel::VeryHigh);
+        profile.allow_env_fallback = false;
+        assert!(!direct_fallback_allowed(&profile));
+        // The manifest flag still works: opting out of the env var does
+        // not take away the explicit per-profile opt-in.
+        let mut profile = crate::sandbox::level::profile_for(SandboxLevel::VeryHigh);
+        profile.allow_direct_fallback = true;
+        assert!(direct_fallback_allowed(&profile));
+    }
+
     /// One choke point for every degraded spawn: the MCP client and the
     /// plugin runner discard the `sandboxed` flag, so the stderr line is
     /// their record. It must name both the program and the origin that

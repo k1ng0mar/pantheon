@@ -61,7 +61,7 @@ pub struct SandboxProfile {
     #[serde(default)]
     pub allow_direct_fallback: bool,
     /// may the global PANTHEON_SANDBOX_FALLBACK env var opt in for this one.
-    /// tool plugins set false, so fallback is manifest-only.
+    /// plugin and hook spawns set false, so fallback is manifest-only.
     #[serde(default = "default_allow_env_fallback")]
     pub allow_env_fallback: bool,
     /// seccomp filter in the child. namespaces decide what it can see, seccomp

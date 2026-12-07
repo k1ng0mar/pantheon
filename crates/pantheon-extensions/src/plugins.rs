@@ -2738,7 +2738,7 @@ print(json.dumps(result))
         // Sandbox enforcement: the capability policy owns *whether* the
         // plugin process may run at all. `None` = no policy configured
         // (standalone/test use): the spawn proceeds un-gated, as before.
-        let profile = match cfg.policy.as_ref() {
+        let mut profile = match cfg.policy.as_ref() {
             // Bundled, already-enabled plugins were authorized when the
             // operator shipped/enabled them; re-gating every spawn with the
             // agent's plugin.enable approval would silence a default-on hook.
@@ -2763,6 +2763,16 @@ print(json.dumps(result))
             // spawn gate (the same behaviour as before the policy bridge).
             _ => None,
         };
+        // Plugin and hook spawns never honor the ambient env fallback:
+        // PANTHEON_SANDBOX_FALLBACK=allow is a deployment-level opt-in for
+        // the operator's own commands, not a way to downgrade plugin
+        // isolation from the environment. A plugin that needs the direct
+        // fallback says so in its own manifest (allow_direct_fallback),
+        // which is config, not ambient state. Tool plugins already force
+        // this off at spawn; hooks get the same treatment here.
+        if let Some(p) = profile.as_mut() {
+            p.allow_env_fallback = false;
+        }
         let arg_dir = {
             // Re-verify immediately before spawn: canonicalize, prove
             // containment, re-hash against the approval store with the
@@ -3166,6 +3176,38 @@ print(json.dumps(result))
             let out = fire_hook_full(&plugin, Hook::PreLlmCall, &hook_input(), &cfg)
                 .expect("allowed policy should let the spawn proceed");
             assert_eq!(out.context.as_deref(), Some("plugin-says-hi"));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Env half of the same gate: PANTHEON_SANDBOX_FALLBACK=allow must
+        /// not downgrade a plugin spawn to a direct run. With the boundary
+        /// unavailable the spawn fails closed (EXT_SANDBOX) instead of
+        /// proceeding degraded. Skipped where the boundary works: there
+        /// the env var is never consulted because the sandbox initializes.
+        #[test]
+        fn hook_full_ignores_env_fallback_when_boundary_unavailable() {
+            if pantheon_exec::sandbox::boundary_available(
+                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+            ) {
+                eprintln!("SKIP: host builds the StrictNamespaces boundary, so the env fallback is never consulted");
+                return;
+            }
+            let dir = chatty_plugin_dir();
+            let plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
+            let policy = Policy::default().allow(Capability::PluginEnable);
+            let cfg = RunnerConfig {
+                timeout: Duration::from_secs(30),
+                ..RunnerConfig::default().with_policy(policy)
+            };
+            let saved = std::env::var_os("PANTHEON_SANDBOX_FALLBACK");
+            std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+            let out = fire_hook_full(&plugin, Hook::PreLlmCall, &hook_input(), &cfg);
+            match saved {
+                Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
+                None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
+            }
+            let err = out.expect_err("env fallback must not downgrade a plugin spawn");
+            assert_eq!(err.code, "EXT_SANDBOX", "unexpected error: {err:?}");
             std::fs::remove_dir_all(&dir).ok();
         }
     }
