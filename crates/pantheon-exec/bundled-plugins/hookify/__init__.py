@@ -19,9 +19,12 @@ Pantheon port notes (read before changing the hook wiring):
   ``pre_tool_call``. ``action: warn`` stashes the message and
   ``transform_tool_result`` prepends it to that tool's result as an
   advisory.
-- Every code path here is guarded: ``pre_tool_call`` is Gate-class and
-  fails CLOSED on plugin error/timeout, so a crash in this plugin
-  would deny every tool call. Never raise.
+- Every code path here is guarded and fails OPEN inside the plugin:
+  ``pre_tool_call`` swallows its own errors and returns allow ({}), so
+  a crash here can never deny a tool call. The HOST fails closed only
+  on timeout or transport failure (the hook subprocess dying or not
+  answering in time) - that is a host decision, not this plugin's.
+  Never raise.
 - The upstream LLM suggester is replaced by deterministic heuristics
   (``_suggest.py``): the plugin cannot reach a model from a hook
   subprocess.
@@ -33,7 +36,6 @@ bundled/edited in the plugin dir, not looked up from $HOME.
 import json
 import os
 import sys
-import tempfile
 import fcntl
 import time
 
@@ -50,8 +52,7 @@ _WARN_TTL = 600
 def _stash_path(session_id):
     safe = "".join(c if (c.isalnum() or c in "_-.") else "_"
                    for c in (session_id or "unknown"))[:128] or "unknown"
-    return os.path.join(tempfile.gettempdir(), "pantheon-hookify",
-                        "warn-%s.json" % safe)
+    return os.path.join(_suggest._relay_dir(), "warn-%s.json" % safe)
 
 
 def _stash_warn(session_id, message):
@@ -59,11 +60,11 @@ def _stash_warn(session_id, message):
         return
     path = _stash_path(session_id)
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        try:
-            fh = open(path, "r+", encoding="utf-8")
-        except OSError:
-            fh = open(path, "w", encoding="utf-8")
+        # Relay file is 0600 via _suggest (warn text can quote args).
+        fh = _suggest._open_relay(path, "r+")
+    except OSError:
+        return
+    try:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             try:

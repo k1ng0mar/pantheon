@@ -25,9 +25,10 @@ extract_page {"url": str, "provider": str = "", "max_chars": int = 8000}
 Provider failover: with an explicit ``provider`` only that provider is
 tried; otherwise every configured provider is tried in fixed order until
 one succeeds. A provider is "configured" when its key env var is set
-(see manifest.yaml). With no keys at all the keyless path still works:
-Keenable's public endpoint, then (for extraction) a direct fetch with
-an SSRF guard.
+(see manifest.yaml). The keyless path (Keenable's public endpoint, no
+key) is OFF by default and needs WSP_ALLOW_KEYLESS=1; without it, a
+search with no keys configured fails instead of phoning Keenable.
+Extraction still has the direct SSRF-guarded fetch fallback.
 
 Security posture (adapted from upstream ``extract.py``)
 ------------------------------------------------------
@@ -92,7 +93,10 @@ def _http(method, url, headers=None, body=None, timeout=_TIMEOUT,
     """Perform one HTTP request; return (status, parsed_json_or_None, text).
 
     Raises ProviderError with a fixed message on any failure. Redirects
-    are NOT followed here (callers re-validate each hop).
+    are NOT followed blindly: each hop goes through the same
+    _validate_url + _check_host_global guard as the direct fetcher, and
+    auth headers are dropped when a redirect changes host, so a key
+    never rides a redirect to another host.
     """
     data = None
     hdrs = {"User-Agent": _USER_AGENT}
@@ -100,18 +104,41 @@ def _http(method, url, headers=None, body=None, timeout=_TIMEOUT,
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = resp.status
-            ctype = resp.headers.get("Content-Type", "")
-            raw = resp.read(max_bytes or _MAX_BODY + 1)
-    except urllib.error.HTTPError as e:
-        raise ProviderError("provider HTTP error %d" % e.code)
-    except (urllib.error.URLError, socket.timeout, TimeoutError,
-            ssl.SSLError, OSError) as e:
-        raise ProviderError("provider request failed (%s)"
-                            % type(e).__name__)
+    current = url
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    for _ in range(_MAX_REDIRECTS + 1):
+        parts = _validate_url(current)
+        _check_host_global(parts.hostname)
+        req = urllib.request.Request(parts.geturl(), data=data,
+                                     headers=hdrs, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = resp.status
+                ctype = resp.headers.get("Content-Type", "")
+                raw = resp.read(max_bytes or _MAX_BODY + 1)
+        except _Redirect as r:
+            if not r.location:
+                raise ProviderError("redirect without Location")
+            nxt = urllib.parse.urljoin(current, r.location)
+            if r.code in (301, 302, 303) and method.upper() == "POST":
+                method, data = "GET", None
+                hdrs.pop("Content-Type", None)
+            if (urllib.parse.urlsplit(nxt).hostname or "").lower() \
+                    != (parts.hostname or "").lower():
+                hdrs = {k: v for k, v in hdrs.items()
+                        if k.lower() not in ("authorization", "x-api-key",
+                                             "x-subscription-token")}
+            current = nxt
+            continue
+        except urllib.error.HTTPError as e:
+            raise ProviderError("provider HTTP error %d" % e.code)
+        except (urllib.error.URLError, socket.timeout, TimeoutError,
+                ssl.SSLError, OSError) as e:
+            raise ProviderError("provider request failed (%s)"
+                                % type(e).__name__)
+        break
+    else:
+        raise ProviderError("too many redirects")
     if len(raw) > (max_bytes or _MAX_BODY):
         raise ProviderError("provider response exceeded size cap")
     text = raw.decode("utf-8", errors="replace")
@@ -266,9 +293,14 @@ def _search_you(query, num, key):
 
 
 def _search_searxng(query, num, instance):
+    # A self-hosted instance is operator-configured, not user input, but
+    # it is still a fetch target: same URL + host guard as direct fetch,
+    # so a private/loopback instance is refused.
+    parts = _validate_url(instance)
+    _check_host_global(parts.hostname)
     qs = urllib.parse.urlencode({"q": query, "format": "json",
                                  "pageno": 1})
-    data = _get_json(instance.rstrip("/") + "/search?" + qs, {})
+    data = _get_json(parts.geturl().rstrip("/") + "/search?" + qs, {})
     out = []
     for item in data.get("results", [])[:num]:
         out.append({"title": item.get("title", ""),
@@ -521,9 +553,10 @@ def _direct_fetch(url, max_chars):
 class _Redirect(Exception):
     """Internal: a redirect hop intercepted before following."""
 
-    def __init__(self, location):
+    def __init__(self, location, code=None):
         super().__init__("redirect")
         self.location = location
+        self.code = code
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -531,7 +564,7 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     (DNS + scheme + host) before following."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise _Redirect(headers.get("Location") or newurl)
+        raise _Redirect(headers.get("Location") or newurl, code)
 
 # ---------------------------------------------------------------------------
 # Provider registry + failover
@@ -539,7 +572,8 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 # (name, env var holding the credential, search fn, extract fn or None).
 # SearXNG takes an instance URL rather than a key. Keenable is key-optional:
-# without a key it uses the keyless public endpoint (zero-config path).
+# without a key it uses the keyless public endpoint, but only when the
+# operator opted in with WSP_ALLOW_KEYLESS=1 (off by default).
 _SEARCH_PROVIDERS = [
     ("serper", "SERPER_API_KEY", _search_serper),
     ("serpbase", "SERPBASE_API_KEY", _search_serpbase),
@@ -565,12 +599,25 @@ _EXTRACT_PROVIDERS = [
 ]
 
 
+def _allow_keyless():
+    """True only when the operator explicitly opted into the keyless
+    path (WSP_ALLOW_KEYLESS=1/true/yes). Off by default: without it, a
+    search with no provider key configured fails instead of silently
+    phoning Keenable's public endpoint."""
+    return (os.environ.get("WSP_ALLOW_KEYLESS") or "").strip().lower() \
+        in ("1", "true", "yes")
+
+
 def _configured(providers):
     out = []
     for name, env_var, fn in providers:
         if name == "keenable":
-            # Keyless public endpoint: always available as last resort.
-            out.append((name, os.environ.get(env_var) or "", fn))
+            # Keyed endpoint when a key is set; the keyless public
+            # endpoint only when the operator opted in.
+            if os.environ.get(env_var):
+                out.append((name, os.environ[env_var], fn))
+            elif _allow_keyless():
+                out.append((name, "", fn))
         elif name == "direct":
             out.append((name, "", None))
         elif os.environ.get(env_var):
@@ -599,6 +646,10 @@ def tool_web_search(args):
             raise ProviderError("unknown provider %r" % want)
         name, env_var, fn = matches[0]
         key = os.environ.get(env_var) or ""
+        if name == "keenable" and not key and not _allow_keyless():
+            raise ProviderError(
+                "keyless Keenable path is disabled "
+                "(set WSP_ALLOW_KEYLESS=1 to allow it)")
         if name != "keenable" and not key:
             raise ProviderError("provider %r is not configured "
                                 "(%s unset)" % (name, env_var))
@@ -642,6 +693,10 @@ def tool_extract_page(args):
             raise ProviderError("unknown provider %r" % want)
         name, env_var, fn = matches[0]
         key = os.environ.get(env_var) or "" if env_var else ""
+        if name == "keenable" and not key and not _allow_keyless():
+            raise ProviderError(
+                "keyless Keenable path is disabled "
+                "(set WSP_ALLOW_KEYLESS=1 to allow it)")
         if name not in ("keenable", "direct") and not key:
             raise ProviderError("provider %r is not configured "
                                 "(%s unset)" % (name, env_var))

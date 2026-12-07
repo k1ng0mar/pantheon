@@ -16,10 +16,12 @@ before installing anything from an untrusted source.
 """
 
 import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import sys
 import tarfile
 import tempfile
@@ -93,52 +95,138 @@ def _validate_url(raw):
     return p
 
 
-def _fetch_url(url):
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "pantheon-skill-vetter/1.0"}
-    )
+def _check_host_global(hostname):
+    """Resolve `hostname` and refuse non-global IPs (RFC-1918, loopback,
+    link-local, and IPv4-mapped IPv6 that unwraps to one). Raises VetError."""
     try:
-        resp = urllib.request.urlopen(req, timeout=FETCH_TIMEOUT)
-    except Exception as e:
-        raise VetError("VET_FETCH_FAILED", "could not fetch %s: %s" % (url, e))
-    final = resp.geturl()
-    fp = _validate_url(final)  # re-validate after redirects
-    if fp is None:  # pragma: no cover - urlopen only yields http(s)
-        raise VetError("VET_BAD_URL", "redirect landed off http(s): %r" % final)
-    buf = io.BytesIO()
-    total = 0
+        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise VetError("VET_BAD_URL", "DNS resolution failed for %r" % hostname)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            raise VetError(
+                "VET_BAD_URL",
+                "refusing non-public address %r (SSRF guard)" % hostname)
+
+
+class _Redirect(Exception):
+    """Internal: a redirect hop intercepted before following."""
+
+    def __init__(self, location):
+        super().__init__("redirect")
+        self.location = location
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Intercept redirects as _Redirect so each hop is re-validated
+    (scheme + host) before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _Redirect(headers.get("Location") or newurl)
+
+
+def _fetch_url(url):
+    """Fetch `url`, following at most 5 redirects, each re-validated.
+
+    Same guard as the web-search direct fetch: http(s) only, no
+    userinfo, every hop's host resolved and required to be global.
+    A redirect to a private address is refused, not followed.
+    """
+    current = url
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    for _ in range(6):
+        parsed = _validate_url(current)
+        if parsed is None:  # pragma: no cover - caller validated already
+            raise VetError("VET_BAD_URL", "not a fetchable URL: %r" % current)
+        _check_host_global(parsed.hostname)
+        req = urllib.request.Request(
+            parsed.geturl(), headers={"User-Agent": "pantheon-skill-vetter/1.0"}
+        )
+        try:
+            resp = opener.open(req, timeout=FETCH_TIMEOUT)
+        except _Redirect as r:
+            if not r.location:
+                raise VetError("VET_FETCH_FAILED", "redirect without Location")
+            current = urllib.parse.urljoin(current, r.location)
+            continue
+        except Exception as e:
+            raise VetError("VET_FETCH_FAILED", "could not fetch %s: %s" % (url, e))
+        with resp:
+            final = resp.geturl()
+            fp = _validate_url(final)  # re-validate after redirects
+            if fp is None:  # pragma: no cover - urlopen only yields http(s)
+                raise VetError("VET_BAD_URL", "redirect landed off http(s): %r" % final)
+            buf = io.BytesIO()
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_FETCH_BYTES:
+                    raise VetError("VET_TOO_LARGE", "download exceeds %d bytes" % MAX_FETCH_BYTES)
+                buf.write(chunk)
+            return final, buf.getvalue(), resp.headers.get_content_type()
+    raise VetError("VET_FETCH_FAILED", "too many redirects fetching %s" % url)
+
+
+def _copy_capped(src, out, per_file_remaining, total_remaining):
+    """Copy src to out, enforcing the per-file and total decompressed
+    caps on bytes actually written (declared sizes can lie). Returns
+    (per_file_remaining, total_remaining). Raises VetError on overflow;
+    the caller deletes the temp dir."""
     while True:
-        chunk = resp.read(65536)
+        chunk = src.read(65536)
         if not chunk:
-            break
-        total += len(chunk)
-        if total > MAX_FETCH_BYTES:
-            raise VetError("VET_TOO_LARGE", "download exceeds %d bytes" % MAX_FETCH_BYTES)
-        buf.write(chunk)
-    return final, buf.getvalue(), resp.headers.get_content_type()
+            return per_file_remaining, total_remaining
+        per_file_remaining -= len(chunk)
+        total_remaining -= len(chunk)
+        if per_file_remaining < 0:
+            raise VetError(
+                "VET_TOO_LARGE",
+                "archive entry exceeds %d bytes decompressed" % MAX_FILE_BYTES)
+        if total_remaining < 0:
+            raise VetError(
+                "VET_TOO_LARGE",
+                "archive exceeds %d bytes decompressed" % MAX_TOTAL_BYTES)
+        out.write(chunk)
 
 
 def _safe_extract_zip(data, dest):
+    total_remaining = MAX_TOTAL_BYTES
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         for info in z.infolist():
             name = info.filename
             if name.startswith("/") or ".." in name.split("/"):
                 continue
+            if info.file_size > MAX_FILE_BYTES:
+                raise VetError(
+                    "VET_TOO_LARGE",
+                    "archive entry %r exceeds %d bytes" % (name, MAX_FILE_BYTES))
             target = os.path.join(dest, name)
             if info.is_dir():
                 os.makedirs(target, exist_ok=True)
             else:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with z.open(info) as src, open(target, "wb") as out:
-                    shutil.copyfileobj(src, out)
+                    _, total_remaining = _copy_capped(
+                        src, out, MAX_FILE_BYTES, total_remaining)
 
 
 def _safe_extract_tar(data, dest):
+    total_remaining = MAX_TOTAL_BYTES
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
         for member in t.getmembers():
             name = member.name
             if name.startswith("/") or ".." in name.split("/"):
                 continue
+            if member.size > MAX_FILE_BYTES:
+                raise VetError(
+                    "VET_TOO_LARGE",
+                    "archive entry %r exceeds %d bytes" % (name, MAX_FILE_BYTES))
             target = os.path.join(dest, name)
             if member.isdir():
                 os.makedirs(target, exist_ok=True)
@@ -148,7 +236,8 @@ def _safe_extract_tar(data, dest):
                 if src is None:
                     continue
                 with open(target, "wb") as out:
-                    shutil.copyfileobj(src, out)
+                    _, total_remaining = _copy_capped(
+                        src, out, MAX_FILE_BYTES, total_remaining)
 
 
 def _materialize_target(path_or_url):
@@ -179,6 +268,8 @@ def _materialize_target(path_or_url):
                 with open(os.path.join(tmp, name), "wb") as f:
                     f.write(data)
         except VetError:
+            # Overflow aborts the vet: delete the partial extraction.
+            shutil.rmtree(tmp, ignore_errors=True)
             raise
         except Exception as e:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -204,6 +295,10 @@ def _materialize_target(path_or_url):
                     _safe_extract_zip(data, tmp)
                 else:
                     _safe_extract_tar(data, tmp)
+            except VetError:
+                # Overflow aborts the vet: delete the partial extraction.
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
             except Exception as e:
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise VetError("VET_EXTRACT_FAILED", "could not unpack archive: %s" % e)
@@ -308,7 +403,7 @@ def _check_credentials(rel, text, findings):
                 findings.append({
                     "severity": "medium", "check": "cred-env-bulk",
                     "file": rel, "line": i,
-                    "detail": "bulk environment read: %s" % line.strip()[:120],
+                    "detail": "bulk environment read",
                 })
             else:
                 names = SECRET_NAME_RE.findall(line)
@@ -316,16 +411,20 @@ def _check_credentials(rel, text, findings):
                     "severity": "high" if names else "medium",
                     "check": "cred-env",
                     "file": rel, "line": i,
+                    # Secret-shaped names only (key/token/...), never the
+                    # matched line: it may hold a credential value.
                     "detail": ("reads secret-named env var (%s)" % ", ".join(sorted(set(names))))
-                    if names else "reads environment variable: %s" % line.strip()[:120],
+                    if names else "reads environment variable",
                 })
         # Credential files.
         for rx, what in CRED_FILE_RES:
             if rx.search(line):
+                # File + line only: the matched line itself may hold a
+                # credential value, so it is never echoed in a finding.
                 findings.append({
                     "severity": "high", "check": "cred-file",
                     "file": rel, "line": i,
-                    "detail": "references %s: %s" % (what, line.strip()[:120]),
+                    "detail": "references %s" % what,
                 })
                 break
         else:
@@ -333,7 +432,7 @@ def _check_credentials(rel, text, findings):
                 findings.append({
                     "severity": "medium", "check": "cred-file",
                     "file": rel, "line": i,
-                    "detail": "reads .env file: %s" % line.strip()[:120],
+                    "detail": "reads .env file",
                 })
 
 

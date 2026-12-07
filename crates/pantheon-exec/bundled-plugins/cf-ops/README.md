@@ -2,9 +2,10 @@
 
 A bundled tool-plugin. Speaks Pantheon's tool-plugin JSON protocol over
 stdio and runs `cf` CLI operations. Three tools (`cf_read`, `cf_write`,
-`cf_destroy`) differ in declared intent: the host's capability gate and
-policy machinery use that to park mutating calls for operator approval.
-The runner itself never decides what is safe.
+`cf_destroy`) carry distinct capabilities: reads ride `shell.execute`,
+writes carry `cloudflare.write`, destroys carry `cloudflare.destroy`,
+and the host policy parks the latter two for operator approval. The
+runner itself never decides what is safe.
 
 ## What it does
 
@@ -23,10 +24,11 @@ output surfaces as an error instead of a mystery downstream.
 ## Authentication
 
 No secrets live in the plugin. cf resolves `CLOUDFLARE_API_TOKEN` from
-its own environment, which the host injects at spawn time when the
-`[cloudflare]` section is enabled. The runner reads no variables and has
-no credential path; `[cloudflare].enabled = false` means every
-authenticated call fails with cf's own auth error.
+its own environment, which reaches this runner only when the manifest
+declares it in `env_vars` and the operator lists it in
+`[secrets].plugin_env_allowlist`. Without both, the runner starts with
+no token and authenticated calls fail with cf's own auth error. There
+is no `[cloudflare]` switch: the credential is present or it is not.
 
 ## Setup
 

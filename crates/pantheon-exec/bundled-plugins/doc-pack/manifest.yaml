@@ -36,7 +36,7 @@ capabilities:
           description: Absolute path to the .docx file.
   - name: xlsx_create
     capability: FilesystemWrite
-    description: Create an .xlsx workbook from row data, with header styling, formulas, column widths, and freeze panes.
+    description: Create an .xlsx workbook from row data, with header styling, column widths, and freeze panes. Cell strings starting with =/+/-/@ are written as text unless allow_formulas is true, in which case leading = becomes a real formula.
     parameters:
       type: object
       required: [path, sheets]

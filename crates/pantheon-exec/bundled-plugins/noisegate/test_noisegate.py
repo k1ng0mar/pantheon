@@ -243,6 +243,19 @@ check(
     "in=%.1fKB out=%.1fKB took %.1fms (target <50ms)" % (in_kb, out_kb, dt_ms),
 )
 
+# 16. >1MiB JSON skips the sniffing, straight to the backstop -------------
+bigjs2 = json.dumps({"blob": "z" * (2 * 1024 * 1024)})
+t0 = time.perf_counter()
+out = fire(bigjs2)
+dt = (time.perf_counter() - t0) * 1000
+check(
+    "2MB JSON -> straight to backstop, no sniffing",
+    out is not None
+    and "[noisegate: truncated " in out
+    and len(out.encode("utf-8")) == 256 * 1024,
+    "%d bytes in %.1fms" % (len(out.encode()) if out else -1, dt),
+)
+
 print()
 if check.failed:
     print("%d FAILURES" % check.failed)

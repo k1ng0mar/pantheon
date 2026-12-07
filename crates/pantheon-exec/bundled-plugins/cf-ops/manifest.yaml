@@ -1,5 +1,5 @@
 name: cf-ops
-description: Cloudflare operations through the cf CLI. Runs read/write/destroy-classified `cf` commands and returns their JSON output. Every mutating call carries the approval capability the host policy parks on.
+description: Cloudflare operations through the cf CLI. Runs read/write/destroy-classified `cf` commands and returns their JSON output. Write and destroy tools carry their own approval-parked capabilities (cloudflare.write / cloudflare.destroy), so a policy that allows reads can never silently authorize a mutation.
 version: "1.0.0"
 maintainer: Pantheon
 capabilities:
@@ -16,8 +16,8 @@ capabilities:
           items:
             type: string
   - name: cf_write
-    capability: ShellExecute
-    description: Run a create-or-modify `cf` CLI command. Requires operator approval through the host policy before execution.
+    capability: !Other cloudflare.write
+    description: Run a create-or-modify `cf` CLI command. Carries the cloudflare.write capability, which the host policy parks for operator approval before execution.
     parameters:
       type: object
       required: [args]
@@ -28,8 +28,8 @@ capabilities:
           items:
             type: string
   - name: cf_destroy
-    capability: ShellExecute
-    description: Run a destructive or production-sensitive `cf` CLI command (delete, DNS mutation on a proxied zone, nameservers, WAF, Access policy, tokens). Requires operator approval.
+    capability: !Other cloudflare.destroy
+    description: Run a destructive or production-sensitive `cf` CLI command (delete, DNS mutation on a proxied zone, nameservers, WAF, Access policy, tokens). Carries the cloudflare.destroy capability, which the host policy parks for operator approval before execution.
     parameters:
       type: object
       required: [args]
@@ -39,6 +39,10 @@ capabilities:
           description: Arguments after `cf`. The host parks the run for explicit approval of the exact argv.
           items:
             type: string
+env_vars:
+  - name: CLOUDFLARE_API_TOKEN
+    description: Cloudflare API token for cf. The supervisor passes it to the runner only when it is declared here and the operator lists it in [secrets].plugin_env_allowlist; without both, cf runs unauthenticated and authenticated calls fail with cf's own auth error.
+    required: false
 sandbox:
   level: high
   network: true

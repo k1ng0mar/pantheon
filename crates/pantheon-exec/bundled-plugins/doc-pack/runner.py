@@ -84,7 +84,16 @@ class DocPackError(Exception):
 
 def _work_dir():
     d = os.environ.get("PANTHEON_DATA_DIR", "").strip()
-    return os.path.realpath(d) if d else None
+    if not d:
+        # Fail closed: without a data dir there is no confinement root,
+        # so refusing is the only safe answer (an unset dir used to mean
+        # "no confinement", letting paths land anywhere).
+        raise DocPackError(
+            "DOC_PACK_NO_DATA_DIR",
+            "PANTHEON_DATA_DIR is not set; refusing to read or write "
+            "outside a confined work directory",
+        )
+    return os.path.realpath(d)
 
 def resolve_out_path(path):
     """Output path confined to the plugin work dir. Absolute paths outside
@@ -99,14 +108,13 @@ def resolve_out_path(path):
             "path must be absolute, got %r" % path,
         )
     work = _work_dir()
-    if work:
-        real = os.path.realpath(path)
-        if real != work and not real.startswith(work + os.sep):
-            raise DocPackError(
-                "DOC_PACK_BAD_PATH",
-                "path must be inside the plugin work directory %s, got %r" % (work, path),
-            )
-        path = real
+    real = os.path.realpath(path)
+    if real != work and not real.startswith(work + os.sep):
+        raise DocPackError(
+            "DOC_PACK_BAD_PATH",
+            "path must be inside the plugin work directory %s, got %r" % (work, path),
+        )
+    path = real
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -123,14 +131,13 @@ def resolve_in_path(path):
             "path must be absolute, got %r" % path,
         )
     work = _work_dir()
-    if work:
-        real = os.path.realpath(path)
-        if real != work and not real.startswith(work + os.sep):
-            raise DocPackError(
-                "DOC_PACK_BAD_PATH",
-                "path must be inside the plugin work directory %s, got %r" % (work, path),
-            )
-        path = real
+    real = os.path.realpath(path)
+    if real != work and not real.startswith(work + os.sep):
+        raise DocPackError(
+            "DOC_PACK_BAD_PATH",
+            "path must be inside the plugin work directory %s, got %r" % (work, path),
+        )
+    path = real
     if not os.path.isfile(path):
         raise DocPackError("DOC_PACK_IO", "file not found: %s" % path)
     return path
@@ -260,6 +267,10 @@ def tool_xlsx_create(args):
     sheets = args.get("sheets")
     if not isinstance(sheets, list) or not sheets:
         raise DocPackError("DOC_PACK_BAD_ARGS", "sheets must be a non-empty list")
+    # Formula cells are opt-in: a leading =/+/-/@ is CSV-injection syntax
+    # in Excel, so by default it is neutralised with a text marker.
+    # Only an explicit allow_formulas:true writes a real (=) formula.
+    allow_formulas = bool(args.get("allow_formulas", False))
 
     wb = openpyxl.Workbook()
     # Reuse the default sheet for the first entry, rename it.
@@ -283,8 +294,14 @@ def tool_xlsx_create(args):
                 raise DocPackError("DOC_PACK_BAD_ARGS", "sheet %r: each row must be a list" % name)
             out = []
             for val in row:
-                if isinstance(val, str) and val.startswith("=") and len(val) > 1:
-                    out.append(val)  # openpyxl treats leading "=" as a formula
+                if isinstance(val, str) and len(val) > 1 and val[0] in "=+-@":
+                    # Leading formula character: only "=" becomes a real
+                    # formula, and only with allow_formulas. Everything
+                    # else is written as text ("'" is Excel's text marker).
+                    if val[0] == "=" and allow_formulas:
+                        out.append(val)
+                    else:
+                        out.append("'" + val)
                 else:
                     out.append(val)
             ws.append(out)

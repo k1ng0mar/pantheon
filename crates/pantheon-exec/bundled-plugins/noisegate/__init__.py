@@ -15,7 +15,9 @@ What it does, in order:
      collapse to ``...(N-line block, M occurrences)...``; first kept.
   7. Single lines repeated 4+ times non-consecutively collapse similarly.
   8. Anything still over 256 KiB is hard-truncated head+tail with a
-     ``[noisegate: truncated X→Y bytes]`` marker.
+     ``[noisegate: truncated X→Y bytes]`` marker. Past 1 MiB the
+     JSON/diff sniffing in steps 1-2 is skipped outright and the payload
+     goes straight to this truncation.
 
 Content is never rewritten: the first occurrence of anything collapsed is
 kept verbatim, and every collapse carries its count. Error text is never
@@ -44,6 +46,10 @@ import re
 #: Backstop byte cap. Deliberately larger than compact_output's 64 KiB
 #: default: this plugin runs after it, so anything this size bypassed it.
 _MAX_BYTES = 256 * 1024
+#: Past this size the JSON/diff sniffing is skipped outright: parsing a
+#: multi-MB payload just to decide it is JSON costs more than the
+#: compaction saves. Oversize input goes straight to the backstop.
+_SNIFF_MAX_CHARS = 1024 * 1024
 #: Head bytes kept by the backstop truncation (tail gets the rest).
 _HEAD_BYTES = 64 * 1024
 #: Longest repeated block we hunt for (covers the "5-line chunk" case).
@@ -91,6 +97,11 @@ def _transform_tool_result(**kwargs):
 
 
 def _compact(text):
+    # Oversize input skips the JSON/diff sniffing entirely: parsing
+    # megabytes to decide the shape is the slow path, and the backstop
+    # truncates it anyway.
+    if len(text) > _SNIFF_MAX_CHARS:
+        return _truncate_backstop(text)
     # 1-2. Whole-payload guards: JSON and diffs pass through compaction
     # untouched. (The byte backstop at the end still applies: at 256 KiB+
     # the payload is a hazard regardless of shape.)

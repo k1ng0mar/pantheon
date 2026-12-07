@@ -2,7 +2,7 @@
 name: block-dangerous-rm
 enabled: true
 event: shell
-pattern: rm\s+-[a-z]*r[a-z]*f?\s+/(?:\s|$)
+pattern: (?<![\w.-])rm\s+(?:--\s+)?(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*|-[a-z]*r[a-z]*)\b[^\n;&|]*?(?:--\s+)?(?:/(?:\s|$|[;&|])|//(?:\s|$|[;&|])|/\*(?:\s|$|[;&|])|(?:/tmp|/var/tmp|/dev/shm)(?:/\.\.)+(?:/[^\s;&|]*)?(?:\s|$|[;&|]))
 action: block
 ---
 

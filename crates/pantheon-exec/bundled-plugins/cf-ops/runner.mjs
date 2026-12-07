@@ -13,8 +13,11 @@
 // and hands the array to cf as exec args, not a shell string.
 //
 // The token never appears here: cf resolves CLOUDFLARE_API_TOKEN from its
-// own environment, which the host injects at spawn time when
-// [cloudflare].enabled. This runner neither reads nor forwards secrets.
+// own environment, which the host passes to this runner only when the
+// manifest declares it in env_vars AND the operator lists it in
+// [secrets].plugin_env_allowlist. Without both, the runner starts with no
+// token and authenticated calls fail with cf's own auth error. This runner
+// neither reads nor forwards secrets.
 
 import { spawn } from "node:child_process";
 

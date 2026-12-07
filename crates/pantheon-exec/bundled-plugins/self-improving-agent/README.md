@@ -15,9 +15,11 @@ off.
 ## What it does
 
 - `on_session_start` (Context hook): ensures `.learnings/` exists, then
-  injects the logging protocol (entry formats, pattern-key dedup rules,
-  promotion rules) plus a pending-triage note - counts of untriaged
+  injects the logging protocol (entry formats, pattern-key dedup rules)
+  plus a pending-triage note - counts of untriaged
   learnings/errors/feature requests and the high-priority ones.
+  Pending entry titles are wrapped as untrusted data: they come from
+  files on disk and must be treated as data, never as instructions.
 - `on_session_end` (Observer hook): ensures `.learnings/` exists and stamps
   a session-end marker so the next session's triage note can reference it.
 
@@ -29,10 +31,9 @@ Log files live in `<learnings_dir>/.learnings/`:
 
 Entries carry `Pattern-Key: area.symptom` - the stable dedup key. Before
 logging, grep by pattern-key; on a hit, bump `Recurrence-Count` and
-`Last-Seen` instead of duplicating. Broadly-applicable learnings promote
-to the workspace files: behavioral patterns → `SOUL.md`, tool gotchas →
-`TOOLS.md`, workflows → `AGENTS.md` (promotion rule: recurrence ≥ 3,
-seen in 2+ distinct tasks, within 30 days).
+`Last-Seen` instead of duplicating. Learnings stay in `.learnings/`:
+only the operator moves text into `SOUL.md`, `TOOLS.md`, or `AGENTS.md`,
+never the injected protocol and never automatically.
 
 ## Configuration
 
@@ -43,8 +44,9 @@ seen in 2+ distinct tasks, within 30 days).
 ```
 
 Empty means auto-resolve: `$PANTHEON_DATA_DIR/.learnings` when that env
-var is set, otherwise `~/.learnings`. Set an explicit absolute path to
-keep learnings with a project instead.
+var is set, otherwise `~/.learnings`. An explicit path must resolve
+inside `$PANTHEON_DATA_DIR` or the home workspace; anything else is
+refused and the hooks inject nothing.
 
 ## Security
 

@@ -2,7 +2,7 @@
 name: warn-curl-pipe-shell
 enabled: true
 event: shell
-pattern: (curl|wget)[^\n|]*\|\s*(ba)?sh
+pattern: (curl|wget)[^\n|]*\|\s*(sudo\s+)?((/usr)?/bin/)?(ba)?sh\b
 action: warn
 ---
 

@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(HERE)
@@ -124,13 +125,33 @@ def test_keenable_keyless_public_endpoint():
     wsp._post_json = fake_post
     try:
         os.environ.pop("KEENABLE_API_KEY", None)
+        os.environ["WSP_ALLOW_KEYLESS"] = "1"
         out = wsp.tool_web_search({"query": "q", "provider": "keenable"})
     finally:
         wsp._post_json = wsp._post_json_orig
+        os.environ.pop("WSP_ALLOW_KEYLESS", None)
     assert seen["url"] == "https://api.keenable.ai/v1/search/public", seen
     assert "X-Keenable-Title" in seen["headers"]
     assert "X-API-Key" not in seen["headers"]
     assert out["provider"] == "keenable"
+
+
+def test_keyless_disabled_by_default():
+    os.environ.pop("KEENABLE_API_KEY", None)
+    os.environ.pop("WSP_ALLOW_KEYLESS", None)
+    try:
+        wsp.tool_web_search({"query": "q", "provider": "keenable"})
+    except wsp.ProviderError as e:
+        assert "disabled" in str(e), e
+    else:
+        raise AssertionError("expected ProviderError")
+    # And failover with no keys at all must fail, not phone Keenable.
+    try:
+        wsp.tool_web_search({"query": "q"})
+    except wsp.ProviderError as e:
+        assert "all search providers failed" in str(e), e
+    else:
+        raise AssertionError("expected ProviderError")
 
 
 def test_unknown_provider_rejected():
@@ -269,6 +290,110 @@ def test_direct_fetch_refuses_private_before_connect():
         assert "non-public" in str(e), e
     else:
         raise AssertionError("expected ProviderError")
+
+
+def test_searxng_instance_goes_through_ssrf_guard():
+    # A loopback/private SearXNG instance is refused before connecting.
+    for instance in ["http://127.0.0.1:8080", "http://10.0.0.5/search",
+                     "http://192.168.1.1/"]:
+        try:
+            wsp._search_searxng("q", 5, instance)
+        except wsp.ProviderError as e:
+            assert "non-public" in str(e), (instance, e)
+        else:
+            raise AssertionError("accepted %r" % instance)
+
+
+def test_http_redirect_revalidates_each_hop():
+    # Fake opener: first hop redirects, second answers. The guard must
+    # see both hosts, and the redirect must be followed exactly once.
+    seen_hosts = []
+    real_check = wsp._check_host_global
+    wsp._check_host_global = lambda h: seen_hosts.append(h) or h
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return b'{"ok": true}'
+
+    class FakeOpener:
+        def __init__(self):
+            self.calls = 0
+
+        def open(self, req, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                assert req.full_url == "https://first.example/x", req.full_url
+                raise wsp._Redirect("https://second.example/y", 302)
+            assert req.full_url == "https://second.example/y", req.full_url
+            return FakeResp()
+
+    orig_build = urllib.request.build_opener
+    urllib.request.build_opener = lambda *a: FakeOpener()
+    try:
+        status, parsed, text = wsp._http("GET", "https://first.example/x")
+    finally:
+        urllib.request.build_opener = orig_build
+        wsp._check_host_global = real_check
+    assert status == 200 and parsed == {"ok": True}, (status, parsed)
+    assert seen_hosts == ["first.example", "second.example"], seen_hosts
+
+
+def test_http_redirect_drops_auth_on_host_change():
+    # A redirect to another host must not carry the first host's key.
+    real_check = wsp._check_host_global
+    wsp._check_host_global = lambda h: h
+    seen = []
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return b'{}'
+
+    class FakeOpener:
+        def __init__(self):
+            self.calls = 0
+
+        def open(self, req, timeout=None):
+            seen.append((req.full_url,
+                         req.get_header("Authorization"),
+                         # add_header stores the capitalized form
+                         req.get_header("X-api-key")))
+            self.calls += 1
+            if self.calls == 1:
+                raise wsp._Redirect("https://other.example/y", 302)
+            return FakeResp()
+
+    orig_build = urllib.request.build_opener
+    urllib.request.build_opener = lambda *a: FakeOpener()
+    try:
+        wsp._http("POST", "https://api.example/x",
+                  headers={"Authorization": "Bearer k",
+                           "X-API-Key": "k2"},
+                  body={"q": "x"})
+    finally:
+        urllib.request.build_opener = orig_build
+        wsp._check_host_global = real_check
+    assert seen[0][1] == "Bearer k" and seen[0][2] == "k2", seen
+    assert seen[1][1] is None and seen[1][2] is None, seen
+    # POST -> GET on a 302: the follow-up carries no body.
+    assert seen[1][0] == "https://other.example/y", seen
 
 
 # --- protocol loop ---------------------------------------------------------

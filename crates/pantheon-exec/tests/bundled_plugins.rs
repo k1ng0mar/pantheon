@@ -16,7 +16,7 @@
 //!   rejects non-http(s) URLs
 //! - self-improving-agent: init is idempotent, pattern-key dedup works,
 //!   session hooks produce the expected context/bookkeeping
-use pantheon_api::capability::Capability;
+use pantheon_api::capability::{Capability, Decision, Policy};
 use pantheon_exec::plugins::PluginManifest;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,19 +54,37 @@ fn tmp_dir(prefix: &str) -> PathBuf {
 ///
 /// `runner_py` is the runner's .py file; it is executed with `python`.
 /// (Executing via run.sh is covered separately by `run_sh_executes`.)
+/// `envs` sets extra child env vars; `remove` drops inherited ones
+/// (used to prove a runner fails closed without its confinement root).
 fn call_tool(
     python: &str,
     runner_py: &Path,
     tool: &str,
     args: serde_json::Value,
 ) -> serde_json::Value {
-    let mut child = Command::new(python)
-        .arg(runner_py)
+    call_tool_env(python, runner_py, tool, args, &[], &[])
+}
+
+fn call_tool_env(
+    python: &str,
+    runner_py: &Path,
+    tool: &str,
+    args: serde_json::Value,
+    envs: &[(&str, &str)],
+    remove: &[&str],
+) -> serde_json::Value {
+    let mut cmd = Command::new(python);
+    cmd.arg(runner_py)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn plugin runner");
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    for k in remove {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd.spawn().expect("spawn plugin runner");
     let req = serde_json::json!({"call_id": "t1", "tool": tool, "args": args});
     let mut input = serde_json::to_string(&req).unwrap();
     input.push('\n');
@@ -136,6 +154,44 @@ fn doc_pack_manifest_parses_and_ships_enabled() {
     assert!(
         plugin_dir("doc-pack").join("runner.py").is_file(),
         "runner must exist"
+    );
+}
+
+#[test]
+fn cf_ops_manifest_declares_distinct_write_destroy_capabilities() {
+    let m = parse_tool_manifest("cf-ops");
+    assert_eq!(m.name, "cf-ops");
+    assert!(!m.enabled, "bundled plugins ship opt-in");
+    let caps: std::collections::HashMap<&str, &Capability> = m
+        .capabilities
+        .iter()
+        .map(|c| (c.name.as_str(), &c.capability))
+        .collect();
+    assert_eq!(caps["cf_read"], &Capability::ShellExecute);
+    // Write and destroy must not ride the read capability: each maps
+    // to its own token, and the baseline policy parks both for approval.
+    assert_eq!(
+        caps["cf_write"],
+        &Capability::Other("cloudflare.write".into())
+    );
+    assert_eq!(
+        caps["cf_destroy"],
+        &Capability::Other("cloudflare.destroy".into())
+    );
+    let policy = Policy::baseline();
+    assert_eq!(
+        policy.check(&Capability::Other("cloudflare.write".into())),
+        Decision::Approval
+    );
+    assert_eq!(
+        policy.check(&Capability::Other("cloudflare.destroy".into())),
+        Decision::Approval
+    );
+    // The token is declared so the supervisor can pass it through, and
+    // only when the operator also allowlists it.
+    assert!(
+        m.env_vars.iter().any(|v| v.name == "CLOUDFLARE_API_TOKEN"),
+        "CLOUDFLARE_API_TOKEN must be declared in env_vars"
     );
 }
 
@@ -264,7 +320,10 @@ fn doc_pack_docx_round_trip() {
     let dir = tmp_dir("docx");
     let path = dir.join("report.docx");
     let runner = plugin_dir("doc-pack").join("runner.py");
-    let resp = call_tool(
+    // The runner confines paths under PANTHEON_DATA_DIR and fails
+    // closed without it; the tmp dir is the confinement root here.
+    let data_dir = dir.to_str().unwrap();
+    let resp = call_tool_env(
         "python3",
         &runner,
         "docx_create",
@@ -280,15 +339,19 @@ fn doc_pack_docx_round_trip() {
                 {"type": "table", "rows": [["a", "b"], ["1", "2"]], "header": true},
             ],
         }),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
     );
     assert!(resp.get("error").is_none(), "docx_create failed: {resp}");
     assert!(path.is_file(), "docx file must be created");
 
-    let resp = call_tool(
+    let resp = call_tool_env(
         "python3",
         &runner,
         "docx_read_text",
         serde_json::json!({"path": path.to_str().unwrap()}),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
     );
     let result = resp.get("result").expect("docx_read_text failed");
     let text = result.get("text").and_then(|v| v.as_str()).unwrap();
@@ -308,12 +371,14 @@ fn doc_pack_xlsx_round_trip_with_formula() {
     let dir = tmp_dir("xlsx");
     let path = dir.join("data.xlsx");
     let runner = plugin_dir("doc-pack").join("runner.py");
-    let resp = call_tool(
+    let data_dir = dir.to_str().unwrap();
+    let resp = call_tool_env(
         "python3",
         &runner,
         "xlsx_create",
         serde_json::json!({
             "path": path.to_str().unwrap(),
+            "allow_formulas": true,
             "sheets": [{
                 "name": "Q1",
                 "header": true,
@@ -321,14 +386,18 @@ fn doc_pack_xlsx_round_trip_with_formula() {
                 "rows": [["item", "qty"], ["apples", 3], ["pears", 4], ["total", "=SUM(B2:B3)"]],
             }],
         }),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
     );
     assert!(resp.get("error").is_none(), "xlsx_create failed: {resp}");
 
-    let resp = call_tool(
+    let resp = call_tool_env(
         "python3",
         &runner,
         "xlsx_read",
         serde_json::json!({"path": path.to_str().unwrap()}),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
     );
     let result = resp.get("result").expect("xlsx_read failed");
     assert_eq!(
@@ -343,6 +412,77 @@ fn doc_pack_xlsx_round_trip_with_formula() {
 }
 
 #[test]
+fn doc_pack_xlsx_formula_cells_are_text_by_default() {
+    // A leading =/+/-/@ is neutralised with an apostrophe unless the
+    // caller passes allow_formulas: true.
+    if !python_has("openpyxl") {
+        eprintln!("SKIP: openpyxl not installed");
+        return;
+    }
+    let dir = tmp_dir("xlsx-plain");
+    let path = dir.join("data.xlsx");
+    let runner = plugin_dir("doc-pack").join("runner.py");
+    let data_dir = dir.to_str().unwrap();
+    let resp = call_tool_env(
+        "python3",
+        &runner,
+        "xlsx_create",
+        serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "sheets": [{
+                "name": "S",
+                "rows": [["=SUM(A1:A2)"], ["+cmd"], ["-5"], ["@x"]],
+            }],
+        }),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
+    );
+    assert!(resp.get("error").is_none(), "xlsx_create failed: {resp}");
+    let resp = call_tool_env(
+        "python3",
+        &runner,
+        "xlsx_read",
+        serde_json::json!({"path": path.to_str().unwrap()}),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
+    );
+    let rows = resp
+        .get("result")
+        .expect("xlsx_read failed")
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .clone();
+    assert_eq!(rows[0][0], serde_json::json!("'=SUM(A1:A2)"));
+    assert_eq!(rows[1][0], serde_json::json!("'+cmd"));
+    assert_eq!(rows[2][0], serde_json::json!("'-5"));
+    assert_eq!(rows[3][0], serde_json::json!("'@x"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn doc_pack_fails_closed_without_data_dir() {
+    // No PANTHEON_DATA_DIR means no confinement root: the runner
+    // refuses instead of treating the call as unconfined.
+    let runner = plugin_dir("doc-pack").join("runner.py");
+    let resp = call_tool_env(
+        "python3",
+        &runner,
+        "docx_read_text",
+        serde_json::json!({"path": "/tmp/does-not-exist-xyz.docx"}),
+        &[],
+        &["PANTHEON_DATA_DIR"],
+    );
+    assert_eq!(
+        resp.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str()),
+        Some("DOC_PACK_NO_DATA_DIR"),
+        "must fail closed: {resp}"
+    );
+}
+
+#[test]
 fn doc_pack_pptx_round_trip_when_lib_present() {
     if !python_has("pptx") {
         eprintln!("SKIP: python-pptx not installed (missing-dep path covered separately)");
@@ -351,7 +491,8 @@ fn doc_pack_pptx_round_trip_when_lib_present() {
     let dir = tmp_dir("pptx");
     let path = dir.join("deck.pptx");
     let runner = plugin_dir("doc-pack").join("runner.py");
-    let resp = call_tool(
+    let data_dir = dir.to_str().unwrap();
+    let resp = call_tool_env(
         "python3",
         &runner,
         "pptx_create",
@@ -364,14 +505,18 @@ fn doc_pack_pptx_round_trip_when_lib_present() {
                  "bullets": ["one", {"text": "two", "level": 1}], "notes": "say hi"},
             ],
         }),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
     );
     assert!(resp.get("error").is_none(), "pptx_create failed: {resp}");
 
-    let resp = call_tool(
+    let resp = call_tool_env(
         "python3",
         &runner,
         "pptx_read_text",
         serde_json::json!({"path": path.to_str().unwrap()}),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
     );
     let result = resp.get("result").expect("pptx_read_text failed");
     let slides = result.get("slides").and_then(|v| v.as_array()).unwrap();
@@ -449,11 +594,15 @@ fn doc_pack_rejects_relative_paths_and_unknown_tools() {
         return;
     }
     let runner = plugin_dir("doc-pack").join("runner.py");
-    let resp = call_tool(
+    let dir = tmp_dir("docx-badpath");
+    let data_dir = dir.to_str().unwrap();
+    let resp = call_tool_env(
         "python3",
         &runner,
         "docx_create",
         serde_json::json!({"path": "relative/out.docx", "blocks": []}),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
     );
     assert_eq!(
         resp.get("error")
@@ -461,7 +610,14 @@ fn doc_pack_rejects_relative_paths_and_unknown_tools() {
             .and_then(|c| c.as_str()),
         Some("DOC_PACK_BAD_PATH")
     );
-    let resp = call_tool("python3", &runner, "nope", serde_json::json!({}));
+    let resp = call_tool_env(
+        "python3",
+        &runner,
+        "nope",
+        serde_json::json!({}),
+        &[("PANTHEON_DATA_DIR", data_dir)],
+        &[],
+    );
     assert_eq!(
         resp.get("error")
             .and_then(|e| e.get("code"))
@@ -670,6 +826,33 @@ assert "context" in out and "Pending triage" in out["context"]
 end = calls["on_session_end"](hook="on_session_end", session_id="s",
                               platform="test", run_id="run-2")
 assert end == {}, "observer returns no context"
+
+# A configured learnings_dir must stay inside the data dir or the home
+# workspace; absolute or escaping values are refused fail-closed.
+import shutil
+copy_dir = os.path.join(home, "sia-copy")
+os.makedirs(copy_dir)
+shutil.copy(os.path.join(plug, "__init__.py"),
+            os.path.join(copy_dir, "__init__.py"))
+spec2 = importlib.util.spec_from_file_location(
+    "sia_copy", os.path.join(copy_dir, "__init__.py"))
+sia2 = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(sia2)
+for bad in ("/etc/evil-learnings", "../evil-learnings",
+            "/tmp/outside-workspace-learnings"):
+    with open(os.path.join(copy_dir, "config.json"), "w") as f:
+        json.dump({"learnings_dir": bad}, f)
+    try:
+        sia2.resolve_learnings_dir()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted escaping learnings_dir %r" % bad)
+# A contained value still resolves.
+with open(os.path.join(copy_dir, "config.json"), "w") as f:
+    json.dump({"learnings_dir": os.path.join(home, "proj-learnings")}, f)
+assert sia2.resolve_learnings_dir() == os.path.join(
+    home, "proj-learnings"), sia2.resolve_learnings_dir()
 print("OK")
 "###;
     let home = tmp_dir("sia-home");
@@ -817,6 +1000,13 @@ fn hookify_python_tests() {
     run_python_tests("hookify", "test_hookify.py");
 }
 
+// ------------------------------------------------- planning-with-files ---
+
+#[test]
+fn planning_with_files_python_tests() {
+    run_python_tests("planning-with-files", "test_planning_with_files.py");
+}
+
 // ---------------------------------------------------- hermes-web-search-plus ---
 
 #[test]
@@ -843,8 +1033,9 @@ fn hermes_web_search_plus_manifest_parses_and_is_opt_in() {
             c.name
         );
     }
-    // Every env var must be optional: the plugin verifies with zero keys
-    // via the keyless Keenable endpoint + direct-fetch fallback.
+    // Every env var must be optional: with no keys the plugin fails
+    // closed unless WSP_ALLOW_KEYLESS=1 opts into the keyless Keenable
+    // endpoint; extraction still has the direct-fetch fallback.
     assert!(
         !m.env_vars.is_empty(),
         "expected provider env vars to be declared"
@@ -852,6 +1043,10 @@ fn hermes_web_search_plus_manifest_parses_and_is_opt_in() {
     for v in &m.env_vars {
         assert!(!v.required, "env var {} must be optional", v.name);
     }
+    assert!(
+        m.env_vars.iter().any(|v| v.name == "WSP_ALLOW_KEYLESS"),
+        "the keyless opt-in flag must be declared"
+    );
     let runner = plugin_dir("hermes-web-search-plus").join("run.py");
     assert!(runner.is_file(), "run.py must exist");
     #[cfg(unix)]

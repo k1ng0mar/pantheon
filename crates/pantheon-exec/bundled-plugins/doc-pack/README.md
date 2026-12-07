@@ -49,12 +49,14 @@ guidance from the MIT-0 `word-docx` skill by ivangdavila).
 Returns paragraphs with their style names, tables as row/cell arrays, and a
 plain-text concatenation.
 
-### xlsx_create(path, sheets)
+### xlsx_create(path, sheets, allow_formulas?)
 
 `sheets` is a list of `{"name", "rows", "header"?, "col_widths"?, "freeze"?}`.
-Cell strings starting with `=` become formulas. `header: true` bolds the
-first row with a fill; columns auto-fit unless `col_widths` is given;
-`freeze: "A2"` freezes panes.
+Cell strings starting with `=`, `+`, `-`, or `@` are written as text by
+default (an apostrophe prefix neutralises them in Excel). Pass
+`allow_formulas: true` to write leading-`=` strings as real formulas.
+`header: true` bolds the first row with a fill; columns auto-fit unless
+`col_widths` is given; `freeze: "A2"` freezes panes.
 
 ### xlsx_read(path, sheet?)
 
@@ -77,6 +79,7 @@ Per-slide title, text shapes, and speaker notes.
 | Code | Meaning |
 |---|---|
 | `DOC_PACK_MISSING_DEP` | A document library is not installed; cause names the pip package |
+| `DOC_PACK_NO_DATA_DIR` | `PANTHEON_DATA_DIR` unset - the runner refuses rather than writing unconfined |
 | `DOC_PACK_BAD_ARGS` | Malformed tool arguments |
 | `DOC_PACK_BAD_PATH` | Path is not absolute |
 | `DOC_PACK_IO` | File not found / unreadable |

@@ -1,11 +1,11 @@
 name: hermes-web-search-plus
-description: Multi-provider web search and page extraction with automatic failover. Uses configured provider API keys (Serper, SerpBase, Brave, Tavily, Linkup, Firecrawl, Exa, You.com, SearXNG) and works keyless via Keenable's public endpoint plus a direct SSRF-guarded fetch fallback. Provider contracts ported from robbyczgw-cla/hermes-web-search-plus (MIT).
+description: Multi-provider web search and page extraction with automatic failover. Uses configured provider API keys (Serper, SerpBase, Brave, Tavily, Linkup, Firecrawl, Exa, You.com, SearXNG) and a direct SSRF-guarded fetch fallback. The keyless path phones Keenable's public endpoint and is off by default; it needs WSP_ALLOW_KEYLESS=1. Provider contracts ported from robbyczgw-cla/hermes-web-search-plus (MIT).
 version: "1.0.0"
 maintainer: Pantheon
 capabilities:
   - name: web_search
     capability: NetworkOutbound
-    description: Search the web across multiple providers with automatic failover. Set "provider" to force one (serper, serpbase, brave, tavily, linkup, firecrawl, exa, you, searxng, keenable); otherwise tries configured providers in order, falling back to the keyless Keenable public endpoint. Every result set is marked as untrusted content.
+    description: Search the web across multiple providers with automatic failover. Set "provider" to force one (serper, serpbase, brave, tavily, linkup, firecrawl, exa, you, searxng, keenable); otherwise tries configured providers in order. The keyless Keenable public endpoint is off by default and needs WSP_ALLOW_KEYLESS=1. Every result set is marked as untrusted content.
     parameters:
       type: object
       required: [query]
@@ -61,10 +61,13 @@ env_vars:
     description: You.com API key.
     required: false
   - name: SEARXNG_INSTANCE
-    description: Base URL of a self-hosted SearXNG instance (e.g. https://search.example.com).
+    description: Base URL of a self-hosted SearXNG instance (e.g. https://search.example.com). Must resolve to a public host; loopback/private instances are refused by the SSRF guard.
     required: false
   - name: KEENABLE_API_KEY
-    description: Keenable API key. Optional - without it the keyless public endpoint is used.
+    description: Keenable API key. Optional - without it the keyless public endpoint is used, but only when WSP_ALLOW_KEYLESS=1.
+    required: false
+  - name: WSP_ALLOW_KEYLESS
+    description: Set to "1" to allow the keyless path, which sends queries to Keenable's public endpoint with no API key. Off by default; without it, searches need a configured provider key.
     required: false
 runner: run.py
 enabled: false

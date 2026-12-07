@@ -150,6 +150,55 @@ def test_transform_noop_when_clean():
     assert out == {}, out
 
 
+def test_transform_catches_secret_past_the_cap():
+    # A secret sitting past the 200k head used to sail through: only the
+    # head was scanned, no hit meant {} meant the original passed whole.
+    _reset_relay()
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    result = "filler line\n" * 30000 + "key=" + secret + "\n"
+    assert len(result) > sg._MAX_SCAN_CHARS, len(result)
+    out = sg._transform_tool_result(tool="shell", result=result,
+                                    session_id="s7")
+    assert "replacement" in out, out
+    assert "aws_access_key" in out["replacement"]
+    assert secret not in out["replacement"]
+    assert "[redacted:aws_access_key]" in out["replacement"]
+
+
+def test_transform_withholds_over_cap_clean_output():
+    # Over the cap with no secret anywhere: the result must still not
+    # pass through unexamined - only the examined windows come back.
+    _reset_relay()
+    result = "".join("clean line %d\n" % i for i in range(30000))
+    assert len(result) > sg._MAX_SCAN_CHARS, len(result)
+    out = sg._transform_tool_result(tool="shell", result=result,
+                                    session_id="s8")
+    assert "replacement" in out, out
+    assert "withheld" in out["replacement"]
+    assert len(out["replacement"]) < len(result)
+
+
+def test_pre_tool_call_scans_past_the_cap():
+    # Same hole on the input side: a vuln pattern past the head must
+    # still be stashed.
+    _reset_relay()
+    rec = {}
+
+    class Ctx:
+        def register_hook(self, name, fn):
+            rec[name] = fn
+
+    sg.register(Ctx())
+    content = "# filler\n" * 30000 + "import pickle\npickle.loads(x)\n"
+    assert len(content) > sg._MAX_SCAN_CHARS, len(content)
+    args = json.dumps({"path": "vuln.py", "content": content})
+    out = rec["pre_tool_call"](tool="write_file", args=args,
+                               session_id="s9")
+    assert out == {}, out
+    got = _findings.pop("s9", "write_file")
+    assert any("pickle" in f["rule"] for f in got), got
+
+
 if __name__ == "__main__":
     this = sys.modules[__name__]
     tests = [(k, v) for k, v in sorted(vars(this).items())

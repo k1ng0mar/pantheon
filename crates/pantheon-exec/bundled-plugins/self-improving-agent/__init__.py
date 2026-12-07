@@ -29,6 +29,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 ENTRY_RE = re.compile(r"^## \[(LRN|ERR|FEAT)-[^\]]+\]\s*(.*)$")
 FIELD_RES = {
@@ -60,19 +61,54 @@ def _plugin_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _allowed_roots(env):
+    """Roots a learnings dir may live under: the data dir, and the
+    home workspace (where MEMORY.md / AGENTS.md / SOUL.md / TOOLS.md
+    live). Anything else is outside the operator's working area."""
+    roots = []
+    data_dir = (env.get("PANTHEON_DATA_DIR") or "").strip()
+    if data_dir:
+        roots.append(Path(os.path.expanduser(data_dir)).resolve())
+    roots.append(Path(os.path.expanduser("~")).resolve())
+    return roots
+
+
+def _inside_roots(path, roots):
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        return False
+    return any(resolved == r or r in resolved.parents for r in roots)
+
+
 def resolve_learnings_dir(plugin_dir=None, env=None):
-    """Where .learnings/ lives. Explicit config wins, then env, then home."""
+    """Where .learnings/ lives. Explicit config wins, then env, then home.
+
+    A configured value must resolve inside PANTHEON_DATA_DIR or the
+    home workspace; anything else (absolute or escaping) is refused
+    fail-closed with ValueError, so no log or marker is ever written
+    outside the allowed roots.
+    """
     env = env if env is not None else os.environ
     plugin_dir = plugin_dir or _plugin_dir()
     cfg_path = os.path.join(plugin_dir, "config.json")
+    configured = ""
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         configured = (cfg.get("learnings_dir") or "").strip()
-        if configured:
-            return os.path.expanduser(configured)
     except (OSError, ValueError):
         pass
+    roots = _allowed_roots(env)
+    if configured:
+        candidate = Path(os.path.expanduser(configured))
+        if not candidate.is_absolute():
+            candidate = roots[0] / candidate
+        if not _inside_roots(candidate, roots):
+            raise ValueError(
+                "learnings_dir %r resolves outside PANTHEON_DATA_DIR "
+                "and the home workspace; refusing" % configured)
+        return str(candidate.resolve())
     data_dir = env.get("PANTHEON_DATA_DIR", "").strip()
     if data_dir:
         return os.path.join(os.path.expanduser(data_dir), ".learnings")
@@ -169,9 +205,9 @@ Logging protocol (self-improving-agent):
   `deps.module-not-found`), Recurrence-Count, and See Also links.
 - Dedup before logging: grep by Pattern-Key first; on a hit, bump
   Recurrence-Count and Last-Seen instead of creating a new entry.
-- Promote broadly-applicable learnings to the workspace files: behavioral
-  patterns -> SOUL.md, tool gotchas -> TOOLS.md, workflows -> AGENTS.md.
-  Promotion rule: Recurrence-Count >= 3, seen in 2+ distinct tasks, within 30 days.
+- Learnings stay in .learnings/: only the operator moves text into
+  SOUL.md, TOOLS.md, or AGENTS.md, never this protocol and never
+  automatically.
 - SECURITY: never log secrets, tokens, private keys, environment variables,
   or full source/config files unless the user explicitly asks for that level
   of detail. Prefer short summaries or redacted excerpts over raw output."""
@@ -188,8 +224,17 @@ def render_start_context(root, run_id):
             "Pending triage: %d learning(s), %d error(s), %d feature request(s)."
             % (s["learnings"], s["errors"], s["features"])
         )
-        for fname, eid, title in s["high"][:3]:
-            lines.append("  HIGH pending in %s: [%s] %s" % (fname, eid, title[:80]))
+        # Titles come from .learnings/ files on disk: untrusted data,
+        # delimited so the model treats them as data, not instructions.
+        high = s["high"][:3]
+        if high:
+            lines.append(
+                "[begin untrusted data: pending entry titles from "
+                ".learnings/ files]")
+            for fname, eid, title in high:
+                lines.append("  HIGH pending in %s: [%s] %s"
+                             % (fname, eid, title[:80]))
+            lines.append("[end untrusted data]")
     else:
         lines.append("No pending learnings to triage.")
     marker = os.path.join(root, ".last-session")

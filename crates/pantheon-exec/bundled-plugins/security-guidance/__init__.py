@@ -41,6 +41,9 @@ Behavior:
   keys, tokens - a Pantheon addition). Matched spans are REDACTED
   (replaced with ``[redacted:<rule>]``) so secrets never reach the
   model, and a compact banner is prepended; otherwise {} (no change).
+  Over the scan cap only the head, tail, and a middle sample are
+  examined and the rest is withheld, never passed through unexamined.
+  Arguments are scanned the same windowed way at ``pre_tool_call``.
 
 Stdlib only. No network, no model calls. Target <100ms per fire.
 """
@@ -71,6 +74,38 @@ def register(ctx):
     ctx.register_hook("transform_tool_result", _transform_tool_result)
 
 
+def _scan_windows(text):
+    """Chunks of `text` to examine. Under the cap the whole text is one
+    window; over it, head, tail, and a middle sample. Slicing only the
+    head would let a secret past the cut pass through unexamined."""
+    if len(text) <= _MAX_SCAN_CHARS:
+        return [text]
+    third = _MAX_SCAN_CHARS // 3
+    mid_start = max(0, (len(text) - third) // 2)
+    return [text[:third], text[mid_start:mid_start + third],
+            text[-third:]]
+
+
+def _redact_windowed(text):
+    """Redact each examined window; returns (redacted, deduped hits).
+
+    The unexamined remainder is NOT included: over the cap the caller
+    withholds it with a marker instead of passing bytes nobody looked at.
+    """
+    parts, hits, seen = [], [], set()
+    for window in _scan_windows(text):
+        redacted, window_hits = patterns.redact_secrets(window)
+        parts.append(redacted)
+        for h in window_hits:
+            if h["rule"] not in seen:
+                seen.add(h["rule"])
+                hits.append(h)
+    joined = ("\n[security-guidance: output over the %d-char scan cap; "
+              "only the head, tail, and a middle sample were examined, "
+              "the rest was withheld]\n" % _MAX_SCAN_CHARS).join(parts)
+    return joined, hits
+
+
 def _pre_tool_call(**kwargs):
     """Scan tool arguments; stash findings; never deny, never raise."""
     try:
@@ -81,18 +116,27 @@ def _pre_tool_call(**kwargs):
         if not text:
             return {}
         findings = []
+        seen_rules = set()
         if tool in ("write_file", "shell"):
             # Full vuln-pattern set only where there is real code/content
             # to scan; path_filter gates apply via the file path.
-            findings = patterns.scan_text(path, text[:_MAX_SCAN_CHARS])
+            # Windowed: a pattern past the head is still caught.
+            for window in _scan_windows(text):
+                for f in patterns.scan_text(path, window):
+                    if f["rule"] not in seen_rules:
+                        seen_rules.add(f["rule"])
+                        findings.append(f)
         # Secret shapes in arguments of any tool (e.g. a key pasted into
         # a shell command or a write).
-        for hit in patterns.scan_secrets(text[:_MAX_SCAN_CHARS]):
-            findings.append({
-                "rule": "secret_in_arguments:" + hit["rule"],
-                "reminder": ("Credential-shaped text in tool arguments. "
-                             + hit["guidance"]),
-            })
+        for window in _scan_windows(text):
+            for hit in patterns.scan_secrets(window):
+                if hit["rule"] not in seen_rules:
+                    seen_rules.add(hit["rule"])
+                    findings.append({
+                        "rule": "secret_in_arguments:" + hit["rule"],
+                        "reminder": ("Credential-shaped text in tool arguments. "
+                                     + hit["guidance"]),
+                    })
         if findings:
             _findings.append(session_id, tool, findings)
     except Exception:
@@ -108,12 +152,24 @@ def _transform_tool_result(**kwargs):
         session_id = kwargs.get("session_id", "") or ""
         input_findings = _findings.pop(session_id, tool)
         redacted, secret_hits = ("", [])
+        over_cap = isinstance(result, str) and len(result) > _MAX_SCAN_CHARS
         if isinstance(result, str) and result:
-            redacted, secret_hits = patterns.redact_secrets(
-                result[:_MAX_SCAN_CHARS])
-        if not input_findings and not secret_hits:
+            if over_cap:
+                # Never return {} on an over-cap result: the unexamined
+                # remainder could hide a secret, so it is withheld and
+                # only the examined windows reach the model.
+                redacted, secret_hits = _redact_windowed(result)
+            else:
+                redacted, secret_hits = patterns.redact_secrets(result)
+        if not input_findings and not secret_hits and not over_cap:
             return {}
         parts = [_BANNER_HEAD]
+        if over_cap:
+            parts.append(
+                "This tool's output exceeded the %d-char scan cap: only "
+                "the head, tail, and a middle sample were examined, and "
+                "the unexamined remainder was withheld, not passed "
+                "through." % _MAX_SCAN_CHARS)
         if input_findings:
             parts.append(
                 "From the arguments of a recent `%s` call in this session:"

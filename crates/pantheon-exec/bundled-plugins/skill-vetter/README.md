@@ -35,9 +35,12 @@ otherwise → `pass`.
 
 - Absolute local path to a plugin/skill directory, single file, or
   `.zip` / `.tar.gz` archive.
-- `http(s)` URL to a file or archive. Redirects are re-validated to stay
-  on `http(s)`; downloads are capped at 10 MB; archives are extracted
-  with path-traversal sanitization. Git (`.git`) URLs are refused
+- `http(s)` URL to a file or archive. Every redirect hop is re-validated
+  (http(s) only, host resolved and required to be a public IP, so a
+  redirect to a private address is refused, not followed); downloads are
+  capped at 10 MB; archives are extracted with path-traversal
+  sanitization and a 50 MB total / 2 MB per-file decompressed cap, and
+  the temp dir is deleted on overflow. Git (`.git`) URLs are refused -
   clone locally first, then vet the directory.
 
 Only `http`/`https` URLs are accepted; anything else (including

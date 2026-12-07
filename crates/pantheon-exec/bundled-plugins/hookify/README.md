@@ -17,8 +17,14 @@ LLM suggester agent is replaced by deterministic heuristics.
   the tool name and arguments. `action: block` returns a denial with
   `[hookify rule '<name>']` as the reason; `action: warn` stashes the
   message. Evaluation is total: malformed rules are skipped and per-rule
-  errors are swallowed, because `pre_tool_call` fails *closed* on plugin
-  error - a crash here would deny every tool call in the session.
+  errors are swallowed, because this plugin fails open internally - a
+  crash here returns allow, never a denial. (The host fails closed only
+  if the hook subprocess times out or cannot be reached at all.)
+
+Rules are heuristic regex matches over tool arguments, not a sandbox:
+a command phrased to dodge a pattern still runs. Treat a block as a
+tripwire for known-bad shapes, not a guarantee that nothing dangerous
+gets through.
 - `transform_tool_result` prepends stashed warn messages to that tool's
   result as an advisory (the tool already ran; the warning is a nudge).
 - `on_session_end` runs the suggester: if the session repeatedly hit a

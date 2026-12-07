@@ -35,19 +35,30 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _SUGGESTED_DIR = os.path.join(_HERE, "rules", "suggested")
 
 #: Shell command shapes that suggest a block rule.
+#: rm pattern: rm must start on a token boundary (no `firm -rf /`), flags
+#: may be combined or split, `--` may sit before the flags or the path,
+#: and the target may be /, //, /*, or a /tmp-style traversal back to /.
+_RM_RX = (r"(?<![\w.-])rm\s+(?:--\s+)?(?:-[a-z]*r[a-z]*f[a-z]*|"
+          r"-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|"
+          r"-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*|-[a-z]*r[a-z]*)\b[^\n;&|]*?"
+          r"(?:--\s+)?(?:/(?:\s|$|[;&|])|//(?:\s|$|[;&|])|"
+          r"/\*(?:\s|$|[;&|])|(?:/tmp|/var/tmp|/dev/shm)(?:/\.\.)+"
+          r"(?:/[^\s;&|]*)?(?:\s|$|[;&|]))")
+#: Pipe-to-shell: `| sh`, `| bash`, `| /bin/sh`, `| sudo sh` (and combos).
+_PIPE_SH_RX = r"(curl|wget)[^\n|]*\|\s*(sudo\s+)?((/usr)?/bin/)?(ba)?sh\b"
 _DANGEROUS_SHELL = [
-    ("block-dangerous-shell-rm-rf", r"rm\s+-[a-z]*r[a-z]*f?\s+/(?:\s|$)",
+    ("block-dangerous-shell-rm-rf", _RM_RX,
      "rm -rf against the filesystem root",
-     "rm\\s+-[a-z]*r[a-z]*f?\\s+/(\\s|$)"),
+     _RM_RX),
     ("block-dangerous-shell-mkfs", r"\bmkfs\b", "mkfs (filesystem creation)",
      "\\bmkfs\\b"),
     ("block-dangerous-shell-dd-dev", r"\bdd\b.*of=/dev/",
      "dd writing directly to a device", "\\bdd\\b.*of=/dev/"),
     ("block-dangerous-shell-forkbomb", r":\(\)\s*\{\s*:\|\:&\s*\}",
      "fork bomb", ":\\(\\)\\s*\\{\\s*:\\|\\:&\\s*\\}"),
-    ("block-dangerous-shell-curl-pipe", r"(curl|wget)[^\n|]*\|\s*(ba)?sh",
+    ("block-dangerous-shell-curl-pipe", _PIPE_SH_RX,
      "piping a download straight into a shell",
-     "(curl|wget)[^\\n|]*\\|\\s*(ba)?sh"),
+     _PIPE_SH_RX),
 ]
 
 #: Write-path shapes that suggest a warn rule.
@@ -62,10 +73,57 @@ _TTL = 24 * 3600
 _SESSION_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
 
+def _relay_dir():
+    """Relay dir for the per-session call log. Created 0700 and
+    tightened on every use: the log holds raw tool arguments, which may
+    carry secrets, so other local users must not read it."""
+    d = os.path.join(tempfile.gettempdir(), "pantheon-hookify")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def _open_relay(path, mode):
+    """Open a relay file with 0600 perms (tightened if it already exists
+    with wider ones)."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return os.fdopen(fd, mode, encoding="utf-8")
+
+
+#: Secret-shaped spans scrubbed from logged arguments before they are
+#: written to disk. The call log is a debugging aid, never a place for
+#: credentials; values are replaced, never stored.
+_SECRET_RES = [
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("api_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{32,}\b")),
+    ("private_key", re.compile(
+        r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+    ("bearer_token", re.compile(
+        r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/=]{20,}")),
+    ("assigned_secret", re.compile(
+        r"(?i)\b(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*"
+        r"['\"][^'\"]{4,}['\"]")),
+]
+
+
+def _scrub_secrets(text):
+    """Replace secret-shaped spans with [redacted:<kind>]."""
+    for name, rx in _SECRET_RES:
+        text = rx.sub("[redacted:%s]" % name, text)
+    return text
+
+
 def _log_path(session_id):
     safe = _SESSION_RE.sub("_", session_id or "unknown")[:128] or "unknown"
-    return os.path.join(tempfile.gettempdir(), "pantheon-hookify",
-                        "calls-%s.json" % safe)
+    return os.path.join(_relay_dir(), "calls-%s.json" % safe)
 
 
 def log_call(session_id, tool, args_json):
@@ -75,7 +133,7 @@ def log_call(session_id, tool, args_json):
     path = _log_path(session_id)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fh = open(path, "a+", encoding="utf-8")
+        fh = _open_relay(path, "a+")
     except OSError:
         return
     try:
@@ -88,7 +146,7 @@ def log_call(session_id, tool, args_json):
         except (ValueError, OSError):
             entries = []
         entries.append({"ts": time.time(), "tool": tool,
-                        "args": (args_json or "")[:4000]})
+                        "args": _scrub_secrets((args_json or "")[:4000])})
         entries = entries[-200:]
         fh.seek(0)
         fh.truncate()
@@ -180,7 +238,7 @@ def suggest(session_id, rules):
         if written >= max_drafts:
             break
         hits = [(e, cmd) for e, cmd in shells
-                if cmd and re.search(rx, cmd)]
+                if cmd and re.search(rx, cmd, re.IGNORECASE)]
         if not hits or _already_suggested(name):
             continue
         e0, cmd0 = hits[-1]

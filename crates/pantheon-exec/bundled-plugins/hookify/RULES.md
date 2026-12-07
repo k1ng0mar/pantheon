@@ -31,6 +31,11 @@ shell`) or give a regex matched against the tool name.
 
 ## Semantics
 
+Rules are heuristic regex matches over tool arguments, not a sandbox:
+a command phrased to dodge a pattern still runs. A block is a tripwire
+for known-bad shapes, not a guarantee that nothing dangerous gets
+through.
+
 - `action: block` denies the tool call at `pre_tool_call` with
   `[hookify rule '<name>'] <message>` as the reason. The block is a
   hard denial, not a suggestion.
