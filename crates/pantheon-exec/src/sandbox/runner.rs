@@ -217,7 +217,13 @@ pub fn build_sandboxed(
         match stage_seccomp_fd() {
             Ok(fd) => Some(fd),
             Err(e) => {
-                eprintln!("pantheon: seccomp filter unavailable: {e}");
+                // Queued, not printed: this path runs while the TUI owns
+                // the terminal, and a raw eprintln paints over the live
+                // UI. The notice channel logs it and shows it as a toast.
+                pantheon_api::logging::notice(
+                    "sandbox",
+                    format!("seccomp filter unavailable: {e}"),
+                );
                 None
             }
         }
@@ -477,13 +483,16 @@ pub fn build_sandboxed_checked(
         // One choke point, every caller: the shell tool reports the
         // degraded run in its tool result, but the MCP client and the
         // Python plugin runner discard the `sandboxed` flag - so an
-        // unsandboxed spawn is announced on stderr here, never silent.
+        // unsandboxed spawn is announced here, never silent. Queued
+        // through the notice channel, not eprintln: this runs while the
+        // TUI owns the terminal, and a raw stderr line paints over the
+        // live UI. The notice is logged and shown as a toast.
         let origin = if profile.allow_direct_fallback {
             "SandboxProfile::allow_direct_fallback"
         } else {
             "PANTHEON_SANDBOX_FALLBACK"
         };
-        eprintln!("{}", degraded_spawn_msg(program, origin));
+        pantheon_api::logging::notice("sandbox", degraded_spawn_msg(program, origin));
         let mut cmd = direct_command(program, args, cwd);
         scrub_child_env(&mut cmd);
         #[cfg(unix)]
@@ -1124,7 +1133,9 @@ fn env_fallback_allows(value: &Option<String>) -> bool {
     match value.as_deref() {
         Some(v) if v.eq_ignore_ascii_case("allow") => {
             if let Some(msg) = env_fallback_warn_msg() {
-                eprintln!("pantheon: {msg}");
+                // Queued, not printed: same reason as the degraded-spawn
+                // notice above, a raw stderr line paints over the TUI.
+                pantheon_api::logging::notice("sandbox", msg);
             }
             true
         }
