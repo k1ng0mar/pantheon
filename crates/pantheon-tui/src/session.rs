@@ -2153,6 +2153,16 @@ pub struct ProviderRow {
     pub model_count: usize,
 }
 
+/// Project picker row: a named project and how many sessions carry
+/// it. `name` is empty for the trailing "+ New project" action row,
+/// which stages `/project new ` in the composer instead of
+/// assigning anything.
+#[derive(Debug, Clone)]
+pub struct ProjectRow {
+    pub name: String,
+    pub sessions: usize,
+}
+
 /// A pending rewind confirmation: the last turn the operator could roll
 /// back to, captured while the session is idle. Confirming appends a
 /// `TurnRewound` marker to the ledger (history is never rewritten) and
@@ -2374,6 +2384,16 @@ pub struct TuiState {
     /// project of the session that opened the picker (`None` = unassigned).
     /// defaults to only this project; ctrl+a toggles all-projects.
     pub history_own_project: Option<String>,
+    /// named project the visible session is scoped to (`None` =
+    /// unscoped). Cached here so the footer and tab bar can render
+    /// it every frame without hitting the ledger; refreshed by
+    /// `refresh_tabs` and by `/project new|set|clear`.
+    pub active_project: Option<String>,
+    /// /project picker: Some(rows) while open. Rows are the named
+    /// projects plus a trailing "+ New project" row.
+    pub projects: Option<Vec<ProjectRow>>,
+    /// selected index into the project picker rows.
+    pub projects_sel: usize,
     /// true = list every project, false = only `history_own_project`
     pub history_all_projects: bool,
     /// inline rename: Some((run_id, buffer)) while ctrl+r edits a title.
@@ -2672,6 +2692,9 @@ impl Default for TuiState {
             history_input: String::new(),
             history_sel: 0,
             history_own_project: None,
+            active_project: None,
+            projects: None,
+            projects_sel: 0,
             history_all_projects: false,
             history_rename: None,
             parked_runs: Vec::new(),
@@ -3558,6 +3581,9 @@ impl TuiState {
             history_input: String::new(),
             history_sel: 0,
             history_own_project: None,
+            active_project: None,
+            projects: None,
+            projects_sel: 0,
             history_all_projects: false,
             history_rename: None,
             parked_runs: Vec::new(),
@@ -5978,6 +6004,14 @@ fn refresh_tabs(state: &mut TuiState, session: &Arc<Session>) {
         let title = session.supervisor.ledger_title(id).ok().flatten();
         titles.push((id.clone(), title));
     }
+    // The active session's project rides with the tab bar so the
+    // footer and the tabs never hit the ledger per frame: one query
+    // per refresh, plus one per open tab for its tag.
+    state.active_project = session
+        .supervisor
+        .ledger_run_project(&active)
+        .ok()
+        .flatten();
     let bg_busy = state.bg_tasks.iter().any(|t| t.status.is_active())
         || state
             .subagents
@@ -5991,6 +6025,12 @@ fn refresh_tabs(state: &mut TuiState, session: &Arc<Session>) {
         },
         &active,
     );
+    // Per-tab project tags, from the same ledger the footer reads:
+    // a refresh rebuilds the list and would otherwise drop them.
+    for id in &state.open_tabs {
+        let project = session.supervisor.ledger_run_project(id).ok().flatten();
+        state.tabs.set_project(id, project);
+    }
     // Re-apply the parked-decision dots: a refresh rebuilds the list
     // and would otherwise drop them.
     for run in state.approvals.keys().chain(state.clarifies.keys()) {
@@ -6497,6 +6537,10 @@ fn render_main(state: &mut TuiState, f: &mut Frame) {
     }
     if state.history.is_some() {
         render_history(f, f.area(), state);
+        return;
+    }
+    if state.projects.is_some() {
+        render_projects(f, f.area(), state);
         return;
     }
     if state.permissions.is_some() {
@@ -7059,33 +7103,18 @@ fn render_panel(f: &mut Frame, area: Rect, state: &TuiState) {
         }
         body.push(Line::from(spans));
     }
-    // Skills rows are variable height: name and tag on the first line,
-    // the description wrapped below it, at most three lines. The window
-    // is counted in lines, not rows, so the selected row always fits.
+    // Skills rows are one line each now, so the window is counted in
+    // rows and the selected row always fits.
     let lines: Vec<Line> = if panel.kind == PanelKind::Skills {
         let inner = area.width.saturating_sub(2) as usize;
-        let all: Vec<Vec<Line>> = panel
+        panel
             .rows
             .iter()
             .enumerate()
-            .map(|(i, row)| skill_row_lines(row, inner, i == panel.sel, th))
-            .collect();
-        let mut start = panel.sel;
-        let mut used = all.get(panel.sel).map_or(0, |r| r.len());
-        while start > 0 && used + all[start - 1].len() <= visible {
-            start -= 1;
-            used += all[start].len();
-        }
-        let mut out: Vec<Line> = Vec::new();
-        let mut budget = visible;
-        for row_lines in all.into_iter().skip(start) {
-            if row_lines.len() > budget {
-                break;
-            }
-            budget -= row_lines.len();
-            out.extend(row_lines);
-        }
-        out
+            .skip(start)
+            .take(visible)
+            .map(|(i, row)| skill_row_line(row, inner, i == panel.sel, th))
+            .collect()
     } else {
         panel
             .rows
@@ -8378,6 +8407,132 @@ fn render_providers(f: &mut Frame, area: Rect, state: &TuiState) {
     f.render_widget(card, area);
 }
 
+/// Build the /project picker rows from the ledger: every named
+/// project (most-recently-active first) with its session count,
+/// plus a trailing "+ New project" action row. Returns false when
+/// no project exists yet, so the caller falls back to the plain
+/// status lines. The selection starts on the active project.
+fn open_project_picker(state: &mut TuiState, session: &Arc<Session>) -> bool {
+    let projects = session
+        .supervisor
+        .ledger_list_projects()
+        .unwrap_or_default();
+    if projects.is_empty() {
+        return false;
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Ok(runs) = session.supervisor.ledger_list_runs(200) {
+        // RunListing is a tuple: (id, status, ts, title, project, ..).
+        for run in runs {
+            if let Some(p) = run.4 {
+                *counts.entry(p).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut rows: Vec<ProjectRow> = projects
+        .into_iter()
+        .map(|name| {
+            let sessions = counts.get(&name).copied().unwrap_or(0);
+            ProjectRow { name, sessions }
+        })
+        .collect();
+    rows.push(ProjectRow {
+        name: String::new(),
+        sessions: 0,
+    });
+    state.projects_sel = rows
+        .iter()
+        .position(|r| Some(&r.name) == state.active_project.as_ref())
+        .unwrap_or(0);
+    state.projects = Some(rows);
+    true
+}
+
+/// Compact project picker overlay: /project once at least one
+/// project exists. One row per project with its session count, the
+/// active project marked `✓`, and a trailing "+ New project" row
+/// that stages `/project new ` in the composer. Up/Down moves,
+/// Enter assigns (or stages the new-project draft), Esc closes.
+/// Same overlay contract as /sessions: centered, double border,
+/// full-bleed selection wash.
+fn render_projects(f: &mut Frame, area: Rect, state: &TuiState) {
+    let th = &state.theme;
+    let w = area.width.clamp(44, 72).min(area.width);
+    let rows = state.projects.as_deref().unwrap_or(&[]);
+    // Lines inside the border: header + one row per project +
+    // blank + key hint, plus top and bottom borders.
+    let h = (rows.len() + 5).clamp(7, 23) as u16;
+    let h = h.min(area.height);
+    let x = area.x + (area.width - w) / 2;
+    let y = area.y + (area.height - h) / 2;
+    let area = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    let inner = w.saturating_sub(2) as usize;
+
+    let mut lines = vec![Line::from(Span::styled(
+        "  Projects",
+        Style::default().fg(th.dim),
+    ))];
+    for (i, row) in rows.iter().enumerate() {
+        let selected = i == state.projects_sel;
+        let (mark, label) = if row.name.is_empty() {
+            ("  ", "+ New project".to_string())
+        } else {
+            let active = state.active_project.as_deref() == Some(row.name.as_str());
+            (if active { "✓ " } else { "  " }, row.name.clone())
+        };
+        let count = if row.name.is_empty() {
+            String::new()
+        } else if row.sessions == 1 {
+            "  1 session".to_string()
+        } else {
+            format!("  {} sessions", row.sessions)
+        };
+        // The name takes what is left after the count, never the
+        // whole row: a long project name used to push the count
+        // off the right edge at phone widths.
+        let label_w = inner
+            .saturating_sub(2 + mark.chars().count() + count.chars().count())
+            .max(4);
+        let label: String = clip_to_width(&label, label_w);
+        let text = format!("  {mark}{label}{count}");
+        let padded = format!("{text:<inner$}");
+        let style = if selected {
+            Style::default()
+                .fg(th.body)
+                .bg(th.tab_active_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.body)
+        };
+        lines.push(Line::from(Span::styled(padded, style)));
+    }
+    lines.push(Line::from(""));
+    let footer = if inner >= 35 {
+        "  ↑↓ move   Enter assign   Esc close"
+    } else {
+        "  ↑↓ move · Enter · Esc"
+    };
+    lines.push(Line::from(Span::styled(
+        clip_to_width(footer, inner),
+        Style::default().fg(th.dim),
+    )));
+    let card = Paragraph::new(lines).block(
+        Block::bordered()
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(th.primary))
+            .title(Span::styled(
+                " projects ",
+                Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
+            )),
+    );
+    f.render_widget(card, area);
+}
+
 /// Searchable model browser overlay: /model. Type-to-filter across
 /// provider and model names, Up/Down to move, Enter to switch the live
 /// session's default model, Esc to close. Same overlay contract as
@@ -9628,37 +9783,9 @@ fn composer_footer_spans(
 ) -> Vec<Span<'static>> {
     let mut left: Vec<Span<'static>> = Vec::new();
     left.extend(composer_variant_spans(state, th, budget));
-    // Live token count, on this row only: `N toks`, estimate marked
-    // `~` while `turn_estimate` is nonzero, settling to the final
-    // number once the provider's `Usage` event lands. The estimate
-    // is never presented as a final number. The band's extra segments
-    // ride after it: the session's spend when a provider priced a
-    // call, and the claims in the last verify-gate card that no tool
-    // call backed. A confirmed cancel in flight says so first.
-    // The splash provider row does NOT carry any of this
-    // (`composer_provider_row`), so the count is never duplicated.
-    if state.interrupted {
-        left.push(Span::styled(
-            " · interrupting…",
-            Style::default().fg(th.dim),
-        ));
-    }
-    let live = state.session_tokens + state.turn_estimate as u64;
-    if live > 0 {
-        let toks = if state.turn_estimate > 0 {
-            format!(" · ~{} toks", statusbar::fmt_count(live))
-        } else {
-            format!(" · {} toks", statusbar::fmt_count(live))
-        };
-        left.push(Span::styled(toks, Style::default().fg(th.dim)));
-    }
-    for seg in statusbar::band_segments(state.cost_cents, last_unverified(state)) {
-        left.push(Span::styled(
-            format!(" • {seg}"),
-            Style::default().fg(th.dim),
-        ));
-    }
-    left.extend(composer_live_extras(state, th));
+    // The right side is built first so the project segment below
+    // can budget against it: a long project name truncates with …
+    // before it ever clips the token count or Build · Ask first.
     let mut right: Vec<Span<'static>> = Vec::new();
     if let Some((sel, total)) = palette {
         right.push(Span::styled(
@@ -9676,6 +9803,70 @@ fn composer_footer_spans(
         permission_style(state.permission_mode, th),
     ));
     let right_w = Line::from(right.clone()).width();
+    // Live token count, on this row only: `N toks`, estimate marked
+    // `~` while `turn_estimate` is nonzero, settling to the final
+    // number once the provider's `Usage` event lands. The estimate
+    // is never presented as a final number. The band's extra segments
+    // ride after it: the session's spend when a provider priced a
+    // call, and the claims in the last verify-gate card that no tool
+    // call backed. A confirmed cancel in flight says so first.
+    // The splash provider row does NOT carry any of this
+    // (`composer_provider_row`), so the count is never duplicated.
+    if state.interrupted {
+        left.push(Span::styled(
+            " · interrupting…",
+            Style::default().fg(th.dim),
+        ));
+    }
+    let live = state.session_tokens + state.turn_estimate as u64;
+    let toks: Option<String> = if live > 0 {
+        Some(if state.turn_estimate > 0 {
+            format!(" · ~{} toks", statusbar::fmt_count(live))
+        } else {
+            format!(" · {} toks", statusbar::fmt_count(live))
+        })
+    } else {
+        None
+    };
+    // Active project, between the identity and the token count:
+    // `LLM Router: Chat · ◈ test · 19.9k toks`. Omitted entirely
+    // when the session is unscoped, so unscoped sessions stay
+    // clean. Budgeted independently: the name is capped at 16
+    // chars and truncated with … to whatever the row leaves after
+    // the identity, the token count, and the right side; when
+    // nothing is left the tag is dropped rather than clipping the
+    // count or the mode.
+    if let Some(project) = state
+        .active_project
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        let identity_w = Line::from(left.clone()).width();
+        let toks_w = toks.as_ref().map(|t| t.chars().count()).unwrap_or(0);
+        let max_name = budget
+            .saturating_sub(right_w + 3 + identity_w + toks_w + 5)
+            .min(16);
+        if max_name >= 1 {
+            let shown = clip_to_width(project.trim(), max_name);
+            left.push(Span::styled(" · ", Style::default().fg(th.dim)));
+            left.push(Span::styled(
+                format!("◈ {shown}"),
+                Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    if let Some(toks) = toks {
+        left.push(Span::styled(toks, Style::default().fg(th.dim)));
+    }
+    for seg in statusbar::band_segments(state.cost_cents, last_unverified(state)) {
+        left.push(Span::styled(
+            format!(" • {seg}"),
+            Style::default().fg(th.dim),
+        ));
+    }
+    left.extend(composer_live_extras(state, th));
+    // `right` and `right_w` were built above, before the project
+    // segment, so the project could budget against them.
     if right_w >= budget {
         // Cramped terminal: the mode and counter are the footer, the
         // identity is what gives way.
@@ -15225,6 +15416,66 @@ fn tui_loop(
                     terminal.draw(|f| render(state, f))?;
                     continue;
                 }
+                if state.projects.is_some() {
+                    // Project picker: Up/Down moves, Enter assigns
+                    // the highlighted project to this session (or
+                    // stages `/project new ` on the action row), Esc
+                    // closes without changing anything.
+                    match key.code {
+                        KeyCode::Up => {
+                            let n = state.projects.as_ref().map(|r| r.len()).unwrap_or(0);
+                            if n > 0 {
+                                state.projects_sel = if state.projects_sel == 0 {
+                                    n - 1
+                                } else {
+                                    state.projects_sel - 1
+                                };
+                            }
+                        }
+                        KeyCode::Down => {
+                            let n = state.projects.as_ref().map(|r| r.len()).unwrap_or(0);
+                            if n > 0 {
+                                state.projects_sel = (state.projects_sel + 1) % n;
+                            }
+                        }
+                        KeyCode::Esc => state.projects = None,
+                        KeyCode::Enter => {
+                            let row = state
+                                .projects
+                                .as_ref()
+                                .and_then(|r| r.get(state.projects_sel).cloned());
+                            if let Some(row) = row {
+                                state.projects = None;
+                                if row.name.is_empty() {
+                                    state.input = "/project new ".to_string();
+                                    state.input_cursor = state.input.chars().count();
+                                    state.is_inputting = true;
+                                } else {
+                                    match session
+                                        .supervisor
+                                        .ledger_set_run_project(&state.session_id, Some(&row.name))
+                                    {
+                                        Ok(()) => {
+                                            state.active_project = Some(row.name.clone());
+                                            state.announce(format!(
+                                                "Set this session's project to \u{201c}{}\u{201d}",
+                                                row.name
+                                            ));
+                                            refresh_tabs(state, &session);
+                                        }
+                                        Err(e) => {
+                                            state.add_status(format!("/project: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    state.tick();
+                    terminal.draw(|f| render(state, f))?;
+                    continue;
+                }
                 if state.history.is_some() {
                     // Inline rename captures everything except Esc/Enter.
                     if state.history_rename.is_some() {
@@ -18149,6 +18400,12 @@ fn handle_slash_inner(
         };
         match sub {
             "" => {
+                // At least one project exists: open the picker, with
+                // the active project marked. With none yet, fall
+                // through to the plain status lines below.
+                if open_project_picker(state, session) {
+                    return;
+                }
                 let current = supervisor
                     .ledger_run_project(&state.session_id)
                     .ok()
@@ -18182,16 +18439,24 @@ fn handle_slash_inner(
                     let _ = supervisor.start_run(&state.session_id);
                 }
                 match supervisor.ledger_set_run_project(&state.session_id, Some(&name)) {
-                    Ok(()) => state.announce(format!(
-                        "Set this session's project to \u{201c}{name}\u{201d}"
-                    )),
+                    Ok(()) => {
+                        state.active_project = Some(name.clone());
+                        state.announce(format!(
+                            "Set this session's project to \u{201c}{name}\u{201d}"
+                        ));
+                        refresh_tabs(state, session);
+                    }
                     Err(e) => state.add_status(format!("/project: {e}")),
                 }
                 return;
             }
             "clear" => {
                 match supervisor.ledger_set_run_project(&state.session_id, None) {
-                    Ok(()) => state.announce("Removed this session from its project".into()),
+                    Ok(()) => {
+                        state.active_project = None;
+                        state.announce("Removed this session from its project".into());
+                        refresh_tabs(state, session);
+                    }
                     Err(e) => state.add_status(format!("/project: {e}")),
                 }
                 return;
@@ -20568,6 +20833,121 @@ mod picker_render_tests {
         assert!(
             !splash.contains("tok"),
             "splash row must not duplicate tokens: {splash}"
+        );
+    }
+
+    #[test]
+    fn footer_shows_active_project_between_router_and_tokens() {
+        // Complaint 71: once the announce scrolls away there was no
+        // visual cue for the session's project. The footer carries
+        // it now, between the router and the token count, and omits
+        // it entirely when the session is unscoped.
+        let mut s = test_state();
+        s.model = "llm-router/chat".to_string();
+        s.session_tokens = 19900;
+        let lines = |s: &TuiState| render_to_string(render_input_block, s);
+        let footer_row = |s: &TuiState| {
+            let ls = lines(s);
+            ls.iter()
+                .find(|l| l.contains("Build"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(
+            !footer_row(&s).contains('◈'),
+            "unscoped sessions stay clean: {}",
+            footer_row(&s)
+        );
+        s.active_project = Some("test".to_string());
+        let row = footer_row(&s);
+        assert!(
+            row.contains("◈ test"),
+            "footer must show the project: {row}"
+        );
+        let router = row.find("Chat").expect("router in footer");
+        let proj = row.find("◈ test").expect("project in footer");
+        let toks = row.find("toks").expect("tokens in footer");
+        assert!(
+            router < proj && proj < toks,
+            "project sits between router and tokens: {row}"
+        );
+        assert!(row.contains("Build"), "mode stays visible: {row}");
+    }
+
+    #[test]
+    fn footer_truncates_a_long_project_before_the_token_count() {
+        // Narrow mobile terminal: the project segment budgets
+        // itself, so a long name truncates with … and the count
+        // and Build · Ask first never clip. At 40 cols the
+        // identity plus count plus mode already exceed the row
+        // (pre-existing clipping), so there the tag is dropped
+        // entirely and the mode still survives.
+        let mut s = test_state();
+        s.model = "llm-router/chat".to_string();
+        s.session_tokens = 19900;
+        s.active_project = Some("a-very-long-project-name-that-keeps-going".to_string());
+        let ls = render_at_width(render_input_block, &s, 66, 24);
+        let row = ls
+            .iter()
+            .find(|l| l.contains("Build"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            row.contains('…') && row.contains("toks") && row.contains("Build"),
+            "long project truncates, count and mode survive at 66: {row}"
+        );
+        let ls = render_at_width(render_input_block, &s, 40, 24);
+        let row = ls
+            .iter()
+            .find(|l| l.contains("Build"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !row.contains('◈') && row.contains("Build"),
+            "no room at 40: project dropped, mode survives: {row}"
+        );
+    }
+
+    #[test]
+    fn project_picker_marks_the_active_project_and_lists_counts() {
+        // Bare /project with projects present opens the picker:
+        // active project marked ✓, session counts shown, and a
+        // trailing "+ New project" action row.
+        let mut s = test_state();
+        s.active_project = Some("test".to_string());
+        s.projects = Some(vec![
+            ProjectRow {
+                name: "test".to_string(),
+                sessions: 2,
+            },
+            ProjectRow {
+                name: "other".to_string(),
+                sessions: 1,
+            },
+            ProjectRow {
+                name: String::new(),
+                sessions: 0,
+            },
+        ]);
+        s.projects_sel = 0;
+        let ls = render_to_string(render_projects, &s);
+        let joined = ls.join("\n");
+        assert!(joined.contains("✓"), "active project marked: {joined}");
+        assert!(joined.contains("test"), "project name shown: {joined}");
+        assert!(
+            joined.contains("2 sessions"),
+            "session counts shown: {joined}"
+        );
+        assert!(
+            joined.contains("+ New project"),
+            "new-project action shown: {joined}"
+        );
+        // Phone width: rows still fit, counts stay on screen.
+        let ls = render_at_width(render_projects, &s, 40, 24);
+        let joined = ls.join("\n");
+        assert!(
+            joined.contains("2 sessions") && joined.contains("+ New project"),
+            "picker fits at 40 cols: {joined}"
         );
     }
 
@@ -26791,64 +27171,4 @@ mod skills_panel_tabs_tests {
             .collect()
     }
 
-    #[test]
-    fn skills_panel_wraps_long_descriptions_at_phone_width() {
-        let desc = "This skill does a very long list of things for the user, far more \
-            than fits on one line of a phone screen, and keeps going past that";
-        let rows = vec![
-            PanelRow {
-                label: "wordy".to_string(),
-                detail: format!("[bundled] {desc}"),
-                note: String::new(),
-                action: Some("skill:wordy".to_string()),
-            },
-            row("alpha", "bundled"),
-        ];
-        let tabs = skill_tabs(&rows, &["bundled".to_string()]);
-        let p = PanelState {
-            kind: PanelKind::Skills,
-            title: "Skills (2)".to_string(),
-            rows,
-            sel: 0,
-            status: "enter fills /<name> · 2 skill(s) · Esc closes".to_string(),
-            total: 0,
-            tabs,
-            active_tab: 0,
-            filter: String::new(),
-        };
-        let lines = render_panel_at(p.clone(), 40, 24);
-        let text = lines.join("\n");
-        assert!(text.contains("wordy [bundled]"), "header missing:\n{text}");
-        assert!(
-            text.contains('…'),
-            "third desc line needs an ellipsis:\n{text}"
-        );
-        let header = lines
-            .iter()
-            .position(|l| l.contains("wordy [bundled]"))
-            .expect("header row");
-        assert!(
-            lines[header + 1].contains("This skill"),
-            "description starts under the header:\n{text}"
-        );
-        assert!(
-            lines[header + 3].contains('…'),
-            "description is exactly three lines, third ends with …:\n{text}"
-        );
-        assert!(
-            lines[header + 4].contains("alpha"),
-            "second row follows the wrapped description:\n{text}"
-        );
-        // Wide enough to fit: no ellipsis, no clipped words.
-        let wide = render_panel_at(p, 84, 24);
-        let wide_text = wide.join("\n");
-        assert!(
-            !wide_text.contains('…'),
-            "wide panel needs no ellipsis:\n{wide_text}"
-        );
-        assert!(
-            wide_text.contains("keeps going past that"),
-            "wide panel shows the whole description:\n{wide_text}"
-        );
-    }
 }

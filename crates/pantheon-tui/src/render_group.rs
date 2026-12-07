@@ -1700,6 +1700,9 @@ pub mod tabs {
         pub run_id: String,
         /// Generated title, when the run has one.
         pub title: Option<String>,
+        /// Named project the run is assigned to, when one is set
+        /// (`/project new <name>`). `None` = unscoped session.
+        pub project: Option<String>,
         /// True when this session has a turn running somewhere (a lease on it).
         pub busy: bool,
         /// True when this session is parked on an approval (or a clarify
@@ -1720,6 +1723,28 @@ pub mod tabs {
             match self.title.as_deref().filter(|t| !t.trim().is_empty()) {
                 Some(t) => t.chars().take(MAX_LABEL_CHARS).collect(),
                 None => "new session".to_string(),
+            }
+        }
+
+        /// What the tab bar actually draws: the title, prefixed with
+        /// the project tag when the run is scoped (`◈ test · main`).
+        /// Unscoped runs render exactly as `label()` does. The
+        /// project is capped at 12 chars so one long name cannot
+        /// crowd the other tabs off a narrow bar.
+        pub fn display_label(&self) -> String {
+            let label = self.label();
+            match self.project.as_deref().filter(|p| !p.trim().is_empty()) {
+                Some(p) => {
+                    let shown: String = if p.chars().count() > 12 {
+                        let mut s: String = p.chars().take(11).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        p.to_string()
+                    };
+                    format!("◈ {shown} · {label}")
+                }
+                None => label,
             }
         }
     }
@@ -1757,6 +1782,11 @@ pub mod tabs {
                 .map(|(run_id, title)| Tab {
                     run_id: run_id.clone(),
                     title: title.clone(),
+                    project: self
+                        .tabs
+                        .iter()
+                        .find(|t| &t.run_id == run_id)
+                        .and_then(|t| t.project.clone()),
                     busy: busy(run_id),
                     approval: false,
                     attention: self
@@ -1776,6 +1806,7 @@ pub mod tabs {
                     Tab {
                         run_id: active_run_id.to_string(),
                         title: None,
+                        project: None,
                         busy: false,
                         approval: false,
                         attention: false,
@@ -1806,6 +1837,14 @@ pub mod tabs {
         pub fn set_title(&mut self, run_id: &str, title: &str) {
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.run_id == run_id) {
                 tab.title = Some(title.to_string());
+            }
+        }
+
+        /// Set a tab's project in place (`/project new`), without a
+        /// full rebuild. No-op when the run has no tab.
+        pub fn set_project(&mut self, run_id: &str, project: Option<String>) {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.run_id == run_id) {
+                tab.project = project;
             }
         }
 
@@ -2054,7 +2093,7 @@ pub mod tabs {
             .iter()
             .enumerate()
             .map(|(i, tab)| {
-                let label_w = tab.label().chars().count();
+                let label_w = tab.display_label().chars().count();
                 // " ● " + label + " × " (active) or "  " (inactive).
                 if i == active {
                     label_w + 6
@@ -2096,7 +2135,7 @@ pub mod tabs {
                 // Active segment: " ● " (3) + label + " × " (3). The ×
                 // gets its own hit: inside the Switch range it could only
                 // ever switch to the already-active tab.
-                let label_w = tabs.tabs()[i].label().chars().count() as u16;
+                let label_w = tabs.tabs()[i].display_label().chars().count() as u16;
                 hits.push((x, x + 3 + label_w, TabHit::Switch(i)));
                 hits.push((x + 3 + label_w, x + w, TabHit::Close(i)));
             } else {
@@ -2124,7 +2163,7 @@ pub mod tabs {
                     theme.tab_active
                 };
                 line_spans.push(Span::styled(
-                    tab.label(),
+                    tab.display_label(),
                     wash.fg(label_color).add_modifier(Modifier::BOLD),
                 ));
                 line_spans.push(Span::styled(" × ", wash.fg(theme.dim)));
@@ -2134,7 +2173,7 @@ pub mod tabs {
                     Style::default().fg(dot_color),
                 ));
                 line_spans.push(Span::styled(
-                    tab.label(),
+                    tab.display_label(),
                     Style::default().fg(theme.tab_idle),
                 ));
                 line_spans.push(Span::raw("  "));
@@ -2155,6 +2194,7 @@ pub mod tabs {
             Tab {
                 run_id: run_id.to_string(),
                 title: title.map(str::to_string),
+                project: None,
                 busy: false,
                 approval: false,
                 attention: false,
@@ -2183,6 +2223,35 @@ pub mod tabs {
                 Some(TabAction::Prev)
             );
             assert_eq!(tab_key_action(KeyCode::BackTab, KeyModifiers::NONE), None);
+        }
+
+        #[test]
+        fn tab_display_label_pairs_project_with_title() {
+            // Complaint 71: a scoped tab reads "◈ test · main";
+            // unscoped tabs render exactly as before.
+            let mut t = tab("r1", Some("main"));
+            assert_eq!(t.display_label(), "main");
+            t.project = Some("test".to_string());
+            assert_eq!(t.display_label(), "◈ test · main");
+            // A long project name truncates with … so it cannot
+            // crowd the other tabs off a narrow bar.
+            t.project = Some("a-very-long-project-name".to_string());
+            assert_eq!(t.display_label(), "◈ a-very-long… · main");
+        }
+
+        #[test]
+        fn set_project_tags_a_tab_without_a_rebuild() {
+            let mut list = TabList::default();
+            list.refresh_from_explicit(
+                &[("r1".to_string(), Some("Alpha".to_string()))],
+                |_| false,
+                "r1",
+            );
+            assert_eq!(list.tabs()[0].display_label(), "Alpha");
+            list.set_project("r1", Some("test".to_string()));
+            assert_eq!(list.tabs()[0].display_label(), "◈ test · Alpha");
+            list.set_project("r1", None);
+            assert_eq!(list.tabs()[0].display_label(), "Alpha");
         }
 
         #[test]
