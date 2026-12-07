@@ -220,10 +220,15 @@ pub fn build_sandboxed(
                 // Queued, not printed: this path runs while the TUI owns
                 // the terminal, and a raw eprintln paints over the live
                 // UI. The notice channel logs it and shows it as a toast.
-                pantheon_api::logging::notice(
-                    "sandbox",
-                    format!("seccomp filter unavailable: {e}"),
-                );
+                // Gated on a sandbox backend being selected: when the
+                // operator explicitly chose direct there is no sandbox
+                // to degrade, so a missing seccomp filter is silent.
+                if super::sandbox_backend_selected() {
+                    pantheon_api::logging::notice(
+                        "sandbox",
+                        format!("seccomp filter unavailable: {e}"),
+                    );
+                }
                 None
             }
         }
@@ -487,12 +492,22 @@ pub fn build_sandboxed_checked(
         // through the notice channel, not eprintln: this runs while the
         // TUI owns the terminal, and a raw stderr line paints over the
         // live UI. The notice is logged and shown as a toast.
+        //
+        // Gated two ways. Only an env-var fallback announces: a profile
+        // flag (`allow_direct_fallback`, which the direct terminal
+        // backend sets) is explicit in code, so it is silent here - the
+        // tool result still says the run was unisolated. And only when
+        // a sandbox backend was selected: when the operator explicitly
+        // chose direct, the direct spawn is the chosen backend, not a
+        // fallback, so there is nothing to warn about.
         let origin = if profile.allow_direct_fallback {
             "SandboxProfile::allow_direct_fallback"
         } else {
             "PANTHEON_SANDBOX_FALLBACK"
         };
-        pantheon_api::logging::notice("sandbox", degraded_spawn_msg(program, origin));
+        if !profile.allow_direct_fallback && super::sandbox_backend_selected() {
+            pantheon_api::logging::notice("sandbox", degraded_spawn_msg(program, origin));
+        }
         let mut cmd = direct_command(program, args, cwd);
         scrub_child_env(&mut cmd);
         #[cfg(unix)]
@@ -1129,13 +1144,19 @@ fn direct_fallback_allowed(profile: &SandboxProfile) -> bool {
 /// The env-var half of [`direct_fallback_allowed`], split out so the
 /// opt-in and its once-per-process announcement are testable without
 /// mutating the real environment (the sandbox tests share a process).
+/// The announcement is gated on a sandbox backend being selected: when
+/// the operator explicitly chose direct, the env var is redundant and
+/// the opt-in is silent. The return value is ungated, so a direct
+/// backend still falls back exactly as before, just silently.
 fn env_fallback_allows(value: &Option<String>) -> bool {
     match value.as_deref() {
         Some(v) if v.eq_ignore_ascii_case("allow") => {
-            if let Some(msg) = env_fallback_warn_msg() {
-                // Queued, not printed: same reason as the degraded-spawn
-                // notice above, a raw stderr line paints over the TUI.
-                pantheon_api::logging::notice("sandbox", msg);
+            if super::sandbox_backend_selected() {
+                if let Some(msg) = env_fallback_warn_msg() {
+                    // Queued, not printed: same reason as the degraded-spawn
+                    // notice above, a raw stderr line paints over the TUI.
+                    pantheon_api::logging::notice("sandbox", msg);
+                }
             }
             true
         }
@@ -1486,6 +1507,156 @@ mod sandbox_escape_tests {
         assert!(env_fallback_warn_msg().is_some());
         assert!(env_fallback_warn_msg().is_none());
         ENV_FALLBACK_WARNED.store(false, Ordering::SeqCst);
+    }
+
+    /// The gating rule for every fallback warning: it fires only when a
+    /// sandbox backend was selected and it failed. Three cases, all
+    /// through `build_sandboxed_checked` with bwrap hidden
+    /// (`PANTHEON_SANDBOX_PATH` pointed at an empty dir), each with its
+    /// own cwd so the wrapper-probe cache cannot leak across them.
+    /// Notices are drained before and after, so only this test's lines
+    /// are asserted on.
+    fn drain_sandbox_notices() -> Vec<String> {
+        pantheon_api::logging::take_notices()
+    }
+
+    #[test]
+    fn fallback_warning_fires_when_bubblewrap_selected_and_env_fallback_on() {
+        let _guard = ENV_GUARD.lock().unwrap();
+        let cwd = scratch_cwd("warn-bubblewrap");
+        let empty = std::env::temp_dir().join(format!(
+            "pantheon-sb-empty-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let saved_path = std::env::var_os("PANTHEON_SANDBOX_PATH");
+        let saved_fallback = std::env::var_os("PANTHEON_SANDBOX_FALLBACK");
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Bubblewrap,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        std::env::set_var("PANTHEON_SANDBOX_PATH", &empty);
+        std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+        let _ = drain_sandbox_notices();
+        let profile = crate::sandbox::level::profile_for(SandboxLevel::High);
+        let out = build_sandboxed_checked(&profile, "true", &[], &cwd);
+        let notices = drain_sandbox_notices();
+        match saved_path {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_PATH", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_PATH"),
+        }
+        match saved_fallback {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
+        }
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Bubblewrap,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        let (cmd, sandboxed) = out.expect("env fallback must run the command");
+        assert!(!sandboxed, "the run must be flagged un-isolated");
+        let _ = cmd;
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("WITHOUT namespace isolation")),
+            "bubblewrap selected + fallback on must warn; notices were: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn no_fallback_warning_when_direct_backend_is_selected() {
+        let _guard = ENV_GUARD.lock().unwrap();
+        let cwd = scratch_cwd("warn-direct");
+        let empty = std::env::temp_dir().join(format!(
+            "pantheon-sb-empty-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let saved_path = std::env::var_os("PANTHEON_SANDBOX_PATH");
+        let saved_fallback = std::env::var_os("PANTHEON_SANDBOX_FALLBACK");
+        // Direct is the chosen backend: the shell profile sets the
+        // explicit profile flag, exactly as `shell_profile_for` does.
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Direct,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        std::env::set_var("PANTHEON_SANDBOX_PATH", &empty);
+        std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+        let _ = drain_sandbox_notices();
+        let mut profile = crate::sandbox::level::profile_for(SandboxLevel::High);
+        profile.allow_direct_fallback = true;
+        let out = build_sandboxed_checked(&profile, "true", &[], &cwd);
+        let notices = drain_sandbox_notices();
+        match saved_path {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_PATH", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_PATH"),
+        }
+        match saved_fallback {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
+        }
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Bubblewrap,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        let (_cmd, sandboxed) = out.expect("direct backend must run the command");
+        assert!(!sandboxed, "the run must be flagged un-isolated");
+        assert!(
+            !notices
+                .iter()
+                .any(|n| n.contains("WITHOUT namespace isolation")),
+            "direct backend selected must not warn; notices were: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_selected_and_fallback_off_fails_closed_with_no_warning() {
+        let _guard = ENV_GUARD.lock().unwrap();
+        let cwd = scratch_cwd("warn-failclosed");
+        let empty = std::env::temp_dir().join(format!(
+            "pantheon-sb-empty-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let saved_path = std::env::var_os("PANTHEON_SANDBOX_PATH");
+        let saved_fallback = std::env::var_os("PANTHEON_SANDBOX_FALLBACK");
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Bubblewrap,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        std::env::set_var("PANTHEON_SANDBOX_PATH", &empty);
+        std::env::remove_var("PANTHEON_SANDBOX_FALLBACK");
+        let _ = drain_sandbox_notices();
+        let profile = crate::sandbox::level::profile_for(SandboxLevel::High);
+        let out = build_sandboxed_checked(&profile, "true", &[], &cwd);
+        let notices = drain_sandbox_notices();
+        match saved_path {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_PATH", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_PATH"),
+        }
+        match saved_fallback {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
+        }
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Bubblewrap,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        let err = out.expect_err("no fallback opted in must fail closed");
+        assert!(
+            err.to_string().contains("SANDBOX_UNAVAILABLE"),
+            "expected SANDBOX_UNAVAILABLE, got: {err}"
+        );
+        assert!(
+            !notices
+                .iter()
+                .any(|n| n.contains("WITHOUT namespace isolation")),
+            "a fail-closed refusal must not warn about a fallback; notices were: {notices:?}"
+        );
     }
 
     /// A profile that opts out of the env fallback ignores

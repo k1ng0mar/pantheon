@@ -94,8 +94,9 @@ pub struct SandboxProfile {
 
 /// on for built-in profiles: PANTHEON_SANDBOX_FALLBACK=allow is an operator opt-in
 /// existing setups rely on. never on unless the var is set, the .env loader flags
-/// it as a security key, and every degraded spawn says so on stderr + in the tool
-/// result.
+/// it as a security key, and every degraded spawn says so in the tool result -
+/// plus a toast, but only when a sandbox backend was selected (a direct
+/// backend is the chosen backend, not a fallback, so it runs silently).
 fn default_allow_env_fallback() -> bool {
     true
 }

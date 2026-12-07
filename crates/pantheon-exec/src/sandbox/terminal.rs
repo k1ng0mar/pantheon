@@ -143,6 +143,22 @@ pub fn terminal_config() -> (TerminalBackend, TerminalProfile) {
     )
 }
 
+/// Whether a backend is a sandbox backend: only bubblewrap is one.
+/// Direct is an explicit operator choice to run without isolation, so
+/// there is no sandbox to fall back from and nothing to warn about.
+pub fn sandbox_backend_selected_for(backend: TerminalBackend) -> bool {
+    backend == TerminalBackend::Bubblewrap
+}
+
+/// Whether the operator's effective terminal backend is a sandbox
+/// backend: env, then the session-applied config, then the default
+/// (bubblewrap). Fallback warnings are gated on this: they fire only
+/// when a sandbox backend was selected and it failed, never when the
+/// operator explicitly chose direct.
+pub fn sandbox_backend_selected() -> bool {
+    sandbox_backend_selected_for(terminal_config().0)
+}
+
 /// Effective network for a shell call: the profile caps it, the call's
 /// `network: true` requests it, the network profile defaults it on.
 /// Restricted never grants network, even when the call asks.
@@ -422,6 +438,18 @@ mod tests {
             terminal_config(),
             (TerminalBackend::Bubblewrap, TerminalProfile::Workspace)
         );
+    }
+
+    #[test]
+    fn only_bubblewrap_counts_as_a_sandbox_backend() {
+        assert!(sandbox_backend_selected_for(TerminalBackend::Bubblewrap));
+        assert!(!sandbox_backend_selected_for(TerminalBackend::Direct));
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_config();
+        assert!(sandbox_backend_selected());
+        apply_terminal_config(TerminalBackend::Direct, TerminalProfile::Workspace);
+        assert!(!sandbox_backend_selected());
+        reset_config();
     }
 
     #[test]

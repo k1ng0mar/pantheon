@@ -26,8 +26,8 @@ pub use runner::{
 };
 pub use terminal::{
     apply_terminal_config, effective_shell_network, effective_shell_network_for, probe_bubblewrap,
-    shell_writable_paths, shell_writable_paths_for, terminal_config, BubblewrapProbe,
-    TerminalBackend, TerminalProfile,
+    sandbox_backend_selected, sandbox_backend_selected_for, shell_writable_paths,
+    shell_writable_paths_for, terminal_config, BubblewrapProbe, TerminalBackend, TerminalProfile,
 };
 
 use pantheon_api::capability::Capability;
