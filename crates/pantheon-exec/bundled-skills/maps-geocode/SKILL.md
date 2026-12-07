@@ -16,8 +16,8 @@ exec:
 
 Nominatim (OpenStreetMap) needs no API key and covers forward and reverse
 geocoding plus place search. Routing uses OSRM's public demo server;
-timezones use GeoNames' free endpoint, no key needed for the basic
-`timezoneJSON` call. All three are public shared infrastructure, treat
+timezones use GeoNames' `timezoneJSON` endpoint with the operator's own
+GeoNames username (`GEONAMES_USERNAME`); no shared demo account. All three are public shared infrastructure, treat
 them politely.
 
 The usage policy is not negotiable: at most 1 request per second to

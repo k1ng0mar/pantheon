@@ -16,14 +16,15 @@ In the target process, before the code you want to inspect:
 
 ```python
 import debugpy
-debugpy.listen(("0.0.0.0", 5678))
+debugpy.listen(("127.0.0.1", 5678))
 # debugpy.wait_for_client()  # uncomment to pause until you attach
 debugpy.breakpoint()          # hard breakpoint wherever you need one
 ```
 
 Security note: `listen` opens a port with full code-execution access to
-the process. Bind to `127.0.0.1` unless you have a reason not to, use a
-non-obvious port, and never leave it on in production.
+the process. Bind to `127.0.0.1` only, never `0.0.0.0`, which would expose
+that port to the network; use a non-obvious port, and never leave it on in
+production.
 
 ## Attaching from a script
 

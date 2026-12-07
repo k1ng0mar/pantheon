@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { TURN } from "../kit/turn.mjs";
@@ -17,6 +18,14 @@ const take = (flag, fallback) => {
 };
 const rounds = take("--rounds", 7);
 const unit = take("--unit", 1);
+// This import executes the build module: the operator's own figure code
+// runs in this process with full Node access. Only bench a build file you
+// wrote or trust, never a file fetched from the web or copied from a page.
+// Remote targets are refused outright and the file must exist locally. No
+// worker is used: the bench calls the module's own functions directly to
+// time them, so it runs in-process.
+if (/^https?:/i.test(argv[0])) throw new Error("refusing remote build target: pass a local build.mjs file");
+if (!existsSync(resolve(argv[0]))) throw new Error(`build file not found: ${resolve(argv[0])}`);
 const mod = await import(pathToFileURL(resolve(argv[0])).href);
 const T = mod.T;
 const follow = mod.follow ?? ((values) => values);

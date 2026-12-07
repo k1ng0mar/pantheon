@@ -16,7 +16,6 @@ description: >
   looks like AI made it", "redesign this screen", "App Store screenshots",
   "mobile app mockup", "SwiftUI design", or any request for an iPhone app that
   should look crafted by a professional designer.
-allowed-tools: Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion, Agent
 ---
 
 # App Designer
@@ -106,9 +105,9 @@ the austere grey-paper-and-mono look that an anti-slop process falls into
 when it forgets that award apps are also *rich*. Then read the history file:
 
 ```bash
-mkdir -p ~/.app-designer
-[ -f ~/.app-designer/history.md ] || printf '| date | app | source family | ground | type | accent hue | richness source |\n|---|---|---|---|---|---|---|\n' > ~/.app-designer/history.md
-cat ~/.app-designer/history.md
+mkdir -p "${PANTHEON_DATA_DIR:-$HOME/.pantheon}/app-designer"
+[ -f "${PANTHEON_DATA_DIR:-$HOME/.pantheon}/app-designer/history.md" ] || printf '| date | app | source family | ground | type | accent hue | richness source |\n|---|---|---|---|---|---|---|\n' > "${PANTHEON_DATA_DIR:-$HOME/.pantheon}/app-designer/history.md"
+cat "${PANTHEON_DATA_DIR:-$HOME/.pantheon}/app-designer/history.md"
 ```
 
 Every row there is a look you may not repeat (Step 2 explains the rule). On a
@@ -142,7 +141,7 @@ Read [directions.md](references/directions.md) and [imagery.md](references/image
    pick the one that is most *this app* and that an editor would remember.
    You may merge, but say what came from where.
 5. **Check it against the history.** It must differ from every row in
-   `~/.app-designer/history.md` on at least 3 of the 5 columns. Use only these
+   `${PANTHEON_DATA_DIR:-$HOME/.pantheon}/app-designer/history.md` on at least 3 of the 5 columns. Use only these
    words in the columns, so the comparison is mechanical:
    - source family: `printed` `object` `place` `media` `nature` `play`
    - ground: `light` `dark` `colour-field` `image`
@@ -245,7 +244,7 @@ that genuinely scrolls may run long with `data-scroll`.
 ## Step 5: Shoot, scan, critique
 
 ```bash
-# if it says playwright-core is missing: (cd <skill> && npm install)
+# if it says playwright-core is missing: ask the operator first, then install the pinned version: (cd <skill> && npm install)
 node <skill>/scripts/shoot.mjs mockup.html --out shots/r1
 node <skill>/scripts/shoot.mjs mockup.html --out shots/r1-se --width 375 --height 667   # small phone, scanned too
 ```
@@ -277,7 +276,7 @@ When you stop (done or not), append one row to the history so the next app
 cannot repeat this one:
 
 ```bash
-echo "| <date> | <app> | <source family> | <ground> | <type> | <accent hue> | <richness source> |" >> ~/.app-designer/history.md
+echo "| <date> | <app> | <source family> | <ground> | <type> | <accent hue> | <richness source> |" >> "${PANTHEON_DATA_DIR:-$HOME/.pantheon}/app-designer/history.md"
 ```
 
 ## Step 7: Build or ship (when asked)
@@ -295,7 +294,7 @@ echo "| <date> | <app> | <source family> | <ground> | <type> | <accent hue> | <r
 | The category's default look (cream wellness, dark-lime fintech, purple AI) | Name the default in DIRECTION.md and refuse it |
 | This skill's own default: grey paper, black ink, one red, mono, ruled rows | slop.md, "The overcorrection". At most one printed-form concept per exploration |
 | A core screen with no richness (all type, all grey) | Image, colour field, shape language or material, on screen one |
-| Repeating a row of `~/.app-designer/history.md` | Differ on 3 of 5 columns |
+| Repeating a row of `${PANTHEON_DATA_DIR:-$HOME/.pantheon}/app-designer/history.md` | Differ on 3 of 5 columns |
 | "Good morning, Name" or any greeting header | The date, the place, or the thing itself |
 | The dashboard skeleton (hero stat card, 2x2 tiles, "Recent") by default | The core action owns the first screen |
 | Emoji as icons or in UI copy | SF Symbols (SF-style SVG in mockups), one weight |

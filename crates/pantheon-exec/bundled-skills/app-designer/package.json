@@ -1,0 +1,10 @@
+{
+  "name": "app-designer",
+  "private": true,
+  "description": "Renders iPhone app mockups at 3x and runs the slop scan on the rendered DOM with the installed Chrome.",
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "playwright-core": "1.64.0"
+  }
+}

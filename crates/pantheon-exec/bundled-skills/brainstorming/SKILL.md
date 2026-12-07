@@ -68,7 +68,7 @@ Approaches section and which was picked and why. A project gets the full
 written design: intent and why, goals / non-goals / anti-goals, constraints,
 approaches, the parts of the how they decided, what's left to the builder.
 
-Save under `docs/plans/<topic>-design.md` and commit. If it grows mid-task,
+Save under `docs/plans/<topic>-design.md`. Commit only when the operator says so; never push. If it grows mid-task,
 stop, say so, and step up a size. Several independent projects get one
 design each, in an agreed order.
 

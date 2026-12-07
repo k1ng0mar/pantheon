@@ -53,6 +53,8 @@ case "$cmd" in
   search)
     q="${2:-}"; max="${3:-5}"
     [ -z "$q" ] && usage
+    case "$max" in ''|*[!0-9]*) echo "arxiv.sh: max_results must be a whole number" >&2; exit 2;; esac
+    [ "$max" -ge 1 ] && [ "$max" -le 100 ] || { echo "arxiv.sh: max_results must be between 1 and 100" >&2; exit 2; }
     enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$q")
     sleep 3
     curl -fsSL --max-time 50 \
@@ -63,6 +65,7 @@ case "$cmd" in
     aid="${2:-}"; [ -z "$aid" ] && usage
     aid="${aid#https://arxiv.org/abs/}"; aid="${aid#http://arxiv.org/abs/}"
     aid="${aid%%v[0-9]*}"  # strip version suffix for the id_list lookup
+    case "$aid" in ''|*..*|*[^A-Za-z0-9./_-]*) echo "arxiv.sh: bad arXiv id: $aid" >&2; exit 2;; esac
     enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$aid")
     sleep 3
     curl -fsSL --max-time 50 "$BASE?id_list=$enc" | print_entries full

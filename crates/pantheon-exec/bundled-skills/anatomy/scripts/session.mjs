@@ -2,6 +2,14 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+// Session logs live under ~/.claude/projects and record everything the
+// operator said and the agent did. Never read them unless the operator
+// explicitly asked for the numbers: publish.mjs reads them only behind
+// --read-session, and --minutes/--tokens passed by hand never touch the
+// log. These functions take the root and session id as arguments so a
+// caller cannot read the log by accident; fromThisSession returns null
+// when there is no session id.
+
 export const IDLE_CAP = 10 * 60 * 1000;
 
 export function parseMinutes(text) {

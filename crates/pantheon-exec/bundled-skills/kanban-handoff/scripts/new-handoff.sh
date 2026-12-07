@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # new-handoff.sh: create a kanban handoff file from the standard template.
 # Usage: new-handoff.sh <task-slug>   (writes handoff-<slug>-<timestamp>.md here)
-set -u
+set -euo pipefail
 slug="${1:?usage: new-handoff.sh <task-slug>}"
+[[ "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo "new-handoff.sh: bad slug: $slug (use letters, digits, - and _, starting with a letter or digit)" >&2; exit 1; }
 file="handoff-${slug}-$(date +%Y%m%d-%H%M).md"
 if [ -e "$file" ]; then
   echo "refusing to overwrite existing $file" >&2

@@ -26,7 +26,11 @@ export async function resolveTarget(input) {
     let rel;
     try { rel = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch { res.writeHead(400).end(); return; }
     let file = path.join(root, rel);
-    if (!file.startsWith(root)) { res.writeHead(403).end(); return; }
+    // path.join resolves ".." segments, so a prefix check is not enough:
+    // /root-evil starts with /root. path.relative only escapes the root
+    // when it starts with "..".
+    const outside = path.relative(root, file);
+    if (outside.startsWith(`..${path.sep}`) || outside === ".." || path.isAbsolute(outside)) { res.writeHead(403).end(); return; }
     if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, "index.html");
     if (!fs.existsSync(file) && !path.extname(file) && fs.existsSync(file + ".html")) file += ".html";
     if (!fs.existsSync(file)) { res.writeHead(404, { "content-type": "text/plain" }).end("404 " + rel); return; }

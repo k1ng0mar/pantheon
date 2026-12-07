@@ -24,7 +24,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const FILE = path.join(os.homedir(), ".web-designer", "history.md");
+// History lives under the Pantheon data dir ($PANTHEON_DATA_DIR, else
+// ~/.pantheon), not a dotfolder in $HOME.
+const DATA_DIR = process.env.PANTHEON_DATA_DIR || path.join(os.homedir(), ".pantheon");
+const FILE = path.join(DATA_DIR, "web-designer", "history.md");
 const HEAD = "| date | project | kind | source | ground | type | accent | richness | grammar |\n|---|---|---|---|---|---|---|---|---|\n";
 const WORDS = {
   kind: ["site", "app"],

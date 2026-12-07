@@ -13,7 +13,8 @@
  *
  * Uses the installed Chrome (so SF Pro and New York render as on a Mac) via
  * playwright-core, resolved from the cwd first, then from this skill folder.
- * If neither has it:  npm i playwright-core   (in either place).
+ * If neither has it, ask the operator first, then run `npm install` in this
+ * skill folder: it installs the pinned playwright-core 1.64.0.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -26,7 +27,7 @@ for (const base of [process.cwd(), path.join(here, "..")]) {
   try { ({ chromium } = createRequire(path.join(base, "package.json"))("playwright-core")); break; } catch {}
 }
 if (!chromium) {
-  console.error("playwright-core not found. Run once:\n  npm i playwright-core\nin your project, or in " + path.join(here, ".."));
+  console.error("playwright-core not found. Ask the operator first, then run `npm install` in " + path.join(here, "..") + " (installs the pinned playwright-core 1.64.0), or in your project.");
   process.exit(2);
 }
 

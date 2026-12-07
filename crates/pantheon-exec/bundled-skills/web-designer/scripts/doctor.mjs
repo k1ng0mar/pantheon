@@ -15,8 +15,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const SKILL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const FIX = process.argv.includes("--fix") || process.argv.includes("--engines");
-const ENGINES = process.argv.includes("--engines");
+let FIX = process.argv.includes("--fix") || process.argv.includes("--engines");
+let ENGINES = process.argv.includes("--engines");
+const YES = process.argv.includes("--yes");
 const WIN = process.platform === "win32";
 let ok = true;
 const say = (good, msg) => { console.log(`${good ? "  ok  " : "  !!  "} ${msg}`); if (!good) ok = false; };
@@ -32,6 +33,22 @@ say(major >= 18, `Node ${process.versions.node}${major >= 18 ? "" : " (need 18 o
 
 const load = () => { try { return createRequire(path.join(SKILL, "package.json"))("playwright-core"); } catch { return null; } };
 let pw = load();
+
+// --fix downloads and installs software. That is the operator's call, so
+// ask first unless --yes was passed; a non-interactive run never downloads.
+async function confirm(question) {
+  if (!process.stdin.isTTY) return false;
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await rl.question(question);
+  rl.close();
+  return /^y(es)?$/i.test(answer.trim());
+}
+if (FIX && !YES && !(await confirm("\ndoctor --fix will download and install software (playwright-core, and Chromium/ffmpeg when missing; Firefox and WebKit with --engines). Proceed? [y/N] "))) {
+  console.log("  --fix declined: check only, nothing was downloaded.");
+  FIX = false;
+  ENGINES = false;
+}
 if (!pw && FIX) { run("npm", ["install", "--no-audit", "--no-fund"]); pw = load(); }
 say(!!pw, pw ? "playwright-core installed" : `playwright-core missing. Run: node "${path.join(SKILL, "scripts", "doctor.mjs")}" --fix`);
 if (!pw) process.exit(1);
@@ -43,7 +60,7 @@ for (const [label, opts] of [["Google Chrome", { channel: "chrome" }], ["Microso
 }
 if (!found.length && FIX) {
   const args = ["playwright-core", "install", "chromium"];
-  if (process.platform === "linux") console.log("  On Linux, if Chromium then fails to start, run: npx playwright-core install-deps chromium  (needs sudo)");
+  if (process.platform === "linux") console.log("  On Linux, if Chromium then fails to start, installing its system dependencies needs sudo and is the operator's call: run `npx playwright-core install-deps chromium` yourself if you want it.");
   run("npx", ["--yes", ...args]);
   if (await tryLaunch(pw.chromium, {})) found.push("Playwright Chromium");
 }
@@ -60,7 +77,7 @@ for (const [name, type] of [["Firefox", pw.firefox], ["WebKit (Safari)", pw.webk
 const fonts = fs.existsSync(path.join(SKILL, "assets", "fonts")) ? fs.readdirSync(path.join(SKILL, "assets", "fonts")).filter((f) => f.endsWith(".woff2")).length : 0;
 say(fonts >= 20, `${fonts} stand-in fonts for Windows/Linux/Android emulation`);
 
-const hist = path.join(os.homedir(), ".web-designer", "history.md");
+const hist = path.join(process.env.PANTHEON_DATA_DIR || path.join(os.homedir(), ".pantheon"), "web-designer", "history.md");
 console.log(`  ${fs.existsSync(hist) ? "ok  " : "--  "}  history: ${hist}${fs.existsSync(hist) ? "" : " (created on first use)"}`);
 
 if (ok && found.length) {

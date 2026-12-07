@@ -23,7 +23,6 @@ description: >
   design", "SaaS homepage", "portfolio site", "make it look good on
   Windows", or any request for a web page or web app that should look
   designed by a professional.
-allowed-tools: Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion, Agent, WebFetch
 ---
 
 # Web Designer

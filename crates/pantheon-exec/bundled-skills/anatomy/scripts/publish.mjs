@@ -20,16 +20,19 @@ function usage(message) {
   console.log(`Copy a figure into a local clone of the community gallery, ready for a pull request.
 
   node scripts/publish.mjs <figure folder> --into <anatomy-community clone> --id <kebab-id> --title "..." --prompt "..." --author <github user>
-      [--agent "Claude Code"|OpenCode|Codex|Antigravity|Other] [--model "..."] [--minutes 45] [--tokens 1.2M] [--no-session]
+      [--agent "Claude Code"|OpenCode|Codex|Antigravity|Other] [--model "..."] [--minutes 45] [--tokens 1.2M] [--read-session] [--no-session]
       [--license MIT|CC-BY-4.0] [--tags a,b]
       [--build build.mjs] [--pages a.html,b.html] [--kind "SVG + WebGL"] [--audit] [--no-preview] [--force]
       [--submit [--yes] [--dry-run] [--upstream owner/repo]]
 
 The figure must be plain HTML: a build script that writes standalone pages next to itself, in any theme.
 Only the source is copied, to figures/<author>/<id>/: the gallery's CI builds the pages and the poster.
-In Claude Code, the time to make and the tokens spent are read from this session's own log (from the request that
-made the figure up to the request to publish it, with idle gaps over 10 minutes left out); --minutes and --tokens
-override them, and --no-session leaves them out. Other agents pass them if they know them.
+In Claude Code, pass --read-session to read the time to make and the tokens
+spent from this session's own log (from the request that made the figure up
+to the request to publish it, with idle gaps over 10 minutes left out).
+That reads ~/.claude/projects, so it never happens without --read-session;
+--no-session is the default, and --minutes and --tokens override the log
+when given. Other agents pass --minutes and --tokens if they know them.
 Without --submit nothing is pushed: the command prints the git and gh commands to run when you are ready.
 With --submit it also sends the figure as a pull request, using the GitHub CLI (gh): it shows the plan and asks
 first (--yes skips the question, --dry-run only shows the plan). People who can push to the gallery get a branch
@@ -57,6 +60,7 @@ function parse(argv) {
       options.tokens = parseTokens(take(index++));
       if (!options.tokens) usage("--tokens takes a count like 380000, 450k or 1.2M");
     } else if (arg === "--no-session") options.noSession = true;
+    else if (arg === "--read-session") options.readSession = true;
     else if (arg === "--audit") options.audit = true;
     else if (arg === "--force") options.force = true;
     else if (arg === "--no-preview") options.noPreview = true;
@@ -199,7 +203,7 @@ export function publish(options) {
     preview = join(shots, "preview.png");
     run([join(SKILL, "scripts", "capture.mjs"), join(dest, "src", lightPage ?? Object.values(pages)[0]), "--reduced", "--width", "1200", "--out", preview], dest);
   }
-  const measured = options.noSession || (options.minutes && options.tokens) ? null : fromThisSession({ prompt: options.prompt });
+  const measured = options.readSession && !options.noSession && !(options.minutes && options.tokens) ? fromThisSession({ prompt: options.prompt }) : null;
   const minutes = options.minutes ?? measured?.minutes;
   const tokens = options.tokens ?? measured?.tokens;
   if (measured) log(`time and tokens from this session: ${describe(measured)}`);
@@ -229,7 +233,7 @@ export function publish(options) {
   return { dest, figure, skipped, linked, preview, measured };
 }
 
-export function submitPlan({ login, canPush, upstream, author, id, title }) {
+export function submitPlan({ login, canPush, upstream, author, id, title, force = false }) {
   const name = upstream.split("/")[1];
   const target = canPush ? upstream : `${login}/${name}`;
   const folder = `figures/${author.toLowerCase()}/${id}`;
@@ -242,7 +246,7 @@ export function submitPlan({ login, canPush, upstream, author, id, title }) {
     { say: `add ${folder} and nothing else`, publish: true },
     { git: ["add", "--", folder] },
     { git: ["commit", "--quiet", "-m", `Add ${title}`, "--", folder] },
-    { say: `push it to ${target}`, git: ["push", "--quiet", "--force", `https://github.com/${target}.git`, `HEAD:refs/heads/${branch}`] },
+    { say: `push it to ${target}${force ? " (force: overwrites the branch if it already exists upstream)" : ""}`, git: ["push", "--quiet", ...(force ? ["--force"] : []), `https://github.com/${target}.git`, `HEAD:refs/heads/${branch}`] },
     { say: `open the pull request on ${upstream}`, pr: { repo: upstream, head: canPush ? branch : `${login}:${branch}`, title: `Add ${title}` } },
   ];
   return { target, branch, folder, steps };
@@ -267,10 +271,18 @@ async function submit(options) {
   if (login.toLowerCase() !== author.toLowerCase()) throw new Error(`you're signed in to GitHub as ${login}, but --author is ${author}; they must match`);
   const perm = gh(["api", `repos/${options.upstream}`, "--jq", ".permissions.push"]);
   if (perm.status !== 0) throw new Error(`can't see ${options.upstream} with your GitHub login`);
-  const plan = submitPlan({ login, canPush: perm.stdout.trim() === "true", upstream: options.upstream, author, id: options.id, title: options.title.trim() });
+  const plan = submitPlan({ login, canPush: perm.stdout.trim() === "true", upstream: options.upstream, author, id: options.id, title: options.title.trim(), force: options.force });
+  // A fresh branch is the normal path. If the branch already exists
+  // upstream, refuse unless the operator explicitly passed --force, and
+  // say so in the log when they did.
+  const existing = gh(["api", `repos/${plan.target}/branches/${plan.branch}`, "--jq", ".name"]);
+  if (existing.status === 0) {
+    if (!options.force) throw new Error(`branch ${plan.branch} already exists upstream on ${plan.target}; pass --force to overwrite it, or pick another --id`);
+    console.log(`  · --force: overwriting existing upstream branch ${plan.branch}`);
+  }
   console.log(`\nSubmitting as @${login}:`);
   for (const step of plan.steps) if (step.say) console.log(`  · ${step.say}`);
-  if (!options.noSession && !(options.minutes && options.tokens)) {
+  if (options.readSession && !options.noSession && !(options.minutes && options.tokens)) {
     const measured = fromThisSession({ prompt: options.prompt });
     const shown = { minutes: options.minutes ?? measured?.minutes, tokens: options.tokens ?? measured?.tokens };
     console.log(shown.minutes && shown.tokens ? `  · record ${describe(shown)} to make it${measured ? " (read from this session)" : ""}` : "  · no time or token count (not run inside Claude Code; pass --minutes and --tokens to add them)");

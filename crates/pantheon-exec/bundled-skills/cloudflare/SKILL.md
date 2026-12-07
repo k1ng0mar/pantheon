@@ -89,12 +89,7 @@ cf kv namespaces list
 - Zone-level DNS, WAF, Access, and token operations always need explicit
   approval regardless of the verb. A wrong record on a proxied zone takes
   the domain's traffic down.
-- Never set `CLOUDFLARE_API_TOKEN` in a command line (`env VAR=x cf ...`
-  or `CLOUDFLARE_API_TOKEN=x cf ...`): the token is injected by the
-  runtime from the secrets broker, and putting it in the command text
-  would copy it into the ledger transcript. If an authenticated call
-  fails with an auth error, say the token needs attention; do not try to
-  read or print it.
+- Never put `CLOUDFLARE_API_TOKEN` in a command line. Wrong: `CLOUDFLARE_API_TOKEN=x cf zones list`. Right: run `cf zones list` with no token in argv and let Pantheon resolve the token from the secrets broker. A token in the command text would be copied into the ledger transcript. If an authenticated call fails with an auth error, say the token needs attention; do not try to read or print it.
 - Global API keys are legacy. If `cf auth whoami` reports the token is
   invalid, the fix is a new API token in the Cloudflare dashboard, not a
   different credential type.

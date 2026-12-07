@@ -3,7 +3,7 @@ name: ai-slop-tells
 description: "Use when writing or designing for Umar. Reject AI tells."
 origin: bundled
 dependencies: [anti-ai-writing]
-license: see README.md in this skill
+license: MIT
 ---
 
 ## When to Use

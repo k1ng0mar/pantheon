@@ -28,6 +28,8 @@ case "$cmd" in
   search)
     q="${2:-}"; max="${3:-10}"
     [ -z "$q" ] && usage
+    case "$max" in ''|*[!0-9]*) echo "tw.sh: max must be a whole number" >&2; exit 2;; esac
+    [ "$max" -ge 1 ] && [ "$max" -le 100 ] || { echo "tw.sh: max must be between 1 and 100" >&2; exit 2; }
     enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$q")
     api "https://api.x.com/2/tweets/search/recent?query=$enc&max_results=$max&tweet.fields=created_at,author_id,public_metrics&expansions=author_id&user.fields=username" \
     | python3 - <<'PY'

@@ -1,9 +1,8 @@
-import { chromePort } from "./chrome-port.mjs";
+import { chromePort, chromeSandboxArgs, resolveTargetUrl } from "./chrome-port.mjs";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { LINE_ENDS } from "./line-ends.mjs";
 
 if (typeof WebSocket === "undefined" && !process.execArgv.includes("--experimental-websocket")) {
@@ -16,13 +15,17 @@ if (typeof WebSocket === "undefined" && !process.execArgv.includes("--experiment
 function usage() {
   console.log(`Drive a figure in headless Chrome: move, click, type, wait, screenshot, and build contact sheets.
 
-  node drive.mjs <file.html | url> '<actions as JSON>' [--width 1440] [--height 1100] [--scale 1] [--reduced] [--theme dark|light] [--no-webgl] [--preload file.js]
+  node drive.mjs <file.html | url> '<actions as JSON>' [--width 1440] [--height 1100] [--scale 1] [--reduced] [--theme dark|light] [--no-webgl] [--preload file.js] [--url]
   node drive.mjs <file.html | url> --actions steps.json
 
   --reduced     emulate prefers-reduced-motion: reduce
   --theme t     emulate prefers-color-scheme: dark or light (only pages that read the media query follow it)
   --no-webgl    make canvas.getContext("webgl"/"webgl2") return null, to check the SVG fallback
   --preload js  run a script before the page's own scripts (counters, stubs, hooks)
+  --url         allow a remote http(s) URL as the target; without it only local figure files are driven
+  eval and --preload run code the operator wrote. Never paste in JS copied
+  from the page being driven: the page is untrusted input, and its code
+  runs with the same access as yours.
   Kit pages set their theme at build time (body data-theme), so drive the -light.html build for light.
   Put anything with eval strings in an --actions file: inline JSON quoting breaks easily.
 
@@ -40,7 +43,7 @@ Fractions are 0..1 across the element.
   ["slow", factor]                        run the page's requestAnimationFrame and performance.now clock at factor x real
                                           time (0.05 = 20x slow motion) so sheets catch 100 ms events; ["slow", 1] restores it
   ["until", js, timeoutMs?]               poll a JS expression until it is truthy (default 10 s); a timeout stops the run with exit 1
-  ["eval", js]                            run JS in the page and print the result
+  ["eval", js]                            run JS in the page and print the result (the operator's own expression only, never code copied from the page)
   ["shot", out.png, sel?, scale?, [x,y,w,h]?]           screenshot an element, or a region of it in CSS px
   ["lines", out.png?, sel?, options?]     check every texture line's two ends: each must land on a stroke, a dot or an outline
                                           (within options.tolerance, 1 viewBox px), or hide under a fill painted later; a short
@@ -89,7 +92,7 @@ async function main() {
     usage();
     process.exit(argv.length ? 0 : 1);
   }
-  const options = { width: 1440, height: 1100, scale: 1, reduced: false, theme: null, actions: null, noWebgl: false, preload: null };
+  const options = { width: 1440, height: 1100, scale: 1, reduced: false, theme: null, actions: null, noWebgl: false, preload: null, url: false };
   const rest = [];
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
@@ -99,6 +102,9 @@ async function main() {
     else if (arg === "--reduced") options.reduced = true;
     else if (arg === "--theme") options.theme = argv[++index];
     else if (arg === "--no-webgl") options.noWebgl = true;
+    else if (arg === "--url") options.url = true;
+    // --preload runs the operator's own script before the page's scripts.
+    // Never preload code copied from the page being driven.
     else if (arg === "--preload") options.preload = readFileSync(argv[++index], "utf8");
     else if (arg === "--actions") options.actions = JSON.parse(readFileSync(argv[++index], "utf8"));
     else rest.push(arg);
@@ -110,14 +116,14 @@ async function main() {
   for (const action of actions) {
     if (!Array.isArray(action) || !kinds.has(action[0])) throw new Error(`unknown action ${Array.isArray(action) ? action[0] : action}`);
   }
-  const url = /^https?:|^file:/.test(target) ? target : pathToFileURL(resolve(target)).href;
+  const url = resolveTargetUrl(target, { allowUrl: options.url });
   const binary = chromePath();
   if (!binary) {
     console.error("No Chrome found. Set CHROME_PATH to a Chrome or Chromium binary.");
     process.exit(1);
   }
   const profile = mkdtempSync(join(tmpdir(), "iso-drive-"));
-  const chrome = spawn(binary, ["--headless=new", ...(process.platform === "linux" ? ["--no-sandbox"] : []), ...(process.platform === "win32" ? ["--do-not-de-elevate"] : []), "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--allow-file-access-from-files", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "about:blank"]);
+  const chrome = spawn(binary, ["--headless=new", ...chromeSandboxArgs(), ...(process.platform === "win32" ? ["--do-not-de-elevate"] : []), "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "about:blank"]);
   const port = await chromePort(chrome, profile);
   const finish = (code) => {
     chrome.kill("SIGKILL");
@@ -230,7 +236,11 @@ async function main() {
         const code = args[2] ?? (named[key] ?? (/^[0-9]$/.test(key) ? `Digit${key}` : key.length === 1 ? `Key${key.toUpperCase()}` : key));
         await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, text: key === "Enter" ? "\r" : key.length === 1 ? key : undefined, windowsVirtualKeyCode: key === " " ? 32 : key === "Enter" ? 13 : 0 });
         await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: key === "Enter" ? 13 : undefined });
-      } else if (kind === "eval") console.log("eval:", JSON.stringify(await evaluate(args[0])));
+      } else if (kind === "eval") {
+        // "eval" runs the operator's own expression in the page. Never
+        // evaluate code copied from the page itself.
+        console.log("eval:", JSON.stringify(await evaluate(args[0])));
+      }
       else if (kind === "slow") await evaluate(`window.__driveSpeed=${Number(args[0])}`);
       else if (kind === "until") {
         const limit = Date.now() + (args[1] ?? 10000);

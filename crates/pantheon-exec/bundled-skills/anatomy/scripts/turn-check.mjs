@@ -1,4 +1,4 @@
-import { chromePort } from "./chrome-port.mjs";
+import { chromePort, chromeSandboxArgs, resolveTargetUrl } from "./chrome-port.mjs";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -13,7 +13,8 @@ function usage() {
       Node: every live prism against k.extrude / G.prismOf, every round and lathe against G.lathe(smooth) and every tube
       against tubePieces, at P'(θ). Control: one prism drawn 2° off must fail.
   node turn-check.mjs page.html [--order] [--pops] [--lines] [--perf] [--step 1] [--states states.json]
-                                [--width 1440] [--height 1100] [--scale 2] [--throttle 1] [--no-webgl] [--out dir]
+                                [--width 1440] [--height 1100] [--scale 2] [--throttle 1] [--no-webgl] [--out dir] [--url]
+      --url     allow a remote http(s) URL as the page target; without it only local figure files are driven
       --order   needs a --verify build: the recorded shapes in a WebGL z-buffer (part-ID colours, 2x) against the live
                 layers' fills in DOM order. Fails on any live pair with 4 or more interior pixels. Static × live mismatches
                 are listed (the layer proofs and the orbit audit own them). Control: each live layer's order reversed at
@@ -36,9 +37,9 @@ function chromePath() {
   return candidates.find((path) => existsSync(path));
 }
 
-async function browser(target, { width, height, scale, throttle, noWebgl }) {
+async function browser(target, { width, height, scale, throttle, noWebgl, url: allowUrl }) {
   const profile = mkdtempSync(join(tmpdir(), "turn-check-"));
-  const chrome = spawn(chromePath(), ["--headless=new", ...(process.platform === "linux" ? ["--no-sandbox"] : []), ...(process.platform === "win32" ? ["--do-not-de-elevate"] : []), "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--allow-file-access-from-files", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "about:blank"]);
+  const chrome = spawn(chromePath(), ["--headless=new", ...chromeSandboxArgs(), ...(process.platform === "win32" ? ["--do-not-de-elevate"] : []), "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "about:blank"]);
   const port = await chromePort(chrome, profile);
   const page = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
   const socket = new WebSocket(page.webSocketDebuggerUrl);
@@ -71,7 +72,7 @@ async function browser(target, { width, height, scale, throttle, noWebgl }) {
   if (noWebgl) await send("Page.addScriptToEvaluateOnNewDocument", { source: NO_GL });
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: scale, mobile: width < 600 });
   if (throttle > 1) await send("Emulation.setCPUThrottlingRate", { rate: throttle });
-  const url = /^https?:|^file:/.test(target) ? target : pathToFileURL(resolve(target)).href;
+  const url = resolveTargetUrl(target, { allowUrl });
   await send("Page.navigate", { url });
   await new Promise((done) => setTimeout(done, 1500));
   const close = () => {
@@ -474,6 +475,14 @@ async function main() {
   const target = argv[0];
   let failed = 0;
   if (target.endsWith(".mjs")) {
+    // This import executes the build module: the operator's own figure
+    // code runs in this process with full Node access. Only import a
+    // build file you wrote or trust, never a file fetched from the web
+    // or copied from a page. Remote targets are refused outright and the
+    // file must exist locally. No worker is used: the check calls the
+    // module's own functions directly, so it runs in-process.
+    if (/^https?:/i.test(target)) throw new Error("refusing remote build target: pass a local build.mjs file");
+    if (!existsSync(resolve(target))) throw new Error(`build file not found: ${resolve(target)}`);
     const F = await import("./turn-fidelity.mjs");
     const { T, P } = await import(pathToFileURL(resolve(target)).href);
     const angles = (value("--angles", "") || Array.from({ length: 12 }, (_, i) => 7 + i * 30).join(",")).split(",").map(Number);
@@ -495,7 +504,7 @@ async function main() {
     console.log(failed ? `fidelity failed: ${failed}` : "fidelity passed");
     process.exit(failed ? 1 : 0);
   }
-  const options = { width: Number(value("--width", 1440)), height: Number(value("--height", 1100)), scale: Number(value("--scale", argv.includes("--perf") ? (Number(value("--width", 1440)) < 600 ? 3 : 2) : 1)), throttle: Number(value("--throttle", 1)), noWebgl: argv.includes("--no-webgl") };
+  const options = { width: Number(value("--width", 1440)), height: Number(value("--height", 1100)), scale: Number(value("--scale", argv.includes("--perf") ? (Number(value("--width", 1440)) < 600 ? 3 : 2) : 1)), throttle: Number(value("--throttle", 1)), noWebgl: argv.includes("--no-webgl"), url: argv.includes("--url") };
   const step = Number(value("--step", 1));
   if (!Number.isFinite(step) || step <= 0 || step > 360) throw new Error("--step must be a finite number greater than 0 and at most 360 degrees");
   const fine = Number(value("--fine", 0.1));

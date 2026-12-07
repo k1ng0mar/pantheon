@@ -36,7 +36,8 @@ steps fold into the task that needs them. Each task ends with an
 independently testable deliverable.
 
 A step is one action with a checkable result: write the failing test, run it
-to see it fail, implement the minimal code, run it to see it pass, commit.
+to see it fail, implement the minimal code, run it to see it pass. Commit
+only when the operator says so.
 
 ## Header
 
@@ -77,7 +78,7 @@ expected behavior, and each gets its test added to the owning task.
 - [ ] Step 2: run it; expected failure named
 - [ ] Step 3: implement `function(input) -> output` in `exact/path`
 - [ ] Step 4: run it to pass
-- [ ] Step 5: commit
+- [ ] Step 5: commit (only when the operator says so)
 ````
 
 A test step names the test and its assertions, with the spec's exact values.

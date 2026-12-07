@@ -47,6 +47,8 @@ properly. Spikes that quietly become production code are how systems rot.
    rate-limits at 10 req/s" is the whole value of the spike.
 5. The timebox is a hard stop, not a suggestion. An expired spike with a
    written partial answer beats a week-long "almost done" prototype.
+6. Spikes use fake data and no real credentials, and no production system
+   is a spike target.
 
 ## Ideal State
 

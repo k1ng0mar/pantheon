@@ -15,13 +15,15 @@ async function run(name, kind) {
   try {
     let target = join(directory, "figure.html");
     if (kind === "valid") await writeFile(target, '<!doctype html><div class="iso-plate" style="width:100px;height:100px">Figure</div>');
-    if (kind === "refused") {
+    if (kind === "refused" || kind === "remote") {
       const server = createServer();
       await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
       target = `http://127.0.0.1:${server.address().port}/`;
       await new Promise((resolve) => server.close(resolve));
     }
-    const args = [fileURLToPath(new URL(`${name}.mjs`, import.meta.url)), target, ...(name === "capture" ? ["--out", join(directory, "shot.png"), "--wait", "0"] : ["[]"])];
+    // The refused case is an explicit remote URL, so it opts in with --url:
+    // without the flag the scripts refuse remote targets before Chrome starts.
+    const args = [fileURLToPath(new URL(`${name}.mjs`, import.meta.url)), target, ...(kind === "refused" ? ["--url"] : []), ...(name === "capture" ? ["--out", join(directory, "shot.png"), "--wait", "0"] : ["[]"])];
     try {
       return { code: 0, ...await execute(process.execPath, args, { timeout: 30000 }) };
     } catch (error) {
@@ -45,6 +47,12 @@ for (const name of ["capture", "drive"]) {
     assert.equal(result.code, 1);
     assert.match(result.stderr, /Navigation failed.*ERR_CONNECTION_REFUSED/);
     assert.doesNotMatch(result.stdout, /console: clean/);
+  });
+
+  test(`${name} refuses a remote URL without --url`, async () => {
+    const result = await run(name, "remote");
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /refusing remote URL target/);
   });
 
   test(`${name} preserves successful local navigation`, async () => {

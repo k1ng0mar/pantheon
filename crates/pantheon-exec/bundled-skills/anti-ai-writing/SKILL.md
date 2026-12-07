@@ -47,7 +47,7 @@ Inside a repo, these rules govern prose you author: new files, rewritten section
 
 ## Verification
 
-To check a file for AI tells, run the slop-check.py checker on it. Locate the script first (search_files for slop-check); its path is not fixed. When the checker is not on the box, fall back to grepping the target for banned vocabulary plus em dashes, curly quotes, and the ellipsis character, and fix each hit in prose. Code blocks, commands, paths, and identifiers are exempt.
+To check a file for AI tells, run the slop-check.py checker from the anti-ai-writing plugin copy at `~/workspace/custom-skills/anti-ai-writing/plugin/slop-check.py`. Read the script before running it. If that copy is not on the box, do not go looking for another copy; fall back to grepping the target for banned vocabulary plus em dashes, curly quotes, and the ellipsis character, and fix each hit in prose. Code blocks, commands, paths, and identifiers are exempt.
 
 ## Ideal State
 
