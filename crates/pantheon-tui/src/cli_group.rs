@@ -2107,6 +2107,30 @@ pub mod prompt {
         app.take_value().and_then(|s| s.one().map(String::from))
     }
 
+    /// The wizard's single-choice screen as a modal sized tightly to its
+    /// rows, with a caller-chosen footer hint. `initial` is the cursor's
+    /// starting row: the saved option on a rerun, the default on a fresh
+    /// run. The hint names only the keys the screen honors, so a screen
+    /// with nothing worth filtering does not advertise type-to-filter.
+    pub fn pick_compact(
+        chrome: Chrome,
+        items: Vec<Item>,
+        hint: &str,
+        initial: usize,
+    ) -> Option<String> {
+        let mut widget = Select::new(chrome.part.clone(), items)
+            .hint(hint.to_string())
+            .chrome(chrome)
+            .compact();
+        widget.list.move_to(initial);
+        let mut app = TuiApp::new();
+        app.push(Screen::select("setup", widget));
+        if app.run().is_err() {
+            return None;
+        }
+        app.take_value().and_then(|s| s.one().map(String::from))
+    }
+
     /// The wizard's many-choice screen (tools, integrations).
     pub fn pick_many_with(
         chrome: Chrome,

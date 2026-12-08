@@ -4397,12 +4397,19 @@ pub mod supervisor {
         use std::os::unix::fs::MetadataExt;
         use std::sync::atomic::AtomicBool;
 
-        struct NoWrapper(Option<std::ffi::OsString>);
+        struct NoWrapper(
+            Option<std::ffi::OsString>,
+            std::sync::MutexGuard<'static, ()>,
+        );
         impl NoWrapper {
             fn install() -> Self {
+                // Hold the shared sandbox-env lock for the guard's life,
+                // so no other test resolves a binary while the wrapper
+                // lookup points at nowhere.
+                let guard = crate::sandbox::test_env_guard();
                 let previous = std::env::var_os("PANTHEON_SANDBOX_PATH");
                 std::env::set_var("PANTHEON_SANDBOX_PATH", "/nonexistent");
-                Self(previous)
+                Self(previous, guard)
             }
         }
         impl Drop for NoWrapper {

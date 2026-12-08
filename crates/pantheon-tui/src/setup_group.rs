@@ -93,6 +93,11 @@ pub mod setup {
         /// and a fresh install gets the bubblewrap / workspace defaults.
         pub sandbox_backend: Option<String>,
         pub sandbox_profile: Option<String>,
+        /// Docker image and SSH host/port from the same screen. `None` =
+        /// the screen never ran, or the backend does not need the field.
+        pub sandbox_docker_image: Option<String>,
+        pub sandbox_ssh_host: Option<String>,
+        pub sandbox_ssh_port: Option<u16>,
         /// Tool groups the wizard's Skip row left unconfigured. The wizard
         /// already removed them from `tools`, so no section is written and
         /// the runtime never registers them; this is the done-summary
@@ -477,12 +482,23 @@ pub mod setup {
             // Only a given backend/profile writes the section: the flags
             // path and Blank Slate leave it absent, so the defaults
             // (bubblewrap / workspace) apply.
-            sandbox: match (&answers.sandbox_backend, &answers.sandbox_profile) {
-                (None, None) => None,
-                (backend, profile) => Some(crate::config::SandboxSection {
-                    backend: backend.clone(),
-                    profile: profile.clone(),
-                }),
+            sandbox: match (
+                &answers.sandbox_backend,
+                &answers.sandbox_profile,
+                &answers.sandbox_docker_image,
+                &answers.sandbox_ssh_host,
+                &answers.sandbox_ssh_port,
+            ) {
+                (None, None, None, None, None) => None,
+                (backend, profile, docker_image, ssh_host, ssh_port) => {
+                    Some(crate::config::SandboxSection {
+                        backend: backend.clone(),
+                        profile: profile.clone(),
+                        docker_image: docker_image.clone(),
+                        ssh_host: ssh_host.clone(),
+                        ssh_port: *ssh_port,
+                    })
+                }
             },
         };
 
@@ -1139,6 +1155,9 @@ pub mod setup {
             custom_provider: None,
             sandbox_backend: None,
             sandbox_profile: None,
+            sandbox_docker_image: None,
+            sandbox_ssh_host: None,
+            sandbox_ssh_port: None,
             // The flags path never skips: skip is a wizard-screen decision.
             skipped_tools: Vec::new(),
             skipped_stt: false,
@@ -1425,6 +1444,9 @@ pub mod setup_wizard {
                 custom_provider: None,
                 sandbox_backend: None,
                 sandbox_profile: None,
+                sandbox_docker_image: None,
+                sandbox_ssh_host: None,
+                sandbox_ssh_port: None,
                 skipped_tools: Vec::new(),
                 skipped_stt: false,
                 skipped_tts: false,
@@ -1618,7 +1640,7 @@ pub mod setup_wizard {
                         },
                     }
                 }
-                SetupStep::Sandbox => match pick_sandbox() {
+                SetupStep::Sandbox => match pick_sandbox(data_dir) {
                     Some(choice) => {
                         sandbox = choice;
                         if mode == Mode::Recommended {
@@ -1861,6 +1883,9 @@ pub mod setup_wizard {
                 custom_provider: custom,
                 sandbox_backend: Some(sandbox.backend),
                 sandbox_profile: sandbox.profile,
+                sandbox_docker_image: sandbox.docker_image,
+                sandbox_ssh_host: sandbox.ssh_host,
+                sandbox_ssh_port: sandbox.ssh_port,
                 skipped_tools: skipped,
                 skipped_stt: false,
                 skipped_tts: false,
@@ -2084,6 +2109,9 @@ pub mod setup_wizard {
                 custom_provider: custom,
                 sandbox_backend: Some(sandbox.backend),
                 sandbox_profile: sandbox.profile,
+                sandbox_docker_image: sandbox.docker_image,
+                sandbox_ssh_host: sandbox.ssh_host,
+                sandbox_ssh_port: sandbox.ssh_port,
                 skipped_tools: skipped,
                 skipped_stt: voice.skipped_stt,
                 skipped_tts: voice.skipped_tts,
@@ -2184,72 +2212,236 @@ pub mod setup_wizard {
     }
 
     /// The wizard's sandbox screen answer: backend + (for bubblewrap) the
-    /// profile. Defaults are bubblewrap / workspace, the fail-closed
-    /// choice, so an Esc that never reaches this screen changes nothing.
+    /// profile, (for docker) the image, (for ssh) the host and port.
+    /// Defaults are local / no profile: Local is the first row
+    /// and the default on a fresh install, so an Esc that never reaches
+    /// this screen changes nothing. (The runtime default with no config
+    /// at all stays bubblewrap / workspace; this default is only the
+    /// wizard's.)
     #[derive(Debug, Clone)]
     struct SandboxChoice {
         backend: String,
         profile: Option<String>,
+        docker_image: Option<String>,
+        ssh_host: Option<String>,
+        ssh_port: Option<u16>,
     }
 
     impl Default for SandboxChoice {
         fn default() -> Self {
             Self {
-                backend: "bubblewrap".into(),
-                profile: Some("workspace".into()),
+                backend: "direct".into(),
+                profile: None,
+                docker_image: None,
+                ssh_host: None,
+                ssh_port: None,
             }
         }
     }
 
-    /// The sandbox screen: backend first, then the profile when the
-    /// backend is bubblewrap. The bwrap probe runs between the two: a
-    /// failing probe names the cause in plain language and offers retry,
-    /// direct, or keep-anyway, so a backend that will fail on first use
-    /// is never set silently. `None` is Esc: step back.
-    fn pick_sandbox() -> Option<SandboxChoice> {
+    /// The sandbox screen: backend first, then the backend's own setup.
+    /// The probe runs after the backend is picked: a failing probe names
+    /// the cause in plain language and offers retry, direct, or
+    /// keep-anyway, so a backend that will fail on first use is never
+    /// set silently. `None` is Esc: step back. `data_dir` is read for
+    /// the saved backend, so a rerun shows what is currently saved and
+    /// can keep it untouched.
+    ///
+    /// The profile screen is strictly a bubblewrap screen: the three
+    /// profiles map directly to bwrap namespace flags, so Local skips
+    /// it entirely (a bwrap probe and loopback-vs-host-network question
+    /// make no sense when commands run directly on the host), and so do
+    /// Docker and SSH, which carry their own isolation. Only bubblewrap
+    /// shows it, pre-selected on Workspace: a coding agent started in
+    /// read-only mode breaks file edits on its first tool call.
+    fn pick_sandbox(data_dir: &Path) -> Option<SandboxChoice> {
         use pantheon_exec::sandbox::TerminalBackend;
-        let backend = pick_sandbox_backend()?;
-        if backend == TerminalBackend::Direct.as_str() {
+        let saved = Config::load(data_dir).ok().and_then(|cfg| cfg.sandbox);
+        let existing_backend = saved.as_ref().and_then(|s| s.backend.clone());
+        let existing_profile = saved.as_ref().and_then(|s| s.profile.clone());
+        let existing_image = saved.as_ref().and_then(|s| s.docker_image.clone());
+        let existing_host = saved.as_ref().and_then(|s| s.ssh_host.clone());
+        let existing_port = saved.as_ref().and_then(|s| s.ssh_port);
+        let backend = pick_sandbox_backend(existing_backend.as_deref())?;
+        if backend == "keep" {
             return Some(SandboxChoice {
-                backend,
-                profile: None,
+                backend: existing_backend
+                    .unwrap_or_else(|| TerminalBackend::Direct.as_str().to_string()),
+                profile: existing_profile,
+                docker_image: existing_image,
+                ssh_host: existing_host,
+                ssh_port: existing_port,
             });
+        }
+        if backend == TerminalBackend::Direct.as_str() {
+            return Some(SandboxChoice::default());
+        }
+        if backend == TerminalBackend::Docker.as_str() {
+            return pick_sandbox_docker(existing_image.as_deref());
+        }
+        if backend == TerminalBackend::Ssh.as_str() {
+            return pick_sandbox_ssh(existing_host.as_deref(), existing_port);
+        }
+        if backend != TerminalBackend::Bubblewrap.as_str() {
+            // A disabled row cannot submit, so anything else here is not
+            // a choice the screen offered: step back instead of inventing
+            // a backend.
+            return None;
         }
         // Probe first, profile second: the profile screen shows whether
         // the probe passed, and a failed probe gets its own screen.
         let mut probe = pantheon_exec::sandbox::probe_bubblewrap();
-        let mut kept_anyway = false;
         while probe.userns_allowed != Some(true) {
-            match pick_sandbox_probe_failed(&probe) {
+            match pick_backend_probe_failed(
+                first_sentence(&probe.reason),
+                probe.short_fix(),
+                "Keep bubblewrap anyway",
+                "shell calls will fail until the sandbox is fixed",
+            ) {
                 Some(action) if action == "retry" => {
                     probe = pantheon_exec::sandbox::probe_bubblewrap();
                 }
                 Some(action) if action == "direct" => {
-                    return Some(SandboxChoice {
-                        backend: TerminalBackend::Direct.as_str().to_string(),
-                        profile: None,
-                    });
+                    return Some(SandboxChoice::default());
+                }
+                Some(action) if action == "keep" => break,
+                _ => return None,
+            }
+        }
+        let profile = pick_sandbox_profile(first_sentence(&probe.reason))?;
+        Some(SandboxChoice {
+            backend,
+            profile: Some(profile),
+            docker_image: None,
+            ssh_host: None,
+            ssh_port: None,
+        })
+    }
+
+    /// Docker's setup: probe the daemon and the image, with the same
+    /// retry / direct / keep-anyway options as bubblewrap. The image is
+    /// the saved one, or `ubuntu:24.04` on a fresh install; a missing
+    /// image fails the probe instead of starting a download the operator
+    /// did not ask for.
+    fn pick_sandbox_docker(existing_image: Option<&str>) -> Option<SandboxChoice> {
+        use pantheon_exec::sandbox::TerminalBackend;
+        let image = existing_image
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("ubuntu:24.04")
+            .to_string();
+        let mut probe = pantheon_exec::sandbox::probe_docker(&image);
+        while !probe.ok {
+            match pick_backend_probe_failed(
+                first_sentence(&probe.reason),
+                &format!("start the Docker daemon, or pull the image with `docker pull {image}`"),
+                "Keep docker anyway",
+                "shell calls will fail until Docker is fixed",
+            ) {
+                Some(action) if action == "retry" => {
+                    probe = pantheon_exec::sandbox::probe_docker(&image);
+                }
+                Some(action) if action == "direct" => {
+                    return Some(SandboxChoice::default());
                 }
                 Some(action) if action == "keep" => {
-                    kept_anyway = true;
-                    break;
+                    return Some(SandboxChoice {
+                        backend: TerminalBackend::Docker.as_str().to_string(),
+                        profile: None,
+                        docker_image: Some(image),
+                        ssh_host: None,
+                        ssh_port: None,
+                    });
                 }
                 _ => return None,
             }
         }
-        let status = if kept_anyway {
-            format!(
-                "{} Keeping bubblewrap anyway: shell calls will fail until it is fixed.",
-                first_sentence(&probe.reason)
-            )
-        } else {
-            probe.reason.clone()
-        };
-        let profile = pick_sandbox_profile(&status)?;
         Some(SandboxChoice {
-            backend,
-            profile: Some(profile),
+            backend: TerminalBackend::Docker.as_str().to_string(),
+            profile: None,
+            docker_image: Some(image),
+            ssh_host: None,
+            ssh_port: None,
         })
+    }
+
+    /// SSH's setup: ask for the host, then probe the connection. The
+    /// host is `user@host`, with an optional `:port`. An empty answer
+    /// keeps the saved host on a rerun, and steps back on a fresh
+    /// install. The probe is key-based only: a host that needs a
+    /// password fails here with the fix, instead of hanging the wizard.
+    fn pick_sandbox_ssh(
+        existing_host: Option<&str>,
+        existing_port: Option<u16>,
+    ) -> Option<SandboxChoice> {
+        use pantheon_exec::sandbox::TerminalBackend;
+        let placeholder = match existing_host {
+            Some(host) => format!("{host} (enter to keep)"),
+            None => "user@host".to_string(),
+        };
+        let chrome = Chrome::part("Setup")
+            .question("SSH host")
+            .subtitle("Where shell commands run. Key-based login only, no password prompt.");
+        let typed = crate::prompt::text_with(chrome, &placeholder);
+        let (host, port) = match typed.as_deref().map(str::trim) {
+            // Enter on an empty field keeps the saved host on a rerun;
+            // Esc steps back instead of keeping anything.
+            Some("") if existing_host.is_some() => {
+                (existing_host.unwrap().to_string(), existing_port)
+            }
+            Some(text) if !text.is_empty() => parse_ssh_host(text)?,
+            _ => return None,
+        };
+        let mut probe = pantheon_exec::sandbox::probe_ssh(Some(&host), port);
+        while !probe.ok {
+            match pick_backend_probe_failed(
+                first_sentence(&probe.reason),
+                "check the host, the port, and the key, then retry",
+                "Keep ssh anyway",
+                "shell calls will fail until SSH is fixed",
+            ) {
+                Some(action) if action == "retry" => {
+                    probe = pantheon_exec::sandbox::probe_ssh(Some(&host), port);
+                }
+                Some(action) if action == "direct" => {
+                    return Some(SandboxChoice::default());
+                }
+                Some(action) if action == "keep" => {
+                    return Some(SandboxChoice {
+                        backend: TerminalBackend::Ssh.as_str().to_string(),
+                        profile: None,
+                        docker_image: None,
+                        ssh_host: Some(host),
+                        ssh_port: port,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        Some(SandboxChoice {
+            backend: TerminalBackend::Ssh.as_str().to_string(),
+            profile: None,
+            docker_image: None,
+            ssh_host: Some(host),
+            ssh_port: port,
+        })
+    }
+
+    /// Split `user@host` or `user@host:port` into host and port. A
+    /// trailing `:digits` is the port; anything else is the host
+    /// verbatim, so an IPv6 literal or a bare hostname passes through.
+    fn parse_ssh_host(text: &str) -> Option<(String, Option<u16>)> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if let Some((host, port)) = text.rsplit_once(':') {
+            if !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(port) = port.parse::<u16>() {
+                    return Some((host.to_string(), Some(port)));
+                }
+            }
+        }
+        Some((text.to_string(), None))
     }
 
     /// First sentence of a probe reason, for a status line.
@@ -2258,23 +2450,93 @@ pub mod setup_wizard {
         text[..end].trim()
     }
 
-    fn pick_sandbox_backend() -> Option<String> {
+    /// The backend rows for the setup wizard's backend screen, with the
+    /// cursor's starting row. Pure, so the order, the radio state and the
+    /// availability tags are unit-testable without a terminal.
+    ///
+    /// Local first, and the default on a fresh install. The radio shows
+    /// what is currently saved, the cursor shows what the user is
+    /// hovering over, and the two are independent. Bubblewrap is tagged
+    /// "not installed" and disabled when no `bwrap` binary is on PATH,
+    /// and Docker the same when no `docker` binary is on PATH, so a
+    /// backend that fails on first use cannot be picked. SSH is always
+    /// selectable: whether a host answers is probed after the host is
+    /// typed, not from the list. On a rerun, a "Keep current" row is
+    /// appended with the cursor on it.
+    fn sandbox_backend_items(
+        existing: Option<&str>,
+        bwrap_found: bool,
+        docker_found: bool,
+    ) -> (Vec<Item>, usize) {
         use pantheon_exec::sandbox::TerminalBackend;
-        let items = vec![
-            Item::new(
-                "Bubblewrap (sandboxed)",
-                TerminalBackend::Bubblewrap.as_str(),
-            )
-            .desc(TerminalBackend::Bubblewrap.description()),
-            Item::new("Direct (no sandbox)", TerminalBackend::Direct.as_str())
-                .desc(TerminalBackend::Direct.description()),
+        let current = match existing {
+            Some(name) => TerminalBackend::parse(name).unwrap_or_default(),
+            None => TerminalBackend::Direct,
+        };
+        let mut items = vec![
+            Item::new("Local", TerminalBackend::Direct.as_str())
+                .desc(TerminalBackend::Direct.description())
+                .radio(current == TerminalBackend::Direct),
+            Item::new("Bubblewrap", TerminalBackend::Bubblewrap.as_str())
+                .desc(TerminalBackend::Bubblewrap.description())
+                .radio(current == TerminalBackend::Bubblewrap),
+            Item::new("Docker", TerminalBackend::Docker.as_str())
+                .desc(TerminalBackend::Docker.description())
+                .radio(current == TerminalBackend::Docker),
+            Item::new("SSH", TerminalBackend::Ssh.as_str())
+                .desc(TerminalBackend::Ssh.description())
+                .radio(current == TerminalBackend::Ssh),
         ];
-        let chrome = Chrome::part("Setup")
-            .status("The sandbox is the boundary around shell and terminal commands");
-        crate::prompt::pick_with(chrome, items)
+        if !bwrap_found {
+            items[1] = Item::new("Bubblewrap", TerminalBackend::Bubblewrap.as_str())
+                .desc(TerminalBackend::Bubblewrap.description())
+                .radio(current == TerminalBackend::Bubblewrap)
+                .disabled()
+                .tag("not installed");
+        }
+        if !docker_found {
+            items[2] = Item::new("Docker", TerminalBackend::Docker.as_str())
+                .desc(TerminalBackend::Docker.description())
+                .radio(current == TerminalBackend::Docker)
+                .disabled()
+                .tag("not installed");
+        }
+        let initial = match existing {
+            Some(_) => {
+                let label = match current {
+                    TerminalBackend::Bubblewrap => "bubblewrap",
+                    TerminalBackend::Direct => "local",
+                    TerminalBackend::Docker => "docker",
+                    TerminalBackend::Ssh => "ssh",
+                };
+                items.push(
+                    Item::new(format!("Keep current ({label})"), "keep")
+                        .desc("Leave existing backend configuration unchanged"),
+                );
+                items.len() - 1
+            }
+            None => 0,
+        };
+        (items, initial)
     }
 
-    fn pick_sandbox_profile(status: &str) -> Option<String> {
+    fn pick_sandbox_backend(existing: Option<&str>) -> Option<String> {
+        let (items, initial) = sandbox_backend_items(
+            existing,
+            pantheon_exec::sandbox::bwrap_found(),
+            pantheon_exec::sandbox::docker_found(),
+        );
+        let chrome = Chrome::part("Setup")
+            .question("Select terminal backend")
+            .subtitle("Choose where shell and terminal commands execute.");
+        crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", initial)
+    }
+
+    /// The profile screen, bubblewrap only. The probe result is the
+    /// subtitle, so the screen says plainly whether the sandbox works;
+    /// the cursor starts on Workspace, not Restricted, so a fresh setup
+    /// can write files. Compact modal, three fixed rows, no filter hint.
+    fn pick_sandbox_profile(probe_line: &str) -> Option<String> {
         use pantheon_exec::sandbox::TerminalProfile;
         let items = vec![
             Item::new("Restricted", TerminalProfile::Restricted.as_str())
@@ -2284,25 +2546,32 @@ pub mod setup_wizard {
             Item::new("Network", TerminalProfile::Network.as_str())
                 .desc(TerminalProfile::Network.description()),
         ];
-        let chrome = Chrome::part("Setup").status(status.to_string());
-        crate::prompt::pick_with(chrome, items)
+        let chrome = Chrome::part("Setup")
+            .question("Choose a sandbox profile")
+            .subtitle(probe_line.to_string());
+        crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", 1)
     }
 
-    /// A failed probe: the cause in the status line, the fix on the
+    /// A failed backend probe: the cause as the subtitle, the fix on the
     /// retry row, and an explicit keep-anyway so a broken backend is a
-    /// choice, not an accident.
-    fn pick_sandbox_probe_failed(
-        probe: &pantheon_exec::sandbox::BubblewrapProbe,
+    /// choice, not an accident. Three fixed rows in a compact modal, no
+    /// filter hint.
+    fn pick_backend_probe_failed(
+        reason_line: &str,
+        retry_fix: &str,
+        keep_label: &str,
+        keep_desc: &str,
     ) -> Option<String> {
         let items = vec![
-            Item::new("Fix it and retry the probe", "retry").desc(probe.short_fix()),
+            Item::new("Fix it and retry the probe", "retry").desc(retry_fix.to_string()),
             Item::new("Use the direct backend instead", "direct")
                 .desc("commands run without isolation"),
-            Item::new("Keep bubblewrap anyway", "keep")
-                .desc("shell calls will fail until the sandbox is fixed"),
+            Item::new(keep_label, "keep").desc(keep_desc.to_string()),
         ];
-        let chrome = Chrome::part("Setup").status(first_sentence(&probe.reason).to_string());
-        crate::prompt::pick_with(chrome, items)
+        let chrome = Chrome::part("Setup")
+            .question("Backend check failed")
+            .subtitle(reason_line.to_string());
+        crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", 0)
     }
 
     /// The provider picker. `router` is filtered out of the selectable
@@ -3655,11 +3924,113 @@ pub mod setup_wizard {
         }
 
         #[test]
-        fn sandbox_choice_defaults_to_bubblewrap_workspace() {
+        fn sandbox_choice_defaults_to_local() {
             use super::SandboxChoice;
             let choice = SandboxChoice::default();
-            assert_eq!(choice.backend, "bubblewrap");
-            assert_eq!(choice.profile.as_deref(), Some("workspace"));
+            assert_eq!(choice.backend, "direct");
+            assert_eq!(choice.profile.as_deref(), None);
+            assert_eq!(choice.docker_image, None);
+            assert_eq!(choice.ssh_host, None);
+            assert_eq!(choice.ssh_port, None);
+        }
+
+        #[test]
+        fn backend_screen_lists_local_first_with_the_radio_on_it() {
+            use super::sandbox_backend_items;
+            let (items, initial) = sandbox_backend_items(None, true, true);
+            assert_eq!(items.len(), 4, "no Keep row on a fresh install");
+            assert_eq!(items[0].label, "Local");
+            assert_eq!(items[0].value, "direct");
+            assert_eq!(items[0].desc, "Run commands directly on this machine");
+            assert_eq!(items[0].radio, Some(true), "Local is the fresh default");
+            assert_eq!(items[1].label, "Bubblewrap");
+            assert_eq!(items[1].radio, Some(false));
+            assert_eq!(items[2].label, "Docker");
+            assert!(items[2].enabled, "Docker is a real backend now");
+            assert_eq!(items[2].radio, Some(false));
+            assert_eq!(items[3].label, "SSH");
+            assert!(items[3].enabled, "SSH is a real backend now");
+            assert_eq!(items[3].radio, Some(false));
+            assert_eq!(initial, 0, "cursor starts on Local");
+        }
+
+        #[test]
+        fn backend_screen_tags_unavailable_backends_not_installed() {
+            use super::sandbox_backend_items;
+            // Neither binary on PATH: both rows disabled with the tag,
+            // so a backend that fails on first use cannot be picked.
+            let (items, _) = sandbox_backend_items(None, false, false);
+            assert!(!items[1].enabled);
+            assert_eq!(items[1].tag, "not installed");
+            assert!(!items[2].enabled);
+            assert_eq!(items[2].tag, "not installed");
+            // SSH is always selectable: whether a host answers is probed
+            // after the host is typed, not from the list.
+            assert!(items[3].enabled);
+            // Docker present, bwrap missing: only the bwrap row is tagged.
+            let (items, _) = sandbox_backend_items(None, false, true);
+            assert!(!items[1].enabled);
+            assert_eq!(items[1].tag, "not installed");
+            assert!(items[2].enabled);
+        }
+
+        #[test]
+        fn backend_screen_on_a_rerun_marks_the_saved_backend_and_offers_keep() {
+            use super::sandbox_backend_items;
+            let (items, initial) = sandbox_backend_items(Some("bubblewrap"), true, true);
+            assert_eq!(items.len(), 5, "Keep row appears on a rerun");
+            assert_eq!(
+                items[1].radio,
+                Some(true),
+                "saved Bubblewrap carries the radio"
+            );
+            assert_eq!(items[0].radio, Some(false));
+            let keep = &items[4];
+            assert_eq!(keep.label, "Keep current (bubblewrap)");
+            assert_eq!(keep.value, "keep");
+            assert_eq!(keep.radio, None, "Keep has no radio of its own");
+            assert_eq!(initial, 4, "cursor starts on Keep current");
+        }
+
+        #[test]
+        fn backend_screen_rerun_with_local_saved_marks_local() {
+            use super::sandbox_backend_items;
+            let (items, initial) = sandbox_backend_items(Some("direct"), true, true);
+            assert_eq!(items[0].radio, Some(true));
+            assert_eq!(items[4].label, "Keep current (local)");
+            assert_eq!(initial, 4);
+        }
+
+        #[test]
+        fn backend_screen_rerun_with_docker_or_ssh_saved_marks_it() {
+            use super::sandbox_backend_items;
+            let (items, initial) = sandbox_backend_items(Some("docker"), true, true);
+            assert_eq!(items[2].radio, Some(true));
+            assert_eq!(items[4].label, "Keep current (docker)");
+            assert_eq!(initial, 4);
+            let (items, initial) = sandbox_backend_items(Some("ssh"), true, true);
+            assert_eq!(items[3].radio, Some(true));
+            assert_eq!(items[4].label, "Keep current (ssh)");
+            assert_eq!(initial, 4);
+        }
+
+        #[test]
+        fn ssh_host_parses_an_optional_port() {
+            use super::parse_ssh_host;
+            assert_eq!(
+                parse_ssh_host("user@host"),
+                Some(("user@host".to_string(), None))
+            );
+            assert_eq!(
+                parse_ssh_host("user@host:2222"),
+                Some(("user@host".to_string(), Some(2222)))
+            );
+            assert_eq!(
+                parse_ssh_host("  user@host:22  "),
+                Some(("user@host".to_string(), Some(22)))
+            );
+            assert_eq!(parse_ssh_host(""), None);
+            assert_eq!(parse_ssh_host("   "), None);
         }
 
         /// A fresh data dir per test, unique per process so parallel
@@ -3691,6 +4062,9 @@ pub mod setup_wizard {
                 custom_provider: None,
                 sandbox_backend: backend.map(str::to_string),
                 sandbox_profile: profile.map(str::to_string),
+                sandbox_docker_image: None,
+                sandbox_ssh_host: None,
+                sandbox_ssh_port: None,
                 skipped_tools: Vec::new(),
                 skipped_stt: false,
                 skipped_tts: false,
@@ -3712,12 +4086,40 @@ pub mod setup_wizard {
         }
 
         #[test]
+        fn run_setup_writes_docker_and_ssh_settings() {
+            let dir = test_data_dir("sandbox-docker");
+            let mut answers = sandbox_answers(Some("docker"), None);
+            answers.sandbox_docker_image = Some("myimage:1".into());
+            let cfg = crate::setup::run_setup(&dir, answers);
+            let saved = cfg.sandbox.clone().expect("[sandbox] is written");
+            assert_eq!(saved.backend.as_deref(), Some("docker"));
+            assert_eq!(saved.docker_image.as_deref(), Some("myimage:1"));
+            assert_eq!(saved.ssh_host, None);
+            let reloaded = crate::config::Config::load(&dir).expect("config loads");
+            assert_eq!(reloaded.sandbox, cfg.sandbox);
+
+            let dir = test_data_dir("sandbox-ssh");
+            let mut answers = sandbox_answers(Some("ssh"), None);
+            answers.sandbox_ssh_host = Some("user@remote".into());
+            answers.sandbox_ssh_port = Some(2222);
+            let cfg = crate::setup::run_setup(&dir, answers);
+            let saved = cfg.sandbox.clone().expect("[sandbox] is written");
+            assert_eq!(saved.backend.as_deref(), Some("ssh"));
+            assert_eq!(saved.ssh_host.as_deref(), Some("user@remote"));
+            assert_eq!(saved.ssh_port, Some(2222));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
         fn run_setup_without_a_sandbox_answer_keeps_the_existing_section() {
             let dir = test_data_dir("sandbox-keep");
             let existing = crate::config::Config {
                 sandbox: Some(crate::config::SandboxSection {
                     backend: Some("bubblewrap".into()),
                     profile: Some("restricted".into()),
+                    docker_image: None,
+                    ssh_host: None,
+                    ssh_port: None,
                 }),
                 ..Default::default()
             };

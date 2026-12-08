@@ -445,6 +445,195 @@ fn sandbox_unavailable_msg(boundary: &super::ExecutionBoundary, failure: Option<
     detail
 }
 
+/// The `docker run` argv for one terminal command: one fresh container
+/// per command, removed when it exits (`--rm`), the workspace mounted at
+/// its own path so relative and absolute workspace paths both work, a
+/// private `/tmp`, and the caller's network flag as `--network none`.
+/// The container runs as the operator's uid/gid, so files it creates in
+/// the workspace are owned by the operator, not by root. Restricted
+/// mounts the workspace read-only and the container filesystem with it.
+/// Returns `None` when no `docker` binary is on PATH: the caller fails
+/// closed instead of inventing a container.
+///
+/// What it does not do: the workspace is the only host path visible
+/// inside the container (plus `/tmp`), and a command killed by the
+/// wall-clock timeout can leave its container running until the command
+/// itself ends, after which `--rm` removes it. The daemon is checked by
+/// [`build_transport_checked`] before this runs, so a missing daemon
+/// never reaches a spawn.
+fn docker_command(
+    profile: &SandboxProfile,
+    program: &str,
+    args: &[&str],
+    cwd: &str,
+    image: &str,
+    extra_env: &[(String, String)],
+) -> Option<Command> {
+    let docker = find_binary("docker")?;
+    let mut cmd = Command::new(docker);
+    cmd.arg("run").arg("--rm");
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        cmd.arg("-u").arg(format!("{uid}:{gid}"));
+    }
+    let writable = profile.writable_paths.iter().any(|p| p == cwd);
+    if writable {
+        cmd.arg("-v").arg(format!("{cwd}:{cwd}"));
+    } else {
+        cmd.arg("-v").arg(format!("{cwd}:{cwd}:ro"));
+        cmd.arg("--read-only");
+    }
+    cmd.arg("-w").arg(cwd);
+    cmd.arg("--tmpfs").arg("/tmp");
+    if !profile.network {
+        cmd.arg("--network").arg("none");
+    }
+    for (k, v) in extra_env {
+        cmd.arg("-e").arg(format!("{k}={v}"));
+    }
+    cmd.arg(image);
+    cmd.arg(program);
+    cmd.args(args);
+    Some(cmd)
+}
+
+/// The `ssh` argv for one terminal command: a single remote string, so
+/// the remote shell runs exactly the program and arguments given, with
+/// the workspace directory changed into first and the caller's extra
+/// variables assigned in front. `BatchMode` means no password prompt
+/// ever: a host that needs one fails instead of hanging. Returns `None`
+/// when no host is configured or no `ssh` binary is on PATH: the caller
+/// fails closed instead of running the command locally.
+///
+/// The remote directory must exist under the same path: the SSH backend
+/// is for a remote host that holds the same checkout, and a missing
+/// directory fails the command with the remote shell's own error.
+fn ssh_command(
+    program: &str,
+    args: &[&str],
+    cwd: &str,
+    host: &str,
+    port: Option<u16>,
+    extra_env: &[(String, String)],
+) -> Option<Command> {
+    use super::terminal::shell_quote;
+    let ssh = find_binary("ssh")?;
+    let mut remote = format!("cd {} &&", shell_quote(cwd));
+    for (k, v) in extra_env {
+        remote.push_str(&format!(" {}={}", k, shell_quote(v)));
+    }
+    remote.push(' ');
+    remote.push_str(&shell_quote(program));
+    for arg in args {
+        remote.push(' ');
+        remote.push_str(&shell_quote(arg));
+    }
+    let mut cmd = Command::new(ssh);
+    cmd.arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10");
+    if let Some(port) = port {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    cmd.arg(host);
+    cmd.arg(remote);
+    Some(cmd)
+}
+
+/// The fail-closed gate for a terminal command whose backend is Docker
+/// or SSH: the backend is probed first (cached 60s), and an unavailable
+/// backend refuses with the probe's reason instead of running the
+/// command anywhere else. With the direct fallback opted in, an
+/// unavailable backend runs directly on the host, the same opt-in the
+/// bwrap path honors, and the result reports it as unisolated.
+fn build_transport_checked(
+    profile: &SandboxProfile,
+    program: &str,
+    args: &[&str],
+    cwd: &str,
+    extra_env: &[(String, String)],
+) -> Result<(Command, bool), PantheonError> {
+    use super::terminal::{check_remote_backend, TerminalBackend};
+    let (backend, _, settings) = super::terminal::terminal_config_full();
+    let (ok, reason) = check_remote_backend();
+    if !ok {
+        if !direct_fallback_allowed(profile) {
+            return Err(berr(
+                "SANDBOX_UNAVAILABLE",
+                format!(
+                    "terminal backend {} unavailable and direct fallback not opted in \
+                     (set PANTHEON_SANDBOX_FALLBACK=allow or allow_direct_fallback); \
+                     refusing to run unsandboxed: {}",
+                    backend.as_str(),
+                    reason
+                ),
+                false,
+            ));
+        }
+        let mut cmd = direct_command(program, args, cwd);
+        scrub_child_env(&mut cmd);
+        #[cfg(unix)]
+        confine_child(&mut cmd, profile);
+        return Ok((cmd, false));
+    }
+    let built = match backend {
+        TerminalBackend::Docker => docker_command(
+            profile,
+            program,
+            args,
+            cwd,
+            &settings.docker_image,
+            extra_env,
+        ),
+        TerminalBackend::Ssh => ssh_command(
+            program,
+            args,
+            cwd,
+            settings.ssh_host.as_deref().unwrap_or(""),
+            settings.ssh_port,
+            extra_env,
+        ),
+        _ => None,
+    };
+    match built {
+        Some(mut cmd) => {
+            // The transport command carries its own isolation, so the
+            // child-env scrub still applies to the local client process:
+            // host secrets never reach the docker or ssh client either.
+            // rlimits apply to the client, not the remote process.
+            scrub_child_env(&mut cmd);
+            #[cfg(unix)]
+            confine_child(&mut cmd, profile);
+            Ok((cmd, true))
+        }
+        None => {
+            let reason = super::terminal::backend_unavailable_reason()
+                .unwrap_or_else(|| "terminal backend unavailable".to_string());
+            if !direct_fallback_allowed(profile) {
+                return Err(berr(
+                    "SANDBOX_UNAVAILABLE",
+                    format!(
+                        "terminal backend {} unavailable and direct fallback not opted in \
+                         (set PANTHEON_SANDBOX_FALLBACK=allow or allow_direct_fallback); \
+                         refusing to run unsandboxed: {}",
+                        backend.as_str(),
+                        reason
+                    ),
+                    false,
+                ));
+            }
+            let mut cmd = direct_command(program, args, cwd);
+            scrub_child_env(&mut cmd);
+            #[cfg(unix)]
+            confine_child(&mut cmd, profile);
+            Ok((cmd, false))
+        }
+    }
+}
+
 /// Build a sandboxed command and enforce the fail-closed contract.
 ///
 /// [`build_sandboxed`] is best-effort by construction: when the boundary's
@@ -464,6 +653,37 @@ pub fn build_sandboxed_checked(
     args: &[&str],
     cwd: &str,
 ) -> Result<(Command, bool), PantheonError> {
+    build_sandboxed_checked_with_env(profile, program, args, cwd, &[])
+}
+
+/// [`build_sandboxed_checked`] plus explicitly named extra env vars for
+/// the child. On the bwrap path the vars are applied by the caller after
+/// this returns, exactly as before. On a Docker or SSH backend they are
+/// folded into the transport command itself (`-e` flags, remote
+/// assignments), because a variable set on the local docker or ssh
+/// client never reaches the container or the remote host.
+fn build_sandboxed_checked_with_env(
+    profile: &SandboxProfile,
+    program: &str,
+    args: &[&str],
+    cwd: &str,
+    extra_env: &[(String, String)],
+) -> Result<(Command, bool), PantheonError> {
+    // A terminal command under a Docker or SSH backend never takes the
+    // bwrap path: the transport is the boundary, and the bwrap probe
+    // below would only refuse a command that Docker or SSH can run.
+    // Every other profile keeps the bwrap boundary whatever the terminal
+    // backend is, so skill scripts, MCP servers and plugin runners are
+    // unaffected by this choice.
+    if profile.terminal_transport {
+        use super::terminal::TerminalBackend;
+        if matches!(
+            super::terminal::terminal_config().0,
+            TerminalBackend::Docker | TerminalBackend::Ssh
+        ) {
+            return build_transport_checked(profile, program, args, cwd, extra_env);
+        }
+    }
     let builder = build_sandboxed(profile, program, args, cwd);
     let sandboxed = builder.get_program().to_string_lossy() != program;
     let needs_wrapper = !matches!(profile.boundary, super::ExecutionBoundary::InProcess);
@@ -1294,11 +1514,22 @@ pub fn run_sandboxed_with_spawn_hook_and_env(
     let timeout_ms = profile.wall_clock_ms;
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
 
-    let (mut builder, sandboxed) = build_sandboxed_checked(profile, program, args, cwd)?;
+    let (mut builder, sandboxed) =
+        build_sandboxed_checked_with_env(profile, program, args, cwd, extra_env)?;
     // Named extras go in after every scrub path, so both the wrapped and
-    // the direct-fallback command get exactly the same variables.
-    for (k, v) in extra_env {
-        builder.env(k, v);
+    // the direct-fallback command get exactly the same variables. On a
+    // Docker or SSH backend they are already inside the transport command
+    // (see `build_sandboxed_checked_with_env`): setting them on the local
+    // client as well would not reach the container or the remote host.
+    let remote = profile.terminal_transport
+        && matches!(
+            super::terminal::terminal_config().0,
+            super::terminal::TerminalBackend::Docker | super::terminal::TerminalBackend::Ssh
+        );
+    if !remote {
+        for (k, v) in extra_env {
+            builder.env(k, v);
+        }
     }
 
     let mut child = builder
@@ -1468,8 +1699,6 @@ mod sandbox_escape_tests {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     /// Serializes tests that mutate process-global state (the
     /// `PANTHEON_SANDBOX_PATH` lookup hook, sentinel env vars).
-    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// S1 (logged-only): the `PANTHEON_SANDBOX_FALLBACK=allow` opt-in
     /// must announce itself exactly once per process. This module never
     /// sets the real env var (other tests rely on the fail-closed
@@ -1477,7 +1706,7 @@ mod sandbox_escape_tests {
     #[test]
     fn env_var_fallback_opt_in_is_flagged_once() {
         // Shares ENV_FALLBACK_WARNED with the once-primitive test below.
-        let _guard = ENV_GUARD.lock().unwrap();
+        let _guard = crate::sandbox::test_env_guard();
         assert!(!env_fallback_allows(&None));
         assert!(!env_fallback_allows(&Some("deny".to_string())));
         ENV_FALLBACK_WARNED.store(false, Ordering::SeqCst);
@@ -1502,7 +1731,7 @@ mod sandbox_escape_tests {
     /// announcement, every later one is silent.
     #[test]
     fn env_fallback_warning_message_is_once_per_process() {
-        let _guard = ENV_GUARD.lock().unwrap();
+        let _guard = crate::sandbox::test_env_guard();
         ENV_FALLBACK_WARNED.store(false, Ordering::SeqCst);
         assert!(env_fallback_warn_msg().is_some());
         assert!(env_fallback_warn_msg().is_none());
@@ -1522,7 +1751,7 @@ mod sandbox_escape_tests {
 
     #[test]
     fn fallback_warning_fires_when_bubblewrap_selected_and_env_fallback_on() {
-        let _guard = ENV_GUARD.lock().unwrap();
+        let _guard = crate::sandbox::test_env_guard();
         let cwd = scratch_cwd("warn-bubblewrap");
         let empty = std::env::temp_dir().join(format!(
             "pantheon-sb-empty-{}-{}",
@@ -1567,7 +1796,7 @@ mod sandbox_escape_tests {
 
     #[test]
     fn no_fallback_warning_when_direct_backend_is_selected() {
-        let _guard = ENV_GUARD.lock().unwrap();
+        let _guard = crate::sandbox::test_env_guard();
         let cwd = scratch_cwd("warn-direct");
         let empty = std::env::temp_dir().join(format!(
             "pantheon-sb-empty-{}-{}",
@@ -1614,7 +1843,7 @@ mod sandbox_escape_tests {
 
     #[test]
     fn sandbox_selected_and_fallback_off_fails_closed_with_no_warning() {
-        let _guard = ENV_GUARD.lock().unwrap();
+        let _guard = crate::sandbox::test_env_guard();
         let cwd = scratch_cwd("warn-failclosed");
         let empty = std::env::temp_dir().join(format!(
             "pantheon-sb-empty-{}-{}",
@@ -1674,6 +1903,354 @@ mod sandbox_escape_tests {
         let mut profile = crate::sandbox::level::profile_for(SandboxLevel::VeryHigh);
         profile.allow_direct_fallback = true;
         assert!(direct_fallback_allowed(&profile));
+    }
+
+    // -- terminal transport (Docker / SSH) -------------------------------
+    //
+    // The stub binaries below stand in for a real daemon and a real
+    // remote host: they answer probes and execute the transported
+    // command locally, so the argv construction and the fail-closed
+    // gate are testable on a machine with neither installed.
+
+    /// Write an executable stub binary `name` into a fresh temp dir and
+    /// return the dir. The caller prepends it to PATH.
+    fn stub_bin_dir(tag: &str, name: &str, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-sb-stub-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), script).unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// A stub `docker`: `info` and `image inspect` succeed, `run`
+    /// strips the docker options and the image, then executes the
+    /// remaining program locally.
+    const DOCKER_STUB: &str = "#!/bin/sh\nif [ \"$1\" = \"info\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ]; then exit 0; fi\nshift\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -u|-v|-w|--tmpfs|--network|-e) shift 2 ;;\n    --rm|--read-only) shift ;;\n    *) break ;;\n  esac\ndone\nshift\nexec \"$@\"\n";
+
+    /// A stub `ssh`: a probe (`true` as the last argument) succeeds,
+    /// anything else is executed as a remote command locally.
+    const SSH_STUB: &str = "#!/bin/sh\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\nif [ \"$last\" = \"true\" ]; then exit 0; fi\nsh -c \"$last\"\n";
+
+    /// Prepend `dir` to PATH, returning the old value for restore.
+    fn prepend_path(dir: &std::path::Path) -> std::ffi::OsString {
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let mut next = std::ffi::OsString::from(dir);
+        next.push(":");
+        next.push(&old);
+        std::env::set_var("PATH", &next);
+        old
+    }
+
+    /// Point both lookups at the stub dir: PATH prepended (so the stub's
+    /// own `sh` still resolves) and `PANTHEON_SANDBOX_PATH` set (so the
+    /// probe and the runner resolve the stub even while a parallel test
+    /// replaces PATH). Returns both old values for restore.
+    fn stub_path_env(dir: &std::path::Path) -> (std::ffi::OsString, Option<std::ffi::OsString>) {
+        let old_path = prepend_path(dir);
+        let old_sandbox = std::env::var_os("PANTHEON_SANDBOX_PATH");
+        std::env::set_var("PANTHEON_SANDBOX_PATH", dir);
+        (old_path, old_sandbox)
+    }
+
+    fn restore_path_env(saved: (std::ffi::OsString, Option<std::ffi::OsString>)) {
+        let (old_path, old_sandbox) = saved;
+        std::env::set_var("PATH", &old_path);
+        match old_sandbox {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_PATH", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_PATH"),
+        }
+    }
+
+    fn restore_terminal_backend() {
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Bubblewrap,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        std::env::remove_var("PANTHEON_SANDBOX_BACKEND");
+        std::env::remove_var("PANTHEON_SANDBOX_PROFILE");
+        std::env::remove_var("PANTHEON_SANDBOX_DOCKER_IMAGE");
+        std::env::remove_var("PANTHEON_SSH_HOST");
+        std::env::remove_var("PANTHEON_SSH_PORT");
+    }
+
+    /// A shell-tool profile for a transport test: writable workspace,
+    /// no network, routed through the terminal backend.
+    fn transport_profile(cwd: &str) -> SandboxProfile {
+        let mut profile = crate::sandbox::level::profile_for(SandboxLevel::High);
+        profile.network = false;
+        profile.terminal_transport = true;
+        profile.writable_paths = vec![cwd.to_string()];
+        profile
+    }
+
+    #[test]
+    fn docker_backend_builds_a_container_command() {
+        let _guard = crate::sandbox::test_env_guard();
+        let cwd = scratch_cwd("docker-build");
+        let dir = stub_bin_dir("docker-build", "docker", DOCKER_STUB);
+        let path_env = stub_path_env(&dir);
+        let settings = crate::sandbox::TerminalSettings {
+            docker_image: "transport-build:1".to_string(),
+            ..Default::default()
+        };
+        crate::sandbox::apply_terminal_config_full(
+            crate::sandbox::TerminalBackend::Docker,
+            crate::sandbox::TerminalProfile::Workspace,
+            settings,
+        );
+        let profile = transport_profile(&cwd);
+        let out = build_sandboxed_checked_with_env(
+            &profile,
+            "sh",
+            &["-c", "echo hi"],
+            &cwd,
+            &[("FOO".to_string(), "bar".to_string())],
+        );
+        restore_path_env(path_env);
+        restore_terminal_backend();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cmd, sandboxed) = out.expect("a working docker backend must build");
+        assert!(sandboxed, "a container run is isolated");
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        assert!(program.ends_with("docker"), "program was {program}");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"run".to_string()), "args: {args:?}");
+        assert!(args.contains(&"--rm".to_string()), "args: {args:?}");
+        assert!(args.contains(&"--network".to_string()), "args: {args:?}");
+        assert!(args.contains(&"none".to_string()), "args: {args:?}");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-v" && w[1] == format!("{cwd}:{cwd}")),
+            "workspace must be mounted writable: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "-e" && w[1] == "FOO=bar"),
+            "extra env must reach the container: {args:?}"
+        );
+        assert!(
+            args.contains(&"transport-build:1".to_string()),
+            "args: {args:?}"
+        );
+        assert!(args.contains(&"sh".to_string()), "args: {args:?}");
+        assert!(args.contains(&"echo hi".to_string()), "args: {args:?}");
+    }
+
+    #[test]
+    fn docker_backend_runs_a_command_end_to_end() {
+        let _guard = crate::sandbox::test_env_guard();
+        let cwd = scratch_cwd("docker-run");
+        let dir = stub_bin_dir("docker-run", "docker", DOCKER_STUB);
+        let path_env = stub_path_env(&dir);
+        let settings = crate::sandbox::TerminalSettings {
+            docker_image: "transport-run:1".to_string(),
+            ..Default::default()
+        };
+        crate::sandbox::apply_terminal_config_full(
+            crate::sandbox::TerminalBackend::Docker,
+            crate::sandbox::TerminalProfile::Workspace,
+            settings,
+        );
+        let profile = transport_profile(&cwd);
+        let out = run_sandboxed_with_spawn_hook_and_env(
+            &profile,
+            "sh",
+            &["-c", "echo hello"],
+            &cwd,
+            None,
+            &[],
+        );
+        restore_path_env(path_env);
+        restore_terminal_backend();
+        let _ = std::fs::remove_dir_all(&dir);
+        let result = out.expect("a working docker backend must run");
+        assert!(result.sandboxed, "a container run is isolated");
+        assert_eq!(result.output.trim(), "hello");
+        assert_eq!(result.exit_code, 0);
+    }
+
+    #[test]
+    fn ssh_backend_builds_a_remote_command() {
+        let _guard = crate::sandbox::test_env_guard();
+        let cwd = scratch_cwd("ssh-build");
+        let dir = stub_bin_dir("ssh-build", "ssh", SSH_STUB);
+        let path_env = stub_path_env(&dir);
+        let settings = crate::sandbox::TerminalSettings {
+            ssh_host: Some("user@remote".to_string()),
+            ssh_port: Some(2222),
+            ..Default::default()
+        };
+        crate::sandbox::apply_terminal_config_full(
+            crate::sandbox::TerminalBackend::Ssh,
+            crate::sandbox::TerminalProfile::Workspace,
+            settings,
+        );
+        let profile = transport_profile(&cwd);
+        let out = build_sandboxed_checked_with_env(
+            &profile,
+            "sh",
+            &["-c", "echo hi"],
+            &cwd,
+            &[("FOO".to_string(), "bar".to_string())],
+        );
+        restore_path_env(path_env);
+        restore_terminal_backend();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cmd, sandboxed) = out.expect("a working ssh backend must build");
+        assert!(sandboxed, "a remote run is isolated");
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        assert!(program.ends_with("ssh"), "program was {program}");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"user@remote".to_string()), "args: {args:?}");
+        assert!(args.contains(&"2222".to_string()), "args: {args:?}");
+        assert!(
+            args.contains(&"BatchMode=yes".to_string()),
+            "args: {args:?}"
+        );
+        let remote = args.last().expect("ssh takes one remote command");
+        assert!(
+            remote.starts_with(&format!("cd '{cwd}' &&")),
+            "remote must start in the workspace: {remote}"
+        );
+        assert!(remote.contains("FOO='bar'"), "extra env: {remote}");
+        assert!(remote.contains("'sh'"), "program: {remote}");
+        assert!(remote.contains("'echo hi'"), "command: {remote}");
+    }
+
+    #[test]
+    fn ssh_backend_runs_a_command_end_to_end() {
+        let _guard = crate::sandbox::test_env_guard();
+        let cwd = scratch_cwd("ssh-run");
+        let dir = stub_bin_dir("ssh-run", "ssh", SSH_STUB);
+        let path_env = stub_path_env(&dir);
+        let settings = crate::sandbox::TerminalSettings {
+            ssh_host: Some("user@remote".to_string()),
+            ..Default::default()
+        };
+        crate::sandbox::apply_terminal_config_full(
+            crate::sandbox::TerminalBackend::Ssh,
+            crate::sandbox::TerminalProfile::Workspace,
+            settings,
+        );
+        let profile = transport_profile(&cwd);
+        let out = run_sandboxed_with_spawn_hook_and_env(
+            &profile,
+            "sh",
+            &["-c", "echo hello"],
+            &cwd,
+            None,
+            &[],
+        );
+        restore_path_env(path_env);
+        restore_terminal_backend();
+        let _ = std::fs::remove_dir_all(&dir);
+        let result = out.expect("a working ssh backend must run");
+        assert!(result.sandboxed, "a remote run is isolated");
+        assert_eq!(result.output.trim(), "hello");
+        assert_eq!(result.exit_code, 0);
+    }
+
+    #[test]
+    fn docker_backend_fails_closed_when_the_daemon_is_down() {
+        let _guard = crate::sandbox::test_env_guard();
+        let cwd = scratch_cwd("docker-down");
+        // A docker that refuses everything: the daemon is down.
+        let dir = stub_bin_dir("docker-down", "docker", "#!/bin/sh\nexit 1\n");
+        let path_env = stub_path_env(&dir);
+        let settings = crate::sandbox::TerminalSettings {
+            docker_image: "transport-down:1".to_string(),
+            ..Default::default()
+        };
+        crate::sandbox::apply_terminal_config_full(
+            crate::sandbox::TerminalBackend::Docker,
+            crate::sandbox::TerminalProfile::Workspace,
+            settings,
+        );
+        let profile = transport_profile(&cwd);
+        let out = build_sandboxed_checked_with_env(&profile, "sh", &["-c", "true"], &cwd, &[]);
+        restore_path_env(path_env);
+        restore_terminal_backend();
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = out.expect_err("a down daemon must fail closed");
+        assert!(
+            err.to_string().contains("SANDBOX_UNAVAILABLE"),
+            "expected SANDBOX_UNAVAILABLE, got: {err}"
+        );
+        assert!(err.to_string().contains("daemon"), "got: {err}");
+    }
+
+    #[test]
+    fn ssh_backend_fails_closed_without_a_host() {
+        let _guard = crate::sandbox::test_env_guard();
+        let cwd = scratch_cwd("ssh-nohost");
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Ssh,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
+        let profile = transport_profile(&cwd);
+        let out = build_sandboxed_checked_with_env(&profile, "sh", &["-c", "true"], &cwd, &[]);
+        restore_terminal_backend();
+        let err = out.expect_err("no host must fail closed");
+        assert!(
+            err.to_string().contains("SANDBOX_UNAVAILABLE"),
+            "expected SANDBOX_UNAVAILABLE, got: {err}"
+        );
+        assert!(err.to_string().contains("no SSH host"), "got: {err}");
+    }
+
+    #[test]
+    fn non_terminal_profiles_keep_the_bwrap_boundary() {
+        let _guard = crate::sandbox::test_env_guard();
+        let cwd = scratch_cwd("docker-notransport");
+        let dir = stub_bin_dir("docker-notransport", "docker", DOCKER_STUB);
+        let path_env = stub_path_env(&dir);
+        let settings = crate::sandbox::TerminalSettings {
+            docker_image: "transport-ignored:1".to_string(),
+            ..Default::default()
+        };
+        crate::sandbox::apply_terminal_config_full(
+            crate::sandbox::TerminalBackend::Docker,
+            crate::sandbox::TerminalProfile::Workspace,
+            settings,
+        );
+        // terminal_transport stays false: a skill script, MCP server or
+        // plugin runner, not a terminal command.
+        let profile = crate::sandbox::level::profile_for(SandboxLevel::High);
+        let out = build_sandboxed_checked(&profile, "true", &[], &cwd);
+        restore_path_env(path_env);
+        restore_terminal_backend();
+        let _ = std::fs::remove_dir_all(&dir);
+        match out {
+            Ok((cmd, _)) => {
+                let program = cmd.get_program().to_string_lossy().into_owned();
+                assert!(
+                    !program.ends_with("docker"),
+                    "a non-terminal profile must not take the docker path: {program}"
+                );
+            }
+            Err(err) => {
+                // bwrap fails closed on this machine (no user namespace):
+                // that refusal is the bwrap path, not a docker refusal.
+                assert!(
+                    err.to_string().contains("SANDBOX_UNAVAILABLE"),
+                    "expected the bwrap fail-closed refusal, got: {err}"
+                );
+                assert!(
+                    !err.to_string().contains("docker"),
+                    "must not be a docker refusal: {err}"
+                );
+            }
+        }
     }
 
     /// One choke point for every degraded spawn: the MCP client and the
@@ -1758,7 +2335,7 @@ mod sandbox_escape_tests {
     /// cannot run, and the payload's output never arrived (audit REL-01).
     #[test]
     fn wrapper_less_probe_is_not_a_success() {
-        let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::sandbox::test_env_guard();
         let profile = medium_profile();
         let cwd = scratch_cwd("nowrapper");
         let saved = std::env::var_os("PANTHEON_SANDBOX_PATH");
@@ -1826,7 +2403,7 @@ mod sandbox_escape_tests {
         // Serialized with the PANTHEON_SANDBOX_PATH mutator below: the
         // wrapper lookup must see the real PATH here.
         require_isolated_process!();
-        let _g = ENV_GUARD.lock().unwrap();
+        let _g = crate::sandbox::test_env_guard();
         let cwd = scratch_cwd("netns");
         let r = run_sandboxed(&medium_profile(), "readlink", &["/proc/self/ns/net"], &cwd)
             .expect("sandboxed run works");
@@ -1850,7 +2427,7 @@ mod sandbox_escape_tests {
     #[test]
     fn unshare_confines_writes_to_sandbox_root() {
         require_isolated_process!();
-        let _g = ENV_GUARD.lock().unwrap();
+        let _g = crate::sandbox::test_env_guard();
         let cwd = scratch_cwd("fswrite");
         let probe = format!(
             "sb-probe-{}-{}",
@@ -1899,7 +2476,7 @@ mod sandbox_escape_tests {
     /// bwrap.
     #[test]
     fn veryhigh_without_bwrap_fails_closed() {
-        let _g = ENV_GUARD.lock().unwrap();
+        let _g = crate::sandbox::test_env_guard();
         let dir = std::env::temp_dir().join(format!(
             "pantheon-sb-test-{}-{}-nopath",
             std::process::id(),
@@ -1933,7 +2510,7 @@ mod sandbox_escape_tests {
     #[test]
     fn sandboxed_child_env_is_scrubbed() {
         require_isolated_process!();
-        let _g = ENV_GUARD.lock().unwrap();
+        let _g = crate::sandbox::test_env_guard();
         let sentinel = format!(
             "PANTHEON_SANDBOX_TEST_SENTINEL_{}",
             SEQ.fetch_add(1, Ordering::SeqCst)

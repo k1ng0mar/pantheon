@@ -2023,18 +2023,31 @@ pub struct RuntimeSection {
 /// `[sandbox]`: the terminal backend and profile for model-run
 /// shell/terminal commands (see `pantheon_exec::sandbox::terminal`).
 /// Absent = bubblewrap / workspace. `backend` is `bubblewrap` (fail
-/// closed when bwrap cannot start) or `direct` (explicit operator
-/// opt-in to run commands on the host without isolation). `profile` is
+/// closed when bwrap cannot start), `direct` (explicit operator
+/// opt-in to run commands on the host without isolation), `docker`
+/// (one `docker run` per command in `docker_image`, fail closed when
+/// the daemon or image is unavailable) or `ssh` (commands run on
+/// `ssh_host`, fail closed when the host is unreachable). `profile` is
 /// `restricted` (read-only, loopback only), `workspace` (writable,
-/// loopback only) or `network` (writable, host network). Unknown
-/// values read as the defaults, never as a wider permission: a typo
-/// must not silently widen what runs.
+/// loopback only) or `network` (writable, host network), and only
+/// applies to the bubblewrap backend: the profile screen is skipped
+/// for every other backend. Unknown values read as the defaults, never
+/// as a wider permission: a typo must not silently widen what runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The image Docker commands run in. Absent = `ubuntu:24.04`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_image: Option<String>,
+    /// The host SSH commands run on, `user@host`. Absent = no host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    /// The SSH port. Absent = the client's default (22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
 }
 
 fn default_max_concurrent_turns() -> u32 {

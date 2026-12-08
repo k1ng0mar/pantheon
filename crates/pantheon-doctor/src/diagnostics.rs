@@ -1449,9 +1449,11 @@ pub mod checks {
         // The operator's chosen backend + profile, from `[sandbox]`.
         // Absent or unknown reads as the defaults (bubblewrap /
         // workspace): a typo must never silently widen what runs.
-        let (backend, profile) = pantheon_api::config::Config::load(&ctx.data_dir)
+        let sandbox_section = pantheon_api::config::Config::load(&ctx.data_dir)
             .ok()
-            .and_then(|c| c.sandbox)
+            .and_then(|c| c.sandbox);
+        let (backend, profile) = sandbox_section
+            .as_ref()
             .map(|sandbox| {
                 (
                     sandbox
@@ -1485,6 +1487,59 @@ pub mod checks {
             .with_details(format!(
                 "{configured}; bwrap is not consulted under this backend"
             ))];
+        }
+        // Docker backend: the daemon and the image are the boundary. A
+        // down daemon or a missing image fails closed exactly like a
+        // missing bwrap, so doctor reports the probe's own reason.
+        if backend == pantheon_exec::sandbox::TerminalBackend::Docker {
+            let image = sandbox_section
+                .as_ref()
+                .and_then(|s| s.docker_image.clone())
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "ubuntu:24.04".to_string());
+            let probe = pantheon_exec::sandbox::probe_docker(&image);
+            if probe.ok {
+                return vec![Finding::passed(
+                    "security.exec_sandbox",
+                    Subsystem::Security,
+                    "docker terminal backend selected: daemon reachable, image present",
+                )
+                .with_details(format!("{configured}; image {image}"))];
+            }
+            return vec![Finding::failed(
+                "security.exec_sandbox",
+                Subsystem::Security,
+                Severity::Warning,
+                probe.reason.clone(),
+                "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of contained",
+                "fix the Docker backend, or pick another terminal backend in setup",
+            )
+            .with_details(configured.clone())];
+        }
+        // SSH backend: the remote host is the boundary. An unreachable
+        // host or a refused login fails closed, so doctor reports the
+        // probe's own reason.
+        if backend == pantheon_exec::sandbox::TerminalBackend::Ssh {
+            let host = sandbox_section.as_ref().and_then(|s| s.ssh_host.clone());
+            let port = sandbox_section.as_ref().and_then(|s| s.ssh_port);
+            let probe = pantheon_exec::sandbox::probe_ssh(host.as_deref(), port);
+            if probe.ok {
+                return vec![Finding::passed(
+                    "security.exec_sandbox",
+                    Subsystem::Security,
+                    "ssh terminal backend selected: remote host answered",
+                )
+                .with_details(configured)];
+            }
+            return vec![Finding::failed(
+                "security.exec_sandbox",
+                Subsystem::Security,
+                Severity::Warning,
+                probe.reason.clone(),
+                "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of running locally",
+                "fix the SSH backend, or pick another terminal backend in setup",
+            )
+            .with_details(configured.clone())];
         }
         // No namespace backend exists outside Linux: `unshare`/`bwrap` are Linux
         // mechanisms, so "install bubblewrap" is wrong advice on macOS and Windows (audit
@@ -2352,6 +2407,9 @@ pub mod checks {
                 sandbox: Some(pantheon_api::config::SandboxSection {
                     backend: Some("direct".into()),
                     profile: Some("workspace".into()),
+                    docker_image: None,
+                    ssh_host: None,
+                    ssh_port: None,
                 }),
                 ..Default::default()
             };
@@ -2367,6 +2425,55 @@ pub mod checks {
             let details = f[0].details.clone().unwrap_or_default();
             assert!(details.contains("backend direct"), "{details}");
             assert!(details.contains("profile workspace"), "{details}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exec_sandbox_reports_a_docker_backend_that_cannot_run() {
+            // The image name is deliberately one nobody has pulled, so
+            // this warns on any machine: no docker, a down daemon, or a
+            // missing image all fail closed the same way.
+            let dir = temp_dir("sandbox-docker");
+            let cfg = pantheon_api::config::Config {
+                sandbox: Some(pantheon_api::config::SandboxSection {
+                    backend: Some("docker".into()),
+                    profile: None,
+                    docker_image: Some("pantheon-test-no-such-image:1".into()),
+                    ssh_host: None,
+                    ssh_port: None,
+                }),
+                ..Default::default()
+            };
+            cfg.save(&dir).expect("seed config saves");
+            let f = check_exec_sandbox(&ctx_in(&dir));
+            assert_eq!(f.len(), 1);
+            assert!(matches!(f[0].status, CheckStatus::Failed), "{:?}", f[0]);
+            assert!(f[0].summary.contains("docker"), "{}", f[0].summary);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exec_sandbox_reports_an_ssh_backend_without_a_host() {
+            let dir = temp_dir("sandbox-ssh");
+            let cfg = pantheon_api::config::Config {
+                sandbox: Some(pantheon_api::config::SandboxSection {
+                    backend: Some("ssh".into()),
+                    profile: None,
+                    docker_image: None,
+                    ssh_host: None,
+                    ssh_port: None,
+                }),
+                ..Default::default()
+            };
+            cfg.save(&dir).expect("seed config saves");
+            let f = check_exec_sandbox(&ctx_in(&dir));
+            assert_eq!(f.len(), 1);
+            assert!(matches!(f[0].status, CheckStatus::Failed), "{:?}", f[0]);
+            assert!(
+                f[0].summary.contains("no SSH host configured"),
+                "{}",
+                f[0].summary
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 

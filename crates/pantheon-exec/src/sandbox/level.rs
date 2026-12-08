@@ -64,6 +64,13 @@ pub struct SandboxProfile {
     /// plugin and hook spawns set false, so fallback is manifest-only.
     #[serde(default = "default_allow_env_fallback")]
     pub allow_env_fallback: bool,
+    /// this profile runs a terminal command: when the operator's chosen
+    /// terminal backend is Docker or SSH, the runner executes the command
+    /// through that backend instead of the bwrap boundary. Only the shell
+    /// tool sets this; skill scripts, MCP servers and plugin runners keep
+    /// the bwrap boundary whatever the terminal backend is.
+    #[serde(default)]
+    pub terminal_transport: bool,
     /// seccomp filter in the child. namespaces decide what it can see, seccomp
     /// decides what it can ask the kernel to do - a namespace-confined process
     /// can still call ptrace/bpf/userfaultfd/keyctl, and that's the way out.
@@ -119,6 +126,7 @@ pub fn profile_for(level: SandboxLevel) -> SandboxProfile {
             hidden_paths: Vec::new(),
             allow_direct_fallback: false,
             allow_env_fallback: true,
+            terminal_transport: false,
         },
         SandboxLevel::Medium => SandboxProfile {
             level,
@@ -135,6 +143,7 @@ pub fn profile_for(level: SandboxLevel) -> SandboxProfile {
             hidden_paths: Vec::new(),
             allow_direct_fallback: false,
             allow_env_fallback: true,
+            terminal_transport: false,
         },
         SandboxLevel::High => SandboxProfile {
             level,
@@ -151,6 +160,7 @@ pub fn profile_for(level: SandboxLevel) -> SandboxProfile {
             hidden_paths: Vec::new(),
             allow_direct_fallback: false,
             allow_env_fallback: true,
+            terminal_transport: false,
         },
         SandboxLevel::VeryHigh => SandboxProfile {
             level,
@@ -169,6 +179,7 @@ pub fn profile_for(level: SandboxLevel) -> SandboxProfile {
             hidden_paths: Vec::new(),
             allow_direct_fallback: false,
             allow_env_fallback: true,
+            terminal_transport: false,
         },
     }
 }

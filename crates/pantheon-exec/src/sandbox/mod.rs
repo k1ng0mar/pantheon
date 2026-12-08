@@ -25,10 +25,29 @@ pub use runner::{
     run_sandboxed_with_spawn_hook_and_env, SandboxResult,
 };
 pub use terminal::{
-    apply_terminal_config, effective_shell_network, effective_shell_network_for, probe_bubblewrap,
-    sandbox_backend_selected, sandbox_backend_selected_for, shell_writable_paths,
-    shell_writable_paths_for, terminal_config, BubblewrapProbe, TerminalBackend, TerminalProfile,
+    apply_terminal_config, apply_terminal_config_full, binary_on_path, bwrap_found,
+    check_remote_backend, docker_found, effective_shell_network, effective_shell_network_for,
+    probe_bubblewrap, probe_docker, probe_ssh, sandbox_backend_selected,
+    sandbox_backend_selected_for, shell_writable_paths, shell_writable_paths_for, ssh_found,
+    terminal_config, terminal_config_full, BubblewrapProbe, TerminalBackend, TerminalProfile,
+    TerminalSettings,
 };
+
+/// Serializes tests that mutate process-global sandbox state: the
+/// `CONFIGURED` terminal backend, the `PANTHEON_SANDBOX_*` env vars,
+/// and PATH. The terminal and runner test modules share this one lock:
+/// two separate locks would still race each other, because both
+/// modules read and write the same globals.
+#[cfg(test)]
+pub(crate) static TEST_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`TEST_ENV_GUARD`], tolerating a poisoned lock: an environment
+/// test that fails (no user namespace on this machine) panics while
+/// holding it, and the next test must still be able to run.
+#[cfg(test)]
+pub(crate) fn test_env_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 use pantheon_api::capability::Capability;
 use serde::{Deserialize, Serialize};

@@ -1027,6 +1027,11 @@ pub mod builtins {
         if backend == pantheon_exec::sandbox::TerminalBackend::Direct {
             sandbox.allow_direct_fallback = true;
         }
+        // The shell tool is the terminal-backend surface: when the
+        // operator chose Docker or SSH, this profile is what routes the
+        // command through that backend instead of the bwrap boundary.
+        // Every other profile keeps the bwrap boundary.
+        sandbox.terminal_transport = true;
         let home = pantheon_exec::sandbox::home_dir();
         sandbox.hidden_paths = pantheon_exec::sandbox::sensitive_paths(
             &pantheon_api::data_dir::resolve(),

@@ -87,7 +87,25 @@ pub mod render {
 
     /// The wizard's panel, drawn, and the rects it leaves: the answers header,
     /// the body, the note line (zero height when there is nothing to say) and
-    /// the keys footer.
+    /// the keys footer. A screen with a question gets its two-line heading
+    /// between the header and the body.
+    /// How many terminal lines the question block needs at `body_width`
+    /// columns: the question on one line, the subtitle wrapped under it.
+    /// A long probe reason wraps instead of clipping mid-word, and the
+    /// modal grows to fit it.
+    fn question_block_height(chrome: &Chrome, body_width: u16) -> u16 {
+        if chrome.question.is_empty() {
+            return 0;
+        }
+        let width = body_width.max(1) as usize;
+        let subtitle_lines = if chrome.subtitle.is_empty() {
+            0
+        } else {
+            (chrome.subtitle.chars().count().div_ceil(width)).max(1) as u16
+        };
+        1 + subtitle_lines
+    }
+
     fn draw_wizard_frame(
         f: &mut ratatui::Frame,
         area: Rect,
@@ -97,14 +115,29 @@ pub mod render {
         let panel = wizard_box(&c.part);
         let inner = panel.inner(area);
         f.render_widget(panel, area);
-        let [head, body, status, foot] = Layout::vertical([
+        let question_lines = question_block_height(c, inner.width);
+        let [head, question, body, status, foot] = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(question_lines),
             Constraint::Min(1),
             Constraint::Length(if c.status.is_empty() { 0 } else { 1 }),
             Constraint::Length(1),
         ])
         .areas(inner);
         f.render_widget(Paragraph::new(answers_line(c)), head);
+        if question_lines > 0 {
+            let lines = vec![
+                Line::from(Span::styled(
+                    c.question.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    c.subtitle.clone(),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), question);
+        }
         (head, body, status, foot)
     }
 
@@ -113,8 +146,10 @@ pub mod render {
     /// `set_visible_rows` from asking for rows the draw will clip.
     fn wizard_body_rect(area: Rect, c: &Chrome) -> Rect {
         let inner = wizard_box(&c.part).inner(area);
-        let [_head, body, _status, _foot] = Layout::vertical([
+        let question_lines = question_block_height(c, inner.width);
+        let [_head, _question, body, _status, _foot] = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(question_lines),
             Constraint::Min(1),
             Constraint::Length(if c.status.is_empty() { 0 } else { 1 }),
             Constraint::Length(1),
@@ -158,11 +193,23 @@ pub mod render {
         if !r.marker.is_empty() {
             head.push(Span::raw(format!("{} ", r.marker)));
         }
-        head.push(Span::raw(if r.selected {
-            "● ".to_string()
-        } else {
-            "  ".to_string()
-        }));
+        match r.radio {
+            // A radio row shows two separate states: the cursor (›) is what
+            // the user is hovering over, the radio ((●)/(○)) is what is
+            // currently saved. A row with no radio keeps the old cursor-only
+            // marker, so every other list draws exactly as before.
+            Some(active) => {
+                head.push(Span::raw(if r.selected { "› " } else { "  " }));
+                head.push(Span::raw(if active { "(●) " } else { "(○) " }));
+            }
+            None => {
+                head.push(Span::raw(if r.selected {
+                    "● ".to_string()
+                } else {
+                    "  ".to_string()
+                }));
+            }
+        }
         let pad = label_width.saturating_sub(r.label.chars().count());
         let label_style = if r.selected {
             Style::default()
@@ -192,13 +239,17 @@ pub mod render {
             return line;
         }
         // Grey the whole row and say why, rather than letting the user pick it
-        // and hit a silent refusal.
+        // and hit a silent refusal. When the row already carries a tag
+        // ("not installed"), the tag is the reason and "(unavailable)"
+        // would only wrap the row onto a second line in a compact modal.
         let mut spans: Vec<Span<'static>> = line
             .spans
             .into_iter()
             .map(|s| Span::styled(s.content, dim))
             .collect();
-        spans.push(Span::styled("  (unavailable)", dim));
+        if r.tag.is_empty() {
+            spans.push(Span::styled("  (unavailable)", dim));
+        }
         Line::from(spans)
     }
 
@@ -280,8 +331,76 @@ pub mod render {
         );
     }
 
+    /// A compact modal rect: at most 68 wide, centered in `area`, exactly
+    /// `content_height` tall (borders included) unless the terminal is
+    /// shorter, in which case it takes the whole height. Pure, so the
+    /// geometry is unit-testable without a terminal.
+    fn compact_modal_rect(area: Rect, content_height: u16) -> Rect {
+        let width = if area.width <= 24 {
+            area.width
+        } else {
+            (area.width - 2).min(68)
+        };
+        let height = content_height.min(area.height).max(1);
+        Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        )
+    }
+
+    /// How many terminal lines the rows need inside a compact modal of
+    /// `body_width` columns. A row's wrapped line count is the ceiling of
+    /// its rendered width over the body width, so a long description on a
+    /// phone costs two lines and the modal grows instead of clipping.
+    fn compact_rows_height(rows: &[Row], body_width: u16) -> u16 {
+        if rows.is_empty() {
+            return 1;
+        }
+        let width = body_width.max(1) as usize;
+        let label_width = rows
+            .iter()
+            .filter(|r| !r.header)
+            .map(|r| r.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(28)
+            .min(body_width.saturating_sub(20).max(8) as usize);
+        rows.iter()
+            .map(|r| {
+                let line = row_line(r, label_width);
+                let chars: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+                chars.div_ceil(width).max(1) as u16
+            })
+            .sum()
+    }
+
     pub fn draw_select(f: &mut ratatui::Frame, area: Rect, s: &mut Select) {
-        let body = body_rect(area, s.chrome.as_ref());
+        // A compact screen draws its panel as a modal sized tightly to its
+        // rows, not stretched over the whole terminal: the modal rect is
+        // computed from the rows first, then the list is drawn into it.
+        // The full area is cleared first so no previous screen shows
+        // through around the modal.
+        let draw_area = match (s.compact, s.chrome.as_ref()) {
+            (true, Some(chrome)) => {
+                let width = if area.width <= 24 {
+                    area.width
+                } else {
+                    (area.width - 2).min(68)
+                };
+                let body_width = width.saturating_sub(2);
+                let rows = crate::widget::select_rows(s);
+                let rows_height = compact_rows_height(&rows, body_width);
+                let question_lines = question_block_height(chrome, body_width);
+                let status_lines = if chrome.status.is_empty() { 0 } else { 1 };
+                let content_height = 2 + 1 + question_lines + rows_height + status_lines + 1;
+                f.render_widget(Clear, area);
+                compact_modal_rect(area, content_height)
+            }
+            _ => area,
+        };
+        let body = body_rect(draw_area, s.chrome.as_ref());
         s.list.set_visible_rows(body.height.max(1) as usize);
         let rows = crate::widget::select_rows(s);
         let note = note_line(
@@ -292,7 +411,7 @@ pub mod render {
         );
         draw_list(
             f,
-            area,
+            draw_area,
             s.chrome.as_ref(),
             &s.title,
             &s.hint,
@@ -454,6 +573,242 @@ pub mod render {
 
             let plain = Chrome::part("Agent · model");
             assert_eq!(body_rect(area, Some(&plain)).height, 8);
+        }
+    }
+
+    #[cfg(test)]
+    mod compact_select_tests {
+        use super::*;
+        use crate::widget::{rows_for, Item, ListState, Select};
+        use ratatui::{backend::TestBackend, Terminal};
+
+        fn line_text(line: &Line<'static>) -> String {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        }
+
+        fn backend_rows() -> Vec<Row> {
+            let mut state = ListState::new(vec![
+                Item::new("Local", "direct")
+                    .desc("Run commands directly on this machine")
+                    .radio(true),
+                Item::new("Bubblewrap", "bubblewrap")
+                    .desc("Isolated Linux user-namespace sandbox")
+                    .radio(false),
+                Item::new("Docker", "docker")
+                    .desc("Isolated container environment")
+                    .radio(false),
+            ]);
+            state.clamp();
+            rows_for(&state, None)
+        }
+
+        /// Cursor and saved state are separate glyphs: the selected row
+        /// carries ›, the saved row carries (●), and a row can show one
+        /// without the other.
+        #[test]
+        fn radio_rows_show_cursor_and_saved_state_separately() {
+            let rows = backend_rows();
+            assert_eq!(rows.len(), 3);
+            // Row 0 is selected (cursor) and saved (radio on).
+            assert!(line_text(&row_line(&rows[0], 10)).starts_with("› (●) Local"));
+            // Row 1 is neither selected nor saved.
+            assert!(line_text(&row_line(&rows[1], 10)).starts_with("  (○) Bubblewrap"));
+            // A row that is saved but not hovered shows the radio with no cursor.
+            let mut saved = rows[1].clone();
+            saved.radio = Some(true);
+            assert!(line_text(&row_line(&saved, 10)).starts_with("  (●) Bubblewrap"));
+            // A row with no radio keeps the old cursor-only marker.
+            let mut plain = rows[0].clone();
+            plain.radio = None;
+            assert!(line_text(&row_line(&plain, 10)).starts_with("● Local"));
+            let mut plain_idle = rows[1].clone();
+            plain_idle.radio = None;
+            assert!(line_text(&row_line(&plain_idle, 10)).starts_with("  Bubblewrap"));
+        }
+
+        /// A disabled row with a tag ("not installed") does not also
+        /// get "(unavailable)": the tag is the reason, and the extra
+        /// suffix would wrap the row onto a second line in a compact
+        /// modal. A disabled row with no tag still says so.
+        #[test]
+        fn disabled_rows_with_a_tag_skip_the_unavailable_suffix() {
+            let mut state = ListState::new(vec![
+                Item::new("Docker", "docker")
+                    .disabled()
+                    .tag("not installed"),
+                Item::new("Old", "old").disabled(),
+            ]);
+            state.clamp();
+            let rows = rows_for(&state, None);
+            let docker = line_text(&row_line(&rows[0], 6));
+            assert!(docker.contains("[not installed]"), "{docker}");
+            assert!(!docker.contains("(unavailable)"), "{docker}");
+            let old = line_text(&row_line(&rows[1], 6));
+            assert!(old.contains("(unavailable)"), "{old}");
+        }
+
+        /// The modal is sized to its rows: on a 120-column terminal it is
+        /// at most 68 wide and far shorter than the terminal, and on a
+        /// 40-column phone it fits the width with room to spare.
+        #[test]
+        fn compact_modal_is_sized_to_its_rows_not_the_terminal() {
+            let desktop = compact_modal_rect(Rect::new(0, 0, 120, 40), 10);
+            assert_eq!(desktop.width, 68, "desktop modal caps at 68: {desktop:?}");
+            assert_eq!(
+                desktop.height, 10,
+                "modal height is its content: {desktop:?}"
+            );
+            assert_eq!(desktop.y, 15, "modal is vertically centered: {desktop:?}");
+            let phone = compact_modal_rect(Rect::new(0, 0, 40, 20), 10);
+            assert_eq!(phone.width, 38, "phone modal leaves a margin: {phone:?}");
+            assert_eq!(phone.height, 10);
+            let tiny = compact_modal_rect(Rect::new(0, 0, 20, 10), 12);
+            assert_eq!(
+                tiny.height, 10,
+                "a short terminal caps the height: {tiny:?}"
+            );
+        }
+
+        /// A long description wraps instead of clipping: the same rows
+        /// cost more lines on a phone than on a desktop.
+        #[test]
+        fn compact_rows_height_wraps_on_narrow_terminals() {
+            let rows = backend_rows();
+            let desktop = compact_rows_height(&rows, 66);
+            let phone = compact_rows_height(&rows, 36);
+            assert!(
+                phone > desktop,
+                "phone {phone} must exceed desktop {desktop}"
+            );
+            assert_eq!(desktop, 3, "one line per row on a desktop: {desktop}");
+            assert_eq!(compact_rows_height(&[], 40), 1, "empty list is one line");
+        }
+
+        /// A long subtitle wraps instead of clipping: the whole probe
+        /// reason stays readable, and the modal grows to fit it.
+        #[test]
+        fn long_subtitle_wraps_instead_of_clipping() {
+            let backend = TestBackend::new(40, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let chrome = Chrome::part("Setup")
+                .question("Backend check failed")
+                .subtitle(
+                    "ssh to user@remote failed: kex_exchange_identification: \
+                     read: Connection reset by peer",
+                );
+            let mut select = Select::new(
+                "setup",
+                vec![
+                    Item::new("Fix it and retry the probe", "retry")
+                        .desc("check the host, the port, and the key, then retry"),
+                    Item::new("Use the direct backend instead", "direct")
+                        .desc("commands run without isolation"),
+                ],
+            )
+            .hint("↑↓ move · enter select · esc back".to_string())
+            .chrome(chrome)
+            .compact();
+            terminal
+                .draw(|f| draw_select(f, f.area(), &mut select))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let mut lines: Vec<String> = Vec::new();
+            for y in 0..24 {
+                let mut line = String::new();
+                for x in 0..40 {
+                    line.push_str(buffer[(x, y)].symbol());
+                }
+                lines.push(line.trim_end().to_string());
+            }
+            let joined = lines.join(" ");
+            assert!(
+                joined.contains("Connection reset by peer"),
+                "full probe reason must survive: {lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("Fix it and retry the probe")),
+                "rows must still fit below the wrapped subtitle: {lines:?}"
+            );
+        }
+
+        /// The compact select draws a tight modal on a real backend: at
+        /// 120 columns the rows sit in a centered box with blank space
+        /// above and below, and at 40 columns the box still fits.
+        #[test]
+        fn compact_select_draws_a_tight_modal_at_40_66_and_120_cols() {
+            for width in [40u16, 66, 120] {
+                let backend = TestBackend::new(width, 24);
+                let mut terminal = Terminal::new(backend).unwrap();
+                let chrome = Chrome::part("Setup")
+                    .question("Select terminal backend")
+                    .subtitle("Choose where shell and terminal commands execute.");
+                let mut select = Select::new(
+                    "setup",
+                    vec![
+                        Item::new("Local", "direct")
+                            .desc("Run commands directly on this machine")
+                            .radio(true),
+                        Item::new("Bubblewrap", "bubblewrap")
+                            .desc("Isolated Linux user-namespace sandbox")
+                            .radio(false),
+                        Item::new("Docker", "docker")
+                            .desc("Isolated container environment")
+                            .radio(false),
+                        Item::new("SSH", "ssh")
+                            .desc("Run commands on a remote host")
+                            .radio(false),
+                    ],
+                )
+                .hint("↑↓ move · enter select · esc back".to_string())
+                .chrome(chrome)
+                .compact();
+                terminal
+                    .draw(|f| draw_select(f, f.area(), &mut select))
+                    .unwrap();
+                let buffer = terminal.backend().buffer().clone();
+                let mut lines: Vec<String> = Vec::new();
+                for y in 0..24 {
+                    let mut line = String::new();
+                    for x in 0..width {
+                        line.push_str(buffer[(x, y)].symbol());
+                    }
+                    lines.push(line.trim_end().to_string());
+                }
+                // The question is drawn, and the modal does not fill the
+                // terminal: the first and last rows are blank.
+                assert!(
+                    lines.iter().any(|l| l.contains("Select terminal backend")),
+                    "question missing at {width} cols"
+                );
+                assert!(
+                    lines.first().map(|l| l.trim().is_empty()).unwrap_or(false),
+                    "top row must be blank above the modal at {width} cols: {:?}",
+                    lines.first()
+                );
+                assert!(
+                    lines.last().map(|l| l.trim().is_empty()).unwrap_or(false),
+                    "bottom row must be blank below the modal at {width} cols"
+                );
+                // No row mentions filtering: the hint has no filter key.
+                assert!(
+                    !lines.iter().any(|l| l.contains("type to filter")),
+                    "filter hint must be gone at {width} cols"
+                );
+                // The rows themselves are all visible, cursor on Local.
+                assert!(
+                    lines.iter().any(|l| l.contains("› (●) Local")),
+                    "cursor + radio missing at {width} cols"
+                );
+                assert!(
+                    lines.iter().any(|l| l.contains("(○) SSH")),
+                    "SSH row missing"
+                );
+            }
         }
     }
 
@@ -686,6 +1041,11 @@ pub mod widget {
         /// shows a flat list of matches. Only the provider picker uses
         /// headers today; every other list passes plain rows.
         pub header: bool,
+        /// Radio state for a single-choice screen that shows what is
+        /// currently saved, separate from the cursor: `Some(true)` is the
+        /// active option `(●)`, `Some(false)` an inactive one `(○)`.
+        /// `None` is every other list: no radio is drawn.
+        pub radio: Option<bool>,
     }
 
     impl Item {
@@ -701,6 +1061,7 @@ pub mod widget {
                 // silent: Enter on a provider list did nothing.
                 enabled: true,
                 header: false,
+                radio: None,
             }
         }
         /// A section header row. Value is never submitted: the cursor
@@ -726,6 +1087,13 @@ pub mod widget {
         }
         pub fn disabled(mut self) -> Self {
             self.enabled = false;
+            self
+        }
+
+        /// Mark this row's radio state: `true` is the currently saved
+        /// option `(●)`, `false` an inactive one `(○)`.
+        pub fn radio(mut self, active: bool) -> Self {
+            self.radio = Some(active);
             self
         }
 
@@ -761,6 +1129,13 @@ pub mod widget {
         /// One dim line under the body: a warning, a skipped id, why the list
         /// is short. Empty for a screen with nothing to add.
         pub status: String,
+        /// The question this screen asks, drawn bold above the rows with
+        /// `subtitle` dim under it. Empty on every screen that has no
+        /// question of its own: the wizard's other screens lead with the
+        /// part name and the answers row.
+        pub question: String,
+        /// One dim line under `question`.
+        pub subtitle: String,
     }
 
     impl Chrome {
@@ -778,6 +1153,17 @@ pub mod widget {
 
         pub fn status(mut self, s: impl Into<String>) -> Self {
             self.status = s.into();
+            self
+        }
+
+        /// The question this screen asks, with `subtitle` under it.
+        pub fn question(mut self, q: impl Into<String>) -> Self {
+            self.question = q.into();
+            self
+        }
+
+        pub fn subtitle(mut self, s: impl Into<String>) -> Self {
+            self.subtitle = s.into();
             self
         }
     }
@@ -1028,6 +1414,11 @@ pub mod widget {
         pub list: ListState,
         /// The wizard's panel, answers row and note. `None` everywhere else.
         pub chrome: Option<Chrome>,
+        /// Draw the panel as a modal sized tightly to its rows, centered
+        /// in the terminal, instead of stretching the bordered panel over
+        /// the whole screen. Only the short single-question screens use
+        /// it; a long list still needs the full height.
+        pub compact: bool,
     }
 
     impl Select {
@@ -1038,7 +1429,14 @@ pub mod widget {
                 empty_reason: "(no matches)".into(),
                 list: ListState::new(items),
                 chrome: None,
+                compact: false,
             }
+        }
+
+        /// Draw the panel as a modal sized tightly to its rows.
+        pub fn compact(mut self) -> Self {
+            self.compact = true;
+            self
         }
 
         pub fn hint(mut self, h: impl Into<String>) -> Self {
@@ -1467,8 +1865,12 @@ pub mod widget {
         pub meta: String,
         pub selected: bool,
         pub enabled: bool,
-        /// A section header: drawn as a title line, never selected.
+        /// Section header: drawn as a title line, never selected.
         pub header: bool,
+        /// Radio state, copied from the item: `Some(true)` is the
+        /// currently saved option, `Some(false)` an inactive one,
+        /// `None` draws no radio.
+        pub radio: Option<bool>,
     }
 
     /// Build the drawable rows for any list-backed widget.
@@ -1503,6 +1905,7 @@ pub mod widget {
                     selected: start + row_offset == state.cursor(),
                     enabled: it.enabled,
                     header: it.header,
+                    radio: it.radio,
                 }
             })
             .collect()

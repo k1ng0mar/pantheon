@@ -3140,7 +3140,21 @@ impl Session {
                 .as_deref()
                 .and_then(pantheon_exec::sandbox::TerminalProfile::parse)
                 .unwrap_or_default();
-            pantheon_exec::sandbox::apply_terminal_config(backend, profile);
+            let mut settings = pantheon_exec::sandbox::TerminalSettings::default();
+            if let Some(image) = sandbox
+                .docker_image
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+            {
+                settings.docker_image = image.to_string();
+            }
+            if let Some(host) = sandbox.ssh_host.as_deref().filter(|v| !v.trim().is_empty()) {
+                settings.ssh_host = Some(host.to_string());
+            }
+            if let Some(port) = sandbox.ssh_port {
+                settings.ssh_port = Some(port);
+            }
+            pantheon_exec::sandbox::apply_terminal_config_full(backend, profile, settings);
         }
         let provider_timeout = {
             let env_ms = std::env::var("PANTHEON_HTTP_TIMEOUT_MS")
