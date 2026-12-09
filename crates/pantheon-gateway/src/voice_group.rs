@@ -1412,6 +1412,7 @@ pub mod realtime_voice {
         pub backend: String,
         pub model: String,
         pub voice: String,
+        pub transcription_model: String,
         api_key: SecretValue,
     }
 
@@ -1421,13 +1422,19 @@ pub mod realtime_voice {
                 .field("backend", &self.backend)
                 .field("model", &self.model)
                 .field("voice", &self.voice)
+                .field("transcription_model", &self.transcription_model)
                 .field("api_key", &"<redacted>")
                 .finish()
         }
     }
 
     impl RealtimeConfig {
-        pub fn openai(model: Option<&str>, voice: Option<&str>, api_key: SecretValue) -> Self {
+        pub fn openai(
+            model: Option<&str>,
+            voice: Option<&str>,
+            transcription_model: Option<&str>,
+            api_key: SecretValue,
+        ) -> Self {
             Self {
                 backend: "openai".into(),
                 model: model
@@ -1523,7 +1530,7 @@ pub mod realtime_voice {
                 "voice": cfg.voice,
                 "input_audio_format": "pcm16",
                 "output_audio_format": "pcm16",
-                "input_audio_transcription": {"model": "gpt-4o-mini-transcribe"},
+                "input_audio_transcription": {"model": cfg.transcription_model},
                 "turn_detection": null
             }
         })
