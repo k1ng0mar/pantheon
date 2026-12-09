@@ -694,7 +694,7 @@ impl SttProvider for HttpStt {
 /// OpenAI-compatible TTS over HTTP (`POST {base}/audio/speech`).
 ///
 /// Options: `provider` (catalog id or base URL, required), `model`
-/// (default `tts-1`), `voice` (default voice when the request has none).
+/// (default `gpt-4o-mini-tts`), `voice` (default voice when the request has none).
 /// Generic OpenAI-compatible TTS backend (currently OpenAI only).
 // NOTE: built from OpenAI docs, not live-tested.
 pub struct HttpTts {
