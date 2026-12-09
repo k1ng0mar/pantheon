@@ -1057,10 +1057,18 @@ pub mod model {
         // model and enough RAM before it can become the default. This keeps
         // a dead local endpoint from being saved as the default by accident.
         if choice.provider == "local" || choice.provider == "ollama" {
-            let base = choice
-                .base_url
-                .clone()
-                .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+            // No explicit base URL: resolve through the catalog, which
+            // honours `PANTHEON_OLLAMA_BASE_URL`, then `PANTHEON_BASE_LOCAL`,
+            // then the catalog entry. The constant is the last resort if the
+            // catalog has no row for the provider at all.
+            let base = choice.base_url.clone().unwrap_or_else(|| {
+                let resolved = catalog::base_url_for(&choice.provider);
+                if resolved.trim().is_empty() {
+                    catalog::DEFAULT_OLLAMA_BASE_URL.to_string()
+                } else {
+                    resolved
+                }
+            });
             let report = crate::ollama::check_local_models(&base);
             if !report.ready {
                 return Err(format!(

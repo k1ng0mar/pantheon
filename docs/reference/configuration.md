@@ -276,6 +276,11 @@ key_env  = "PANTHEON_KEY_MY_LLM"
 
 Written for you by `pantheon provider add` / `pantheon model`. Only model names you typed by hand are kept here.
 
+The built-in local provider (`local`, the Ollama daemon on
+`http://127.0.0.1:11434/v1`) takes its base URL from `PANTHEON_OLLAMA_BASE_URL`
+first, then the catalog row's `PANTHEON_BASE_LOCAL`, then the catalog entry;
+`provider = "ollama"` in `[model]` resolves to the same daemon.
+
 ## Server and speech
 
 ```toml

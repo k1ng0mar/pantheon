@@ -6,6 +6,16 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 
+/// Default base URL of a local Ollama daemon: the `local` catalog entry's
+/// endpoint, and the fallback the setup wizard probes when no base URL was
+/// given. One named constant, so the catalog entry and the code fallback can
+/// never drift apart (a test below pins the catalog row to this value).
+pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+
+/// Env override for the local Ollama daemon base URL. Beats the catalog's
+/// `PANTHEON_BASE_LOCAL` and the catalog entry itself; blank is ignored.
+pub const OLLAMA_BASE_URL_ENV: &str = "PANTHEON_OLLAMA_BASE_URL";
+
 /// Wire format a provider speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApiMode {
@@ -481,9 +491,30 @@ pub fn model_meta(provider_id: &str, model_id: &str) -> ModelMeta {
 /// itself (treated as a full base URL, legacy passthrough). May still contain
 /// `{var}` template placeholders; use [`resolve_base_url`] when building
 /// requests.
+///
+/// `local` and `ollama` are the same endpoint: the local Ollama daemon.
+/// `PANTHEON_OLLAMA_BASE_URL` wins for both, then the catalog row's own
+/// `base_env` (`PANTHEON_BASE_LOCAL`), then the catalog entry.
 pub fn base_url_for(provider_id: &str) -> String {
     let provider_id = &canonical_provider_id(provider_id);
-    if let Some(p) = provider(provider_id) {
+    let is_local = provider_id.eq_ignore_ascii_case("local")
+        || provider_id.eq_ignore_ascii_case("ollama");
+    if is_local {
+        if let Ok(u) = std::env::var(OLLAMA_BASE_URL_ENV) {
+            if !u.trim().is_empty() {
+                return u.trim().to_string();
+            }
+        }
+    }
+    // `ollama` is not a catalog id; resolve it through the `local` row so a
+    // saved `provider = "ollama"` reaches the daemon instead of erroring as
+    // an unknown provider.
+    let lookup_id = if provider_id.eq_ignore_ascii_case("ollama") {
+        "local"
+    } else {
+        provider_id.as_str()
+    };
+    if let Some(p) = provider(lookup_id) {
         if !p.base_env.is_empty() {
             if let Ok(u) = std::env::var(&p.base_env) {
                 if !u.is_empty() {
@@ -743,6 +774,16 @@ mod tests {
         // register their own rows.
         // ordinary ids pass through untouched
         assert_eq!(super::canonical_provider_id("openrouter"), "openrouter");
+    }
+
+    #[test]
+    fn local_catalog_row_matches_ollama_default_constant() {
+        // The `local` catalog entry IS the Ollama daemon default: if the
+        // YAML row ever moves, the code fallback in `save_choice` must move
+        // with it, so pin them together here.
+        let row = super::provider("local").expect("local catalog entry");
+        assert_eq!(row.base_url, super::DEFAULT_OLLAMA_BASE_URL);
+        assert_eq!(row.base_env, "PANTHEON_BASE_LOCAL");
     }
 
     #[test]
