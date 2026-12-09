@@ -24,7 +24,7 @@ use super::perplexity::{
     PerplexityProvider, DEFAULT_BASE_URL as PERPLEXITY_BASE, PERPLEXITY_API_KEY,
 };
 use super::provider::SearchProvider;
-use super::searxng::{SearxngProvider, DEFAULT_INSTANCE_URL, SEARXNG_URL};
+use super::searxng::{SearxngProvider, DEFAULT_INSTANCE_URL, PANTHEON_SEARXNG_URL};
 use super::tavily::{TavilyProvider, DEFAULT_BASE_URL as TAVILY_BASE};
 use super::tinyfish::{TinyFishProvider, DEFAULT_BASE_URL as TINYFISH_BASE, TINYFISH_API_KEY};
 use super::tools::TAVILY_API_KEY;
@@ -298,7 +298,7 @@ pub fn build_provider(
 
 /// env var carrying the SearXNG instance URL override, for the config layer
 pub fn searxng_url_env() -> &'static str {
-    SEARXNG_URL
+    PANTHEON_SEARXNG_URL
 }
 
 #[cfg(test)]

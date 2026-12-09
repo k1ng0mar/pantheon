@@ -1,6 +1,7 @@
 //! SearXNG `GET {instance}/search?q=...&format=json`. Self-hosted only:
 //! instance URL comes from config `[websearch] base_url` or the
-//! `SEARXNG_URL` env override (env wins). Do NOT point this at a public
+//! `PANTHEON_SEARXNG_URL` env override (env wins; the older `SEARXNG_URL`
+//! is still honoured as a fallback). Do NOT point this at a public
 //! instance — they bot-gate the JSON API (403/429) and silently break. No
 //! auth sent.
 //!
@@ -11,10 +12,25 @@ use super::error::SearchError;
 use super::http;
 use super::provider::{opt_str, SearchOptions, SearchProvider, SearchResult};
 
-/// env override for the instance URL (wins over config file)
+/// canonical env override for the instance URL (wins over config file)
+pub const PANTHEON_SEARXNG_URL: &str = "PANTHEON_SEARXNG_URL";
+/// older env override, still honoured when the canonical one is unset
 pub const SEARXNG_URL: &str = "SEARXNG_URL";
 /// last-resort default: stock SearXNG docker-compose port on localhost
 pub const DEFAULT_INSTANCE_URL: &str = "http://localhost:8080";
+
+/// Instance URL from the environment, if either env name is set and
+/// non-blank. `PANTHEON_SEARXNG_URL` wins over the legacy `SEARXNG_URL`.
+pub fn searxng_url_from_env() -> Option<String> {
+    for name in [PANTHEON_SEARXNG_URL, SEARXNG_URL] {
+        if let Ok(u) = std::env::var(name) {
+            if !u.trim().is_empty() {
+                return Some(u.trim().to_string());
+            }
+        }
+    }
+    None
+}
 
 /// self-hosted, takes an instance URL, no key
 pub struct SearxngProvider {

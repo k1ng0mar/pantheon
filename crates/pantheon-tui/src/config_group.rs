@@ -242,16 +242,15 @@ pub mod config {
         // by provider id at the use site, so one provider's URL can never
         // follow a provider switch into another provider's requests.
         cfg.base_urls = s.base_urls.clone();
-        // SearXNG chain, env wins: `SEARXNG_URL` > `[websearch.base_urls.searxng]`
-        // > legacy global `base_url` as a searxng-only shim. The env var never
-        // applies to other providers, and the shim is scoped to searxng alone. The
+        // SearXNG chain, env wins: `PANTHEON_SEARXNG_URL` (then legacy
+        // `SEARXNG_URL`) > `[websearch.base_urls.searxng]` > legacy global
+        // `base_url` as a searxng-only shim. The env var never applies to
+        // other providers, and the shim is scoped to searxng alone. The
         // session warns on a legacy value so operators move it, and the shim keeps
         // self-hosted instances working until they do.
         if cfg.provider.eq_ignore_ascii_case("searxng") {
-            if let Ok(u) = std::env::var(pantheon_web::websearch::searxng_url_env()) {
-                if !u.trim().is_empty() {
-                    cfg.base_urls.insert("searxng".to_string(), u);
-                }
+            if let Some(u) = pantheon_web::websearch::searxng_url_from_env() {
+                cfg.base_urls.insert("searxng".to_string(), u);
             } else if cfg
                 .base_urls
                 .get("searxng")

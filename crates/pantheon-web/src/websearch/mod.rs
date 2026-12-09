@@ -54,7 +54,10 @@ pub use registry::{
     all_providers, build_provider, default_key_env, provider_info, searxng_url_env, ProviderAuth,
     ProviderInfo,
 };
-pub use searxng::{SearxngProvider, DEFAULT_INSTANCE_URL, SEARXNG_URL};
+pub use searxng::{
+    SearxngProvider, DEFAULT_INSTANCE_URL, PANTHEON_SEARXNG_URL, SEARXNG_URL,
+    searxng_url_from_env,
+};
 pub use tavily::TavilyProvider;
 pub use tinyfish::{TinyFishProvider, TINYFISH_API_KEY};
 pub use tools::{
