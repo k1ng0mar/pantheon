@@ -4437,9 +4437,7 @@ pub mod agui {
                 .unwrap_or_else(|_| fatal_bad_flag("--port", &v, "a port number")),
             None => match std::env::var(config::SERVE_PORT_ENV) {
                 Ok(v) if !v.trim().is_empty() => v.trim().parse().unwrap_or_else(|_| {
-                    eprintln!(
-                        "serve: PANTHEON_SERVE_PORT expects a port number, got {v:?}"
-                    );
+                    eprintln!("serve: PANTHEON_SERVE_PORT expects a port number, got {v:?}");
                     std::process::exit(2);
                 }),
                 _ => config::server_port(server.as_ref()),

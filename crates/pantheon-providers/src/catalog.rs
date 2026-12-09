@@ -497,8 +497,8 @@ pub fn model_meta(provider_id: &str, model_id: &str) -> ModelMeta {
 /// `base_env` (`PANTHEON_BASE_LOCAL`), then the catalog entry.
 pub fn base_url_for(provider_id: &str) -> String {
     let provider_id = &canonical_provider_id(provider_id);
-    let is_local = provider_id.eq_ignore_ascii_case("local")
-        || provider_id.eq_ignore_ascii_case("ollama");
+    let is_local =
+        provider_id.eq_ignore_ascii_case("local") || provider_id.eq_ignore_ascii_case("ollama");
     if is_local {
         if let Ok(u) = std::env::var(OLLAMA_BASE_URL_ENV) {
             if !u.trim().is_empty() {
