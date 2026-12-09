@@ -613,6 +613,7 @@ pub mod live_voice {
                         crate::voice_group::realtime_voice::RealtimeConfig::openai(
                             limits.realtime_model.as_deref(),
                             limits.realtime_voice.as_deref(),
+                            limits.realtime_transcription_model.as_deref(),
                             key,
                         )
                     },
@@ -1397,6 +1398,10 @@ pub mod realtime_voice {
 
     const DEFAULT_MODEL: &str = "gpt-4o-realtime-preview";
     const DEFAULT_VOICE: &str = "alloy";
+    /// Realtime input-transcription model. Same id as the HTTP STT default,
+    /// taken from `pantheon_providers::voice` so the two can never drift
+    /// apart; `[voice] realtime_transcription_model` overrides it.
+    const DEFAULT_TRANSCRIPTION_MODEL: &str = pantheon_providers::voice::DEFAULT_STT_MODEL;
     const POLL: Duration = Duration::from_millis(20);
     const SAMPLE_RATE_CLIENT: u32 = 16_000;
     const SAMPLE_RATE_PROVIDER: u32 = 24_000;
@@ -1434,6 +1439,11 @@ pub mod realtime_voice {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(DEFAULT_VOICE)
+                    .to_string(),
+                transcription_model: transcription_model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_TRANSCRIPTION_MODEL)
                     .to_string(),
                 api_key,
             }

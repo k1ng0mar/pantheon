@@ -516,6 +516,18 @@ pub fn audio_mime(filename: &str) -> &'static str {
     }
 }
 
+/// Default STT model for OpenAI-wire providers (overridable via the
+/// `model` option). Also the realtime session's input-transcription
+/// default, via the gateway.
+pub const DEFAULT_STT_MODEL: &str = "gpt-4o-mini-transcribe";
+/// Default STT model for Groq (overridable via the `model` option).
+pub const DEFAULT_STT_MODEL_GROQ: &str = "whisper-large-v3-turbo";
+/// Default STT model for Mistral (overridable via the `model` option).
+pub const DEFAULT_STT_MODEL_MISTRAL: &str = "voxtral-mini-latest";
+/// Default TTS model for OpenAI-wire providers (overridable via the
+/// `model` option).
+pub const DEFAULT_TTS_MODEL: &str = "gpt-4o-mini-tts";
+
 /// Default STT model per OpenAI-wire provider (overridable via the
 /// `model` option). Groq and Mistral share `HttpStt`'s implementation:
 /// both endpoints accept OpenAI-shaped multipart (`file`, `model`,
@@ -530,9 +542,9 @@ pub fn audio_mime(filename: &str) -> &'static str {
 /// integrations do, and is kept here.)
 fn default_stt_model(provider: &str) -> &'static str {
     match provider {
-        "groq" => "whisper-large-v3-turbo",
-        "mistral" => "voxtral-mini-latest",
-        _ => "gpt-4o-mini-transcribe",
+        "groq" => DEFAULT_STT_MODEL_GROQ,
+        "mistral" => DEFAULT_STT_MODEL_MISTRAL,
+        _ => DEFAULT_STT_MODEL,
     }
 }
 
@@ -700,7 +712,7 @@ impl HttpTts {
         Ok(Self {
             provider: require_option(options, "provider")?.to_string(),
             model: options_get(options, "model")
-                .unwrap_or("gpt-4o-mini-tts")
+                .unwrap_or(DEFAULT_TTS_MODEL)
                 .to_string(),
             default_voice: options_get(options, "voice").map(String::from),
             api_key,
@@ -2597,7 +2609,7 @@ pub fn tts_backends() -> Vec<VoiceBackendInfo> {
                 VoiceSetupField {
                     key: "model",
                     prompt: "Model (gpt-4o-mini-tts, tts-1, tts-1-hd)",
-                    default: "gpt-4o-mini-tts",
+                    default: DEFAULT_TTS_MODEL,
                     required: false,
                 },
             ],

@@ -296,6 +296,10 @@ pub struct LiveVoiceSection {
     /// realtime model id. absent = `gpt-4o-realtime-preview`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime_model: Option<String>,
+    /// realtime input-transcription model id. absent =
+    /// `gpt-4o-mini-transcribe` (the same default as the HTTP STT path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime_transcription_model: Option<String>,
     /// provider voice id. absent = `alloy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime_voice: Option<String>,
@@ -310,6 +314,7 @@ impl Default for LiveVoiceSection {
             live_silence_timeout_ms: default_live_silence_timeout_ms(),
             realtime_backend: None,
             realtime_model: None,
+            realtime_transcription_model: None,
             realtime_voice: None,
         }
     }

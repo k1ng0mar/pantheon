@@ -316,6 +316,18 @@ args         = "--stdout -v {voice}"  # {voice}, {format} placeholders
 timeout_secs = "120"
 ```
 
+`[voice]` tunes the optional provider-native realtime backend (OpenAI
+realtime websocket, full-duplex audio); absent, the local STT -> agent ->
+TTS path above is used.
+
+```toml
+[voice]
+realtime_backend = "openai"
+realtime_model = "gpt-4o-realtime-preview"               # absent = this default
+realtime_transcription_model = "gpt-4o-mini-transcribe"  # absent = this default
+realtime_voice = "alloy"
+```
+
 - `command`: a local binary. STT reads the transcript from stdout
   (`{file}`, `{language}` placeholders); TTS takes text on stdin and audio
   on stdout (`{voice}`, `{format}`). Every run is wall-clock bounded.
