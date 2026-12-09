@@ -284,6 +284,11 @@ port = 18789
 host = "127.0.0.1"
 ```
 
+Port precedence for `pantheon serve`: `--port` beats `PANTHEON_SERVE_PORT`,
+which beats `[server] port`, which falls back to the built-in default 18789.
+A configured 0 ("auto") also resolves to 18789, so remotes and GenUI blob
+URLs always have a real address.
+
 `[stt]` / `[tts]` pick speech-to-text and text-to-speech backends. These are
 provider-plane services, never model-policy entries: absent = the surface
 simply has no speech capability.

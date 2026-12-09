@@ -11,16 +11,20 @@ pub mod agui {
     /// AG-UI dispatcher, bound to a data dir. Registers agui.send/grant/deny/
     /// cancel/frames/sign/serve_hint + artifact.put.
     pub fn dispatcher_for(data_dir: PathBuf) -> Dispatcher {
-        dispatcher_for_with_hint(data_dir, 18789)
+        dispatcher_for_with_hint(data_dir, pantheon_api::config::DEFAULT_SERVE_PORT)
     }
 
-    /// Use the real serving port: embedders get the default 18789, but a live
-    /// server must pass its own or `agui.serve_hint` points clients at the dev port.
+    /// Use the real serving port: embedders get the default serve port, but a
+    /// live server must pass its own or `agui.serve_hint` points clients at
+    /// the dev port.
     pub fn dispatcher_for_with_hint(data_dir: PathBuf, port: u16) -> Dispatcher {
         dispatcher_for_with_hint_and_base(
             data_dir,
             port,
-            format!("http://127.0.0.1:{port}/agui/blob"),
+            format!(
+                "http://{}:{port}/agui/blob",
+                pantheon_api::config::DEFAULT_SERVE_HOST
+            ),
         )
     }
 

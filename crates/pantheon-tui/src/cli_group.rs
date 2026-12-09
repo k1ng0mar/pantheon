@@ -4379,7 +4379,8 @@ pub mod agui {
                  --host is the canonical bind-address flag; --bind is accepted\n\
                  as an alias so `serve` and `dashboard` take the same flags.\n\
                  The [server] table in config.toml supplies defaults when the\n\
-                 flags are absent.\n\
+                 flags are absent. PANTHEON_SERVE_PORT overrides the [server]\n\
+                 port when --port is absent.\n\
                  \n\
                  The per-instance token prints at startup (or set\n\
                  PANTHEON_SERVE_TOKEN to pin it). Keep it on 127.0.0.1;\n\
@@ -4423,9 +4424,10 @@ pub mod agui {
             }
             i += 1;
         }
-        // Flags win, then `[server]`, then the built-in default. A flag that is
-        // present but unparseable is an error: silently binding 18789 after
-        // `--port abc` leaves the user talking to the wrong server.
+        // Flags win, then `PANTHEON_SERVE_PORT`, then `[server]`, then the
+        // built-in default. A flag that is present but unparseable is an
+        // error: silently binding the default after `--port abc` leaves the
+        // user talking to the wrong server; the same holds for a bad env value.
         let dir = data_dir();
         let file_cfg = config::Config::load_or_report(&dir);
         let server = file_cfg.as_ref().and_then(|c| c.server.clone());
@@ -4433,14 +4435,25 @@ pub mod agui {
             Some(v) => v
                 .parse()
                 .unwrap_or_else(|_| fatal_bad_flag("--port", &v, "a port number")),
-            None => crate::config::server_port(server.as_ref()),
+            None => match std::env::var(config::SERVE_PORT_ENV) {
+                Ok(v) if !v.trim().is_empty() => v.trim().parse().unwrap_or_else(|_| {
+                    eprintln!(
+                        "serve: PANTHEON_SERVE_PORT expects a port number, got {v:?}"
+                    );
+                    std::process::exit(2);
+                }),
+                _ => config::server_port(server.as_ref()),
+            },
         };
         // An explicit `--port 0` is the same undiscoverable ephemeral bind
         // as a configured 0: resolve it to the default, loudly, rather
         // than serving on a port nothing can address.
         let port = if port == 0 {
-            eprintln!("serve: port 0 (auto) resolved to 18789 so GenUI URLs and remotes can address the server");
-            18789
+            eprintln!(
+                "serve: port 0 (auto) resolved to {} so GenUI URLs and remotes can address the server",
+                config::DEFAULT_SERVE_PORT
+            );
+            config::DEFAULT_SERVE_PORT
         } else {
             port
         };
@@ -4449,7 +4462,7 @@ pub mod agui {
         let host = flag(args, "--host")
             .or_else(|| flag(args, "--bind"))
             .or_else(|| server.as_ref().map(|s| s.host.clone()))
-            .unwrap_or_else(|| "127.0.0.1".into());
+            .unwrap_or_else(|| config::DEFAULT_SERVE_HOST.into());
         let token = resolve_serve_token("pantheon serve");
         let agui_cfg = build_agui_serve_parts(&dir, &host, port, &token);
         // The dashboard control plane mounts on the same listener (one token,

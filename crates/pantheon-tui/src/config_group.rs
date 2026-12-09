@@ -883,12 +883,12 @@ pub mod config {
     }
 
     /// Effective serve port for a `[server]` section: the configured port, with 0
-    /// (the documented "auto") and absence both resolving to 18789. "auto" means the
-    /// default port, so everything downstream (remotes, GenUI blob URLs) has a real
-    /// address to use.
+    /// (the documented "auto") and absence both resolving to
+    /// `DEFAULT_SERVE_PORT`. "auto" means the default port, so everything
+    /// downstream (remotes, GenUI blob URLs) has a real address to use.
     pub fn server_port(server: Option<&ServerSection>) -> u16 {
         match server.map(|s| s.port).unwrap_or(0) {
-            0 => 18789,
+            0 => DEFAULT_SERVE_PORT,
             p => p,
         }
     }

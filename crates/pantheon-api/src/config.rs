@@ -2189,11 +2189,26 @@ pub struct MemorySection {
     pub options: std::collections::HashMap<String, String>,
 }
 
+/// Default serve port: the AG-UI/dashboard listener `pantheon serve` binds
+/// when no port comes from `--port`, `PANTHEON_SERVE_PORT`, or `[server] port`.
+/// One named constant, so the serve command, the setup wizard, the runtime
+/// AG-UI dispatcher, and the remote clients can never disagree about it.
+pub const DEFAULT_SERVE_PORT: u16 = 18789;
+
+/// Default serve bind address: loopback only, never a wildcard.
+pub const DEFAULT_SERVE_HOST: &str = "127.0.0.1";
+
+/// Env override for the serve port. Beats `[server] port`, loses to `--port`;
+/// a value that is not a port number is a fatal error in `pantheon serve`,
+/// never a silent fall back to the default.
+pub const SERVE_PORT_ENV: &str = "PANTHEON_SERVE_PORT";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ServerSection {
-    /// AG-UI HTTP port. 0 ("auto") resolves to the 18789 default in `serve`
-    /// and remotes: a literal ephemeral bind was undiscoverable (nothing
-    /// reported the bound port, remotes refused 0, GenUI URLs baked in `:0`).
+    /// AG-UI HTTP port. 0 ("auto") resolves to `DEFAULT_SERVE_PORT` in
+    /// `serve` and remotes: a literal ephemeral bind was undiscoverable
+    /// (nothing reported the bound port, remotes refused 0, GenUI URLs
+    /// baked in `:0`).
     #[serde(default)]
     pub port: u16,
     #[serde(default)]

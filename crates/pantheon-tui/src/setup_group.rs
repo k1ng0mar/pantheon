@@ -420,8 +420,8 @@ pub mod setup {
             permission_mode: None,
             memory: memory_section(&memory),
             server: Some(crate::config::ServerSection {
-                port: 18789,
-                host: "127.0.0.1".into(),
+                port: crate::config::DEFAULT_SERVE_PORT,
+                host: crate::config::DEFAULT_SERVE_HOST.into(),
             }),
             custom_providers: Default::default(),
             agents: Default::default(),
