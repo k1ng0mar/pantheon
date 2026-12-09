@@ -86,7 +86,7 @@ fn roles_comma_form_maps_positionally() {
 
 #[test]
 fn roles_flags_before_task_parses() {
-    // Umar's form: `pantheon swarm 5 --roles a,b,c,d,e "research X"`.
+    // The form: `pantheon swarm 5 --roles a,b,c,d,e "research X"`.
     // `--roles` takes exactly one comma-separated value, so flags may
     // precede the task.
     let spec = parse_swarm_spawn(&argv(&[

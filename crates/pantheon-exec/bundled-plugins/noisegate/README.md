@@ -85,7 +85,7 @@ compilation (module import). Measured on this machine (CPython 3.12):
 ## Files
 
 - `plugin.yaml` - manifest (`enabled: true`; Pantheon ships noisegate on
-  by default per Umar's directive).
+  by default).
 - `__init__.py` - the implementation; `register(ctx)` wires
   `transform_tool_result`, handler returns `{"replacement": str}` or `{}`
   for no change, matching the host SHIM contract in

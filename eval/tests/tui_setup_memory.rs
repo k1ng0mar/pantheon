@@ -2,7 +2,7 @@
 //! non-interactive setup path (`pantheon_tui::setup::run_setup`).
 //! Run with `cargo test -p pantheon-eval`.
 //!
-//! Umar's Screen 8 directive: native memory is zero friction. Picking
+//! The Screen 8 directive: native memory is zero friction. Picking
 //! the recommended (native) backend asks no follow-up questions and
 //! leaves a working state: no `[memory]` section is written (native is
 //! the runtime default) and the `memory-backend.toml` selection file

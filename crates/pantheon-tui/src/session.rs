@@ -22708,7 +22708,7 @@ mod picker_render_tests {
 
     #[test]
     fn long_assistant_line_wraps_and_rewraps_when_width_shrinks() {
-        // The exact bug Umar saw: a long assistant line was clipped
+        // The exact bug reported: a long assistant line was clipped
         // at the viewport edge ("Sunlight looks whi…") with no
         // continuation. It must wrap at the transcript width, and
         // re-wrap (more lines) when that width shrinks, e.g. when

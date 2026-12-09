@@ -3563,10 +3563,10 @@ pub mod logging {
 
         #[test]
         fn json_values_under_sensitive_keys_are_redacted() {
-            let out = redact(r#"{"user": "umar", "password": "hunter2"}"#);
+            let out = redact(r#"{"user": "alice", "password": "hunter2"}"#);
             let v: serde_json::Value = serde_json::from_str(&out).expect("still valid JSON");
             assert_eq!(v["password"], "[REDACTED]");
-            assert_eq!(v["user"], "umar", "non-sensitive values pass through");
+            assert_eq!(v["user"], "alice", "non-sensitive values pass through");
             assert!(!out.contains("hunter2"));
         }
 

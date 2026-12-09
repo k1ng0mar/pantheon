@@ -193,7 +193,7 @@ impl TerminalProfile {
         }
     }
 
-    /// One line for the setup wizard, in Umar's wording.
+    /// One line for the setup wizard, in the project's wording.
     pub fn description(&self) -> &'static str {
         match self {
             Self::Restricted => "read-only, loopback only",

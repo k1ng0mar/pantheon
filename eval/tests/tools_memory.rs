@@ -63,7 +63,7 @@ fn recall_returns_matches_with_provenance_and_layers() {
     let reg = build_registry(opts);
     reg.execute(
         "memory_propose",
-        r#"{"key":"city","value":"Kano","layer":"agent"}"#,
+        r#"{"key":"city","value":"Lakeview","layer":"agent"}"#,
     )
     .unwrap();
     reg.execute(
@@ -71,9 +71,11 @@ fn recall_returns_matches_with_provenance_and_layers() {
         r#"{"key":"tz","value":"Africa/Lagos","layer":"agent"}"#,
     )
     .unwrap();
-    let out = reg.execute("memory_recall", r#"{"query":"Kano"}"#).unwrap();
+    let out = reg
+        .execute("memory_recall", r#"{"query":"Lakeview"}"#)
+        .unwrap();
     assert!(out.contains("city"));
-    assert!(out.contains("Kano"));
+    assert!(out.contains("Lakeview"));
     let events = sink.events.lock().unwrap();
     let recalled = events
         .iter()
@@ -108,7 +110,7 @@ fn propose_runs_through_policy_gate() {
     let err = reg
         .execute(
             "memory_propose",
-            r#"{"key":"city","value":"Kano","layer":"agent"}"#,
+            r#"{"key":"city","value":"Lakeview","layer":"agent"}"#,
         )
         .unwrap_err();
     assert_eq!(err.code, "MEM_NO_CAPABILITY");

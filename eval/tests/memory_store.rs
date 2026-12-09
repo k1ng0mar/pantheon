@@ -49,7 +49,7 @@ fn recall_does_not_cross_agent_namespaces() {
     // the Memory tool group grants memory.read and memory.write, so the fixture
     // needs the writer policy; the point under test is the read scope.
     let policy = writer_policy();
-    for (ns, city) in [("agent:nyx", "Kano"), ("agent:zeus", "Lagos")] {
+    for (ns, city) in [("agent:nyx", "Lakeview"), ("agent:zeus", "Seaview")] {
         propose_write(
             &store,
             &policy,
@@ -70,7 +70,7 @@ fn recall_does_not_cross_agent_namespaces() {
     .unwrap();
     assert_eq!(nyx.len(), 1, "nyx must not see zeus' record");
     assert_eq!(nyx[0].record.namespace, "agent:nyx");
-    assert!(nyx[0].record.value.contains("Kano"));
+    assert!(nyx[0].record.value.contains("Lakeview"));
 
     let zeus = recall(
         &store,
@@ -82,7 +82,7 @@ fn recall_does_not_cross_agent_namespaces() {
     )
     .unwrap();
     assert_eq!(zeus.len(), 1, "zeus must not see nyx' record");
-    assert!(zeus[0].record.value.contains("Lagos"));
+    assert!(zeus[0].record.value.contains("Seaview"));
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn recall_without_a_namespace_returns_nothing() {
     propose_write(
         &store,
         &policy,
-        proposal(LayerKind::Agent, "agent:nyx", "city", "Kano", "user"),
+        proposal(LayerKind::Agent, "agent:nyx", "city", "Lakeview", "user"),
         4096,
     )
     .unwrap();
@@ -131,7 +131,7 @@ fn cross_agent_recall_is_possible_but_never_implicit() {
     // shared context for collaboration goes through an explicit scope.
     let store = MemoryStore::open_in_memory().unwrap();
     let policy = writer_policy();
-    for (ns, city) in [("agent:nyx", "Kano"), ("agent:zeus", "Lagos")] {
+    for (ns, city) in [("agent:nyx", "Lakeview"), ("agent:zeus", "Seaview")] {
         propose_write(
             &store,
             &policy,
@@ -202,7 +202,7 @@ fn recall_also_honours_the_layer_filter() {
 fn write_without_capability_is_refused() {
     let store = MemoryStore::open_in_memory().unwrap();
     let policy = Policy::read_only();
-    let p = proposal(LayerKind::Agent, "nyx", "city", "Kano", "user");
+    let p = proposal(LayerKind::Agent, "nyx", "city", "Lakeview", "user");
     let err = propose_write(&store, &policy, p, 4096).unwrap_err();
     assert_eq!(err.code, "MEM_NO_CAPABILITY");
 }
@@ -211,7 +211,7 @@ fn write_without_capability_is_refused() {
 fn write_without_provenance_is_refused() {
     let store = MemoryStore::open_in_memory().unwrap();
     let policy = writer_policy();
-    let mut p = proposal(LayerKind::Agent, "nyx", "city", "Kano", "user");
+    let mut p = proposal(LayerKind::Agent, "nyx", "city", "Lakeview", "user");
     p.provenance.origin = "  ".into();
     let err = propose_write(&store, &policy, p, 4096).unwrap_err();
     assert_eq!(err.code, "MEM_NO_PROVENANCE");
@@ -340,9 +340,9 @@ fn a_tool_origin_write_cannot_overwrite_a_user_record_via_propose_write() {
 #[test]
 fn a_model_origin_write_cannot_overwrite_a_user_confirmed_record() {
     let store = MemoryStore::open_in_memory().unwrap();
-    let p = proposal(LayerKind::Agent, "nyx", "city", "Kano", "user");
+    let p = proposal(LayerKind::Agent, "nyx", "city", "Lakeview", "user");
     let rec = store.put(&p).unwrap();
-    assert_eq!(rec.value, "Kano");
+    assert_eq!(rec.value, "Lakeview");
     assert_eq!(
         rec.provenance.trust,
         pantheon_api::provenance::TrustTier::User
@@ -353,7 +353,7 @@ fn a_model_origin_write_cannot_overwrite_a_user_confirmed_record() {
         layer: LayerKind::Agent,
         namespace: "nyx".into(),
         key: "city".into(),
-        value: "the user lives in Lagos".into(),
+        value: "the user lives in Seaview".into(),
         provenance: Provenance {
             source: "tool_output".into(),
             origin: "model".into(),
@@ -365,7 +365,7 @@ fn a_model_origin_write_cannot_overwrite_a_user_confirmed_record() {
     // The stored row is untouched, and `put` reports what is actually
     // stored rather than echoing the proposal back.
     assert_eq!(
-        after.value, "Kano",
+        after.value, "Lakeview",
         "model-origin write clobbered a user record"
     );
     assert_eq!(
@@ -375,7 +375,7 @@ fn a_model_origin_write_cannot_overwrite_a_user_confirmed_record() {
     );
     assert_eq!(after.provenance.origin, "user", "origin was overwritten");
     let stored = store.get(LayerKind::Agent, "nyx", "city").unwrap().unwrap();
-    assert_eq!(stored.value, "Kano");
+    assert_eq!(stored.value, "Lakeview");
 }
 
 /// A higher-trust write still wins, otherwise the ceiling above would freeze
@@ -385,13 +385,19 @@ fn a_model_origin_write_cannot_overwrite_a_user_confirmed_record() {
 fn a_user_write_still_overwrites_a_lower_tier_record() {
     let store = MemoryStore::open_in_memory().unwrap();
     store
-        .put(&proposal(LayerKind::Agent, "nyx", "city", "Kano", "model"))
+        .put(&proposal(
+            LayerKind::Agent,
+            "nyx",
+            "city",
+            "Lakeview",
+            "model",
+        ))
         .unwrap();
     let user = Proposal {
         layer: LayerKind::Agent,
         namespace: "nyx".into(),
         key: "city".into(),
-        value: "Kaduna".into(),
+        value: "Riverton".into(),
         provenance: Provenance {
             source: "user".into(),
             origin: "user".into(),
@@ -400,7 +406,7 @@ fn a_user_write_still_overwrites_a_lower_tier_record() {
         },
     };
     let rec = store.put(&user).unwrap();
-    assert_eq!(rec.value, "Kaduna");
+    assert_eq!(rec.value, "Riverton");
     assert_eq!(
         rec.provenance.trust,
         pantheon_api::provenance::TrustTier::User
@@ -585,7 +591,7 @@ fn memory_md_origin_keeps_its_tier() {
     let rec = propose_write(
         &store,
         &policy,
-        proposal(LayerKind::Agent, "nyx", "city", "Kano", "memory.md"),
+        proposal(LayerKind::Agent, "nyx", "city", "Lakeview", "memory.md"),
         4096,
     )
     .unwrap();

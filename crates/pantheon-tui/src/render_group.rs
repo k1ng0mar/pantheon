@@ -4115,7 +4115,7 @@ pub mod transcript {
         fn shell_card_short_output_has_no_expander() {
             let v = ShellView {
                 command: "pwd".to_string(),
-                output: vec!["/home/hatch".to_string()],
+                output: vec!["/home/user".to_string()],
                 status: ToolStatus::Succeeded,
                 duration: None,
                 expanded: false,

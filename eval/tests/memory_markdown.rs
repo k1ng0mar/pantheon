@@ -67,13 +67,13 @@ fn import_proposals_go_through_policy_gate() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&tmp, "# city\n\nKano\n\n# tz\n\nAfrica/Lagos\n").unwrap();
+    std::fs::write(&tmp, "# city\n\nLakeview\n\n# tz\n\nAfrica/Lagos\n").unwrap();
     let n = import_agent(&store, &policy, "nyx", &tmp).unwrap();
     assert_eq!(n, 2);
     let layers = [LayerKind::Agent];
     let hits = pantheon_memory::recall(&store, &policy, &["nyx"], &layers, "city", 10).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].record.value, "Kano");
+    assert_eq!(hits[0].record.value, "Lakeview");
     let _ = std::fs::remove_file(&tmp);
 }
 
@@ -91,7 +91,7 @@ fn import_refuses_without_write_capability() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&tmp, "# city\n\nKano\n").unwrap();
+    std::fs::write(&tmp, "# city\n\nLakeview\n").unwrap();
     let err = import_agent(&store, &policy, "nyx", &tmp).unwrap_err();
     assert_eq!(err.code, "MEM_NO_CAPABILITY");
     let _ = std::fs::remove_file(&tmp);
@@ -139,7 +139,7 @@ fn sync_imports_when_file_changes() {
     let r1 = sync(&store, &writer_policy(), "nyx", &md, None).unwrap();
     assert!(r1.exported);
     // User edits the file outside the harness.
-    std::fs::write(&md, "# city\n\nKano\n").unwrap();
+    std::fs::write(&md, "# city\n\nLakeview\n").unwrap();
     // Next sync imports the new content and re-exports.
     let r2 = sync(&store, &writer_policy(), "nyx", &md, Some(&r1.file_hash)).unwrap();
     assert!(r2.imported);
@@ -239,7 +239,7 @@ fn import_keeps_file_tier_for_new_rows() {
     let path = dir.join("MEMORY.md");
     std::fs::write(
         &path,
-        "<!-- pantheon:agent-memory v2 -->\n\n# Agent memory\n\n# city\n\n{trust=user}\nKano\n",
+        "<!-- pantheon:agent-memory v2 -->\n\n# Agent memory\n\n# city\n\n{trust=user}\nLakeview\n",
     )
     .unwrap();
     let n = import_agent(&store, &policy, "nyx", &path).unwrap();
@@ -278,7 +278,7 @@ fn import_caps_file_tier_at_existing_store_tier() {
     let path = dir.join("MEMORY.md");
     std::fs::write(
         &path,
-        "<!-- pantheon:agent-memory v2 -->\n\n# Agent memory\n\n# city\n\n{trust=user}\nKano\n",
+        "<!-- pantheon:agent-memory v2 -->\n\n# Agent memory\n\n# city\n\n{trust=user}\nLakeview\n",
     )
     .unwrap();
     import_agent(&store, &policy, "nyx", &path).unwrap();
@@ -288,7 +288,10 @@ fn import_caps_file_tier_at_existing_store_tier() {
         pantheon_api::provenance::TrustTier::Memory,
         "import must not upgrade the stored tier"
     );
-    assert_eq!(rec.value, "Kano", "the human's edited value still lands");
+    assert_eq!(
+        rec.value, "Lakeview",
+        "the human's edited value still lands"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

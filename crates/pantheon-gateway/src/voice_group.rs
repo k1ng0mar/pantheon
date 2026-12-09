@@ -1945,7 +1945,7 @@ pub mod channel_voice {
     //! Voice wiring for the Telegram and Discord channels: inbound
     //! speech-to-text and outbound text-to-speech.
     //!
-    //! Umar's directive: voice is a Gateway-channel capability (and the mobile
+    //! Voice is a Gateway-channel capability (and the mobile
     //! app), never an agent tool - so no voice tool is registered anywhere;
     //! the backends are consumed here, at the channel seam. (The mobile app's
     //! `/agui/voice` edge lives in [`crate::voice`]; this module is the

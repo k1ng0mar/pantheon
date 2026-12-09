@@ -12,7 +12,7 @@
 //! Live-provider proof is blocked-by-credential until a key is supplied;
 //! see the credential list at the end of the sweep report.
 //!
-//! Browser/search corrections baked into the suite (Umar, 2026-10-28):
+//! Browser/search corrections baked into the suite (2026-10-28):
 //! - Camofox needs NO API key (local build; only a proxy password when a
 //!   proxy is used). Steel is the hosted/keyed one and is NOT recommended.
 //! - Recommended browser backend is GSD (default): it needs `gsd-browser`

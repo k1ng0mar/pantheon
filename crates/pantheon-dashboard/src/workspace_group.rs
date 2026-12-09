@@ -2363,7 +2363,7 @@ pub mod teams {
     }
 
     /// The five bundled teams. Every member references a real expert id;
-    /// rosters are Umar's spec - teams are genuinely composed of experts.
+    /// rosters are the project spec - teams are genuinely composed of experts.
     fn bundled_teams() -> Vec<Team> {
         vec![
             Team {

@@ -137,7 +137,7 @@ PCM. Keep styling minimal and consistent with the existing page.
   existing chunked `transcribe()` trait; streaming providers are
   preferred only in that the utterance path stays identical.
 - Opus or any compressed wire format.
-- Agent-facing voice tools (voice stays channels + mobile, per Umar).
+- Agent-facing voice tools (voice stays channels + mobile, by design).
 
 ## Verification limits (honest)
 

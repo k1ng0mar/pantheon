@@ -58,7 +58,7 @@ fn browser_rows_cover_every_backend() {
 
 #[test]
 fn stt_rows_cover_every_registry_backend() {
-    // Umar's approved STT roster: groq (recommended), openai, mistral,
+    // The approved STT roster: groq (recommended), openai, mistral,
     // xai, elevenlabs scribe, deepgram, assemblyai, plus the local
     // `command` backend. Every registry entry is offered and every one
     // constructs via `open_stt` (bespoke wires are implemented from
@@ -91,7 +91,7 @@ fn stt_rows_cover_every_registry_backend() {
 
 #[test]
 fn tts_rows_cover_every_registry_backend() {
-    // Umar's approved TTS roster: piper-local (recommended), kokoro-local,
+    // The approved TTS roster: piper-local (recommended), kokoro-local,
     // openai, elevenlabs, deepgram, gemini, fishaudio, plus `command`.
     // Every registry entry is offered and constructs via `open_tts`;
     // elevenlabs/fishaudio need a voice option, kokoro-local needs an

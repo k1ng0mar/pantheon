@@ -2613,7 +2613,7 @@ pub mod setup_wizard {
         }
     }
 
-    /// The provider's one-line description, in Umar's words where he
+    /// The provider's one-line description, in the owner's words where they
     /// gave them. The rest are short and factual, from the catalog tag
     /// where one exists, never a price claim: the old [paid] / [cheap] /
     /// [free] tags are gone, the description says what the provider is.
@@ -2662,7 +2662,7 @@ pub mod setup_wizard {
     }
 
     /// Which group a provider belongs to in the full list. The groups
-    /// are Umar's: Direct API providers, Aggregators and gateways, Cloud
+    /// are the project's: Direct API providers, Aggregators and gateways, Cloud
     /// and inference infrastructure, Local and self-hosted. No provider
     /// Pantheon supports is in the Subscription and OAuth group: GitHub
     /// Copilot, OpenAI Codex, Qwen Coding Plan, MiniMax Coding Plan and
@@ -2683,9 +2683,9 @@ pub mod setup_wizard {
         }
     }
 
-    /// The order providers appear inside a group: Umar's order first,
+    /// The order providers appear inside a group: the curated order first,
     /// then the rest of the catalog alphabetically by label, so a
-    /// provider he did not name still shows up instead of being hidden.
+    /// provider not named still shows up instead of being hidden.
     fn provider_group_order(id: &str) -> usize {
         match id {
             "google" => 0,
@@ -2726,7 +2726,7 @@ pub mod setup_wizard {
         }
     }
 
-    /// One provider row: the label, Umar's description, the auth kind
+    /// One provider row: the label, the curated description, the auth kind
     /// as the right tag, and the exact key env var as the trailing
     /// column. The recommended provider's description carries the
     /// marker, so it reads as a recommendation, not a price.
@@ -2743,8 +2743,8 @@ pub mod setup_wizard {
         item
     }
 
-    /// The full provider list, grouped with headers: Umar's groups in
-    /// his order, providers in group order inside each, then the Custom
+    /// The full provider list, grouped with headers: the curated groups in
+    /// their order, providers in group order inside each, then the Custom
     /// endpoint row at the end. Every selectable provider in the catalog
     /// appears exactly once.
     fn provider_group_items(providers: &[pantheon_providers::catalog::ProviderMeta]) -> Vec<Item> {
@@ -4175,7 +4175,7 @@ pub mod setup_wizard {
         }
 
         #[test]
-        fn blurbs_use_umars_words_for_the_top_five() {
+        fn blurbs_use_the_curated_words_for_the_top_five() {
             assert_eq!(
                 provider_blurb("nous"),
                 "Hosted models and agent-ready inference"
@@ -4193,7 +4193,7 @@ pub mod setup_wizard {
         }
 
         #[test]
-        fn groups_are_umars_four_with_no_subscription_group() {
+        fn groups_are_the_curated_four_with_no_subscription_group() {
             assert_eq!(provider_group("deepseek"), "Direct API providers");
             assert_eq!(provider_group("openrouter"), "Aggregators and gateways");
             assert_eq!(
