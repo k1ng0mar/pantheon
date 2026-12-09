@@ -1951,7 +1951,7 @@ pub mod realtime_voice {
 
         #[test]
         fn session_update_turns_off_server_vad() {
-            let cfg = RealtimeConfig::openai(None, None, SecretValue::new("test"));
+            let cfg = RealtimeConfig::openai(None, None, None, SecretValue::new("test"));
             let v = session_update(&cfg);
             assert_eq!(v["session"]["turn_detection"], Value::Null);
             assert_eq!(v["session"]["input_audio_format"], "pcm16");
