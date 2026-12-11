@@ -73,7 +73,7 @@ async function api(method, path, body) {
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("application/json")) {
     const data = await res.json();
-    if (!res.ok) throw { status: res.status, message: data.message || data.error || ("HTTP " + res.status) };
+    if (!res.ok) throw { status: res.status, code: data.error && data.error.code, message: data.message || (data.error && data.error.message) || (typeof data.error === "string" ? data.error : "HTTP " + res.status) };
     return data;
   }
   if (!res.ok) throw { status: res.status, message: "HTTP " + res.status };
@@ -346,12 +346,11 @@ function buildNav() {
   });
 }
 function updateBadges() {
-  const el = $('[data-badge="approvals"]');
-  if (el) {
+  $$('[data-badge="approvals"]').forEach((el) => {
     el.textContent = state.pendingApprovals || "";
     el.classList.toggle("hot", state.pendingApprovals > 0);
     el.hidden = !state.pendingApprovals;
-  }
+  });
 }
 function navigate() {
   stopFollow();
