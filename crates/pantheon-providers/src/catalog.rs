@@ -545,6 +545,23 @@ pub fn base_url_for(provider_id: &str) -> String {
     String::new()
 }
 
+/// Native (non-OpenAI-wire) Google base: the catalog `google` base with
+/// the `/openai` suffix removed, so `PANTHEON_BASE_GOOGLE` and custom
+/// catalogs move native Gemini calls (video, TTS) with chat.
+pub fn native_google_base() -> String {
+    native_google_base_from(&base_url_for("google"))
+}
+
+fn native_google_base_from(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let base = base.strip_suffix("/openai").unwrap_or(base);
+    if base.is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta".to_string()
+    } else {
+        base.to_string()
+    }
+}
+
 /// Placeholder vars in a template base URL: `{resource}` → `["resource"]`.
 /// Doubled braces are not templates; empty `{}` is ignored.
 pub fn template_vars(base_url: &str) -> Vec<String> {
@@ -774,6 +791,22 @@ mod tests {
         // register their own rows.
         // ordinary ids pass through untouched
         assert_eq!(super::canonical_provider_id("openrouter"), "openrouter");
+    }
+
+    #[test]
+    fn native_google_base_strips_openai_suffix() {
+        assert_eq!(
+            super::native_google_base_from("https://proxy.example/v1beta/openai/"),
+            "https://proxy.example/v1beta"
+        );
+        assert_eq!(
+            super::native_google_base_from("https://proxy.example/v1beta"),
+            "https://proxy.example/v1beta"
+        );
+        assert_eq!(
+            super::native_google_base_from(""),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
     }
 
     #[test]

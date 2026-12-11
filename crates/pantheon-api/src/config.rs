@@ -1217,6 +1217,11 @@ pub struct BrowserSection {
     /// browserbase project id (required by `POST /v1/sessions`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browserbase_project_id: Option<String>,
+    /// browserbase REST base url override for proxies/self-hosted
+    /// gateways. absent = browserbase cloud
+    /// (`https://api.browserbase.com`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browserbase_base_url: Option<String>,
     /// path to the `playwright-cli` binary (`@playwright/cli`).
     /// absent = resolved from PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]

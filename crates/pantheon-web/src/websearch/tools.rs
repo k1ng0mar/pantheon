@@ -87,7 +87,7 @@ pub fn register_search_tools(
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "The search query (required, non-empty)" },
-                    "max_results": { "type": "number", "description": "Max results to return; default 5, hard ceiling 10" },
+                    "max_results": { "type": "number", "description": "Max results to return; hard ceiling 10" },
                     "include_domains": { "type": "array", "items": { "type": "string" }, "description": "Only search these domains, e.g. [\"example.com\"]" },
                     "exclude_domains": { "type": "array", "items": { "type": "string" }, "description": "Never search these domains" }
                 },

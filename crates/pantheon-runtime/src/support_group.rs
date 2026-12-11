@@ -1280,11 +1280,19 @@ pub mod tool_config {
         pub browserbase_api_key_secret: Option<String>,
         /// Browserbase project id (required by `POST /v1/sessions`).
         pub browserbase_project_id: Option<String>,
+        /// Browserbase REST base URL override. `None` = Browserbase cloud.
+        pub browserbase_base_url: Option<String>,
         /// Path to the `playwright-cli` binary. `None` = resolved from PATH.
         pub playwright_binary: Option<PathBuf>,
         /// Path to the Chrome/Chromium binary for the `chromiumoxide`
         /// backend. `None` = chromiumoxide's auto-detect.
         pub chrome_binary: Option<PathBuf>,
+        /// Attach the `browser_*` tools to a running Chromium-family
+        /// instance instead of launching one: the `webSocketDebuggerUrl`
+        /// from its `/json/version` endpoint. `None` = launch a fresh
+        /// instance. Session-scoped, set by `/browser connect`, never
+        /// persisted to config.toml.
+        pub remote_cdp_url: Option<String>,
         /// Headless mode for the `chromiumoxide` backend.
         pub headless: bool,
         /// Explicit `--no-sandbox` opt-in for the `chromiumoxide` backend.
@@ -1310,8 +1318,10 @@ pub mod tool_config {
                 steel_base_url: None,
                 browserbase_api_key_secret: Some("BROWSERBASE_API_KEY".to_string()),
                 browserbase_project_id: None,
+                browserbase_base_url: None,
                 playwright_binary: None,
                 chrome_binary: None,
+                remote_cdp_url: None,
                 headless: true,
                 no_sandbox: false,
                 timeout_secs: 120,
@@ -1705,6 +1715,11 @@ pub mod tool_config {
                 cfg.browserbase_project_id = Some(id);
             }
         }
+        if let Some(url) = s.browserbase_base_url.clone() {
+            if !url.trim().is_empty() {
+                cfg.browserbase_base_url = Some(url);
+            }
+        }
         if let Some(bin) = s.playwright_binary.clone() {
             if !bin.trim().is_empty() {
                 cfg.playwright_binary = Some(std::path::PathBuf::from(bin));
@@ -1834,7 +1849,7 @@ pub mod tool_config {
             browserbase: b::BrowserbaseConfig {
                 api_key: resolve_secret(cfg.browserbase_api_key_secret.as_deref()),
                 project_id: cfg.browserbase_project_id.clone(),
-                base_url: None,
+                base_url: cfg.browserbase_base_url.clone(),
                 timeout_secs: timeout,
             },
             playwright: b::PlaywrightConfig {

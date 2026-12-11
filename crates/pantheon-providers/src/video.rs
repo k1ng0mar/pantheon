@@ -67,9 +67,6 @@ pub const MAX_FRAMES: usize = 16;
 /// to the frames fallback. Keeps one request from ballooning past what
 /// inline/base64 video inputs tolerate.
 pub const MAX_VIDEO_BYTES: u64 = 20 * 1024 * 1024;
-/// Base for the native video endpoint (Google Gemini `generateContent`).
-/// Overridable in tests.
-const NATIVE_GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 fn verr(code: &str, cause: String, retryable: bool, remediation: &'static str) -> PantheonError {
     PantheonError::new(code, Layer::Provider, retryable, cause, remediation, "")
@@ -599,7 +596,7 @@ impl VideoClient {
             api_key,
             max_tokens: VIDEO_MAX_TOKENS,
             native,
-            native_base: NATIVE_GOOGLE_BASE.to_string(),
+            native_base: catalog::native_google_base(),
             secrets: SecretsBroker::default(),
             policy: ModelPolicy {
                 default: target.clone(),

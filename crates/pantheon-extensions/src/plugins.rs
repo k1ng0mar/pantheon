@@ -2473,7 +2473,15 @@ pub mod python_runner {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "python3".into()),
-                timeout: Duration::from_secs(10),
+                // Same operator override as plugin tool calls; hooks keep
+                // the tighter 10s default when it is unset.
+                timeout: Duration::from_secs(
+                    std::env::var("PANTHEON_PLUGIN_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|s| *s > 0)
+                        .unwrap_or(10),
+                ),
                 policy: None,
                 data_dir: None,
             }

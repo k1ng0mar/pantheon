@@ -1102,7 +1102,10 @@ pub fn deepgram_speak_body(text: &str) -> serde_json::Value {
 pub const GEMINI_API_KEY_HEADER: &str = "x-goog-api-key";
 
 pub fn gemini_tts_url(model: &str) -> String {
-    format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")
+    format!(
+        "{}/models/{model}:generateContent",
+        crate::catalog::native_google_base()
+    )
 }
 
 /// The standard Gemini `generateContent` surface with an audio modality;

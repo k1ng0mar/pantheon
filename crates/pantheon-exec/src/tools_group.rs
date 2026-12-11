@@ -416,11 +416,11 @@ pub mod cloudflare {
         fn reads_classify_read() {
             for cmd in [
                 "cf zones list",
-                "cf dns records list --zone exoseed.africa",
+                "cf dns records list --zone example.com",
                 "cf auth whoami",
                 "cf cli search \"point a domain at a server\"",
                 "cf workers scripts list",
-                "cf -z exoseed.africa dns records get abc123",
+                "cf -z example.com dns records get abc123",
                 "cf r2 bucket list",
                 "cf accounts list",
             ] {
@@ -455,7 +455,7 @@ pub mod cloudflare {
         #[test]
         fn dns_mutations_are_destroy_even_when_the_verb_is_write() {
             assert_eq!(
-                classify("cf dns records create --zone exoseed.africa ..."),
+                classify("cf dns records create --zone example.com ..."),
                 CfOp::Destroy
             );
             assert_eq!(
