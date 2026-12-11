@@ -223,13 +223,13 @@ Which environment variables the assistant is allowed to read, and which ones plu
 ```toml
 agent = "zeus"   # which agent this install runs as; must name a table below
 
-[agents.default]
-display_name = "Default"
-agents_file  = "agents/default/AGENTS.md"   # its instructions
-soul_file    = "agents/default/SOUL.md"     # its personality
+[agents.atlas]
+display_name = "Atlas"
+agents_file  = "agents/atlas/AGENTS.md"   # its instructions
+soul_file    = "agents/atlas/SOUL.md"     # its personality
 
 [agents.zeus]
-inherits     = "default"                    # copies default's settings, then overrides
+inherits     = "atlas"                      # copies atlas's settings, then overrides
 display_name = "Zeus"
 soul_file    = "agents/zeus/SOUL.md"
 ```

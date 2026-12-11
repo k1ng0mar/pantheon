@@ -288,11 +288,6 @@ else
   # Documentation and automation can still write a config themselves.
   ok "Run \`pantheon setup\` to choose a provider and model"
 
-  run "Creating default agent profile"
-  # The default profile is the [model]/policy written above; per-agent
-  # [agents.*] tables are opt-in via config, so there is nothing to seed.
-  ok "Default profile ready"
-
   run "Initializing local storage"
   # ledger.db / memory.db are created lazily on first open; touch the
   # directories the runtime writes into so a read-only parent fails here,
@@ -421,6 +416,5 @@ printf '  pantheon doctor   Diagnose your installation\n'
 printf '  pantheon update   Update Pantheon\n'
 printf '  pantheon --help   Show available commands\n\n'
 printf '  Config:\n    %s/config.toml\n\n' "$DATA_DIR"
-printf '  Agents:\n    %s/agents/\n\n' "$DATA_DIR"
 printf '  Docs:\n    https://github.com/%s\n\n' "$REPO"
 printf '  Version:\n    %s\n' "$INSTALLED_VERSION"

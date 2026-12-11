@@ -347,13 +347,13 @@ plugin_env_allowlist = [&quot;MY_PLUGIN_TOKEN&quot;]
 <pre><code>
 agent = &quot;zeus&quot;   # which agent this install runs as; must name a table below
 
-[agents.default]
-display_name = &quot;Default&quot;
-agents_file  = &quot;agents/default/AGENTS.md&quot;   # its instructions
-soul_file    = &quot;agents/default/SOUL.md&quot;     # its personality
+[agents.atlas]
+display_name = &quot;Atlas&quot;
+agents_file  = &quot;agents/atlas/AGENTS.md&quot;   # its instructions
+soul_file    = &quot;agents/atlas/SOUL.md&quot;     # its personality
 
 [agents.zeus]
-inherits     = &quot;default&quot;                    # copies default&#x27;s settings, then overrides
+inherits     = &quot;atlas&quot;                      # copies atlas&#x27;s settings, then overrides
 display_name = &quot;Zeus&quot;
 soul_file    = &quot;agents/zeus/SOUL.md&quot;
 </code></pre>
@@ -391,12 +391,20 @@ api_mode = &quot;openai&quot;          # or &quot;anthropic&quot;
 key_env  = &quot;PANTHEON_KEY_MY_LLM&quot;
 </code></pre>
 <p class="my-3 leading-relaxed">Written for you by <code>pantheon provider add</code> / <code>pantheon model</code>. Only model names you typed by hand are kept here.</p>
+<p class="my-3 leading-relaxed">The built-in local provider (<code>local</code>, the Ollama daemon on</p>
+<p class="my-3 leading-relaxed"><code>http://127.0.0.1:11434/v1</code>) takes its base URL from <code>PANTHEON_OLLAMA_BASE_URL</code></p>
+<p class="my-3 leading-relaxed">first, then the catalog row&#x27;s <code>PANTHEON_BASE_LOCAL</code>, then the catalog entry;</p>
+<p class="my-3 leading-relaxed"><code>provider = &quot;ollama&quot;</code> in <code>[model]</code> resolves to the same daemon.</p>
 <h2 id="server-and-speech" class="text-xl font-bold tracking-tight mt-10 mb-3">Server and speech</h2>
 <pre><code>
 [server]
 port = 18789
 host = &quot;127.0.0.1&quot;
 </code></pre>
+<p class="my-3 leading-relaxed">Port precedence for <code>pantheon serve</code>: <code>--port</code> beats <code>PANTHEON_SERVE_PORT</code>,</p>
+<p class="my-3 leading-relaxed">which beats <code>[server] port</code>, which falls back to the built-in default 18789.</p>
+<p class="my-3 leading-relaxed">A configured 0 (&quot;auto&quot;) also resolves to 18789, so remotes and GenUI blob</p>
+<p class="my-3 leading-relaxed">URLs always have a real address.</p>
 <p class="my-3 leading-relaxed"><code>[stt]</code> / <code>[tts]</code> pick speech-to-text and text-to-speech backends. These are</p>
 <p class="my-3 leading-relaxed">provider-plane services, never model-policy entries: absent = the surface</p>
 <p class="my-3 leading-relaxed">simply has no speech capability.</p>
@@ -416,6 +424,16 @@ backend = &quot;command&quot;
 cmd          = &quot;espeak-ng&quot;
 args         = &quot;--stdout -v {voice}&quot;  # {voice}, {format} placeholders
 timeout_secs = &quot;120&quot;
+</code></pre>
+<p class="my-3 leading-relaxed"><code>[voice]</code> tunes the optional provider-native realtime backend (OpenAI</p>
+<p class="my-3 leading-relaxed">realtime websocket, full-duplex audio); absent, the local STT -&gt; agent -&gt;</p>
+<p class="my-3 leading-relaxed">TTS path above is used.</p>
+<pre><code>
+[voice]
+realtime_backend = &quot;openai&quot;
+realtime_model = &quot;gpt-4o-realtime-preview&quot;               # absent = this default
+realtime_transcription_model = &quot;gpt-4o-mini-transcribe&quot;  # absent = this default
+realtime_voice = &quot;alloy&quot;
 </code></pre>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><code>command</code>: a local binary. STT reads the transcript from stdout</li>
@@ -468,7 +486,7 @@ provider = &quot;tinyfish&quot;        # one of: tinyfish (recommended), tavily,
 # base_url = &quot;http://localhost:8080&quot;  # endpoint override for self-hosted providers (SearXNG)
 max_results = 8
 </code></pre>
-<p class="my-3 leading-relaxed">The <code>web_search</code> tool only registers when the provider&#x27;s auth requirement is met - keyed providers need their key resolvable (default secret names: <code>TINYFISH_API_KEY</code>, <code>TAVILY_API_KEY</code>, <code>OLLAMA_API_KEY</code>, <code>EXA_API_KEY</code>, <code>BRAVE_API_KEY</code>, <code>FIRECRAWL_API_KEY</code>, <code>PERPLEXITY_API_KEY</code>); Marginalia, <code>exa_free</code>, <code>parallel_free</code>, <code>firecrawl_free</code>, <code>keenable_free</code>, and <code>ddgs</code> (local binary) are keyless and register without a key, and SearXNG needs a self-hosted instance URL. Without that, the tool stays out of the model&#x27;s tool list. Note: <code>base_url</code> is applied as the endpoint override for every provider, not just self-hosted ones - setting it for a keyed hosted provider redirects that provider&#x27;s calls (and its API key) to the override host, so only set it for self-hosted instances or test mirrors. Store keys with <code>pantheon secrets set &lt;NAME&gt;</code> (or in <code>&lt;data_dir&gt;/.env</code>).</p>
+<p class="my-3 leading-relaxed">The <code>web_search</code> tool only registers when the provider&#x27;s auth requirement is met - keyed providers need their key resolvable (default secret names: <code>TINYFISH_API_KEY</code>, <code>TAVILY_API_KEY</code>, <code>OLLAMA_API_KEY</code>, <code>EXA_API_KEY</code>, <code>BRAVE_API_KEY</code>, <code>FIRECRAWL_API_KEY</code>, <code>PERPLEXITY_API_KEY</code>); Marginalia, <code>exa_free</code>, <code>parallel_free</code>, <code>firecrawl_free</code>, <code>keenable_free</code>, and <code>ddgs</code> (local binary) are keyless and register without a key, and SearXNG needs a self-hosted instance URL. Without that, the tool stays out of the model&#x27;s tool list. Note: <code>base_url</code> is applied as the endpoint override for every provider, not just self-hosted ones - setting it for a keyed hosted provider redirects that provider&#x27;s calls (and its API key) to the override host, so only set it for self-hosted instances or test mirrors. For SearXNG the instance URL can also come from the <code>PANTHEON_SEARXNG_URL</code> env var (the older <code>SEARXNG_URL</code> still works); the env var beats the config file. Store keys with <code>pantheon secrets set &lt;NAME&gt;</code> (or in <code>&lt;data_dir&gt;/.env</code>).</p>
 <pre><code>
 [browser]
 enabled = true

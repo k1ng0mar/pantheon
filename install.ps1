@@ -139,8 +139,6 @@ Run "Deferring model setup to the user"
 # first launch opens the setup wizard, where the user chooses a provider.
 Ok "Run `pantheon setup` to choose a provider and model"
 
-Run "Creating default agent profile"
-Ok "Default profile ready"
 
 Run "Initializing local storage"
 New-Item -ItemType Directory -Force -Path (Join-Path $DataDir "skills") | Out-Null
@@ -200,7 +198,6 @@ Write-Host "  pantheon doctor   Diagnose your installation"
 Write-Host "  pantheon update   Update Pantheon"
 Write-Host "  pantheon --help   Show available commands`n"
 Write-Host "  Config:`n    $DataDir/config.toml`n"
-Write-Host "  Agents:`n    $DataDir/agents/`n"
 Write-Host "  Docs:`n    https://github.com/$Repo`n"
 Write-Host "  Version:`n    $installed"
 
