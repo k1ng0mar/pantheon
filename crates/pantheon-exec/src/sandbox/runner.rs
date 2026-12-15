@@ -329,6 +329,7 @@ pub fn build_sandboxed(
                 cmd.arg("--tmpfs").arg("/var/tmp");
 
                 push_hidden_masks(&mut cmd, profile, cwd, program);
+                push_tmp_cwd_rebind(&mut cmd, profile, cwd);
 
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
@@ -389,6 +390,7 @@ pub fn build_sandboxed(
                     .arg("--tmpfs")
                     .arg("/tmp");
                 push_hidden_masks(&mut cmd, profile, cwd, program);
+                push_tmp_cwd_rebind(&mut cmd, profile, cwd);
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
                 }
@@ -827,6 +829,32 @@ fn push_hidden_masks(cmd: &mut Command, profile: &SandboxProfile, cwd: &str, pro
                 }
             }
         }
+    }
+}
+
+/// bwrap mounts a private tmpfs over /tmp (and /var/tmp in the
+/// Container boundary), so a cwd under either vanishes before
+/// `--chdir`. The cwd is operator-chosen (a plugin's own directory, an
+/// MCP work dir), never model input, so that one directory is bound
+/// back read-only; everything else in /tmp stays private. Arguments
+/// are not re-bound. Writable binds come after and re-expose their
+/// own paths, so a writable cwd needs no read-only bind.
+fn push_tmp_cwd_rebind(cmd: &mut Command, profile: &SandboxProfile, cwd: &str) {
+    let Ok(cwd_real) = std::fs::canonicalize(cwd) else {
+        return;
+    };
+    let under_tmp = ["/tmp", "/var/tmp"]
+        .iter()
+        .any(|t| cwd_real.starts_with(t) && cwd_real != std::path::Path::new(t));
+    if !under_tmp {
+        return;
+    }
+    let writable = profile
+        .writable_paths
+        .iter()
+        .any(|w| cwd_real.starts_with(std::fs::canonicalize(w).unwrap_or_else(|_| w.into())));
+    if !writable {
+        cmd.arg("--ro-bind").arg(&cwd_real).arg(&cwd_real);
     }
 }
 

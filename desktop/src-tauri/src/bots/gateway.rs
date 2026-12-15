@@ -438,6 +438,7 @@ fn latest_reply(store: &Store, session_id: &str) -> Result<String> {
     Ok(parts.join("\n\n").trim().to_owned())
 }
 
+/// A run ended: send the final reply back to the bot's thread.
 pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) {
     let state = app.state::<AppState>();
     let found = {
@@ -453,9 +454,53 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
             _ => None,
         }
     };
+    if let Ok(mut map) = pending().lock() {
+        map.remove(session_id);
+    }
     let Some((bot, thread, text)) = found else {
         return;
     };
+    if text.is_empty() {
+        if !successful && thread.channel_id == "schedule" {
+            notify(
+                app,
+                &bot,
+                "A scheduled run failed. Open Pantheon for the details.",
+            )
+            .await;
+        }
+        return;
+    }
+    match thread.channel_id.as_str() {
+        super::DESKTOP => {}
+        "schedule" => notify(app, &bot, &text).await,
+        channel => reply(app, &bot, channel, &thread.external_id, &text).await,
+    }
+    let _ = app.emit("bots-changed", ());
+}
+
+/// A run asked for approval: queue it for a chat answer and post the
+/// prompt to the bot's thread, within the privacy rules below.
+pub(crate) async fn approval_requested(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+) {
+    let state = app.state::<AppState>();
+    let found = {
+        let Ok(store) = state.store.lock() else {
+            return;
+        };
+        match owner_of(&store, session_id) {
+            Ok(Some((bot, thread))) => Some((bot, thread)),
+            _ => None,
+        }
+    };
+    let Some((bot, thread)) = found else {
+        return;
+    };
+    let text = text.to_owned();
     // Group threads never see the action text and never decide it;
     // a private prompt shows the full action, and one too long to
     // show in full is desktop-only rather than truncated-and-approvable.
@@ -506,6 +551,22 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
         channel => reply(app, &bot, channel, &thread.external_id, &message).await,
     }
     let _ = app.emit("bots-changed", ());
+}
+
+/// Answer one pending approval through the running agent, the same
+/// path the desktop respond_approval command takes.
+async fn answer(
+    app: &tauri::AppHandle,
+    session_id: &str,
+    request_id: &str,
+    approved: bool,
+) -> Result<()> {
+    let state = app.state::<AppState>();
+    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    let tx = agents
+        .get(session_id)
+        .ok_or("This agent is no longer running.")?;
+    tx.respond_approval(&state.store, session_id, request_id.to_owned(), approved)
 }
 
 async fn answer_approval(

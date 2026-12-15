@@ -4452,7 +4452,14 @@ pub mod mcp {
         /// Scratch data dir without adding a dev-dependency: unique per
         /// test recipe, removed afterwards.
         fn scratch_dir(tag: &str) -> PathBuf {
-            let p = std::env::temp_dir().join(format!(
+            // The handshake spawn is sandboxed with a private /tmp, so a
+            // fixture server script under temp_dir() vanishes before the
+            // child opens it. Cargo's target tmpdir lives inside the
+            // checkout and stays visible.
+            let root = std::env::var_os("CARGO_TARGET_TMPDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+            let p = root.join(format!(
                 "pantheon-dash-mcp-test-{}-{tag}",
                 std::process::id()
             ));

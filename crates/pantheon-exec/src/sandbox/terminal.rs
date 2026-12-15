@@ -918,6 +918,7 @@ mod tests {
         reset_config();
     }
 
+    #[cfg(unix)]
     #[test]
     fn bwrap_found_scans_path_for_an_executable() {
         use std::os::unix::fs::PermissionsExt;
@@ -977,6 +978,7 @@ mod tests {
         assert_eq!(shell_quote("a$b`c"), "'a$b`c'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn docker_probe_needs_a_binary_a_daemon_and_the_image() {
         use std::os::unix::fs::PermissionsExt;
@@ -1013,6 +1015,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ssh_probe_needs_a_host_and_a_key_login() {
         use std::os::unix::fs::PermissionsExt;
