@@ -1176,6 +1176,7 @@ pub mod config {
                     scopes: e.scopes.clone(),
                     client_id: e.client_id.clone(),
                     writable: e.writable,
+                    network: e.network,
                 });
             }
         } else if !declarations.is_empty() {
@@ -1246,6 +1247,9 @@ pub mod config {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
+                    // Declarations carry no network declaration: offline
+                    // until moved into config with `network = true`.
+                    network: false,
                 });
             }
         }
@@ -6161,7 +6165,7 @@ pub mod gateway {
         // on top.
         let policy = crate::config_schema::policy_for_config(&file_cfg);
         let secrets = config::chat_secrets(file_cfg.as_ref());
-        let session = pantheon_runtime::session::Session::new(
+        let mut session = pantheon_runtime::session::Session::new(
             data_dir.to_path_buf(),
             policy,
             model_policy,
@@ -6172,6 +6176,13 @@ pub mod gateway {
         config::apply_tool_enablement(&session, file_cfg.as_ref());
         config::apply_budget_tiers(&session, file_cfg.as_ref());
         config::apply_delegation_section(&session, file_cfg.as_ref());
+        // A parked child run resumes under its persisted restriction
+        // envelope, not as a fresh root: policy, credentials, depth,
+        // workspace, and disabled tools all reapply (and only ever
+        // tighten). A corrupt envelope refuses the resume.
+        session
+            .apply_child_restrictions(run_id)
+            .map_err(|e| e.to_string())?;
         // An empty turn rebuilds the transcript from the ledger and settles
         // the granted call; never resend the user message (duplicate turn).
         session
@@ -6304,23 +6315,94 @@ pub mod gateway {
         }
     }
 
+    /// Platform names are reserved as allowlist namespaces: a channel
+    /// named after a *different* platform (a Discord bot called
+    /// `telegram`) must not let `telegram:<id>` entries match it through
+    /// the channel-name arm.
+    fn is_platform_name(name: &str) -> bool {
+        matches!(name, "telegram" | "discord")
+    }
+
     /// One allowlist entry against one sender on one channel:
     /// `platform:id` matches only that platform; `channel:id` only that
-    /// bot/channel. A bare id is legacy: it matches only where
-    /// `bare_ok` — a per-channel list (already scoped to one bot) or a
-    /// gateway running a single channel. With several bots/platforms
-    /// live, a bare global id would open every one of them, so it
-    /// matches nothing and the operator must namespace it.
+    /// bot/channel. `platform:private:id` / `channel:private:id` match
+    /// only a known private chat, `...:group:id` only a known group
+    /// chat; unknown privacy (`private == None`) matches neither, so a
+    /// bridge that cannot say what kind of chat this is never satisfies
+    /// a chat-type-restricted entry. (`private:`/`group:` after the
+    /// namespace are reserved words, so a sender id literally starting
+    /// `private:` cannot be written in namespaced form.) A bare id is
+    /// legacy: it matches only where `bare_ok` — a per-channel list
+    /// (already scoped to one bot) or a gateway running a single
+    /// channel. With several bots/platforms live, a bare global id
+    /// would open every one of them, so it matches nothing and the
+    /// operator must namespace it.
     fn allow_entry_matches(
         entry: &str,
         channel: &str,
         platform: &str,
         id: &str,
         bare_ok: bool,
+        private: Option<bool>,
     ) -> bool {
-        match entry.split_once(':') {
-            Some((ns, rest)) => rest == id && (ns == platform || ns == channel),
-            None => bare_ok && entry == id,
+        let Some((ns, rest)) = entry.split_once(':') else {
+            return bare_ok && entry == id;
+        };
+        let ns_matches = ns == platform
+            || (ns == channel && !(is_platform_name(channel) && channel != platform));
+        if !ns_matches {
+            return false;
+        }
+        if let Some(rest_id) = rest.strip_prefix("private:") {
+            return private == Some(true) && rest_id == id;
+        }
+        if let Some(rest_id) = rest.strip_prefix("group:") {
+            return private == Some(false) && rest_id == id;
+        }
+        rest == id
+    }
+
+    /// An approval scope (tool + exact args) may only be posted to,
+    /// decided from, passed to hooks from, or echoed back to a chat
+    /// known to be private. Unknown privacy is treated like a group:
+    /// fail closed.
+    fn approval_scope_may_leave(private: Option<bool>) -> bool {
+        private == Some(true)
+    }
+
+    /// The approval prompt posted back to the originating chat. The
+    /// full scope (tool + args) is named only in a known private chat;
+    /// in a group, or when privacy is unknown, the capability alone is
+    /// named and the decision is routed elsewhere.
+    fn approval_prompt_text(
+        capability: &str,
+        advisory: &str,
+        run_id: &str,
+        scope: &str,
+        private: Option<bool>,
+    ) -> String {
+        if approval_scope_may_leave(private) {
+            format!(
+                "approval needed: {capability}.{advisory} Reply 'grant {run_id} {scope}' to \
+                 allow it, or 'deny {run_id} {scope}' to refuse it."
+            )
+        } else {
+            format!(
+                "approval needed: {capability}.{advisory} Approvals are only \
+                 posted or decided in a private chat; grant or deny run {run_id} \
+                 from a private chat, the dashboard, or `pantheon run --grant`."
+            )
+        }
+    }
+
+    /// The ack after a recorded decision. It echoes the scope only to a
+    /// known private chat; anywhere else it is a bare granted/denied.
+    fn approval_ack_text(scope: &str, grant: bool, private: Option<bool>) -> String {
+        match (grant, approval_scope_may_leave(private)) {
+            (true, true) => format!("granted {scope}"),
+            (false, true) => format!("denied {scope}"),
+            (true, false) => "granted".to_string(),
+            (false, false) => "denied".to_string(),
         }
     }
 
@@ -6329,7 +6411,7 @@ pub mod gateway {
         /// refused loudly on their channel and nothing reaches the
         /// runtime. The global set and the channel's own list both must
         /// pass (the channel list narrows, never widens).
-        fn allowed_on(&self, channel: &str, sender: Option<&str>) -> bool {
+        fn allowed_on(&self, channel: &str, sender: Option<&str>, private: Option<bool>) -> bool {
             let (platform, channel_list) = match self.channel_allow.get(channel) {
                 Some((platform, list)) => (platform.as_str(), list.as_slice()),
                 None => (channel, &[][..]),
@@ -6338,7 +6420,7 @@ pub mod gateway {
                 let Some(id) = sender else { return false };
                 if !channel_list
                     .iter()
-                    .any(|e| allow_entry_matches(e, channel, platform, id, true))
+                    .any(|e| allow_entry_matches(e, channel, platform, id, true, private))
                 {
                     return false;
                 }
@@ -6346,7 +6428,14 @@ pub mod gateway {
             match (&self.allow, sender) {
                 (None, _) => true,
                 (Some(set), Some(id)) => set.iter().any(|e| {
-                    allow_entry_matches(e, channel, platform, id, self.channel_allow.len() <= 1)
+                    allow_entry_matches(
+                        e,
+                        channel,
+                        platform,
+                        id,
+                        self.channel_allow.len() <= 1,
+                        private,
+                    )
                 }),
                 // No sender identity and an allowlist is active: refuse.
                 // A bridge that strips identity must be explicitly trusted
@@ -6406,8 +6495,14 @@ pub mod gateway {
         /// `pre_gateway_dispatch` fires only for allowlisted senders:
         /// an unauthenticated stranger's text (or a forged approval
         /// scope) must not reach plugins before auth decides.
-        fn fire_hook(&self, thread_id: &str, sender: Option<&str>, extra: HashMap<String, String>) {
-            if !self.inner.allowed_on(self.gateway, sender) {
+        fn fire_hook(
+            &self,
+            thread_id: &str,
+            sender: Option<&str>,
+            private: Option<bool>,
+            extra: HashMap<String, String>,
+        ) {
+            if !self.inner.allowed_on(self.gateway, sender, private) {
                 return;
             }
             if let Some(mgr) = &self.inner.hooks {
@@ -6437,7 +6532,7 @@ pub mod gateway {
                 extra.insert("sender".to_string(), sender.to_string());
             }
             extra.insert("text".to_string(), text.to_string());
-            self.fire_hook(thread_id, sender, extra);
+            self.fire_hook(thread_id, sender, private, extra);
             self.inner
                 .on_message(self.gateway, thread_id, sender, text, private);
         }
@@ -6470,10 +6565,12 @@ pub mod gateway {
             }
             extra.insert("scope".to_string(), scope.to_string());
             extra.insert("grant".to_string(), answer.grants().to_string());
-            // Group-chat approvals are refused downstream; their scope
-            // (tool + args) does not reach plugins either.
-            if private != Some(false) {
-                self.fire_hook(thread_id, sender, extra);
+            // Approvals outside a known private chat are refused
+            // downstream; their scope (tool + args) does not reach
+            // plugins either. Unknown privacy fails closed, like a
+            // group.
+            if approval_scope_may_leave(private) {
+                self.fire_hook(thread_id, sender, private, extra);
             }
             self.inner.on_approval(
                 self.gateway,
@@ -6496,7 +6593,7 @@ pub mod gateway {
             text: &str,
             private: Option<bool>,
         ) {
-            if !self.allowed_on(gateway, sender) {
+            if !self.allowed_on(gateway, sender, private) {
                 self.push_outbound(
                     gateway,
                     thread_id,
@@ -6553,24 +6650,13 @@ pub mod gateway {
                             } else {
                                 ""
                             };
-                            if private == Some(false) {
-                                // Group chat: the scope is tool + args,
-                                // visible to every member, and any
-                                // allowlisted member could decide it.
-                                // Name the capability only; the decision
-                                // happens in a private chat, the
-                                // dashboard, or the CLI.
-                                format!(
-                                    "approval needed: {capability:?}.{advisory} Approvals are not \
-                                     posted or decided in group chats; grant or deny run {run_id} \
-                                     from a private chat, the dashboard, or `pantheon run --grant`."
-                                )
-                            } else {
-                                format!(
-                                    "approval needed: {capability:?}.{advisory} Reply 'grant {run_id} {scope}' to \
-                                     allow it, or 'deny {run_id} {scope}' to refuse it."
-                                )
-                            }
+                            approval_prompt_text(
+                                &format!("{capability:?}"),
+                                advisory,
+                                &run_id,
+                                &scope,
+                                private,
+                            )
                         }
                         pantheon_agent::LoopOutcome::Denied { capability } => {
                             format!("denied: {capability:?}")
@@ -6602,15 +6688,15 @@ pub mod gateway {
             answer: pantheon_gateway::channel::ApprovalAnswer,
             private: Option<bool>,
         ) {
-            if private == Some(false) {
+            if !approval_scope_may_leave(private) {
                 self.push_outbound(
                     gateway,
                     thread_id,
-                    "approvals are not decided in group chats; use a private chat, the dashboard, or the CLI".into(),
+                    "approvals are only decided in a private chat; use a private chat, the dashboard, or the CLI".into(),
                 );
                 return;
             }
-            if !self.allowed_on(gateway, sender) {
+            if !self.allowed_on(gateway, sender, private) {
                 self.push_outbound(gateway, thread_id, "not authorized".into());
                 return;
             }
@@ -6694,7 +6780,7 @@ pub mod gateway {
                     ),
                 }
             }
-            self.after_approval(gateway, thread_id, &run_id, scope, grant);
+            self.after_approval(gateway, thread_id, &run_id, scope, grant, private);
         }
 
         /// The decision is recorded: ack the user, and on grant hand the
@@ -6707,16 +6793,9 @@ pub mod gateway {
             run_id: &str,
             scope: &str,
             grant: bool,
+            private: Option<bool>,
         ) {
-            self.push_outbound(
-                gateway,
-                thread_id,
-                if grant {
-                    format!("granted {scope}")
-                } else {
-                    format!("denied {scope}")
-                },
-            );
+            self.push_outbound(gateway, thread_id, approval_ack_text(scope, grant, private));
             if grant {
                 self.resume_run(gateway, thread_id, run_id);
             }
@@ -7086,13 +7165,79 @@ pub mod gateway {
         }
     }
 
+    /// What a foreground gateway start may do. Scheduler-only is a
+    /// healthy install only when no chat channel is configured at all;
+    /// a configured bot with an empty allowlist is a misconfiguration
+    /// the operator must see as a failed start, not a process that
+    /// stays up silently answering nobody (or, if the gate ever
+    /// slipped, everybody).
+    #[derive(Debug, PartialEq, Eq)]
+    enum GatewayStartup {
+        SchedulerOnly,
+        Channels,
+        RefuseEmptyAllowlist(Vec<String>),
+    }
+
+    fn gateway_startup_plan(
+        cfg: &Option<crate::config::Config>,
+        discord_token: Option<&str>,
+        telegram_token: Option<&str>,
+        allow: &HashSet<String>,
+    ) -> GatewayStartup {
+        let mut configured: Vec<String> = cfg
+            .as_ref()
+            .and_then(|c| c.gateway.as_ref())
+            .map(|g| {
+                g.channels
+                    .iter()
+                    .filter(|(_, ch)| ch.is_explicit())
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        configured.sort();
+        if configured.is_empty() {
+            // Legacy shape: a platform token is the configuration.
+            if telegram_token.is_some_and(|t| !t.trim().is_empty()) {
+                configured.push("telegram".to_string());
+            }
+            if discord_token.is_some_and(|t| !t.trim().is_empty()) {
+                configured.push("discord".to_string());
+            }
+        }
+        if configured.is_empty() {
+            GatewayStartup::SchedulerOnly
+        } else if allow.is_empty() {
+            GatewayStartup::RefuseEmptyAllowlist(configured)
+        } else {
+            GatewayStartup::Channels
+        }
+    }
+
     fn run_gateway_foreground() {
-        // The scheduler loop starts unconditionally: a scheduler-only install
-        // (no bot tokens) is the main always-on use case, and a service that
-        // exits here would crash-loop under the service manager. Chat surfaces
-        // start only when their token and the allowlist are present; otherwise
-        // the process warns and keeps running.
         let data_dir = crate::terminal::data_dir();
+        // Refuse to start before the singleton lock, the scheduler, or
+        // any poller when a chat channel/token is configured but the
+        // allowlist is empty. Scheduler-only stays available when no
+        // chat channel is configured at all.
+        let (discord_token, telegram_token, allow) =
+            pantheon_gateway::read_channel_tokens(&data_dir);
+        let gw_cfg = crate::config::Config::load_or_report(&data_dir);
+        if let GatewayStartup::RefuseEmptyAllowlist(channels) = gateway_startup_plan(
+            &gw_cfg,
+            discord_token.as_deref(),
+            telegram_token.as_deref(),
+            &allow,
+        ) {
+            eprintln!(
+                "gateway: refusing to start: chat channel(s) {} configured but the \
+                 allowlist is empty. Set PANTHEON_GATEWAY_ALLOW (comma-separated \
+                 sender ids, e.g. telegram:private:<id>) in the environment or \
+                 gateway.env, or remove the channel/token for a scheduler-only install.",
+                channels.join(", ")
+            );
+            std::process::exit(1);
+        }
         // Single-flight: one gateway per data dir. A second `gateway run`
         // would double-fire the scheduler and double-deliver webhook-driven
         // channels, so it exits instead of starting. The lock is OS-held for
@@ -7116,15 +7261,13 @@ pub mod gateway {
         // unreachable ones, so a broken server is visible instead of silently
         // absent from the tool list.
         pantheon_gateway::mcp_boot::check_and_log(&data_dir, std::time::Duration::from_secs(10));
-        // Tokens come from the secrets store (<data_dir>/gateway.env, written
-        // by the Full Setup wizard's Gateway screen) with process env vars
-        // winning when both are set.
-        let (discord_token, telegram_token, allow) =
-            pantheon_gateway::read_channel_tokens(&data_dir);
-        // The gateway runs the tool selection from config.toml, the same one
-        // the TUI and the dashboard use, so a group switched off applies on
-        // Discord and Telegram too.
-        let gw_cfg = crate::config::Config::load_or_report(&data_dir);
+        // Tokens and config were loaded above for the startup plan:
+        // tokens come from the secrets store (<data_dir>/gateway.env,
+        // written by the Full Setup wizard's Gateway screen) with
+        // process env vars winning when both are set. The gateway runs
+        // the tool selection from config.toml, the same one the TUI and
+        // the dashboard use, so a group switched off applies on Discord
+        // and Telegram too.
         // One poller per channel: in explicit mode several channels can share a
         // platform (two Telegram bots, two profiles); in legacy mode it is the
         // telegram/discord pair.
@@ -7976,17 +8119,17 @@ pub mod gateway {
                     ("telegram".to_string(), vec!["999".to_string()]),
                 ),
             ]));
-            assert!(sink.allowed_on("telegram", Some("123")));
+            assert!(sink.allowed_on("telegram", Some("123"), Some(true)));
             assert!(
-                !sink.allowed_on("discord", Some("123")),
+                !sink.allowed_on("discord", Some("123"), Some(true)),
                 "telegram id must not open discord"
             );
             assert!(
-                !sink.allowed_on("family", Some("123")),
+                !sink.allowed_on("family", Some("123"), Some(true)),
                 "channel list narrows: 123 is not on the family bot"
             );
             assert!(
-                !sink.allowed_on("family", Some("999")),
+                !sink.allowed_on("family", Some("999"), Some(true)),
                 "channel list never widens past the global set"
             );
             // A bare global id opens nothing once several channels are
@@ -7996,8 +8139,8 @@ pub mod gateway {
                 ("telegram".to_string(), ("telegram".to_string(), Vec::new())),
                 ("discord".to_string(), ("discord".to_string(), Vec::new())),
             ]));
-            assert!(!bare.allowed_on("telegram", Some("123")));
-            assert!(!bare.allowed_on("discord", Some("123")));
+            assert!(!bare.allowed_on("telegram", Some("123"), Some(true)));
+            assert!(!bare.allowed_on("discord", Some("123"), Some(true)));
             let _ = std::fs::remove_dir_all(&dir2);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -8017,7 +8160,7 @@ pub mod gateway {
             );
             let sent = queue.lock().unwrap();
             assert_eq!(sent.len(), 1);
-            assert!(sent[0].text.contains("group chats"), "{}", sent[0].text);
+            assert!(sent[0].text.contains("private chat"), "{}", sent[0].text);
             drop(sent);
             assert!(sink.threads.lock().unwrap().is_empty());
             let _ = std::fs::remove_dir_all(&dir);
@@ -8028,8 +8171,145 @@ pub mod gateway {
         #[test]
         fn absent_allowlist_allows_any_sender() {
             let (sink, _queue, dir) = sink_with_allow(None);
-            assert!(sink.allowed_on("telegram", Some("999")));
-            assert!(sink.allowed_on("telegram", None));
+            assert!(sink.allowed_on("telegram", Some("999"), Some(true)));
+            assert!(sink.allowed_on("telegram", None, Some(true)));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn startup_plan_refuses_configured_channel_with_empty_allowlist() {
+            let empty = HashSet::new();
+            // Legacy token, no allowlist: refuse, naming the channel.
+            assert_eq!(
+                gateway_startup_plan(&None, None, Some("tg-token"), &empty),
+                GatewayStartup::RefuseEmptyAllowlist(vec!["telegram".to_string()])
+            );
+            assert_eq!(
+                gateway_startup_plan(&None, Some("dc-token"), None, &empty),
+                GatewayStartup::RefuseEmptyAllowlist(vec!["discord".to_string()])
+            );
+            // Explicit channels, no allowlist: refuse, naming them.
+            assert_eq!(
+                gateway_startup_plan(&Some(explicit_cfg()), None, None, &empty),
+                GatewayStartup::RefuseEmptyAllowlist(vec![
+                    "bot-a".to_string(),
+                    "bot-b".to_string()
+                ])
+            );
+        }
+
+        #[test]
+        fn startup_plan_scheduler_only_when_no_channel_configured() {
+            let empty = HashSet::new();
+            assert_eq!(
+                gateway_startup_plan(&None, None, None, &empty),
+                GatewayStartup::SchedulerOnly
+            );
+            assert_eq!(
+                gateway_startup_plan(&Some(crate::config::Config::default()), None, None, &empty),
+                GatewayStartup::SchedulerOnly
+            );
+            // Configured plus allowlisted: channels may start.
+            assert_eq!(
+                gateway_startup_plan(&None, None, Some("tg-token"), &allow_one()),
+                GatewayStartup::Channels
+            );
+        }
+
+        #[test]
+        fn allowlist_entries_can_be_private_or_group_only() {
+            let (sink, _q, dir) = sink_with_allow(Some(HashSet::from([
+                "telegram:private:123".to_string(),
+                "telegram:group:456".to_string(),
+                "telegram:789".to_string(),
+            ])));
+            // DM-only entry.
+            assert!(sink.allowed_on("telegram", Some("123"), Some(true)));
+            assert!(!sink.allowed_on("telegram", Some("123"), Some(false)));
+            assert!(
+                !sink.allowed_on("telegram", Some("123"), None),
+                "unknown privacy must not match a private-only entry"
+            );
+            // Group-only entry.
+            assert!(sink.allowed_on("telegram", Some("456"), Some(false)));
+            assert!(!sink.allowed_on("telegram", Some("456"), Some(true)));
+            assert!(!sink.allowed_on("telegram", Some("456"), None));
+            // Unrestricted namespaced entry keeps matching every kind.
+            assert!(sink.allowed_on("telegram", Some("789"), Some(true)));
+            assert!(sink.allowed_on("telegram", Some("789"), Some(false)));
+            assert!(sink.allowed_on("telegram", Some("789"), None));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn private_only_sender_is_refused_when_privacy_unknown() {
+            let (sink, queue, dir) =
+                sink_with_allow(Some(HashSet::from(["telegram:private:123".to_string()])));
+            sink.on_message("telegram", "thread-1", Some("123"), "hello", None);
+            let sent = queue.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].text.contains("not authorized"), "{}", sent[0].text);
+            drop(sent);
+            assert!(sink.threads.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn channel_named_like_another_platform_does_not_inherit_its_entries() {
+            let (sink, _q, dir) =
+                sink_with_allow(Some(HashSet::from(["telegram:123".to_string()])));
+            // A Discord channel that happens to be named "telegram".
+            let sink = sink.with_channel_allow(HashMap::from([(
+                "telegram".to_string(),
+                ("discord".to_string(), Vec::new()),
+            )]));
+            assert!(
+                !sink.allowed_on("telegram", Some("123"), Some(true)),
+                "telegram-namespaced id must not open a discord channel named telegram"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn unknown_privacy_approval_fails_closed_like_a_group() {
+            // Message prompt: no scope posted when privacy is unknown.
+            let scope = "call_1:shell:{\"command\":\"rm -rf /secret\"}";
+            for private in [None, Some(false)] {
+                let text = approval_prompt_text("Shell", "", "run-1", scope, private);
+                assert!(!text.contains(scope), "scope leaked: {text}");
+                assert!(!text.contains("rm -rf"), "args leaked: {text}");
+                assert!(text.contains("private chat"), "{text}");
+                // Hook gate and ack echo use the same predicate.
+                assert!(!approval_scope_may_leave(private));
+                assert_eq!(approval_ack_text(scope, true, private), "granted");
+                assert_eq!(approval_ack_text(scope, false, private), "denied");
+            }
+            let text = approval_prompt_text("Shell", "", "run-1", scope, Some(true));
+            assert!(text.contains(scope), "private chat gets the scope: {text}");
+            assert!(approval_scope_may_leave(Some(true)));
+            assert_eq!(
+                approval_ack_text(scope, true, Some(true)),
+                format!("granted {scope}")
+            );
+
+            // Decision: an allowlisted sender still cannot decide when
+            // privacy is unknown.
+            let (sink, queue, dir) = sink_with_allow(Some(HashSet::from(["123".to_string()])));
+            sink.on_approval(
+                "telegram",
+                "thread-1",
+                Some("123"),
+                None,
+                scope,
+                pantheon_gateway::channel::ApprovalAnswer::Grant,
+                None,
+            );
+            let sent = queue.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].text.contains("private chat"), "{}", sent[0].text);
+            assert!(!sent[0].text.contains(scope), "ack leaked scope");
+            drop(sent);
+            assert!(sink.threads.lock().unwrap().is_empty());
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -8197,6 +8477,7 @@ pub mod mcp {
                         scopes: e.scopes.clone(),
                         client_id: e.client_id.clone(),
                         writable: e.writable,
+                        network: e.network,
                     },
                     decl_blocker: Some(blocker),
                 });
@@ -8245,6 +8526,7 @@ pub mod mcp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
+            network: false,
         }
     }
 
@@ -9069,6 +9351,9 @@ pub mod mcp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
+            // Like `writable`, not a CLI flag: a server that needs host
+            // network declares `network = true` in config and re-approves.
+            network: false,
         })
     }
 

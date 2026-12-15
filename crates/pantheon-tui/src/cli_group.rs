@@ -4162,6 +4162,12 @@ pub mod acp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
+            // The client may declare the need explicitly; absent or
+            // non-bool means offline, never ambient host network.
+            network: entry
+                .get("network")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -4662,7 +4668,7 @@ pub mod agui {
         // stay without a shell on resume, not silently widen.
         let policy = crate::config_schema::policy_for_config(&file_cfg);
         let secrets = config::chat_secrets(file_cfg.as_ref());
-        let session = match pantheon_runtime::session::Session::new(
+        let mut session = match pantheon_runtime::session::Session::new(
             data_dir(),
             policy,
             model_policy,
@@ -4677,6 +4683,14 @@ pub mod agui {
         config::apply_tool_enablement(&session, file_cfg.as_ref());
         config::apply_budget_tiers(&session, file_cfg.as_ref());
         config::apply_delegation_section(&session, file_cfg.as_ref());
+        // A parked child run resumes under its persisted restriction
+        // envelope, not as a fresh root: policy, credentials, depth,
+        // workspace, and disabled tools all reapply (and only ever
+        // tighten). A corrupt envelope refuses the resume.
+        if let Err(e) = session.apply_child_restrictions(run_id) {
+            eprintln!("resume {run_id}: {e}");
+            std::process::exit(1);
+        }
         match session.chat_turn(run_id, "", "") {
             Ok(_) => {
                 println!("run {run_id} continued");

@@ -3760,6 +3760,7 @@ pub mod setup_wizard {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
+            network: false,
         };
         match transport.as_str() {
             "stdio" => {
@@ -3953,6 +3954,7 @@ pub mod setup_wizard {
                 scopes: Vec::new(),
                 client_id: None,
                 writable: false,
+                network: false,
             }
         }
 
