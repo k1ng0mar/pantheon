@@ -6,6 +6,18 @@ use pantheon_extensions::manager::{ExtensionManager, GateDecision};
 use pantheon_extensions::python_runner::RunnerConfig;
 use std::io::Write;
 
+/// Hook plugins spawn sandboxed; a host that cannot build the
+/// boundary fails closed by design, so live-spawn tests skip there.
+fn boundary_or_skip() -> bool {
+    if pantheon_exec::sandbox::boundary_available(
+        pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+    ) {
+        return true;
+    }
+    eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
+    false
+}
+
 fn plug(dir: &std::path::Path, name: &str, once: bool, ctx_text: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let man = format!(
@@ -24,6 +36,9 @@ fn plug(dir: &std::path::Path, name: &str, once: bool, ctx_text: &str) {
 
 #[test]
 fn once_per_session_dedups() {
+    if !boundary_or_skip() {
+        return;
+    }
     let base = std::env::temp_dir().join(format!("pantheon-mgr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     plug(&base.join("p"), "p", true, "CTX");
@@ -44,6 +59,9 @@ fn once_per_session_dedups() {
 
 #[test]
 fn seen_sessions_sniff_dedups_without_manifest_flag() {
+    if !boundary_or_skip() {
+        return;
+    }
     let base = std::env::temp_dir().join(format!("pantheon-mgr2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let d = base.join("q");
@@ -71,6 +89,9 @@ fn seen_sessions_sniff_dedups_without_manifest_flag() {
 
 #[test]
 fn normal_plugin_fires_every_time() {
+    if !boundary_or_skip() {
+        return;
+    }
     let base = std::env::temp_dir().join(format!("pantheon-mgr3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     plug(&base.join("r"), "r", false, "R");
@@ -235,6 +256,9 @@ fn gate_allows_when_no_plugin_binds_it() {
 
 #[test]
 fn gate_allows_when_plugin_says_nothing() {
+    if !boundary_or_skip() {
+        return;
+    }
     let base = std::env::temp_dir().join("pantheon-gate-allow");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(&base.join("g"), "g", "pre_tool_call", "{}");
@@ -247,6 +271,9 @@ fn gate_allows_when_plugin_says_nothing() {
 
 #[test]
 fn gate_denies_with_the_plugins_reason() {
+    if !boundary_or_skip() {
+        return;
+    }
     let base = std::env::temp_dir().join("pantheon-gate-deny");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(
@@ -286,6 +313,9 @@ fn gate_fails_closed_when_the_plugin_raises() {
 
 #[test]
 fn transform_replaces_output() {
+    if !boundary_or_skip() {
+        return;
+    }
     let base = std::env::temp_dir().join("pantheon-xform");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(
@@ -331,6 +361,9 @@ fn transform_fails_open_and_passes_the_payload() {
 
 #[test]
 fn transform_sees_the_original_result() {
+    if !boundary_or_skip() {
+        return;
+    }
     let base = std::env::temp_dir().join("pantheon-xform-sees");
     let _ = std::fs::remove_dir_all(&base);
     // Echo back what the plugin received, proving `result` arrives as a flat
