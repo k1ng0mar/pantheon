@@ -75,12 +75,12 @@ authors = ["Pantheon"]
 # additive at the crate (`features = [...]`), never a second version.
 # Embedded tzdb (bundle-always, no host zoneinfo): timezone-name
 # validation/resolution must not depend on the host's zoneinfo install.
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 flate2 = "1"
 fs2 = "0.4"
 libc = "0.2"
 rand = "0.10"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 # Floor 1.0.157: RUSTSEC-2026-0649/0650/0659 (RawValue validation,
 # untrusted-Value stack overflow) fixed there; do not regress below it.
