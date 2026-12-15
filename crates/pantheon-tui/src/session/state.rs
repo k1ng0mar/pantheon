@@ -31,22 +31,26 @@ pub const SETTLED_LINGER_MS: u64 = 4_000;
 /// [`InteractionKind::Selection`] kind.
 pub const TRUST_SUBJECT_PREFIX: &str = "trust:";
 
-/// Scopes a tool can be trusted for. Only scopes that exist today are listed:
-/// the live session policy, and the global `policy.toml` (what
-/// `/permissions` saves). A per-workspace policy file does not exist, so no
-/// such scope is offered. The durable scope is deliberately not called
-/// "always" or "permanent": the approval list's Always allow is one exact
-/// invocation, workspace-bound, expiring after 90 days and revocable,
-/// while this is a capability-wide rule for every workspace that expires
-/// after the same 90 days and is revocable in `/permissions`. Wider than
-/// Always allow, so it must not outlive it.
+/// Scopes a tool can be trusted for, narrowest first. Every scope is
+/// capability-wide: it covers the tool's whole capability, not the one
+/// invocation on the approval card. That is what separates trust from
+/// the approval list's Always allow, which is one exact invocation,
+/// workspace-bound, expiring after 90 days and revocable. The durable
+/// scopes share that 90-day bar and are revocable in `/permissions`,
+/// so a wider grant never outlives a narrower one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustScope {
-    /// Live session only; forgotten when pantheon exits.
+    /// This call only. The parked call runs, no rule is kept, and the
+    /// next call asks again.
+    Once,
+    /// Live session only; forgotten when pantheon exits, never saved.
     Session,
+    /// Capability-wide rule bound to this workspace only, saved in
+    /// `policy.toml`, expires after 90 days.
+    Project,
     /// Capability-wide rule in global `policy.toml`; every workspace,
     /// future sessions, expires after 90 days.
-    NinetyDays,
+    Global,
 }
 
 /// Where the session is. Independent of what its agent is doing: a paused
@@ -381,8 +385,10 @@ impl Interaction {
                 Hint::new("esc", "later"),
             ],
             InteractionKind::Selection if self.is_trust() => vec![
-                Hint::new("s", "this session"),
-                Hint::new("a", "always (saved)"),
+                Hint::new("o", "one time"),
+                Hint::new("s", "session"),
+                Hint::new("p", "project"),
+                Hint::new("g", "global"),
                 Hint::new("esc", "cancel"),
             ],
             InteractionKind::Selection => vec![
@@ -547,6 +553,9 @@ pub struct Facts {
     pub confirm: Option<String>,
     /// A tool the operator is choosing a trust scope for.
     pub trust_tool: Option<String>,
+    /// The workspace a project trust would bind to, named in the pick
+    /// so the scope is a place the operator can check, not a word.
+    pub trust_workspace: Option<String>,
     /// Messages waiting for the next turn.
     pub queued: usize,
     /// Live context use, percent of the window.
@@ -875,16 +884,27 @@ fn wanted_from(facts: &Facts) -> Vec<Wanted> {
     }
 
     if let Some(tool) = &facts.trust_tool {
+        let workspace = facts.trust_workspace.as_deref().unwrap_or("this workspace");
         out.push(Wanted {
             kind: InteractionKind::Selection,
             lane: Lane::Foreground,
             subject: format!("{TRUST_SUBJECT_PREFIX}{tool}"),
             title: format!("Trust {tool}?"),
             detail: vec![
-                "this session — until pantheon exits".to_string(),
-                "90 days — capability-wide rule in global policy.toml, all workspaces, expires in 90 days, revoke in /permissions (not Always allow)".to_string(),
+                "[o] one time — this call only, no rule kept, next call asks again".to_string(),
+                "[s] session — capability-wide until pantheon exits, not saved".to_string(),
+                format!(
+                    "[p] project — capability-wide in {workspace} only, saved in policy.toml, expires in 90 days, revoke in /permissions"
+                ),
+                "[g] global — capability-wide in every workspace, saved in global policy.toml, expires in 90 days, revoke in /permissions".to_string(),
+                "capability-wide is wider than Always allow, which remembers one exact invocation in this workspace".to_string(),
             ],
-            options: vec!["session".to_string(), "90 days".to_string()],
+            options: vec![
+                "one time".to_string(),
+                "session".to_string(),
+                "project".to_string(),
+                "global".to_string(),
+            ],
         });
     }
 
@@ -1085,31 +1105,43 @@ mod tests {
     }
 
     #[test]
-    fn the_trust_pick_names_the_tool_and_its_two_real_scopes() {
+    fn the_trust_pick_names_the_tool_and_all_four_scopes() {
         let mut center = ActivityCenter::default();
         let facts = Facts {
             now_ms: 10,
             approval: approval_facts().approval,
             trust_tool: Some("shell".to_string()),
+            trust_workspace: Some("/work/project-a".to_string()),
             ..Facts::default()
         };
         center.sync(&facts, &[]);
         let prompts = center.pending();
         let trust = prompts.iter().find(|i| i.is_trust()).expect("trust prompt");
         assert_eq!(trust.trust_tool(), Some("shell"));
-        assert_eq!(trust.options, vec!["session", "90 days"]);
-        assert!(
-            trust.detail.iter().any(|d| {
-                d.contains("capability-wide")
-                    && d.contains("global policy.toml")
-                    && d.contains("expires in 90 days")
-                    && d.contains("/permissions")
-            }),
-            "durable trust must state its real scope and expiry: {:?}",
-            trust.detail
+        assert_eq!(
+            trust.options,
+            vec!["one time", "session", "project", "global"]
         );
+        let detail = trust.detail.join("\n");
+        for needle in [
+            "this call only",
+            "no rule kept",
+            "until pantheon exits",
+            "not saved",
+            "/work/project-a only",
+            "every workspace",
+            "expires in 90 days",
+            "/permissions",
+            "wider than Always allow",
+            "one exact invocation",
+        ] {
+            assert!(
+                detail.contains(needle),
+                "trust pick must state {needle:?}: {detail}"
+            );
+        }
         let keys: Vec<&str> = trust.hints().iter().map(|h| h.key).collect();
-        assert_eq!(keys, vec!["s", "a", "esc"]);
+        assert_eq!(keys, vec!["o", "s", "p", "g", "esc"]);
     }
 
     #[test]

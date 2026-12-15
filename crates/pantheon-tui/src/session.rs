@@ -1977,6 +1977,43 @@ pub struct PermissionRow {
     /// true = the decision differs from the one this capability had when the
     /// panel opened
     pub overridden: bool,
+    /// Short trust-scope note for the row: which scopes hold a rule for
+    /// this capability (`global`, `project`, `session`, joined with
+    /// `+`), or empty when no trust rule does. Expiry detail lives in
+    /// [`PermissionsPanel::row_detail`], the selected row's hint line.
+    pub scope_note: String,
+}
+
+/// Which trust scope a panel revocation key targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeScope {
+    Global,
+    Project,
+    Session,
+}
+
+/// What one revocation did, for the status line and the live policy.
+#[derive(Debug, Clone)]
+pub struct Revoked {
+    pub capability: Capability,
+    /// Decision to push into the live session: the fallback once this
+    /// scope's grant is gone, which may still be `allow` from another
+    /// scope that was not revoked.
+    pub decision: Decision,
+    pub message: String,
+}
+
+/// Days until a trust expiry, for display. `None` expiry is an operator
+/// rule with no clock on it, said plainly rather than as a big number.
+fn expiry_note(expires_at_ms: Option<u64>, now_ms: u64) -> String {
+    match expires_at_ms {
+        None => "no expiry".to_string(),
+        Some(expires) if expires <= now_ms => "expired".to_string(),
+        Some(expires) => {
+            let days = (expires - now_ms).div_ceil(24 * 60 * 60 * 1000);
+            format!("expires in {days}d")
+        }
+    }
 }
 
 /// `/permissions` panel: the capability rule list plus a read-only summary
@@ -1984,7 +2021,11 @@ pub struct PermissionRow {
 ///
 /// The panel edits the *live session* policy as you go (space cycles a
 /// decision) and writes `policy.toml` on save, so the change survives the
-/// session; nothing is written until `s` is pressed.
+/// session; nothing is written until `s` is pressed. Trust rules are
+/// shown with their scope and expiry, and `G`/`P`/`X` revoke the global,
+/// project, or session grant for the selected capability: one scope at a
+/// time, never the others. A one-time trust is spent on its call and is
+/// never saved, so it has no row here to revoke.
 #[derive(Debug)]
 pub struct PermissionsPanel {
     /// filter text over capability tokens/labels
@@ -1996,15 +2037,50 @@ pub struct PermissionsPanel {
     /// the policy the panel opened on, for the "N changed" count and for
     /// reverting a single row to its inherited decision
     pub baseline: Policy,
+    /// the `[tools]` selection policy: what a capability falls back to
+    /// when every trust rule for it is revoked
+    pub fallback: Policy,
+    /// `policy.toml` rules as loaded when the panel opened, minus any
+    /// revoked this open. The save path re-reads the file and replays
+    /// `revoked` onto it, so a grant made elsewhere while the panel was
+    /// open is not silently dropped.
+    pub rules: Vec<pantheon_api::config_schema::PolicyRule>,
+    /// rules revoked this open, replayed onto the fresh file on save
+    pub revoked: Vec<pantheon_api::config_schema::PolicyRule>,
+    /// the workspace project rules bind to here
+    pub workspace: PathBuf,
+    /// capability tokens trusted for this session only (not saved)
+    pub session_trusts: std::collections::BTreeSet<String>,
 }
 
 impl PermissionsPanel {
     pub fn new(policy: Policy) -> Self {
+        Self::with_rules(
+            policy.clone(),
+            policy,
+            Vec::new(),
+            PathBuf::new(),
+            std::collections::BTreeSet::new(),
+        )
+    }
+
+    pub fn with_rules(
+        policy: Policy,
+        fallback: Policy,
+        rules: Vec<pantheon_api::config_schema::PolicyRule>,
+        workspace: PathBuf,
+        session_trusts: std::collections::BTreeSet<String>,
+    ) -> Self {
         Self {
             input: String::new(),
             sel: 0,
             draft: None,
             baseline: policy,
+            fallback,
+            rules,
+            revoked: Vec::new(),
+            workspace,
+            session_trusts,
         }
     }
 
@@ -2024,7 +2100,11 @@ impl PermissionsPanel {
     /// Cycle the selected row's decision (space): allow -> approval -> deny
     /// -> allow. Always records an explicit rule, even when the new decision
     /// equals the inherited one, because the intent of the keypress is "pin
-    /// this capability here", not "maybe unset it".
+    /// this capability here", not "maybe unset it". Saving a cycled row
+    /// writes a global operator rule; a project or session grant it
+    /// contradicts is dropped by that save, which the status line says
+    /// when [`Self::has_trust`] is true. `G`/`P`/`X` revoke one scope
+    /// without touching the others.
     pub fn cycle_selected(&mut self) -> Option<(Capability, Decision)> {
         let rows = self.rows();
         let row = rows.get(self.sel)?;
@@ -2055,6 +2135,196 @@ impl PermissionsPanel {
         Some((cap, decision))
     }
 
+    /// Rules in the file for one capability, global first then project.
+    fn rules_for(&self, cap: &Capability) -> Vec<&pantheon_api::config_schema::PolicyRule> {
+        let token = cap.token();
+        let mut out: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|r| r.capability == token)
+            .collect();
+        out.sort_by_key(|r| r.is_project());
+        out
+    }
+
+    /// True when any trust scope holds this capability: a file rule
+    /// with an expiry (a trust grant, global or project) or a session
+    /// trust. An operator rule with no expiry is not a trust grant.
+    pub fn has_trust(&self, cap: &Capability) -> bool {
+        self.session_trusts.contains(&cap.token())
+            || self
+                .rules_for(cap)
+                .iter()
+                .any(|r| r.expires_at_ms.is_some())
+    }
+
+    /// Short scope note for a row, e.g. `global+project`, `session`.
+    fn scope_note(&self, cap: &Capability) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        let rules = self.rules_for(cap);
+        if rules.iter().any(|r| !r.is_project()) {
+            parts.push("global");
+        }
+        if rules
+            .iter()
+            .any(|r| r.is_project() && r.applies_in(Some(&self.workspace)))
+        {
+            parts.push("project");
+        } else if rules.iter().any(|r| r.is_project()) {
+            parts.push("project elsewhere");
+        }
+        if self.session_trusts.contains(&cap.token()) {
+            parts.push("session");
+        }
+        parts.join("+")
+    }
+
+    /// The selected row's full story for the hint line: decision, then
+    /// every trust rule for the capability with its scope and expiry,
+    /// then the session grant when there is one. One-time trust never
+    /// reaches this panel: it was spent on its call.
+    pub fn row_detail(&self, row: &PermissionRow, now_ms: u64) -> String {
+        let d = row
+            .decision
+            .unwrap_or_else(|| self.working().check(&row.capability));
+        let mut parts = vec![format!("{}: {}", row.capability.token(), d.describe())];
+        for rule in self.rules_for(&row.capability) {
+            parts.push(format!(
+                "{} {} ({})",
+                rule.scope_label(),
+                rule.decision,
+                expiry_note(rule.expires_at_ms, now_ms)
+            ));
+        }
+        if self.session_trusts.contains(&row.capability.token()) {
+            parts.push("session allow (not saved, dies at exit)".to_string());
+        }
+        if parts.len() == 1 {
+            parts.push("no trust rule; one-time trust is never saved".to_string());
+        }
+        parts.join(" · ")
+    }
+
+    /// What `cap` resolves to once the grants still standing are the
+    /// whole story: session trust, then this workspace's project rule,
+    /// then the global rule, then the tool selection. Expired rules do
+    /// not count. This is the live decision after a revocation, so
+    /// revoking global while project still allows here stays `allow`,
+    /// and the status line can say why.
+    fn fallback_decision(&self, cap: &Capability, now_ms: u64) -> Decision {
+        if self.session_trusts.contains(&cap.token()) {
+            return Decision::Allow;
+        }
+        let rules = self.rules_for(cap);
+        for project_pass in [true, false] {
+            for rule in rules.iter().filter(|r| r.is_project() == project_pass) {
+                if rule.is_expired(now_ms) || !rule.applies_in(Some(&self.workspace)) {
+                    continue;
+                }
+                if let Some(decision) = Decision::parse(&rule.decision) {
+                    return decision;
+                }
+            }
+        }
+        self.fallback.check(cap)
+    }
+
+    /// Revoke one trust scope for the selected capability. The file
+    /// change is a panel edit like any other: it lands on save (`s`),
+    /// and the live decision moves now to the fallback. Session
+    /// revocation has no file to write and is complete immediately.
+    /// Project revocation takes this workspace's rule when there is
+    /// one; with none here but exactly one elsewhere it takes that
+    /// one, so a grant is revocable from wherever it is seen; with
+    /// several elsewhere it refuses rather than guess which.
+    pub fn revoke_selected(&mut self, scope: RevokeScope, now_ms: u64) -> Option<Revoked> {
+        let rows = self.rows();
+        let cap = rows.get(self.sel)?.capability.clone();
+        let token = cap.token();
+        match scope {
+            RevokeScope::Session => {
+                if !self.session_trusts.remove(&token) {
+                    return Some(Revoked {
+                        capability: cap.clone(),
+                        decision: self.working().check(&cap),
+                        message: format!("{token}: no session trust to revoke"),
+                    });
+                }
+                let decision = self.fallback_decision(&cap, now_ms);
+                self.edit().rules_insert(cap.clone(), decision);
+                Some(Revoked {
+                    capability: cap,
+                    decision,
+                    message: format!(
+                        "{token}: session trust revoked; now {} (other scopes untouched)",
+                        decision.as_str()
+                    ),
+                })
+            }
+            RevokeScope::Global | RevokeScope::Project => {
+                let candidates: Vec<_> = self
+                    .rules
+                    .iter()
+                    .filter(|r| {
+                        r.capability == token && r.is_project() == (scope == RevokeScope::Project)
+                    })
+                    .cloned()
+                    .collect();
+                let target = match scope {
+                    RevokeScope::Global => candidates.into_iter().next(),
+                    _ => {
+                        let here: Vec<_> = candidates
+                            .iter()
+                            .filter(|r| r.applies_in(Some(&self.workspace)))
+                            .cloned()
+                            .collect();
+                        if !here.is_empty() {
+                            here.into_iter().next()
+                        } else if candidates.len() == 1 {
+                            candidates.into_iter().next()
+                        } else if candidates.is_empty() {
+                            None
+                        } else {
+                            return Some(Revoked {
+                                capability: cap.clone(),
+                                decision: self.working().check(&cap),
+                                message: format!(
+                                    "{token}: {} project rules in other workspaces; open /permissions in one to revoke it there",
+                                    candidates.len()
+                                ),
+                            });
+                        }
+                    }
+                };
+                let Some(target) = target else {
+                    let word = if scope == RevokeScope::Global {
+                        "global"
+                    } else {
+                        "project"
+                    };
+                    return Some(Revoked {
+                        capability: cap.clone(),
+                        decision: self.working().check(&cap),
+                        message: format!("{token}: no {word} rule to revoke"),
+                    });
+                };
+                self.rules.retain(|r| r != &target);
+                self.revoked.push(target.clone());
+                let decision = self.fallback_decision(&cap, now_ms);
+                self.edit().rules_insert(cap.clone(), decision);
+                Some(Revoked {
+                    capability: cap,
+                    decision,
+                    message: format!(
+                        "{token}: {} rule revoked (s saves); now {} (other scopes untouched)",
+                        target.scope_label(),
+                        decision.as_str()
+                    ),
+                })
+            }
+        }
+    }
+
     /// Every capability the panel lists: the union of the fixed set and
     /// whatever the working policy has rules for (so an `Other(..)` rule
     /// someone added by hand is editable too), sorted by token.
@@ -2062,6 +2332,12 @@ impl PermissionsPanel {
         let working = self.working();
         let mut caps: Vec<Capability> = Capability::all_fixed();
         for (cap, _) in working.entries() {
+            if !caps.contains(&cap) {
+                caps.push(cap);
+            }
+        }
+        for rule in &self.rules {
+            let cap = Capability::from_token(&rule.capability);
             if !caps.contains(&cap) {
                 caps.push(cap);
             }
@@ -2080,31 +2356,39 @@ impl PermissionsPanel {
                 // the panel opened on; the `[tools]` selection's own rules
                 // are the baseline, not an override.
                 let overridden = decision.is_some() && decision != self.baseline.decision_for(&cap);
+                let scope_note = self.scope_note(&cap);
                 PermissionRow {
                     capability: cap,
                     decision,
                     overridden,
+                    scope_note,
                 }
             })
             .collect()
     }
 
-    /// how many capabilities differ from the policy the panel opened on
+    /// how many capabilities differ from the policy the panel opened on,
+    /// counting a revocation once even though it also moves the live
+    /// decision
     pub fn change_count(&self) -> usize {
-        match &self.draft {
-            None => 0,
-            Some(draft) => {
-                let mut caps: Vec<Capability> = Capability::all_fixed();
-                for (cap, _) in draft.entries() {
-                    caps.push(cap);
+        let mut changed: std::collections::BTreeSet<String> = Default::default();
+        if let Some(draft) = &self.draft {
+            let mut caps: Vec<Capability> = Capability::all_fixed();
+            for (cap, _) in draft.entries() {
+                caps.push(cap);
+            }
+            caps.sort_by_key(|c| c.token());
+            caps.dedup();
+            for cap in caps {
+                if draft.check(&cap) != self.baseline.check(&cap) {
+                    changed.insert(cap.token());
                 }
-                caps.sort_by_key(|c| c.token());
-                caps.dedup();
-                caps.iter()
-                    .filter(|cap| draft.check(cap) != self.baseline.check(cap))
-                    .count()
             }
         }
+        for rule in &self.revoked {
+            changed.insert(rule.capability.clone());
+        }
+        changed.len()
     }
 
     pub fn move_sel(&mut self, n: isize) {
@@ -2879,6 +3163,14 @@ pub struct TuiState {
     /// approval's tool (`t` on the approval surface). The activity centre
     /// presents it as a selection; clearing it withdraws the pick.
     pub trust_choice: Option<String>,
+    /// Workspace a project trust would bind to, captured when the pick
+    /// opens so the pick names the exact tree.
+    pub trust_workspace: Option<PathBuf>,
+    /// Capability tokens trusted for this session only. Shown in
+    /// `/permissions` as the session scope and never written to
+    /// `policy.toml`: a panel save must not launder them into a global
+    /// rule, so the save path is told about them.
+    pub session_trusts: std::collections::BTreeSet<String>,
     /// pre-tool file snapshots by tool call id, for inline diffs. taken at
     /// ToolStarted, consumed at ToolCompleted.
     pub pending_snaps: std::collections::HashMap<String, Vec<crate::diffview::FileSnapshot>>,
@@ -3176,6 +3468,8 @@ impl Default for TuiState {
             panel: None,
             activity: state::ActivityCenter::default(),
             trust_choice: None,
+            trust_workspace: None,
+            session_trusts: std::collections::BTreeSet::new(),
             pending_snaps: std::collections::HashMap::new(),
             title: None,
             queued_messages: std::collections::HashMap::new(),
@@ -3304,6 +3598,10 @@ impl TuiState {
                 .pending_confirm
                 .map(|action| confirm_label(action).to_string()),
             trust_tool: self.trust_choice.clone(),
+            trust_workspace: self
+                .trust_workspace
+                .as_ref()
+                .map(|w| w.display().to_string()),
             queued: self.queued_messages.len(),
             context_pct,
             context_warn_pct: self.context_warn_pct,
@@ -3463,39 +3761,153 @@ fn approval_facts(scope: &str) -> state::ApprovalFacts {
     }
 }
 
-/// Apply a trust decision from the approval surface: allow the tool's declared
-/// capability on the live session, and for the 90-day scope write the same
-/// global `policy.toml` that `/permissions` saves, so the two can never
-/// disagree. That rule is capability-wide, applies in every workspace, and
-/// expires after 90 days (the Always allow bar); it is NOT the approval
-/// list's "Always allow", which is exact-invocation and workspace-bound.
-/// The UI says so plainly wherever this choice is offered.
+/// A durable trust grant being written to `policy.toml`: the capability
+/// plus the scope it binds to. Project carries the workspace root; the
+/// save path canonicalizes it into the rule's binding.
+#[derive(Debug, Clone)]
+enum TrustGrant {
+    Global(Capability),
+    Project(Capability, PathBuf),
+}
+
+impl TrustGrant {
+    fn capability(&self) -> &Capability {
+        match self {
+            Self::Global(cap) | Self::Project(cap, _) => cap,
+        }
+    }
+}
+
+/// Settle the parked call as a one-time trust: grant it in the ledger
+/// and keep nothing else. No policy change, no invocation record, no
+/// session trust, so the next call for the same capability asks again.
+/// Returns the run to resume, or `None` when there was no parked call
+/// or the grant could not be recorded (the card stays pending then).
+fn grant_one_time_trust(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tool: &str,
+    capability: &Capability,
+) -> Option<String> {
+    let Some((run, approval_scope)) = state.pending_approval.take() else {
+        state.add_status("one-time trust: no parked call to run, nothing kept".to_string());
+        return None;
+    };
+    if settle_approval_card(state, &session.supervisor, &run, &approval_scope, true).is_err() {
+        return None;
+    }
+    let _ = state.activity.settle(
+        state::InteractionKind::Approval,
+        &format!("tool:{tool}"),
+        state::Outcome::Granted,
+        bg::now_ms(),
+    );
+    state.resolve_approval_block_for(Some(tool), Some(ApprovalDecision::Once));
+    state.add_status(format!(
+        "trusted {} for this call only; no rule kept, next call asks again",
+        capability.token()
+    ));
+    state.status_line = "granted (once); resuming".to_string();
+    Some(run)
+}
+
+/// Apply a trust decision from the approval surface. Every scope is
+/// capability-wide, unlike the approval list's Always allow, which is
+/// one exact invocation in this workspace; the UI says so wherever the
+/// choice is offered.
+///
+/// - One time settles the parked call and keeps nothing: no policy
+///   change, no invocation record, the next call asks again.
+/// - Session allows the capability on the live session only and is
+///   recorded in `session_trusts` so `/permissions` can show and revoke
+///   it and a panel save cannot launder it into a global rule.
+/// - Project and global allow it live and write the same `policy.toml`
+///   `/permissions` saves, bound to this workspace or to every
+///   workspace, expiring after 90 days (the Always allow bar). The
+///   parked approval still needs its own answer after either, as
+///   before: trust is the standing rule, the card is this call.
+///   If the write fails the grant stays live for this session only,
+///   recorded as session trust so a later save cannot widen it, and
+///   the status line says the save failed.
 fn apply_tool_trust(
     state: &mut TuiState,
     session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
     tool: &str,
     scope: state::TrustScope,
 ) {
     let (registry, _counts) = session.build_tool_registry();
     let Some(capability) = registry.capability_of(tool) else {
         state.trust_choice = None;
+        state.trust_workspace = None;
         state.add_status(format!(
             "cannot trust {tool}: no capability is registered for it"
         ));
         return;
     };
-    let _ = session.set_policy_decision(capability.clone(), Decision::Allow);
+    if Policy::is_forbidden(&capability) {
+        state.trust_choice = None;
+        state.trust_workspace = None;
+        state.add_status(format!(
+            "cannot trust {}: harness boundary, never grantable",
+            capability.token()
+        ));
+        return;
+    }
     state.trust_choice = None;
+    let workspace = state
+        .trust_workspace
+        .take()
+        .unwrap_or_else(|| session.workspace_root());
     match scope {
-        state::TrustScope::Session => {
-            state.add_status(format!("trusted {} for this session", capability.token()))
+        state::TrustScope::Once => {
+            if let Some(run) = grant_one_time_trust(state, session, tool, &capability) {
+                resume_parked_turn(state, session, tx, &run);
+            }
         }
-        state::TrustScope::NinetyDays => {
-            if save_policy_file(state, session, Some(&capability)) {
+        state::TrustScope::Session => {
+            let _ = session.set_policy_decision(capability.clone(), Decision::Allow);
+            state.session_trusts.insert(capability.token());
+            state.add_status(format!(
+                "trusted {} for this session: capability-wide until pantheon exits, \
+                 not saved. Revoke it with X in /permissions.",
+                capability.token()
+            ));
+        }
+        state::TrustScope::Project => {
+            let _ = session.set_policy_decision(capability.clone(), Decision::Allow);
+            let grant = TrustGrant::Project(capability.clone(), workspace.clone());
+            if save_policy_file(state, session, Some(&grant)) {
                 state.add_status(format!(
-                    "trusted {} for 90 days: capability-wide rule in global policy.toml, \
-                     all workspaces, expires in 90 days (unlike Always allow, which is one \
-                     exact invocation in this workspace). Revoke it in /permissions.",
+                    "trusted {} for this project: capability-wide in {} only, saved in \
+                     policy.toml, expires in 90 days (unlike Always allow, which is one \
+                     exact invocation). Revoke it with P in /permissions.",
+                    capability.token(),
+                    workspace.display()
+                ));
+            } else {
+                state.session_trusts.insert(capability.token());
+                state.add_status(format!(
+                    "trusted {} for this session only: the project rule could not be saved",
+                    capability.token()
+                ));
+            }
+        }
+        state::TrustScope::Global => {
+            let _ = session.set_policy_decision(capability.clone(), Decision::Allow);
+            let grant = TrustGrant::Global(capability.clone());
+            if save_policy_file(state, session, Some(&grant)) {
+                state.add_status(format!(
+                    "trusted {} globally for 90 days: capability-wide rule in global \
+                     policy.toml, all workspaces, expires in 90 days (unlike Always \
+                     allow, which is one exact invocation in this workspace). Revoke \
+                     it with G in /permissions.",
+                    capability.token()
+                ));
+            } else {
+                state.session_trusts.insert(capability.token());
+                state.add_status(format!(
+                    "trusted {} for this session only: the global rule could not be saved",
                     capability.token()
                 ));
             }
@@ -3581,7 +3993,8 @@ pub fn approval_options(state: &TuiState) -> Vec<ApprovalOption> {
         },
         ApprovalOption {
             label: "Trust this tool",
-            hint: "Pick a scope: this session, or a global policy rule for 90 days".to_string(),
+            hint: "Pick how far: one time, session, project, or global (capability-wide, unlike Always allow)"
+                .to_string(),
             choice: ApprovalChoice::Trust,
         },
         ApprovalOption {
@@ -3647,9 +4060,10 @@ fn decide_approval(
                 .and_then(|(_, scope)| parse_scope(scope))
                 .map(|(_, tool, _)| tool.to_string());
             if let Some(tool) = tool {
+                state.trust_workspace = Some(session.workspace_root());
                 state.trust_choice = Some(tool);
                 state.status_line =
-                    "trust this tool: [s] this session · [a] 90 days (capability-wide rule in global policy.toml, all workspaces, expires in 90 days, revoke in /permissions)"
+                    "trust this tool: [o] one time (this call only) · [s] session · [p] project (this workspace, 90 days) · [g] global (all workspaces, 90 days)"
                         .into();
             }
         }
@@ -3804,6 +4218,73 @@ mod approval_card_tests {
         assert!(settle_approval_card(&mut state, &sup, run, scope, true).is_ok());
         assert_eq!(state.pending_approval, None);
         assert!(sup.pending_approvals(run).expect("pending").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_time_trust_grants_the_call_and_keeps_no_rule() {
+        let dir = scratch("trust-once");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let model_policy = pantheon_api::model::ModelPolicy {
+            default: pantheon_api::model::DefaultModel {
+                provider: "test".into(),
+                model: "test".into(),
+                key_env: None,
+            },
+            fallbacks: Default::default(),
+            auxiliaries: Vec::new(),
+            reasoning: pantheon_api::model::ReasoningLevel::Off,
+            reasoning_budget: None,
+        };
+        let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
+        let session = Arc::new(
+            Session::new(
+                dir.clone(),
+                pantheon_api::capability::Policy::baseline(),
+                model_policy,
+                secrets,
+            )
+            .expect("session"),
+        );
+        let run = "run-trust-once";
+        let scope = "call_1:shell:{\"command\":\"echo hi\"}";
+        session.supervisor.start_run(run).expect("start");
+        session
+            .supervisor
+            .emit(Event::ApprovalRequested {
+                run_id: run.to_string(),
+                scope: scope.to_string(),
+            })
+            .expect("park");
+        let mut state = TuiState::new("test-session".to_string(), "test-model".to_string(), 0);
+        state.pending_approval = Some((run.to_string(), scope.to_string()));
+        let before = session
+            .policy_snapshot_caps()
+            .check(&Capability::ShellExecute);
+
+        let resumed =
+            grant_one_time_trust(&mut state, &session, "shell", &Capability::ShellExecute);
+        assert_eq!(resumed.as_deref(), Some(run));
+        assert!(
+            session
+                .supervisor
+                .pending_approvals(run)
+                .expect("pending")
+                .is_empty(),
+            "the parked call is granted"
+        );
+        assert_eq!(
+            session
+                .policy_snapshot_caps()
+                .check(&Capability::ShellExecute),
+            before,
+            "one-time trust leaves the policy exactly as it was"
+        );
+        assert!(
+            !session.invocation_approved("shell", "{\"command\":\"echo hi\"}"),
+            "one-time trust records no invocation grant for next time"
+        );
+        assert!(state.session_trusts.is_empty(), "and no session trust");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4277,6 +4758,8 @@ impl TuiState {
             panel: None,
             activity: state::ActivityCenter::default(),
             trust_choice: None,
+            trust_workspace: None,
+            session_trusts: std::collections::BTreeSet::new(),
             pending_snaps: std::collections::HashMap::new(),
             title: None,
             queued_messages: std::collections::HashMap::new(),
@@ -9504,7 +9987,16 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
         Span::styled(panel.input.clone(), Style::default().fg(th.body)),
         Span::styled("\u{258f}", Style::default().fg(th.primary)),
     ]));
-    lines.push(Line::from(""));
+    // Scope legend where the blank line was: the row note names the
+    // scopes, the hint line under the list gives expiry and binding,
+    // and one-time trust is accounted for even though it keeps no rule.
+    lines.push(Line::from(Span::styled(
+        clip_to_width(
+            "  trust scope per row · G/P/X revoke global/project/session · one-time never saved",
+            inner,
+        ),
+        Style::default().fg(th.dim),
+    )));
 
     let rows = panel.rows();
     if rows.is_empty() {
@@ -9554,16 +10046,28 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             Style::default().fg(th.dim)
         };
+        // Scope column between name and decision: `global+project`,
+        // `session`, `project elsewhere`, or blank. Fixed width so
+        // the decision column stays put while scrolling.
+        let scope: String = row.scope_note.chars().take(22).collect();
         let name: String = row
             .capability
             .token()
             .chars()
-            .take(inner.saturating_sub(24))
+            .take(inner.saturating_sub(38))
             .collect();
-        let gap = inner.saturating_sub(4 + 2 + name.chars().count() + 6);
+        let gap = inner.saturating_sub(4 + name.chars().count() + 23 + 6);
         lines.push(Line::from(vec![
             Span::styled(format!("  {cursor} "), base),
             Span::styled(format!("{name}{}", " ".repeat(gap)), name_style),
+            Span::styled(
+                format!("{scope:<22} "),
+                if selected {
+                    base
+                } else {
+                    Style::default().fg(th.dim)
+                },
+            ),
             Span::styled(
                 format!("{label:>6}"),
                 if selected {
@@ -9576,15 +10080,12 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
         ]));
     }
     lines.push(Line::from(""));
-    // One line explaining the row under the cursor: "ask" and "deny"
-    // should not need a manual.
+    // One line explaining the row under the cursor: decision, every
+    // trust rule's scope and expiry, and the session grant when there
+    // is one. "ask" and "deny" should not need a manual, and neither
+    // should a grant's reach.
     let hint = match rows.get(panel.sel) {
-        Some(row) => {
-            let d = row
-                .decision
-                .unwrap_or_else(|| panel.working().check(&row.capability));
-            format!("{}: {}", row.capability.token(), d.describe())
-        }
+        Some(row) => panel.row_detail(row, bg::now_ms()),
         None => "no row selected".to_string(),
     };
     lines.push(Line::from(Span::styled(
@@ -9598,21 +10099,21 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
     // instead of losing keys. The longest footer that actually
     // fits wins, so no tier can itself clip.
     let full = if changed == 0 {
-        "  space cycles   r clears rule   s save   Esc close".to_string()
+        "  space cycles   r clears   G/P/X revoke scope   s save   Esc close".to_string()
     } else {
-        format!("  space cycles   r clears rule   s save ({changed} changed)   Esc close")
+        format!("  space cycles   r clears   G/P/X revoke   s save ({changed} changed)   Esc close")
     };
     let medium = if changed == 0 {
-        "  space cycles · r clear · s save · Esc close".to_string()
+        "  space · r clear · G/P/X revoke · s save · Esc".to_string()
     } else {
-        format!("  space cycles · r clear · s save ({changed}) · Esc close")
+        format!("  space · r · G/P/X revoke · s save ({changed}) · Esc")
     };
     let footer = if full.chars().count() <= inner {
         full
     } else if medium.chars().count() <= inner {
         medium
     } else {
-        "  space · r · s · Esc".to_string()
+        "  space · r · G/P/X · s · Esc".to_string()
     };
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -17955,6 +18456,35 @@ fn tui_loop(
                             {
                                 action = PermissionsKeyAction::Save;
                             }
+                            // Revoke one trust scope. Uppercase, so the
+                            // lowercase filter letters stay typeable.
+                            KeyCode::Char('G')
+                                if !key
+                                    .modifiers
+                                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                action = PermissionsKeyAction::Revoke(
+                                    panel.revoke_selected(RevokeScope::Global, bg::now_ms()),
+                                );
+                            }
+                            KeyCode::Char('P')
+                                if !key
+                                    .modifiers
+                                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                action = PermissionsKeyAction::Revoke(
+                                    panel.revoke_selected(RevokeScope::Project, bg::now_ms()),
+                                );
+                            }
+                            KeyCode::Char('X')
+                                if !key
+                                    .modifiers
+                                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                action = PermissionsKeyAction::Revoke(
+                                    panel.revoke_selected(RevokeScope::Session, bg::now_ms()),
+                                );
+                            }
                             KeyCode::Char(c)
                                 if !key
                                     .modifiers
@@ -17972,11 +18502,34 @@ fn tui_loop(
                     match action {
                         PermissionsKeyAction::Cycle(Some((cap, decision))) => {
                             session.set_policy_decision(cap.clone(), decision);
+                            // Cycling a trusted capability and saving
+                            // writes a global operator rule and drops a
+                            // scoped grant it contradicts. Say so before
+                            // the save, and name the per-scope keys.
+                            let trust_note = if state
+                                .permissions
+                                .as_ref()
+                                .is_some_and(|panel| panel.has_trust(&cap))
+                            {
+                                "; saving writes a global rule and drops a scoped grant it contradicts (G/P/X revoke one scope only)"
+                            } else {
+                                ""
+                            };
                             state.add_status(format!(
-                                "{} → {} (unsaved; s saves, Esc discards)",
+                                "{} → {} (unsaved; s saves, Esc discards){trust_note}",
                                 cap.token(),
                                 decision.as_str()
                             ));
+                        }
+                        PermissionsKeyAction::Revoke(Some(revoked)) => {
+                            session
+                                .set_policy_decision(revoked.capability.clone(), revoked.decision);
+                            // Session revocation is complete now, not
+                            // on save: keep the state's set in step.
+                            if let Some(panel) = state.permissions.as_ref() {
+                                state.session_trusts = panel.session_trusts.clone();
+                            }
+                            state.add_status(revoked.message);
                         }
                         PermissionsKeyAction::Clear(Some((cap, decision))) => {
                             session.set_policy_decision(cap.clone(), decision);
@@ -19146,17 +19699,35 @@ fn tui_loop(
                             // open: the approval it belongs to stays parked,
                             // so `a`/`d` must not fall through to it.
                             match c {
-                                's' | 'S' | '1' => apply_tool_trust(
+                                'o' | 'O' | '1' => apply_tool_trust(
                                     state,
                                     &session,
+                                    tx,
+                                    &tool,
+                                    state::TrustScope::Once,
+                                ),
+                                's' | 'S' | '2' => apply_tool_trust(
+                                    state,
+                                    &session,
+                                    tx,
                                     &tool,
                                     state::TrustScope::Session,
                                 ),
-                                'a' | 'A' | '2' => apply_tool_trust(
+                                'p' | 'P' | '3' => apply_tool_trust(
                                     state,
                                     &session,
+                                    tx,
                                     &tool,
-                                    state::TrustScope::NinetyDays,
+                                    state::TrustScope::Project,
+                                ),
+                                // `a` was the old 90-day key; it still
+                                // means the global scope it always meant.
+                                'g' | 'G' | 'a' | 'A' | '4' => apply_tool_trust(
+                                    state,
+                                    &session,
+                                    tx,
+                                    &tool,
+                                    state::TrustScope::Global,
                                 ),
                                 _ => {}
                             }
@@ -19326,6 +19897,7 @@ fn tui_loop(
                             // The trust pick is the newest surface, so it
                             // answers Esc first: the approval stays parked.
                             state.trust_choice = None;
+                            state.trust_workspace = None;
                             state.status_line = "trust cancelled".into();
                         } else if overlay_open {
                             state.sidebar_overlay = false;
@@ -19709,38 +20281,53 @@ enum PermissionsKeyAction {
     Cycle(Option<(Capability, Decision)>),
     /// `r` on a rule row
     Clear(Option<(Capability, Decision)>),
+    /// `G` / `P` / `X` on a rule row: revoke one trust scope
+    Revoke(Option<Revoked>),
     /// `s`
     Save,
 }
 
 /// Build the `policy.toml` contents for a save of the live policy.
-/// Existing trust expiries survive the render (see
-/// `PolicyFile::from_policy_preserving`); `trust` stamps a fresh 90-day
-/// expiry on that capability's rule, refreshing any earlier grant.
-/// Pure over its inputs so the expiry contract is unit-testable without
-/// a data dir.
+/// Existing trust scopes and expiries survive the render (see
+/// `PolicyFile::from_policy_preserving_in`): a project grant stays
+/// bound to its workspace, a session grant is not written at all, and
+/// neither launders into a global rule. `trust` writes a fresh 90-day
+/// grant at its scope, refreshing any earlier grant at that scope and
+/// leaving the other scope's rule alone. Pure over its inputs so the
+/// scope contract is unit-testable without a data dir.
 fn policy_file_for_save(
     policy: &Policy,
     previous: Option<&pantheon_api::config_schema::PolicyFile>,
-    trust: Option<&Capability>,
+    trust: Option<&TrustGrant>,
     now_ms: u64,
+    workspace: &std::path::Path,
+    session_trusts: &std::collections::BTreeSet<String>,
 ) -> pantheon_api::config_schema::PolicyFile {
-    let mut file =
-        pantheon_api::config_schema::PolicyFile::from_policy_preserving(policy, previous, now_ms);
-    if let Some(capability) = trust {
-        // The capability was just set to Allow on the live policy, so its
-        // rule is in the render unless a previous expired rule for the
-        // same capability+decision made the preserving render drop it as
-        // a lapsed grant. That drop must not eat a fresh grant: put the
-        // rule back with its new expiry.
+    // A project grant being written by this save explains the live
+    // allow the same way session trust does: neither may render as a
+    // global rule on its way into the file.
+    let mut scoped_allows = session_trusts.clone();
+    if let Some(TrustGrant::Project(capability, _)) = trust {
+        scoped_allows.insert(capability.token());
+    }
+    let mut file = pantheon_api::config_schema::PolicyFile::from_policy_preserving_in(
+        policy,
+        previous,
+        now_ms,
+        Some(workspace),
+        &scoped_allows,
+    );
+    if let Some(trust) = trust {
         let expires = now_ms.saturating_add(pantheon_api::config_schema::TRUST_TTL_MS);
-        if !file.set_rule_expiry(&capability.token(), expires) {
-            file.rules.push(pantheon_api::config_schema::PolicyRule {
-                capability: capability.token(),
-                decision: Decision::Allow.as_str().to_string(),
-                expires_at_ms: Some(expires),
-            });
-            file.rules.sort_by(|a, b| a.capability.cmp(&b.capability));
+        let binding = match trust {
+            TrustGrant::Global(_) => None,
+            TrustGrant::Project(_, root) => pantheon_api::config_schema::canonical_workspace(root),
+        };
+        // A project grant whose workspace cannot be canonicalized is
+        // not written at all here; `save_policy_file` refuses the save
+        // before this point rather than letting it land as global.
+        if matches!(trust, TrustGrant::Global(_)) || binding.is_some() {
+            file.upsert_trust_rule(&trust.capability().token(), binding, expires);
         }
     }
     file
@@ -19749,31 +20336,61 @@ fn policy_file_for_save(
 /// Write the live session policy to `policy.toml`. The panel's edits have
 /// already been pushed into the session, so this persists exactly what the
 /// gate is using - no second source of truth that could drift. `trust`
-/// is the capability a trust decision just granted: its rule is written
-/// with a 90-day expiry instead of as a permanent operator rule. True
-/// when the file was written.
+/// is the grant a trust decision just made: its rule is written at its
+/// scope with a 90-day expiry instead of as a permanent operator rule.
+/// Panel revocations are replayed onto the freshly read file, so a
+/// grant another process wrote while the panel was open survives.
+/// True when the file was written.
 fn save_policy_file(
     state: &mut TuiState,
     session: &Arc<Session>,
-    trust: Option<&Capability>,
+    trust: Option<&TrustGrant>,
 ) -> bool {
+    if let Some(TrustGrant::Project(_, root)) = trust {
+        if pantheon_api::config_schema::canonical_workspace(root).is_none() {
+            state.add_status(format!(
+                "permissions not saved: workspace {} cannot be canonicalized, \
+                 so a project rule cannot bind to it",
+                root.display()
+            ));
+            return false;
+        }
+    }
     let policy = session.policy_snapshot_caps();
-    let data_dir = crate::terminal::data_dir();
+    let data_dir = session.supervisor.data_dir().to_path_buf();
     // A malformed existing file reads as no previous rules, matching
     // `policy_for_config`: the save then writes the live snapshot, as it
     // did before expiry existed.
-    let previous = pantheon_api::config_schema::PolicyFile::load(&data_dir)
+    let mut previous = pantheon_api::config_schema::PolicyFile::load(&data_dir)
         .ok()
         .flatten();
-    let file = policy_file_for_save(&policy, previous.as_ref(), trust, bg::now_ms());
+    if let (Some(previous), Some(panel)) = (previous.as_mut(), state.permissions.as_ref()) {
+        for revoked in &panel.revoked {
+            previous.rules.retain(|r| r != revoked);
+        }
+    }
+    let workspace = session.workspace_root();
+    let file = policy_file_for_save(
+        &policy,
+        previous.as_ref(),
+        trust,
+        bg::now_ms(),
+        &workspace,
+        &state.session_trusts,
+    );
     match file.save(&data_dir) {
         Ok(()) => {
             let n = file.rules.len();
             // Re-seat the panel's baseline so the "N changed" count resets
-            // and an immediate second `s` is a no-op, not a rewrite.
+            // and an immediate second `s` is a no-op, not a rewrite. The
+            // panel's rule list becomes what was just written, so scope
+            // notes and revocations read the file as it now stands.
             if let Some(panel) = state.permissions.as_mut() {
                 panel.baseline = policy;
                 panel.draft = None;
+                panel.rules = file.rules.clone();
+                panel.revoked.clear();
+                panel.session_trusts = state.session_trusts.clone();
             }
             state.add_status(format!("permissions saved to policy.toml ({n} rules)"));
             true
@@ -22416,8 +23033,25 @@ fn handle_slash_inner(
     if cmd == "/permissions" || cmd.starts_with("/permissions ") {
         // Bare `/permissions` opens the panel; a trailing token is accepted
         // and ignored so a half-typed argument doesn't silently do nothing.
+        // The panel reads the file rules, this workspace, and the session
+        // trusts so every row can name its scope and expiry, and the
+        // tool selection as the fallback a revocation lands on.
         let policy = session.policy_snapshot_caps();
-        state.permissions = Some(PermissionsPanel::new(policy));
+        let data_dir = session.supervisor.data_dir().to_path_buf();
+        let rules = pantheon_api::config_schema::PolicyFile::load(&data_dir)
+            .ok()
+            .flatten()
+            .map(|file| file.rules)
+            .unwrap_or_default();
+        let file_cfg = crate::config::Config::load_or_report(&data_dir);
+        let fallback = crate::config_schema::base_policy_for_config(&file_cfg);
+        state.permissions = Some(PermissionsPanel::with_rules(
+            policy,
+            fallback,
+            rules,
+            session.workspace_root(),
+            state.session_trusts.clone(),
+        ));
         return;
     }
     if let Some(name) = cmd.strip_prefix("/secrets delete ") {
@@ -28907,7 +29541,14 @@ mod permissions_panel_tests {
         let mut policy = Policy::baseline();
         policy.set_decision(Capability::ShellExecute, Decision::Allow);
         let now = 1_000_000;
-        let file = policy_file_for_save(&policy, None, Some(&Capability::ShellExecute), now);
+        let file = policy_file_for_save(
+            &policy,
+            None,
+            Some(&TrustGrant::Global(Capability::ShellExecute)),
+            now,
+            &std::env::temp_dir(),
+            &std::collections::BTreeSet::new(),
+        );
         let shell = file
             .rules
             .iter()
@@ -28935,8 +29576,22 @@ mod permissions_panel_tests {
         let mut policy = Policy::baseline();
         policy.set_decision(Capability::ShellExecute, Decision::Allow);
         let now = 1_000_000;
-        let granted = policy_file_for_save(&policy, None, Some(&Capability::ShellExecute), now);
-        let resaved = policy_file_for_save(&policy, Some(&granted), None, now + 1_000);
+        let granted = policy_file_for_save(
+            &policy,
+            None,
+            Some(&TrustGrant::Global(Capability::ShellExecute)),
+            now,
+            &std::env::temp_dir(),
+            &std::collections::BTreeSet::new(),
+        );
+        let resaved = policy_file_for_save(
+            &policy,
+            Some(&granted),
+            None,
+            now + 1_000,
+            &std::env::temp_dir(),
+            &std::collections::BTreeSet::new(),
+        );
         let shell = resaved
             .rules
             .iter()
@@ -28961,14 +29616,17 @@ mod permissions_panel_tests {
                 capability: "shell.execute".to_string(),
                 decision: "allow".to_string(),
                 expires_at_ms: Some(500),
+                workspace: None,
             }],
         };
         let now = 1_000_000;
         let file = policy_file_for_save(
             &policy,
             Some(&previous),
-            Some(&Capability::ShellExecute),
+            Some(&TrustGrant::Global(Capability::ShellExecute)),
             now,
+            &std::env::temp_dir(),
+            &std::collections::BTreeSet::new(),
         );
         let shell = file
             .rules
@@ -28979,6 +29637,185 @@ mod permissions_panel_tests {
             shell.expires_at_ms,
             Some(now + pantheon_api::config_schema::TRUST_TTL_MS)
         );
+    }
+
+    fn trust_panel(
+        workspace: &std::path::Path,
+        rules: Vec<pantheon_api::config_schema::PolicyRule>,
+        session_trusts: std::collections::BTreeSet<String>,
+    ) -> PermissionsPanel {
+        let mut policy = Policy::baseline();
+        policy.set_decision(Capability::GitPush, Decision::Allow);
+        let mut panel = PermissionsPanel::with_rules(
+            policy,
+            Policy::baseline(),
+            rules,
+            workspace.to_path_buf(),
+            session_trusts,
+        );
+        panel.sel = panel
+            .rows()
+            .iter()
+            .position(|r| r.capability == Capability::GitPush)
+            .expect("git push row");
+        panel
+    }
+
+    fn trust_rules(workspace: &std::path::Path) -> Vec<pantheon_api::config_schema::PolicyRule> {
+        let bound = pantheon_api::config_schema::canonical_workspace(workspace)
+            .expect("canonical workspace");
+        vec![
+            pantheon_api::config_schema::PolicyRule {
+                capability: "git.push".to_string(),
+                decision: "allow".to_string(),
+                expires_at_ms: Some(9_000_000),
+                workspace: None,
+            },
+            pantheon_api::config_schema::PolicyRule {
+                capability: "git.push".to_string(),
+                decision: "allow".to_string(),
+                expires_at_ms: Some(9_000_000),
+                workspace: Some(bound),
+            },
+        ]
+    }
+
+    #[test]
+    fn panel_shows_scope_and_expiry_per_rule() {
+        let workspace = std::env::temp_dir();
+        let panel = trust_panel(
+            &workspace,
+            trust_rules(&workspace),
+            ["git.push".to_string()].into_iter().collect(),
+        );
+        let row = &panel.rows()[panel.sel];
+        assert_eq!(row.scope_note, "global+project+session");
+        let detail = panel.row_detail(row, 1_000);
+        assert!(detail.contains("global allow (expires in"), "{detail}");
+        assert!(detail.contains("project "), "{detail}");
+        assert!(detail.contains("session allow (not saved"), "{detail}");
+    }
+
+    #[test]
+    fn revoking_project_leaves_global_and_vice_versa() {
+        let workspace = std::env::temp_dir();
+        // Project first: the global grant still allows, and stays.
+        let mut panel = trust_panel(&workspace, trust_rules(&workspace), Default::default());
+        let revoked = panel
+            .revoke_selected(RevokeScope::Project, 1_000)
+            .expect("revoke project");
+        assert_eq!(revoked.decision, Decision::Allow, "global still allows");
+        assert_eq!(panel.rules.len(), 1);
+        assert!(!panel.rules[0].is_project(), "global rule untouched");
+        assert_eq!(panel.revoked.len(), 1);
+        // Then global: nothing left but the selection fallback (ask).
+        let revoked = panel
+            .revoke_selected(RevokeScope::Global, 1_000)
+            .expect("revoke global");
+        assert_eq!(revoked.decision, Decision::Approval);
+        assert!(panel.rules.is_empty());
+
+        // Reverse order on a fresh panel: global first, project stays.
+        let mut panel = trust_panel(&workspace, trust_rules(&workspace), Default::default());
+        let revoked = panel
+            .revoke_selected(RevokeScope::Global, 1_000)
+            .expect("revoke global");
+        assert_eq!(
+            revoked.decision,
+            Decision::Allow,
+            "project still allows here"
+        );
+        assert_eq!(panel.rules.len(), 1);
+        assert!(panel.rules[0].is_project(), "project rule untouched");
+        let revoked = panel
+            .revoke_selected(RevokeScope::Project, 1_000)
+            .expect("revoke project");
+        assert_eq!(revoked.decision, Decision::Approval);
+        assert!(panel.rules.is_empty());
+    }
+
+    #[test]
+    fn session_trust_revokes_to_fallback_and_never_saves() {
+        let workspace = std::env::temp_dir();
+        let mut panel = trust_panel(
+            &workspace,
+            Vec::new(),
+            ["git.push".to_string()].into_iter().collect(),
+        );
+        let revoked = panel
+            .revoke_selected(RevokeScope::Session, 1_000)
+            .expect("revoke session");
+        assert_eq!(revoked.decision, Decision::Approval);
+        assert!(panel.session_trusts.is_empty());
+
+        // And while it stands, a panel save writes no shell rule at
+        // all: session scope must not launder into a global grant.
+        let mut policy = Policy::baseline();
+        policy.set_decision(Capability::GitPush, Decision::Allow);
+        let file = policy_file_for_save(
+            &policy,
+            None,
+            None,
+            1_000,
+            &workspace,
+            &["git.push".to_string()].into_iter().collect(),
+        );
+        assert!(
+            !file.rules.iter().any(|r| r.capability == "git.push"),
+            "session trust wrote a rule: {:?}",
+            file.rules
+        );
+    }
+
+    #[test]
+    fn project_trust_save_binds_to_the_workspace_only() {
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-tui-project-trust-{}", std::process::id()));
+        let project_a = dir.join("a");
+        let project_b = dir.join("b");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        let mut policy = Policy::baseline();
+        policy.set_decision(Capability::GitPush, Decision::Allow);
+        let now = 1_000_000;
+        let file = policy_file_for_save(
+            &policy,
+            None,
+            Some(&TrustGrant::Project(Capability::GitPush, project_a.clone())),
+            now,
+            &project_a,
+            &std::collections::BTreeSet::new(),
+        );
+        let shell: Vec<_> = file
+            .rules
+            .iter()
+            .filter(|r| r.capability == "git.push")
+            .collect();
+        assert_eq!(
+            shell.len(),
+            1,
+            "one project rule, no global leak: {shell:?}"
+        );
+        assert_eq!(
+            shell[0].workspace,
+            pantheon_api::config_schema::canonical_workspace(&project_a)
+        );
+        assert_eq!(
+            shell[0].expires_at_ms,
+            Some(now + pantheon_api::config_schema::TRUST_TTL_MS),
+            "project trust expires on the same 90-day bar as global"
+        );
+        let mut in_a = Policy::default();
+        file.apply_at_in(&mut in_a, now, Some(&project_a));
+        assert_eq!(in_a.check(&Capability::GitPush), Decision::Allow);
+        let mut in_b = Policy::default();
+        file.apply_at_in(&mut in_b, now, Some(&project_b));
+        assert_eq!(
+            in_b.check(&Capability::GitPush),
+            Decision::Deny,
+            "the project grant does not follow the operator to project B"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

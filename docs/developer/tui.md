@@ -187,9 +187,15 @@ The interaction surface is one model, not per-feature handlers.
 - `render_left` reserves exactly the rows the strip draws, which is the
   priority rule made physical: generated text cannot scroll an approval or a
   question out of view, and a second activity does not move the composer.
-- `t` on an approval opens the trust pick (`this session` | `always`). Always
-  writes the same `policy.toml` `/permissions` saves, through the same save
-  function, so the two cannot disagree.
+- Trust this tool on an approval opens the scope pick: one time (this call
+  only, no rule kept), session (capability-wide until exit, not saved),
+  project (capability-wide in this workspace only), or global
+  (capability-wide everywhere). Project and global write the same
+  `policy.toml` `/permissions` saves, through the same save function, so
+  the two cannot disagree; both expire after 90 days. Trust is
+  capability-wide, unlike Always allow's one exact invocation.
+  `/permissions` shows each rule's scope and expiry and revokes one scope
+  at a time (`G`/`P`/`X`).
 - Help is tiered: bare `/help` is ten commands plus the key table, `/help
   all` is the grouped full list, `/help keys` is the keys alone. The groups
   come from `command_group`, the same table the palette header reads, so a

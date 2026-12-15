@@ -238,7 +238,11 @@ fn policy_for_config(cfg: Option<&Config>, data_dir: &Path) -> Policy {
     let mut policy = base_policy_for_config(cfg);
     match pantheon_api::config_schema::PolicyFile::load(data_dir) {
         Ok(Some(file)) => {
-            for problem in file.apply(&mut policy) {
+            // Maintenance sessions are rooted at the process cwd, so a
+            // project trust rule applies only when it was granted for
+            // exactly that tree; global rules always apply.
+            let cwd = std::env::current_dir().ok();
+            for problem in file.apply_in(&mut policy, cwd.as_deref()) {
                 eprintln!("[pantheon] {problem}");
             }
         }

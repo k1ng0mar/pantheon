@@ -318,6 +318,16 @@ pub mod config_schema {
             .unwrap_or(0)
     }
 
+    /// Canonical spelling of a workspace root for binding comparison, so a
+    /// symlinked spelling of the same tree still matches. `None` when the
+    /// path cannot be canonicalized (gone, unreadable): a binding that
+    /// cannot be checked must not match anything.
+    pub fn canonical_workspace(workspace: &std::path::Path) -> Option<String> {
+        std::fs::canonicalize(workspace)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
     /// One capability rule as written in `policy.toml`. `capability` is a
     /// policy token ([`crate::capability::Capability::token`]); `decision` is
     /// `allow`, `deny`, or `approval`.
@@ -329,12 +339,22 @@ pub mod config_schema {
     /// `/permissions` panel) and keeps applying until the operator
     /// changes it: expiry is a property of the trust grant, not of the
     /// file format, so existing files keep working unchanged.
+    ///
+    /// `workspace` is the scope binding. Absent = a global rule: every
+    /// workspace, which is what every rule written before project trust
+    /// existed means, so legacy files keep working unchanged. Present =
+    /// a project rule: it applies only when the session's workspace root
+    /// canonicalizes to exactly this path. It is stored canonical (see
+    /// [`canonical_workspace`]) and compared canonical, so a symlinked
+    /// spelling of the same tree matches and a sibling tree never does.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct PolicyRule {
         pub capability: String,
         pub decision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workspace: Option<String>,
     }
 
     impl PolicyRule {
@@ -342,6 +362,38 @@ pub mod config_schema {
         /// `now_ms`. An expiry of 0 is already past: fail closed.
         pub fn is_expired(&self, now_ms: u64) -> bool {
             self.expires_at_ms.is_some_and(|expires| expires <= now_ms)
+        }
+
+        /// True for a project-scoped rule (bound to one workspace);
+        /// false for a global rule.
+        pub fn is_project(&self) -> bool {
+            self.workspace.is_some()
+        }
+
+        /// Whether this rule applies in `workspace`. A global rule
+        /// applies everywhere, including when the workspace is unknown.
+        /// A project rule applies only on an exact canonical match; an
+        /// unknown or uncanonicalizable workspace never matches, so a
+        /// project grant cannot leak into a session whose tree nobody
+        /// named.
+        pub fn applies_in(&self, workspace: Option<&std::path::Path>) -> bool {
+            match &self.workspace {
+                None => true,
+                Some(bound) => workspace
+                    .and_then(canonical_workspace)
+                    .is_some_and(|current| {
+                        canonical_workspace(std::path::Path::new(bound))
+                            .is_some_and(|bound| bound == current)
+                    }),
+            }
+        }
+
+        /// Short scope word for display: `global`, or `project <path>`.
+        pub fn scope_label(&self) -> String {
+            match &self.workspace {
+                None => "global".to_string(),
+                Some(workspace) => format!("project {workspace}"),
+            }
         }
     }
 
@@ -402,49 +454,87 @@ pub mod config_schema {
             std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
         }
 
-        /// Apply these overrides onto a base policy. Rules the file cannot
-        /// read (unknown token, unknown decision) are skipped: one bad line
-        /// must not throw away the whole list, and skipping can only leave a
-        /// capability at its base (stricter) decision, never widen it.
-        /// Expired trust rules are skipped the same way and reported, so
-        /// the operator hears that a grant lapsed instead of wondering why
-        /// approvals came back. This is the load path for every session
-        /// entry point (TUI `policy_for_config`, dashboard maintenance
-        /// sessions), so expiry is honoured wherever the file is read.
+        /// Apply these overrides onto a base policy, global rules only:
+        /// with no workspace named, a project rule must not apply. Entry
+        /// points that know their workspace use [`Self::apply_in`].
         pub fn apply(&self, base: &mut crate::capability::Policy) -> Vec<String> {
-            self.apply_at(base, now_ms())
+            self.apply_at_in(base, now_ms(), None)
         }
 
         /// [`Self::apply`] at an explicit instant, for tests.
         pub fn apply_at(&self, base: &mut crate::capability::Policy, now_ms: u64) -> Vec<String> {
+            self.apply_at_in(base, now_ms, None)
+        }
+
+        /// Apply these overrides for a session rooted at `workspace`.
+        /// Rules the file cannot read (unknown token, unknown decision)
+        /// are skipped: one bad line must not throw away the whole list,
+        /// and skipping can only leave a capability at its base
+        /// (stricter) decision, never widen it. Expired trust rules are
+        /// skipped the same way and reported, so the operator hears that
+        /// a grant lapsed instead of wondering why approvals came back;
+        /// an expired project rule for some other workspace is not
+        /// reported here, it is not this session's news. Project rules
+        /// for other workspaces are skipped silently: they are live
+        /// grants elsewhere, not problems. This is the load path for
+        /// every session entry point (TUI `policy_for_config`, dashboard
+        /// maintenance sessions), so scope and expiry are honoured
+        /// wherever the file is read. The hardline denylist sits inside
+        /// `Policy::set_decision`/`check`, before every rule here.
+        pub fn apply_in(
+            &self,
+            base: &mut crate::capability::Policy,
+            workspace: Option<&std::path::Path>,
+        ) -> Vec<String> {
+            self.apply_at_in(base, now_ms(), workspace)
+        }
+
+        /// [`Self::apply_in`] at an explicit instant, for tests. Global
+        /// rules apply first, then project rules, so a project rule
+        /// decides its own workspace whatever order the file lists them
+        /// in; within one scope the later rule wins, as before.
+        pub fn apply_at_in(
+            &self,
+            base: &mut crate::capability::Policy,
+            now_ms: u64,
+            workspace: Option<&std::path::Path>,
+        ) -> Vec<String> {
             let mut skipped = Vec::new();
-            for rule in &self.rules {
-                if rule.is_expired(now_ms) {
-                    skipped.push(format!(
-                        "policy.toml: {} -> {} expired; rule ignored (re-trust it, or edit the file)",
-                        rule.capability, rule.decision
-                    ));
-                    continue;
-                }
-                match crate::capability::Decision::parse(&rule.decision) {
-                    Some(decision) => {
-                        let cap = crate::capability::Capability::from_token(&rule.capability);
-                        base.set_decision(cap, decision);
+            for project_pass in [false, true] {
+                for rule in self.rules.iter().filter(|r| r.is_project() == project_pass) {
+                    if !rule.applies_in(workspace) {
+                        continue;
                     }
-                    None => skipped.push(format!(
-                        "policy.toml: {} -> {:?} is not allow|deny|approval; rule ignored",
-                        rule.capability, rule.decision
-                    )),
+                    if rule.is_expired(now_ms) {
+                        skipped.push(format!(
+                            "policy.toml: {} -> {} ({}) expired; rule ignored (re-trust it, or edit the file)",
+                            rule.capability,
+                            rule.decision,
+                            rule.scope_label()
+                        ));
+                        continue;
+                    }
+                    match crate::capability::Decision::parse(&rule.decision) {
+                        Some(decision) => {
+                            let cap = crate::capability::Capability::from_token(&rule.capability);
+                            base.set_decision(cap, decision);
+                        }
+                        None => skipped.push(format!(
+                            "policy.toml: {} -> {:?} is not allow|deny|approval; rule ignored",
+                            rule.capability, rule.decision
+                        )),
+                    }
                 }
             }
             skipped
         }
 
         /// Render a policy back into the file's rule list (panel save path).
-        /// Rendered rules carry no expiry: the live policy does not know
-        /// which of its rules came from a trust grant. Save paths that
-        /// must not strip a live trust expiry use
-        /// [`Self::from_policy_preserving`] instead.
+        /// Rendered rules are global and carry no expiry: the live policy
+        /// does not know which of its rules came from a trust grant, or
+        /// which scope granted them. Save paths that must not strip a
+        /// live trust expiry or widen a scoped grant use
+        /// [`Self::from_policy_preserving_in`] instead.
         pub fn from_policy(policy: &crate::capability::Policy) -> Self {
             Self {
                 rules: policy
@@ -454,73 +544,201 @@ pub mod config_schema {
                         capability: cap.token(),
                         decision: decision.as_str().to_string(),
                         expires_at_ms: None,
+                        workspace: None,
                     })
                     .collect(),
             }
         }
 
-        /// Render a policy for saving without laundering trust grants
-        /// into permanent rules. A rendered rule that matches a previous
-        /// rule's capability and decision keeps that rule's expiry while
-        /// it is still live. A rendered rule whose only previous match
-        /// has expired is dropped from the file: the live session may
-        /// still hold the grant it loaded before expiry, and an
-        /// unrelated save must not resurrect it as a permanent rule
-        /// (a baseline decision the tool selection re-derives is
-        /// unaffected, since the next load rebuilds it). A rule the
-        /// operator changed (different decision) or cleared (absent
-        /// from the policy) loses the old expiry with the old rule.
-        /// Without this, any `/permissions` save would strip
-        /// `expires_at_ms` from every trust rule in the file and
-        /// quietly make them permanent.
+        /// [`Self::from_policy_preserving_in`] with no workspace and no
+        /// session grants: project rules carry over untouched and no
+        /// rendered rule is explained by a scoped grant.
         pub fn from_policy_preserving(
             policy: &crate::capability::Policy,
             previous: Option<&Self>,
             now_ms: u64,
         ) -> Self {
+            Self::from_policy_preserving_in(
+                policy,
+                previous,
+                now_ms,
+                None,
+                &std::collections::BTreeSet::new(),
+            )
+        }
+
+        /// Render a policy for saving without laundering trust grants.
+        ///
+        /// The live policy is one flat decision per capability, but it
+        /// was built from layers: the tool selection, global rules, a
+        /// project rule for `workspace`, and scoped allows the caller
+        /// names (`scoped_allows`: session-only trust, plus a project
+        /// grant being written by this same save). Rendering it flat
+        /// would widen the scoped layers into permanent global rules,
+        /// so this render puts each layer back:
+        ///
+        /// - A rendered rule matching a live previous global rule keeps
+        ///   that rule's expiry; one whose only global match expired is
+        ///   dropped, so an unrelated save cannot resurrect a lapsed
+        ///   grant as permanent (a baseline decision the tool selection
+        ///   re-derives is unaffected, since the next load rebuilds it).
+        /// - A rendered `allow` explained by a live project rule for
+        ///   this workspace, or by session trust, with no live global
+        ///   rule behind it, is not rendered global at all: the project
+        ///   rule below carries it, or nothing does and it dies with
+        ///   the session, which is what those scopes promised.
+        /// - Previous project rules for other workspaces carry over
+        ///   verbatim while live: a save in this workspace must not
+        ///   revoke a grant made in another. A project rule for this
+        ///   workspace carries while the live decision still matches
+        ///   it; an operator edit to a different decision drops it
+        ///   (the rendered global rule then says what they chose).
+        /// - Expired project rules drop, like expired global ones.
+        ///
+        /// Without this, any `/permissions` save would strip
+        /// `expires_at_ms` from every trust rule in the file, widen
+        /// project and session grants to global, and quietly make them
+        /// all permanent.
+        pub fn from_policy_preserving_in(
+            policy: &crate::capability::Policy,
+            previous: Option<&Self>,
+            now_ms: u64,
+            workspace: Option<&std::path::Path>,
+            scoped_allows: &std::collections::BTreeSet<String>,
+        ) -> Self {
             let mut file = Self::from_policy(policy);
-            if let Some(previous) = previous {
+            let Some(previous) = previous else {
+                // No previous file: a scoped allow is still not the
+                // file's to keep as a global rule.
                 file.rules.retain(|rule| {
-                    let mut live_match = false;
-                    let mut expired_match = false;
-                    for old in &previous.rules {
-                        if old.capability == rule.capability && old.decision == rule.decision {
-                            if old.is_expired(now_ms) {
-                                expired_match = true;
-                            } else {
-                                live_match = true;
-                            }
+                    !(rule.decision == "allow" && scoped_allows.contains(&rule.capability))
+                });
+                return file;
+            };
+            let global_match = |rule: &PolicyRule, live: bool| {
+                previous.rules.iter().any(|old| {
+                    !old.is_project()
+                        && old.capability == rule.capability
+                        && old.decision == rule.decision
+                        && old.is_expired(now_ms) != live
+                })
+            };
+            let explained_by_scope = |rule: &PolicyRule| {
+                rule.decision == "allow"
+                    && (scoped_allows.contains(&rule.capability)
+                        || previous.rules.iter().any(|old| {
+                            old.is_project()
+                                && old.applies_in(workspace)
+                                && !old.is_expired(now_ms)
+                                && old.capability == rule.capability
+                                && old.decision == rule.decision
+                        }))
+            };
+            file.rules.retain(|rule| {
+                if global_match(rule, true) {
+                    return true;
+                }
+                if explained_by_scope(rule) {
+                    return false;
+                }
+                // Only an expired global match: a lapsed grant still in
+                // the live policy, dropped rather than resurrected.
+                !global_match(rule, false)
+            });
+            for rule in &mut file.rules {
+                rule.expires_at_ms = previous
+                    .rules
+                    .iter()
+                    .rev()
+                    .find(|old| {
+                        !old.is_project()
+                            && old.capability == rule.capability
+                            && old.decision == rule.decision
+                            && !old.is_expired(now_ms)
+                    })
+                    .and_then(|old| old.expires_at_ms);
+            }
+            for old in previous.rules.iter().filter(|r| r.is_project()) {
+                if old.is_expired(now_ms) {
+                    continue;
+                }
+                if old.applies_in(workspace) {
+                    // This workspace's rule: keep it only while the live
+                    // decision is still the one it granted. An unreadable
+                    // decision is the operator's file, not ours to drop.
+                    if let Some(decision) = crate::capability::Decision::parse(&old.decision) {
+                        let cap = crate::capability::Capability::from_token(&old.capability);
+                        if policy.check(&cap) != decision {
+                            continue;
                         }
                     }
-                    live_match || !expired_match
-                });
-                for rule in &mut file.rules {
-                    rule.expires_at_ms = previous
-                        .rules
-                        .iter()
-                        .rev()
-                        .find(|old| {
-                            old.capability == rule.capability
-                                && old.decision == rule.decision
-                                && !old.is_expired(now_ms)
-                        })
-                        .and_then(|old| old.expires_at_ms);
                 }
+                file.rules.push(old.clone());
             }
+            file.rules.sort_by(|a, b| {
+                a.capability
+                    .cmp(&b.capability)
+                    .then_with(|| a.workspace.cmp(&b.workspace))
+            });
             file
         }
 
-        /// Stamp an expiry on the rule for `capability` (the trust save
-        /// path). False when the rendered file has no such rule, which
-        /// the caller reports rather than claiming a grant was saved.
+        /// Stamp an expiry on the global rule for `capability` (the
+        /// global trust save path). Project rules for the same
+        /// capability are a different grant and are never stamped.
+        /// False when the rendered file has no such rule, which the
+        /// caller reports rather than claiming a grant was saved.
         pub fn set_rule_expiry(&mut self, capability: &str, expires_at_ms: u64) -> bool {
-            match self.rules.iter_mut().find(|r| r.capability == capability) {
+            match self
+                .rules
+                .iter_mut()
+                .find(|r| r.capability == capability && !r.is_project())
+            {
                 Some(rule) => {
                     rule.expires_at_ms = Some(expires_at_ms);
                     true
                 }
                 None => false,
             }
+        }
+
+        /// Write a trust grant as an `allow` rule at one scope,
+        /// replacing any earlier rule for the same capability at the
+        /// same scope and leaving every other scope's rule alone:
+        /// trusting globally does not revoke a project grant, and
+        /// trusting a project does not revoke the global one.
+        /// `workspace` is the canonical binding for a project grant,
+        /// `None` for global.
+        pub fn upsert_trust_rule(
+            &mut self,
+            capability: &str,
+            workspace: Option<String>,
+            expires_at_ms: u64,
+        ) {
+            self.rules
+                .retain(|r| !(r.capability == capability && r.workspace == workspace));
+            self.rules.push(PolicyRule {
+                capability: capability.to_string(),
+                decision: "allow".to_string(),
+                expires_at_ms: Some(expires_at_ms),
+                workspace,
+            });
+            self.rules.sort_by(|a, b| {
+                a.capability
+                    .cmp(&b.capability)
+                    .then_with(|| a.workspace.cmp(&b.workspace))
+            });
+        }
+
+        /// Remove the rule for `capability` at exactly one scope
+        /// (`workspace` = the canonical project binding, `None` =
+        /// global), leaving other scopes' rules for the same capability
+        /// in place. True when a rule was removed.
+        pub fn remove_rule(&mut self, capability: &str, workspace: Option<&str>) -> bool {
+            let before = self.rules.len();
+            self.rules
+                .retain(|r| !(r.capability == capability && r.workspace.as_deref() == workspace));
+            self.rules.len() != before
         }
     }
 }
@@ -1819,16 +2037,19 @@ mod policy_file_tests {
                     capability: "shell.execute".to_string(),
                     decision: "allow".to_string(),
                     expires_at_ms: Some(5_000),
+                    workspace: None,
                 },
                 PolicyRule {
                     capability: "memory.write".to_string(),
                     decision: "allow".to_string(),
                     expires_at_ms: Some(500),
+                    workspace: None,
                 },
                 PolicyRule {
                     capability: "git.push".to_string(),
                     decision: "allow".to_string(),
                     expires_at_ms: Some(5_000),
+                    workspace: None,
                 },
             ],
         };
@@ -1873,6 +2094,191 @@ mod policy_file_tests {
         file.save(&dir).unwrap();
         let loaded = PolicyFile::load(&dir).unwrap().expect("file written");
         assert_eq!(loaded.rules[0].expires_at_ms, Some(123_456));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_rule_applies_only_in_its_workspace() {
+        let dir = scratch_dir("project-isolation");
+        let project_a = dir.join("a");
+        let project_b = dir.join("b");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        let bound = crate::config_schema::canonical_workspace(&project_a).unwrap();
+        let file: PolicyFile = toml::from_str(&format!(
+            "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nexpires_at_ms = 9000\nworkspace = \"{bound}\"\n"
+        ))
+        .unwrap();
+        assert!(file.rules[0].is_project());
+
+        let mut in_a = Policy::default();
+        assert!(file
+            .apply_at_in(&mut in_a, 1_000, Some(&project_a))
+            .is_empty());
+        assert_eq!(in_a.check(&Capability::ShellExecute), Decision::Allow);
+
+        // The same file in another workspace, and with no workspace
+        // named, grants nothing: the project grant does not leak.
+        let mut in_b = Policy::default();
+        assert!(file
+            .apply_at_in(&mut in_b, 1_000, Some(&project_b))
+            .is_empty());
+        assert_eq!(in_b.check(&Capability::ShellExecute), Decision::Deny);
+        let mut nowhere = Policy::default();
+        assert!(file.apply_at(&mut nowhere, 1_000).is_empty());
+        assert_eq!(nowhere.check(&Capability::ShellExecute), Decision::Deny);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_global_rule_applies_in_every_workspace() {
+        // No workspace field: every policy.toml written before project
+        // trust. It must keep meaning global, expiry included.
+        let file: PolicyFile = toml::from_str(
+            "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nexpires_at_ms = 9000\n",
+        )
+        .unwrap();
+        assert_eq!(file.rules[0].workspace, None);
+        let dir = scratch_dir("legacy-global");
+        for workspace in [None, Some(dir.as_path())] {
+            let mut policy = Policy::default();
+            assert!(file.apply_at_in(&mut policy, 1_000, workspace).is_empty());
+            assert_eq!(policy.check(&Capability::ShellExecute), Decision::Allow);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_rule_decides_its_workspace_over_a_global_one() {
+        let dir = scratch_dir("project-over-global");
+        let bound = crate::config_schema::canonical_workspace(&dir).unwrap();
+        // Global first in the file, project second; and the reverse
+        // order must agree, so scope, not file order, decides.
+        for text in [
+            format!(
+                "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"approval\"\n\n[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nworkspace = \"{bound}\"\n"
+            ),
+            format!(
+                "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nworkspace = \"{bound}\"\n\n[[rules]]\ncapability = \"shell.execute\"\ndecision = \"approval\"\n"
+            ),
+        ] {
+            let file: PolicyFile = toml::from_str(&text).unwrap();
+            let mut policy = Policy::default();
+            file.apply_at_in(&mut policy, 1_000, Some(&dir));
+            assert_eq!(policy.check(&Capability::ShellExecute), Decision::Allow);
+            let mut elsewhere = Policy::default();
+            file.apply_at_in(&mut elsewhere, 1_000, None);
+            assert_eq!(
+                elsewhere.check(&Capability::ShellExecute),
+                Decision::Approval,
+                "outside the project the global rule is the whole story"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expired_project_rule_is_ignored_in_its_workspace() {
+        let dir = scratch_dir("project-expiry");
+        let bound = crate::config_schema::canonical_workspace(&dir).unwrap();
+        let file: PolicyFile = toml::from_str(&format!(
+            "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nexpires_at_ms = 1000\nworkspace = \"{bound}\"\n"
+        ))
+        .unwrap();
+        let mut policy = Policy::default();
+        let skipped = file.apply_at_in(&mut policy, 1_000, Some(&dir));
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("expired"), "{skipped:?}");
+        assert!(skipped[0].contains("project"), "{skipped:?}");
+        assert_eq!(policy.check(&Capability::ShellExecute), Decision::Deny);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoking_one_scope_leaves_the_other() {
+        let mut file = PolicyFile::default();
+        file.upsert_trust_rule("shell.execute", None, 9_000);
+        file.upsert_trust_rule("shell.execute", Some("/work/a".to_string()), 9_000);
+        assert_eq!(file.rules.len(), 2, "both scopes coexist: {:?}", file.rules);
+
+        assert!(file.remove_rule("shell.execute", Some("/work/a")));
+        assert_eq!(file.rules.len(), 1);
+        assert!(!file.rules[0].is_project(), "the global rule survives");
+        assert!(!file.remove_rule("shell.execute", Some("/work/a")));
+
+        file.upsert_trust_rule("shell.execute", Some("/work/a".to_string()), 9_500);
+        assert!(file.remove_rule("shell.execute", None));
+        assert_eq!(file.rules.len(), 1);
+        assert!(file.rules[0].is_project(), "the project rule survives");
+    }
+
+    #[test]
+    fn a_save_keeps_each_scope_in_its_place() {
+        // Live policy in project A: shell allowed by the project rule,
+        // memory allowed by session trust, git.push by a global trust
+        // rule. A panel save must write exactly those scopes back.
+        let dir = scratch_dir("save-scopes");
+        let bound = crate::config_schema::canonical_workspace(&dir).unwrap();
+        let mut previous = PolicyFile::default();
+        previous.upsert_trust_rule("shell.execute", Some(bound.clone()), 9_000);
+        previous.upsert_trust_rule("shell.execute", Some("/elsewhere".to_string()), 9_000);
+        previous.upsert_trust_rule("git.push", None, 9_000);
+
+        let mut policy = Policy::default();
+        policy.set_decision(Capability::ShellExecute, Decision::Allow);
+        policy.set_decision(Capability::MemoryWrite, Decision::Allow);
+        policy.set_decision(Capability::GitPush, Decision::Allow);
+        let scoped: std::collections::BTreeSet<String> =
+            ["memory.write".to_string()].into_iter().collect();
+        let file = PolicyFile::from_policy_preserving_in(
+            &policy,
+            Some(&previous),
+            1_000,
+            Some(&dir),
+            &scoped,
+        );
+        let shell: Vec<_> = file
+            .rules
+            .iter()
+            .filter(|r| r.capability == "shell.execute")
+            .collect();
+        assert_eq!(
+            shell.len(),
+            2,
+            "project rules only, no global leak: {shell:?}"
+        );
+        assert!(shell
+            .iter()
+            .all(|r| r.is_project() && r.expires_at_ms == Some(9_000)));
+        assert!(
+            !file.rules.iter().any(|r| r.capability == "memory.write"),
+            "session trust is never written: {:?}",
+            file.rules
+        );
+        let git = file
+            .rules
+            .iter()
+            .find(|r| r.capability == "git.push")
+            .expect("global rule kept");
+        assert!(!git.is_project() && git.expires_at_ms == Some(9_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_rule_widens_a_hardline_capability() {
+        let dir = scratch_dir("hardline");
+        let bound = crate::config_schema::canonical_workspace(&dir).unwrap();
+        let file: PolicyFile = toml::from_str(&format!(
+            "[[rules]]\ncapability = \"other.policy.write\"\ndecision = \"allow\"\n\n[[rules]]\ncapability = \"other.policy.write\"\ndecision = \"allow\"\nworkspace = \"{bound}\"\n"
+        ))
+        .unwrap();
+        let mut policy = Policy::default();
+        file.apply_at_in(&mut policy, 1_000, Some(&dir));
+        assert_eq!(
+            policy.check(&Capability::Other("policy.write".to_string())),
+            Decision::Forbidden,
+            "the denylist beats global and project rules alike"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

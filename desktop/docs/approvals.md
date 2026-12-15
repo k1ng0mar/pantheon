@@ -32,3 +32,11 @@ pick one for the user.
 Native console permissions belong to the CLI. Opening a Pantheon console needs
 an inactive goal, and Pantheon's own policy still applies there. Terminal-only
 output stays in the console history.
+
+Trust scopes are a TUI choice: one time, session, project (this workspace
+only), or global, each capability-wide, with project and global expiring
+after 90 days. The desktop approval bar offers Approve and Deny only and
+does not offer a trust scope. It does honour the rules: when a task roots
+the session at its project, Pantheon resolves policy for that workspace,
+so a project rule granted in the TUI applies there and nowhere else, and
+a global rule applies everywhere.

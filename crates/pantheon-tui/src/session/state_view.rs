@@ -4,7 +4,8 @@
 //! [`super::state::ActivityCenter`], so an approval, a question, a running step
 //! and a delegated lane all look the same and take the same space. What makes
 //! them one surface is the shape: a coloured gutter carrying the priority, one
-//! headline, at most two detail rows, one hint row built from the interaction's
+//! headline, detail rows (two, except the trust pick, whose four scopes
+//! each need their line), one hint row built from the interaction's
 //! own key contract. No boxes - the body bans box-drawing chrome (see
 //! `render_body`), so the gutter carries the emphasis instead.
 //!
@@ -27,8 +28,9 @@ use super::theme::Theme;
 use super::TuiState;
 
 /// Most rows the strip may take. The transcript keeps everything else.
-/// Eight is the approval list at its tallest: headline + two detail rows
-/// + four options + the hint row.
+/// Eight is the approval list at its tallest: a headline, two detail
+/// rows, four options and the hint row. The trust pick is a headline,
+/// five detail rows and the hint row, inside the same cap.
 pub const MAX_ROWS: u16 = 8;
 
 /// How many rows the strip needs this frame. The layout reserves exactly this
@@ -89,7 +91,15 @@ fn rows(state: &TuiState, width: usize) -> Vec<Row> {
     let focused = center.focused();
     if let Some(interaction) = focused {
         out.push(Row::Text(headline(th, interaction)));
-        for line in interaction.detail.iter().take(2) {
+        // The trust pick's detail is the scope contract itself: one
+        // line per scope plus the Always allow distinction. Clipping
+        // it to two would hide exactly the choices that persist.
+        let detail_cap = if interaction.is_trust() {
+            interaction.detail.len()
+        } else {
+            2
+        };
+        for line in interaction.detail.iter().take(detail_cap) {
             out.push(Row::Text(detail_row(th, interaction, line)));
         }
         // The approval decision is a list, not key letters: the option
@@ -650,17 +660,19 @@ mod tests {
     }
 
     #[test]
-    fn the_trust_pick_offers_the_two_scopes_that_exist() {
+    fn the_trust_pick_offers_all_four_scopes() {
         let mut state = state();
         state.pending_approval = Some(("s1".to_string(), "c1:shell:{}".to_string()));
         state.trust_choice = Some("shell".to_string());
+        state.trust_workspace = Some(std::path::PathBuf::from("/work/project-a"));
         state.sync_activity();
         let drawn = text(&state);
         assert!(drawn.contains("Trust shell?"), "{drawn}");
-        assert!(drawn.contains("this session"), "{drawn}");
+        assert!(drawn.contains("[o] one time"), "{drawn}");
+        assert!(drawn.contains("[s] session"), "{drawn}");
+        assert!(drawn.contains("[p] project"), "{drawn}");
+        assert!(drawn.contains("[g] global"), "{drawn}");
         assert!(drawn.contains("policy.toml"), "{drawn}");
-        assert!(drawn.contains("[s] this session"), "{drawn}");
-        assert!(drawn.contains("[a] always"), "{drawn}");
     }
 
     #[test]

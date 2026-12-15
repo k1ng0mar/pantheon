@@ -3077,6 +3077,7 @@ pub mod acp {
                         shared.error(id, -32000, format!("set cwd: {e}"));
                         continue;
                     }
+                    reload_policy_for_workspace(&session, &data_dir, &cwd);
                     apply_client_mcp_servers(&session, &params);
                     let run_id = pantheon_runtime::new_run_id();
                     if let Ok(mut sessions) = shared.sessions.lock() {
@@ -3125,6 +3126,7 @@ pub mod acp {
                             shared.error(id, -32000, format!("set cwd: {e}"));
                             continue;
                         }
+                        reload_policy_for_workspace(&session, &data_dir, &cwd);
                     }
                     apply_client_mcp_servers(&session, &params);
                     let run_id = session_id.to_string();
@@ -3262,6 +3264,18 @@ pub mod acp {
             }
         }
         session.cancel_current_run("", "ACP client disconnected");
+    }
+
+    /// Re-resolve the policy for the workspace the client just rooted
+    /// this session at. The session was opened at the process cwd, so
+    /// without this a project trust rule would follow the daemon's
+    /// tree instead of the project's: granted for the project it must
+    /// apply here, granted elsewhere it must not. Global rules apply
+    /// either way. Desktop offers Approve/Deny only, no trust pick;
+    /// this is how it honours the scopes the TUI granted.
+    fn reload_policy_for_workspace(session: &Session, data_dir: &Path, cwd: &Path) {
+        let cfg = config::Config::load(data_dir).ok();
+        session.set_policy(crate::config_schema::policy_for_config_in(&cfg, Some(cwd)));
     }
 
     fn open_session(data_dir: &Path) -> Result<Session, String> {
@@ -4665,8 +4679,11 @@ pub mod agui {
         let file_cfg = config::Config::load_or_report(&data_dir());
         let model_policy = build_model_policy(file_cfg.as_ref(), None, None);
         // Tool selection honored verbatim: a config with Terminal off must
-        // stay without a shell on resume, not silently widen.
-        let policy = crate::config_schema::policy_for_config(&file_cfg);
+        // stay without a shell on resume, not silently widen. Project
+        // trust binds to the run's recorded workspace, not this cwd.
+        let run_workspace = crate::config_schema::run_workspace(&data_dir(), run_id);
+        let policy =
+            crate::config_schema::policy_for_config_in(&file_cfg, run_workspace.as_deref());
         let secrets = config::chat_secrets(file_cfg.as_ref());
         let mut session = match pantheon_runtime::session::Session::new(
             data_dir(),

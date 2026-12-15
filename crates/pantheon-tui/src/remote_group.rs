@@ -584,7 +584,13 @@ pub mod swarm {
     ) -> Result<String, String> {
         let file_cfg = crate::config::Config::load_or_report(data_dir);
         let model_policy = crate::config::build_model_policy(file_cfg.as_ref(), None, None);
-        let policy = crate::config_schema::policy_for_config(&file_cfg);
+        // The agent's checkout is its workspace: a project trust rule
+        // for exactly that tree applies, one for the parent tree does
+        // not leak into the worktree.
+        let policy = match workspace {
+            Some(root) => crate::config_schema::policy_for_config_in(&file_cfg, Some(root)),
+            None => crate::config_schema::policy_for_config(&file_cfg),
+        };
         let secrets = crate::config::chat_secrets(file_cfg.as_ref());
         let session = pantheon_runtime::session::Session::new(
             data_dir.to_path_buf(),

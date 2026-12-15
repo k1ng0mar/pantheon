@@ -1470,10 +1470,25 @@ pub mod config_schema {
     pub fn policy_for_config(
         file_cfg: &Option<crate::config::Config>,
     ) -> pantheon_api::capability::Policy {
+        // Sessions built here are rooted at the process cwd unless a
+        // caller re-roots them, in which case it reloads through
+        // `policy_for_config_in` for the new root.
+        let cwd = std::env::current_dir().ok();
+        policy_for_config_in(file_cfg, cwd.as_deref())
+    }
+
+    /// [`policy_for_config`] for a session rooted at `workspace`:
+    /// global rules always apply, a project trust rule applies only
+    /// when it was granted for exactly this workspace. `None` names no
+    /// workspace, so no project rule applies.
+    pub fn policy_for_config_in(
+        file_cfg: &Option<crate::config::Config>,
+        workspace: Option<&std::path::Path>,
+    ) -> pantheon_api::capability::Policy {
         let mut policy = base_policy_for_config(file_cfg);
         match pantheon_api::config_schema::PolicyFile::load(&crate::terminal::data_dir()) {
             Ok(Some(file)) => {
-                for problem in file.apply(&mut policy) {
+                for problem in file.apply_in(&mut policy, workspace) {
                     eprintln!("[pantheon] {problem}");
                 }
             }
@@ -1483,8 +1498,24 @@ pub mod config_schema {
         policy
     }
 
-    /// The tool-selection half of [`policy_for_config`], without `policy.toml`.
-    fn base_policy_for_config(
+    /// The workspace a parked run was recorded in, for resolving its
+    /// policy on resume. A project trust rule binds to that tree, not
+    /// to the resuming process's cwd; unknown workspace means no
+    /// project rule applies. The supervisor handle is scoped so its
+    /// ledger writer closes before the session opens its own.
+    pub fn run_workspace(data_dir: &std::path::Path, run_id: &str) -> Option<std::path::PathBuf> {
+        let supervisor = pantheon_runtime::Supervisor::open(data_dir.to_path_buf()).ok()?;
+        supervisor
+            .ledger_run_workspace(run_id)
+            .ok()
+            .flatten()
+            .map(std::path::PathBuf::from)
+    }
+
+    /// The tool-selection half of [`policy_for_config`], without
+    /// `policy.toml`. The `/permissions` panel reads it as the fallback
+    /// a revoked trust rule falls back to.
+    pub fn base_policy_for_config(
         file_cfg: &Option<crate::config::Config>,
     ) -> pantheon_api::capability::Policy {
         match file_cfg.as_ref() {
@@ -6162,8 +6193,11 @@ pub mod gateway {
         let model_policy = build_model_policy(file_cfg.as_ref(), None, None);
         // The tool selection honored verbatim: a config with Terminal off must
         // stay without a shell on resume, and `policy.toml` only layers rules
-        // on top.
-        let policy = crate::config_schema::policy_for_config(&file_cfg);
+        // on top. Project trust binds to the run's recorded workspace,
+        // never the gateway daemon's cwd.
+        let run_workspace = crate::config_schema::run_workspace(data_dir, run_id);
+        let policy =
+            crate::config_schema::policy_for_config_in(&file_cfg, run_workspace.as_deref());
         let secrets = config::chat_secrets(file_cfg.as_ref());
         let mut session = pantheon_runtime::session::Session::new(
             data_dir.to_path_buf(),
