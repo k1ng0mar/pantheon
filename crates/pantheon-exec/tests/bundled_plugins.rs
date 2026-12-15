@@ -552,7 +552,8 @@ fn doc_pack_pptx_round_trip_when_lib_present() {
 #[test]
 fn doc_pack_missing_dep_error_is_clear() {
     let harness = r##"
-import sys
+import os, sys
+os.environ["PANTHEON_DATA_DIR"] = "/tmp"
 sys.path.insert(0, sys.argv[1])
 for _mod in ("docx", "openpyxl", "pptx"):
     sys.modules[_mod] = None  # `import _mod` now raises ImportError
@@ -836,7 +837,7 @@ spec2 = importlib.util.spec_from_file_location(
     "sia_copy", os.path.join(copy_dir, "__init__.py"))
 sia2 = importlib.util.module_from_spec(spec2)
 spec2.loader.exec_module(sia2)
-for bad in ("/etc/evil-learnings", "../evil-learnings",
+for bad in ("/etc/evil-learnings", "../../../../../../../../evil-learnings",
             "/tmp/outside-workspace-learnings"):
     with open(os.path.join(copy_dir, "config.json"), "w") as f:
         json.dump({"learnings_dir": bad}, f)

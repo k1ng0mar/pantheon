@@ -22,6 +22,7 @@ fn config(mode: &str, log: Option<&std::path::Path>) -> McpServerConfig {
     }
     McpServerConfig::new("fake", "python3")
         .with_args(args)
+        .with_writable(log.is_some())
         .with_timeout(Duration::from_secs(10))
 }
 
@@ -92,12 +93,13 @@ fn gate_denial_aborts_before_wire() {
     if !boundary_or_skip() {
         return;
     }
-    // The sandboxed server gets a private /tmp, so the log it writes
-    // must live somewhere visible from inside the boundary.
-    let log_root = std::env::var_os("CARGO_TARGET_TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
-    let log = log_root.join(format!("mcp-gate-{}", std::process::id()));
+    // The sandboxed server gets a private /tmp and a read-only root,
+    // so the log it writes must live in its declared writable work
+    // dir under the data dir.
+    let data_dir = std::env::temp_dir().join(format!("mcp-gate-data-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::env::set_var("PANTHEON_DATA_DIR", &data_dir);
+    let log = data_dir.join("mcp-work").join("fake").join("gate.log");
     let _ = std::fs::remove_file(&log);
     let mut client = McpClient::connect(&config("normal", Some(&log)), None).expect("connect");
     let deny = |_: &str, _: &Value| Err(McpError::GateDenied("policy says no".into()));
@@ -109,7 +111,8 @@ fn gate_denial_aborts_before_wire() {
     let seen = read_log(&log);
     assert!(seen.contains("initialize"), "log: {seen}");
     assert!(!seen.contains("tools/call"), "log: {seen}");
-    let _ = std::fs::remove_file(&log);
+    std::env::remove_var("PANTHEON_DATA_DIR");
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[test]
