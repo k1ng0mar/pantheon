@@ -2034,6 +2034,15 @@ impl Supervisor {
     ) -> Result<Vec<pantheon_api::todo::TodoItem>, PantheonError> {
         self.ledger().todos(run_id)
     }
+    /// The run's persisted `/goal`, if one was set from a surface that
+    /// cannot hold it in session memory (the dashboard). See
+    /// [`Ledger::run_goal`](pantheon_storage::Ledger::run_goal).
+    pub fn ledger_run_goal(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<pantheon_storage::RunGoal>, PantheonError> {
+        self.ledger().run_goal(run_id)
+    }
     /// The direct parent run this run was forked from, or `None` when the
     /// run was not created by a fork. Repeatedly following the chain yields
     /// the full lineage to the root run.

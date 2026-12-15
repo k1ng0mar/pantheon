@@ -8037,7 +8037,19 @@ Extracted:
         // An active `/goal` rides along in the system prompt so the model
         // keeps pursuing it across turns until `/goal clear`. Built here
         // (not stored) so set/clear takes effect on the very next turn.
-        let system_prompt = match self.goal.lock().ok().and_then(|g| g.clone()) {
+        // The in-memory goal wins; a goal set from the dashboard lives
+        // in the ledger instead (the turn child is a fresh session), so
+        // it is read back for this run only and never stored on the
+        // session, where it would leak into the next run this session
+        // drives. A failed read degrades to no goal, not a failed turn.
+        let turn_goal = self.goal().or_else(|| {
+            self.supervisor
+                .ledger_run_goal(run_id)
+                .ok()
+                .flatten()
+                .map(|g| pantheon_api::goal::Goal::new(g.text))
+        });
+        let system_prompt = match &turn_goal {
             Some(goal) if !goal.objective.trim().is_empty() && !goal.paused => {
                 format!("{}\n\n{}", self.system_prompt, goal.prompt_block())
             }
@@ -8055,8 +8067,7 @@ Extracted:
         // in the system prompt. Gated on an active goal so ordinary
         // turns never pay a planner call. Unconfigured or on error
         // there is no plan block, so the turn is exactly as before.
-        let active_goal = self.goal.lock().ok().and_then(|g| g.clone());
-        let system_prompt = match active_goal
+        let system_prompt = match turn_goal
             .as_ref()
             .filter(|g| !g.paused)
             .map(|g| g.objective.as_str())
