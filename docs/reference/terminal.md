@@ -37,6 +37,11 @@ pantheon run --taskID <id> --resume                         # continue a run
 pantheon run --taskID <id> --grant <scope> [--grant-choice once|always] [--no-resume]
 pantheon run --taskID <id> --deny  <scope> [--no-resume]
 pantheon run --taskID <id> --say "text" [--synthetic|--tool NAME|--fail CODE]
+pantheon exec "text" [--json|--plain|--text] [--agent PROFILE] [--model P/M]
+pantheon exec - < prompt.txt        # one headless prompt, JSON out by default
+pantheon link <session-id>          # print pantheon://session/<id>
+pantheon open pantheon://session/<id> [message]
+pantheon token create [name] | list | revoke <id|name>
 ```
 
 `--grant-choice` says how far an out-of-band grant reaches. `once` (the
@@ -49,6 +54,13 @@ delivery target; `--deliver telegram|discord` sends it to the gateway outbox
 instead. Output shapes: `text` (answer then run id, default), `plain` (answer
 only, for pipes), `json` (`run_id`, `status`, `answer`). Errors go to stderr in
 every shape; in `json` they are a structured object with the status `failed`.
+
+`exec` is the one-prompt spelling of `run --say`: JSON
+(`run_id`, `status`, `answer`) on stdout by default, exit 0 when the turn
+completed, 1 when it failed, 2 on bad usage. `token create` mints a named
+access token for a phone or another client; only its hash is stored, the
+token prints once, and `token revoke` takes effect without restarting
+`serve`.
 
 `--synthetic` writes ledger events without calling a model. It is the
 deterministic path the eval harness and recovery tests use, not a way to get
@@ -105,7 +117,7 @@ pantheon skills import <name>          # from this machine, a URL, a repo, clawh
 pantheon skills update [<name>]        # bundled copies to this build; local edits kept
 pantheon skills uninstall <name>       # only a skill this install imported
 pantheon plugins list [<term>...]|info <name>
-pantheon plugins install <name>        # catalog plugin, at its pinned sha
+pantheon plugins install <name> [--approve|--disabled]  # clone pinned, approval card, then approve+enable, keep disabled, or cancel
 pantheon plugins update <name>|--all   # re-install at the sha the catalog pins today
 pantheon plugins uninstall <name>      # directory + [plugins.<name>] entry
 pantheon plugins approve <name>|revoke <name>|enable|disable <name>
