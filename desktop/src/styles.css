@@ -5,7 +5,7 @@
 /* Code and diffs keep literal glyphs: Cascadia's programming ligatures stay
    opt-in rather than the default anywhere monospaced. */
 code,pre{font-variant-ligatures:none}
-:root{--titlebar-height:calc(55px / var(--page-zoom,1));--traffic-light-gutter:calc(104px / var(--page-zoom,1));font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;color:var(--text);background:var(--bg);font-synthesis:none;font-size:14px;line-height:1.5;font-weight:400;--bg:#ffffff;--sidebar:#f5f5f3;--panel:#fbfbfa;--raised:#f1f1ef;--border:#e3e3df;--muted:#656560;--faint:#6b6b66;--text:#242423;--accent:#7223ff;--accent-dim:#ede6ff;--accent-rgb:114 35 255;--accent-deep-rgb:75 0 205;--on-accent:#ffffff;--accent-hover:#5f1dff;--accent-tint:#f7f3ff;--accent-tint-strong:#f7f3ff;--mono:"Cascadia Code",ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light;font-optical-sizing:auto;--accent-ink:#4b00cd;--focus:#4b00cd;--success:#237345;--danger:#b03535;}
+:root{--titlebar-height:calc(55px / var(--page-zoom,1));--traffic-light-gutter:calc(104px / var(--page-zoom,1));font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;color:var(--text);background:var(--bg);font-synthesis:none;font-size:14px;line-height:1.5;font-weight:400;--bg:#faf9f7;--sidebar:#f3f1ee;--panel:#ffffff;--raised:#f0edf3;--border:#e7e3ec;--muted:#6e6878;--faint:#9b94a8;--text:#17141f;--accent:#7223ff;--accent-dim:#f1eafe;--accent-rgb:114 35 255;--accent-deep-rgb:75 0 205;--on-accent:#ffffff;--accent-hover:#5f1dff;--accent-tint:#f7f3ff;--accent-tint-strong:#f7f3ff;--mono:"Cascadia Code",ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light;font-optical-sizing:auto;--accent-ink:#4b00cd;--focus:#4b00cd;--success:#237345;--danger:#b03535;}
 *{box-sizing:border-box}
 html,body,#app{margin:0;width:100%;height:100%;overflow:hidden}
 button,input,select,textarea{font:inherit;color:inherit}
@@ -731,9 +731,9 @@ html:is([data-native-material="liquidGlass"],[data-native-material="vibrancy"]) 
 #theme-toggle[aria-pressed="true"]{color:var(--accent-ink);background:var(--accent-dim)}
 html[data-theme="dark"]{
   color-scheme:dark;
-  --bg:#1c1c1b;--sidebar:#232321;--panel:#222220;--raised:#31312e;--border:#3b3b36;
-  --text:#f3f1e9;--muted:#b1b0a7;--faint:#a09f95;
-  --accent:#a78bff;--accent-dim:#2e1a5e;--accent-ink:#c4b5fd;--focus:#a78bff;--on-accent:#1a0533;--accent-tint:#241b3a;--accent-tint-strong:#211839;
+  --bg:#121016;--sidebar:#17141f;--panel:#1b1822;--raised:#241f30;--border:#2b2636;
+  --text:#f4f1fa;--muted:#a49db3;--faint:#7e7690;
+  --accent:#9a6bff;--accent-dim:#2a1e4d;--accent-ink:#c4b5fd;--focus:#a78bff;--on-accent:#1a0533;--accent-tint:#241b3a;--accent-tint-strong:#211839;
   --success:#83cf9c;--danger:#ff9e96;
 }
 html[data-theme="dark"] .sidebar{background:radial-gradient(ellipse at 75% -15%,rgb(var(--accent-rgb) / .11),transparent 72%) 0 0/100% 190px no-repeat,var(--sidebar)}

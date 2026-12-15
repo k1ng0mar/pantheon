@@ -1,8 +1,7 @@
 /* Pantheon dashboard SPA. Vanilla JS, no build step.
    Every view: loading / empty / error states. Every mutation: confirm.
-   Design: VibePrompt metric row + sparklines + delta tables; Raycast via
-   Refero "midnight command center" (#040506, hairlines, inset highlights,
-   Inter/mono labels, neutral buttons, mono footer). */
+   Design: the desktop canvas system. Three panes, light first, flat
+   purple #7223FF, live inspector on the right, keyboard first. */
 "use strict";
 
 /* Auth: the token is NEVER in the URL (URLs leak into history, logs,
@@ -228,7 +227,12 @@ function spark(values, w, h) {
 
 function initTheme() {
   const saved = localStorage.getItem("pantheon_theme");
-  document.documentElement.dataset.theme = saved === "light" ? "light" : "dark";
+  if (saved === "light" || saved === "dark") {
+    document.documentElement.dataset.theme = saved;
+  } else {
+    document.documentElement.dataset.theme =
+      window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
 }
 function toggleTheme() {
   const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -265,6 +269,9 @@ function icon(name, size) {
     users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.4 2.9-5.5 6.5-5.5s6.5 2.1 6.5 5.5"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M17.6 14.7c2.3.7 4 2.5 4 5.3"/>',
     swarm: '<circle cx="12" cy="5" r="2.4"/><circle cx="5" cy="19" r="2.4"/><circle cx="19" cy="19" r="2.4"/><path d="M12 7.4 6 16.8M12 7.4l6 9.4M7.4 19h9.2"/>',
     design: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/>',
+    activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+    rooms: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    devices: '<rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/>',
   };
   return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     (paths[name] || paths.home) + "</svg>";
@@ -327,38 +334,60 @@ async function previewThenApply({ title, intro, names, apply }) {
   return true;
 }
 
-const VIEWS = [
-  ["overview", "Overview", "home"],
-  ["runs", "Runs", "runs"],
-  ["design", "Design", "design"],
-  ["approvals", "Approvals", "approvals", () => state.pendingApprovals],
-  ["schedule", "Schedule", "schedule"],
-  ["stats", "Stats", "stats"],
-  ["memory", "Memory", "memory"],
-  ["config", "Config", "config"],
-  ["keys", "Keys", "keys"],
-  ["secrets", "Secrets", "keys"],
-  ["logs", "Logs", "logs"],
-  ["skills", "Skills", "skills"],
-  ["mcp", "MCP", "mcp"],
-  ["plugins", "Plugins", "plugins"],
-  ["profiles", "Profiles", "profiles"],
-  ["swarm", "Swarm", "swarm"],
-  ["experts", "Experts", "users"],
-  ["system", "System", "system"],
+/* Nav groups mirror the desktop canvas: work first, then the library,
+   then the machine. The first four carry the Cmd/Ctrl+1..4 shortcuts. */
+const NAV_GROUPS = [
+  ["Work", [
+    ["overview", "Overview", "home"],
+    ["runs", "Runs", "runs"],
+    ["activity", "Activity", "activity"],
+    ["memory", "Library", "memory"],
+    ["approvals", "Approvals", "approvals", () => state.pendingApprovals],
+    ["rooms", "Rooms", "rooms"],
+    ["schedule", "Schedule", "schedule"],
+  ]],
+  ["Library", [
+    ["skills", "Skills", "skills"],
+    ["design", "Design", "design"],
+    ["experts", "Experts", "users"],
+    ["swarm", "Swarm", "swarm"],
+    ["profiles", "Profiles", "profiles"],
+  ]],
+  ["System", [
+    ["stats", "Stats", "stats"],
+    ["config", "Config", "config"],
+    ["keys", "Keys", "keys"],
+    ["secrets", "Secrets", "keys"],
+    ["logs", "Logs", "logs"],
+    ["mcp", "MCP", "mcp"],
+    ["plugins", "Plugins", "plugins"],
+    ["devices", "Devices", "devices"],
+    ["system", "System", "system"],
+  ]],
 ];
+const VIEWS = NAV_GROUPS.flatMap(([, items]) => items);
+const SHORTCUT_VIEWS = ["overview", "runs", "activity", "memory"];
 const state = { pendingApprovals: 0, route: "overview", param: null };
 const renderers = {};
 
 function buildNav() {
-  $("#nav").innerHTML = VIEWS.map(([id, label, ic, badge]) =>
-    '<button data-view="' + id + '" aria-current="' + (state.route === id ? "page" : "false") + '" title="' + esc(label) + '">' +
-    icon(ic, 16) + '<span class="nav-label">' + esc(label) + "</span>" +
-    (badge ? '<span class="count" data-badge="' + id + '"></span>' : "") + "</button>"
+  const mod = /Mac|iPhone|iPad|iPod/i.test(navigator.platform) ? "\u2318" : "Ctrl+";
+  $("#nav").innerHTML = NAV_GROUPS.map(([group, items]) =>
+    '<div class="nav-sect">' + esc(group) + "</div>" +
+    items.map(([id, label, ic, badge]) => {
+      const sc = SHORTCUT_VIEWS.indexOf(id);
+      return '<button data-view="' + id + '" aria-current="' + (state.route === id ? "page" : "false") + '" title="' + esc(label) + '">' +
+        icon(ic, 16) + '<span class="nav-label">' + esc(label) + "</span>" +
+        (badge ? '<span class="count" data-badge="' + id + '"></span>' : "") +
+        (sc >= 0 ? '<span class="nav-kbd">' + mod + (sc + 1) + "</span>" : "") + "</button>";
+    }).join("")
   ).join("");
+  updateBadges();
   $$("#nav button").forEach((b) => {
     b.onclick = () => { location.hash = "#/" + b.dataset.view; };
   });
+  const active = $('#nav button[aria-current="page"]');
+  if (active) active.scrollIntoView({ block: "nearest" });
 }
 function updateBadges() {
   $$('[data-badge="approvals"]').forEach((el) => {
@@ -384,6 +413,11 @@ async function refreshStatus() {
     const ov = await api("GET", "/api/overview");
     state.pendingApprovals = ov.approvals_pending || 0;
     updateBadges();
+    const chip = $("#cost-chip");
+    if (chip && ov.last_24h) {
+      chip.hidden = false;
+      chip.textContent = fmtCost(ov.last_24h.cost_usd || 0) + " \u00b7 24h";
+    }
     try {
       const gw = await api("GET", "/api/gateway/status");
       const gl = $("#gateway-label");
@@ -393,7 +427,222 @@ async function refreshStatus() {
         if (dot) dot.dataset.state = gw.running ? "running" : "warn";
       }
     } catch (e) { /* gateway status is best-effort */ }
+    refreshInspector(ov);
   } catch (e) { /* offline: badges stay as-is */ }
+}
+
+/* Live inspector + sidebar sessions/needs-you. One poll paints all
+   three from /api/activity, /api/background, /api/approvals and the
+   recent runs list, so the panes never disagree with each other. */
+let inspectorBusy = false;
+async function refreshInspector(ov) {
+  if (inspectorBusy || !$("#inspector-body")) return;
+  inspectorBusy = true;
+  try {
+    const [act, bg, appr, runs] = await Promise.all([
+      api("GET", "/api/activity").catch(() => null),
+      api("GET", "/api/background").catch(() => null),
+      api("GET", "/api/approvals").catch(() => ({ approvals: [] })),
+      api("GET", "/api/runs?limit=8").catch(() => ({ runs: [] })),
+    ]);
+    const approvals = appr.approvals || [];
+    state.pendingApprovals = approvals.length;
+    updateBadges();
+    paintNeedsYou(approvals, act);
+    paintSideSessions(runs.runs || []);
+    paintInspector(ov, act, bg, approvals);
+  } finally {
+    inspectorBusy = false;
+  }
+}
+
+function paintNeedsYou(approvals, act) {
+  const el = $("#needs-you");
+  if (!el) return;
+  const failed = act && act.needs_you ? act.needs_you.filter((r) => r.status === "failed") : [];
+  if (!approvals.length && !failed.length) { el.hidden = true; el.innerHTML = ""; return; }
+  el.hidden = false;
+  const first = approvals[0];
+  el.innerHTML = "<h3>Needs you</h3><p>" +
+    (first
+      ? esc(first.tool) + " is waiting on your approval" + (approvals.length > 1 ? " (+" + (approvals.length - 1) + " more)" : "") + "."
+      : failed.length + " run" + (failed.length === 1 ? "" : "s") + " failed and " + (failed.length === 1 ? "needs" : "need") + " a look.") +
+    '</p><a class="btn primary" href="#/' + (first ? "approvals" : "activity") + '">' +
+    (first ? "Review approval" : "Open activity") + "</a>";
+}
+
+function paintSideSessions(runs) {
+  const el = $("#side-sessions");
+  if (!el) return;
+  if (!runs.length) {
+    el.innerHTML = '<div class="side-empty">No sessions yet. Start one with New chat.</div>';
+    return;
+  }
+  el.innerHTML = runs.map((r) => {
+    const title = r.title || ("Run " + shortId(r.id));
+    const dotState = r.status === "running" ? "running" : r.status === "failed" ? "failed"
+      : r.status === "awaiting_approval" ? "warn" : r.status === "completed" ? "ok" : "unknown";
+    return '<a class="sess' + (state.param === r.id ? " on" : "") + '" href="#/runs/' + encodeURIComponent(r.id) + '">' +
+      '<span class="sess-av">' + esc(title.trim().charAt(0).toUpperCase() || "R") +
+      '<span class="dot" data-state="' + dotState + '"></span></span>' +
+      '<span class="sess-main"><span class="sess-title">' + esc(title) + "</span>" +
+      '<span class="sess-sub" data-s="' + esc(r.status) + '">' + esc(r.status.replace(/_/g, " ")) +
+      (r.model ? " \u00b7 " + esc(r.model) : "") + "</span></span>" +
+      '<span class="sess-time">' + relTime(r.created_ms) + "</span></a>";
+  }).join("");
+}
+
+function paintInspector(ov, act, bg, approvals) {
+  const body = $("#inspector-body");
+  if (!body) return;
+  const running = (bg && bg.runs) || (act && act.running) || [];
+  const live = running[0];
+  const stateEl = $("#inspector-state");
+  if (stateEl) {
+    stateEl.textContent = approvals.length ? "waiting" : live ? "running" : "idle";
+    stateEl.dataset.s = approvals.length ? "awaiting_approval" : live ? "running" : "accent";
+  }
+  let html = "";
+  if (live) {
+    const elapsed = live.created_ms ? Math.max(0, Math.floor((Date.now() - live.created_ms) / 1000)) : 0;
+    const elapsedLabel = elapsed >= 3600
+      ? Math.floor(elapsed / 3600) + "h " + Math.floor((elapsed % 3600) / 60) + "m"
+      : Math.floor(elapsed / 60) + "m " + String(elapsed % 60).padStart(2, "0") + "s";
+    html += '<div class="live-card"><div class="live-top"><div class="grow">' +
+      "<h3>" + (live.status === "awaiting_approval" ? "Waiting for approval" : "Working") + "</h3>" +
+      "<p>" + esc(live.title || ("Run " + shortId(live.id))) + "</p></div>" +
+      '<button class="btn small" data-stop-run="' + esc(live.id) + '">Stop</button></div>' +
+      '<div class="live-bar"><i style="width:' + (live.status === "awaiting_approval" ? 62 : 38) + '%"></i></div>' +
+      '<div class="live-meta"><span>' + elapsedLabel + " elapsed</span>" +
+      (ov && ov.last_24h ? "<span>" + fmtNum(ov.last_24h.tokens) + " tokens \u00b7 24h</span><span>" + fmtCost(ov.last_24h.cost_usd || 0) + "</span>" : "") +
+      "</div></div>";
+  } else {
+    html += '<div class="live-card"><h3>Nothing running</h3>' +
+      "<p>Start a chat and the live run shows up here: state, elapsed, tokens, cost.</p></div>";
+  }
+  if (approvals.length) {
+    html += '<div class="insp-sect">Approvals queue</div>' + approvals.slice(0, 3).map((a) =>
+      '<div class="insp-approval"><strong>' + esc(a.tool) + "</strong>" +
+      '<span class="mono">' + esc(headTail(a.args, 120)) + "</span>" +
+      '<span class="btn-row"><button class="btn small danger" data-deny="' + esc(a.id) + '" data-label="' + esc(a.tool + " " + a.args) + '">Deny</button>' +
+      '<button class="btn small primary" data-grant="' + esc(a.id) + '" data-label="' + esc(a.tool + " " + a.args) + '">Approve</button></span></div>'
+    ).join("");
+  }
+  const also = running.slice(1);
+  if (also.length) {
+    html += '<div class="insp-sect">Also working</div><ul class="insp-list">' + also.map((r) =>
+      '<li><a href="#/runs/' + encodeURIComponent(r.id) + '">' + esc(r.title || ("Run " + shortId(r.id))) + "</a>" +
+      '<span class="sub">' + esc(r.status.replace(/_/g, " ")) + " \u00b7 " + relTime(r.created_ms) + "</span></li>"
+    ).join("") + "</ul>";
+  }
+  const upcoming = (act && act.upcoming) || [];
+  html += '<div class="insp-sect">Context</div><div class="insp-rows">' +
+    '<div class="insp-row"><span>Runs</span><b>' + (ov ? fmtNum(ov.runs.total) : " - ") + "</b></div>" +
+    '<div class="insp-row"><span>Pending approvals</span><b>' + approvals.length + "</b></div>" +
+    '<div class="insp-row"><span>Scheduled</span><b>' + upcoming.length + " job" + (upcoming.length === 1 ? "" : "s") + "</b></div>" +
+    '<div class="insp-row"><span>Background processes</span><b>' + ((bg && bg.processes && bg.processes.length) || 0) + "</b></div>" +
+    "</div>";
+  if (upcoming.length) {
+    html += '<div class="insp-sect">Coming up</div><ul class="insp-list">' + upcoming.slice(0, 4).map((j) =>
+      '<li><a href="#/schedule">' + esc(String(j.task || "").slice(0, 60)) + "</a>" +
+      '<span class="sub">' + esc(j.agent || "scheduled job") + "</span></li>"
+    ).join("") + "</ul>";
+  }
+  body.innerHTML = html;
+  wireApprovalButtons(body);
+  $$("[data-stop-run]", body).forEach((b) => {
+    b.onclick = async () => {
+      const ok = await confirmDialog({
+        title: "Stop this run?",
+        body: '<p class="m-sub">The run is cancelled. Work already recorded stays in the ledger.</p>',
+        confirmLabel: "Stop run", danger: true,
+      });
+      if (!ok) return;
+      try {
+        await api("POST", "/api/runs/" + encodeURIComponent(b.dataset.stopRun) + "/cancel");
+        toast("Run stopping", "ok");
+        refreshStatus();
+      } catch (e) { toast(e.message, "err"); }
+    };
+  });
+}
+
+/* New chat: the real POST /api/runs, first message included. */
+function openNewChat() {
+  const root = $("#modal-root");
+  root.innerHTML =
+    '<div class="modal-veil"><div class="modal" role="dialog" aria-modal="true" aria-label="New chat">' +
+    "<h3>New chat</h3>" +
+    '<p class="m-sub">The first message starts the run. Approvals still ask first.</p>' +
+    '<textarea id="nc-msg" class="input" rows="4" placeholder="Message your agent..." aria-label="first message"></textarea>' +
+    '<div class="m-actions"><button class="btn" data-x>Cancel</button>' +
+    '<button class="btn primary" data-ok>Start run</button></div></div></div>';
+  const close = () => { root.innerHTML = ""; };
+  $("[data-x]", root).onclick = close;
+  $(".modal-veil", root).addEventListener("mousedown", (e) => { if (e.target.classList.contains("modal-veil")) close(); });
+  const start = async () => {
+    const message = $("#nc-msg").value.trim();
+    if (!message) { $("#nc-msg").focus(); return; }
+    const btn = $("[data-ok]", root);
+    btn.disabled = true;
+    try {
+      const res = await api("POST", "/api/runs", { message });
+      close();
+      const id = res.id || res.run_id || (res.run && res.run.id);
+      toast("Run started", "ok");
+      refreshStatus();
+      if (id) location.hash = "#/runs/" + encodeURIComponent(id);
+    } catch (e) {
+      toast("Could not start: " + e.message, "err");
+      btn.disabled = false;
+    }
+  };
+  $("[data-ok]", root).onclick = start;
+  $("#nc-msg").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
+    if (e.key === "Escape") close();
+  });
+  $("#nc-msg").focus();
+}
+
+/* Command palette: every view plus the actions that exist. Arrows move,
+   Enter runs, Escape closes. Nothing here invents a destination. */
+function openPalette() {
+  const root = $("#modal-root");
+  const items = [
+    { label: "New chat", sub: "start a run", run: openNewChat },
+    ...VIEWS.map(([id, label]) => ({ label, sub: "view", run: () => { location.hash = "#/" + id; } })),
+  ];
+  let sel = 0;
+  root.innerHTML =
+    '<div class="modal-veil palette-veil"><div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">' +
+    '<input id="pal-q" type="text" placeholder="Search or jump to..." aria-label="command palette" autocomplete="off" spellcheck="false">' +
+    '<div class="palette-list" id="pal-list" role="listbox"></div></div></div>';
+  const close = () => { root.innerHTML = ""; };
+  const paint = () => {
+    const q = $("#pal-q").value.trim().toLowerCase();
+    const hits = items.filter((it) => !q || it.label.toLowerCase().includes(q));
+    sel = Math.min(sel, Math.max(0, hits.length - 1));
+    $("#pal-list").innerHTML = hits.length
+      ? hits.map((it, i) =>
+          '<button class="palette-item" role="option" aria-selected="' + (i === sel) + '" data-i="' + i + '">' +
+          esc(it.label) + '<span class="sub">' + esc(it.sub) + "</span></button>").join("")
+      : '<div class="palette-empty">Nothing matches. Try a view name.</div>';
+    $$(".palette-item", root).forEach((b) => {
+      b.onclick = () => { const it = hits[+b.dataset.i]; close(); it.run(); };
+    });
+    return hits;
+  };
+  let hits = paint();
+  $("#pal-q").addEventListener("input", () => { sel = 0; hits = paint(); });
+  $("#pal-q").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") close();
+    else if (e.key === "ArrowDown") { e.preventDefault(); sel = Math.min(sel + 1, hits.length - 1); hits = paint(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); sel = Math.max(sel - 1, 0); hits = paint(); }
+    else if (e.key === "Enter" && hits[sel]) { const it = hits[sel]; close(); it.run(); }
+  });
+  $(".modal-veil", root).addEventListener("mousedown", (e) => { if (e.target.classList.contains("modal-veil")) close(); });
+  $("#pal-q").focus();
 }
 
 /* Pending run search from the topbar. Consumed by renderers.runs. */
@@ -417,7 +666,7 @@ renderers.overview = async function () {
     '<span class="ov-card-title">Browse runs</span><span class="ov-card-sub">Search, export, and prune</span>' +
     '<span class="ov-card-arrow">' + icon("arrow", 14) + "</span></a>" +
     '<a class="ov-card" href="#/memory"><span class="ov-card-icon">' + icon("memory", 18) + '</span>' +
-    '<span class="ov-card-title">Memory</span><span class="ov-card-sub">Agent records with provenance</span>' +
+    '<span class="ov-card-title">Library</span><span class="ov-card-sub">Memory records with provenance</span>' +
     '<span class="ov-card-arrow">' + icon("arrow", 14) + "</span></a>" +
     '<a class="ov-card" href="#/skills"><span class="ov-card-icon">' + icon("wrench", 18) + '</span>' +
     '<span class="ov-card-title">Skills &amp; tools</span><span class="ov-card-sub">Discover, toggle, import</span>' +
@@ -1078,6 +1327,18 @@ function renderUiNode(node, ctx) {
       "</dl></div></div>" +
       '<div class="panel"><div class="panel-head"><span class="panel-title">Event detail</span></div>' +
       '<div class="panel-body" id="insp-detail">' + inspDetailHtml(null) + "</div></div>" +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Session</span></div>' +
+      '<div class="panel-body">' +
+      '<div class="field"><label for="rd-link">Deep link</label>' +
+      '<div style="display:flex;gap:8px"><input id="rd-link" class="input mono" readonly value="pantheon://session/' + esc(id) + '" style="flex:1;min-width:0">' +
+      '<button class="btn small" id="rd-link-copy">Copy</button></div></div>' +
+      '<div class="field"><label for="rd-search">Search this session</label>' +
+      '<div style="display:flex;gap:8px"><input id="rd-search" class="input" placeholder="word or phrase" style="flex:1;min-width:0">' +
+      '<button class="btn small" id="rd-search-go">Search</button></div>' +
+      '<div id="rd-search-out"></div></div>' +
+      '<div class="section-label">Files, links and media named here</div>' +
+      '<div id="rd-media">' + loading("media") + "</div>" +
+      "</div></div>" +
       "</div>" +
       "</div>" +
       '<div class="section-label">Transcript</div><div class="panel"><div class="panel-body">' +
@@ -1106,6 +1367,52 @@ function renderUiNode(node, ctx) {
       }
       select(def);
     }
+    /* Deep link, in-session search and media come from the session
+       routes; media is derived from the ledger text itself, so it
+       cannot claim a file the session never mentioned. */
+    api("GET", "/api/runs/" + encodeURIComponent(id) + "/link").then((d) => {
+      const el = $("#rd-link");
+      if (el && d.link) el.value = d.link;
+    }).catch(() => {});
+    const copyBtn = $("#rd-link-copy");
+    if (copyBtn) copyBtn.onclick = async () => {
+      try { await navigator.clipboard.writeText($("#rd-link").value); toast("Link copied", "ok"); }
+      catch (e) { $("#rd-link").select(); toast("Copy failed, link selected", "warn"); }
+    };
+    const runSearch = async () => {
+      const q = $("#rd-search").value.trim();
+      const out = $("#rd-search-out");
+      if (!q) { $("#rd-search").focus(); return; }
+      out.innerHTML = loading("search");
+      try {
+        const d = await api("GET", "/api/runs/" + encodeURIComponent(id) + "/search?q=" + encodeURIComponent(q));
+        out.innerHTML = d.matches && d.matches.length
+          ? d.matches.map((m) => '<div class="room-msg"><span class="routed">#' + esc(String(m.seq)) + " \u00b7 " + fmtTime(m.ts_ms) + "</span><p>" + esc(headTail(m.text, 240)) + "</p></div>").join("")
+          : emptyState("No matches", "Nothing in this session mentions that.");
+      } catch (e) { out.innerHTML = errorState(e.message, false); }
+    };
+    const searchGo = $("#rd-search-go");
+    if (searchGo) searchGo.onclick = runSearch;
+    const searchInput = $("#rd-search");
+    if (searchInput) searchInput.addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+    api("GET", "/api/runs/" + encodeURIComponent(id) + "/media").then((d) => {
+      const el = $("#rd-media");
+      if (!el) return;
+      const rows = []
+        .concat((d.media || []).map((m) => ["media", m.path]))
+        .concat((d.files || []).map((f) => ["file", f.path]))
+        .concat((d.links || []).map((l) => ["link", l.url]));
+      el.innerHTML = rows.length
+        ? rows.map(([kind, val]) =>
+            '<div class="act-row" style="padding:8px 0"><span class="pill">' + kind + '</span>' +
+            '<span class="grow"><span class="t mono" style="white-space:normal;word-break:break-all">' +
+            (kind === "link" ? '<a href="' + safeUrl(val) + '" target="_blank" rel="noopener">' + esc(val) + "</a>" : esc(val)) +
+            "</span></span></div>").join("")
+        : emptyState("Nothing named yet", "Files, links and media the session mentions collect here.");
+    }).catch((e) => {
+      const el = $("#rd-media");
+      if (el) el.innerHTML = errorState(e.message, false);
+    });
     $("#rd-json").onclick = () => download("/api/runs/" + encodeURIComponent(id) + "/export?format=json", "run-" + id + ".json");
     $("#rd-md").onclick = () => download("/api/runs/" + encodeURIComponent(id) + "/export?format=md", "run-" + id + ".md");
     $("#rd-prune").onclick = async () => {
@@ -1602,10 +1909,12 @@ renderers.stats = async function () {
 };
 
 renderers.memory = async function () {
-  setView(viewHead("Memory", "agent-layer records with provenance") +
+  setView(viewHead("Library", "memory records with provenance, and how they link") +
     '<div class="toolbar"><input id="mq" class="input" placeholder="search keys and values" style="width:220px" aria-label="search memory">' +
     '<input id="mns" class="input mono" style="width:140px" value="anonymous" aria-label="namespace">' +
-    '<button class="btn" id="mgo">Search</button></div><div id="mbody">' + loading("memory") + "</div>");
+    '<button class="btn" id="mgo">Search</button></div><div id="mbody">' + loading("memory") + "</div>" +
+    '<div class="panel" style="margin-top:16px"><div class="panel-head"><span class="panel-title">Memory graph</span>' +
+    '<span class="view-sub">records link when they share a kind</span></div><div id="mgraph">' + loading("graph") + "</div></div>");
   const load = async () => {
     $("#mbody").innerHTML = loading("memory");
     try {
@@ -1629,9 +1938,27 @@ renderers.memory = async function () {
         ).join("") + "</tbody></table></div></div>";
     } catch (e) { $("#mbody").innerHTML = errorState(e.message, true); $("[data-retry]").onclick = load; }
   };
-  $("#mgo").onclick = load;
+  const loadGraph = async () => {
+    const ns = $("#mns").value.trim() || "anonymous";
+    try {
+      const g = await api("GET", "/api/memory/graph?namespace=" + encodeURIComponent(ns));
+      const nodes = g.nodes || [], edges = g.edges || [];
+      $("#mgraph").innerHTML = nodes.length
+        ? '<div class="graph-nodes">' + nodes.map((n) =>
+            '<span class="graph-node" title="' + esc(n.preview || "") + '">' +
+            (n.kind ? "<b>" + esc(n.kind) + "</b> " : "") + esc(n.label) + "</span>").join("") + "</div>" +
+          (edges.length
+            ? '<div class="panel-body">' + edges.slice(0, 24).map((e) =>
+                '<div class="act-row" style="padding:7px 0"><span class="grow"><span class="t mono">' + esc(e.from) +
+                '</span><span class="s">' + esc(e.why) + " \u2192 " + esc(e.to) + "</span></span></div>").join("") + "</div>"
+            : '<div class="panel-body"><p class="insp-empty">No links yet. Records link when they share a kind prefix.</p></div>')
+        : emptyState("No records to graph", "Nothing stored in this namespace yet.");
+    } catch (e) { $("#mgraph").innerHTML = errorState(e.message, false); }
+  };
+  $("#mgo").onclick = () => { load(); loadGraph(); };
   $("#mq").onkeydown = (e) => { if (e.key === "Enter") load(); };
   load();
+  loadGraph();
 };
 
 function configInput(f) {
@@ -3431,6 +3758,289 @@ renderers.experts = async function () {
   paint(state.expertsTab);
 };
 
+
+/* ---------- activity, rooms, devices ----------
+   Surfaces for the mobile-backend routes. Everything reads or writes
+   the real endpoints; where delivery does not exist yet (push), the
+   copy says so instead of pretending. */
+
+function actRunRows(rows, emptyBig, emptySub) {
+  if (!rows || !rows.length) return emptyState(emptyBig, emptySub);
+  return rows.map((r) =>
+    '<a class="act-row" href="#/runs/' + encodeURIComponent(r.id) + '">' +
+    '<span class="sess-av">' + esc((r.title || "R").trim().charAt(0).toUpperCase() || "R") + "</span>" +
+    '<span class="grow"><span class="t">' + esc(r.title || ("Run " + shortId(r.id))) + "</span>" +
+    '<span class="s mono">' + esc(shortId(r.id)) + " \u00b7 " + relTime(r.created_ms) + "</span></span>" +
+    statusPill(r.status) + "</a>"
+  ).join("");
+}
+
+renderers.activity = async function () {
+  setView(viewHead("Activity", "needs you first, then what is running, finished, and scheduled") +
+    '<div id="act-body">' + loading("activity") + "</div>");
+  try {
+    const [act, bg, commits, checkpoints] = await Promise.all([
+      api("GET", "/api/activity"),
+      api("GET", "/api/background").catch(() => null),
+      api("GET", "/api/commitments").catch(() => ({ commitments: [] })),
+      api("GET", "/api/checkpoints").catch(() => ({ checkpoints: [] })),
+    ]);
+    const upcoming = (act.upcoming || []).map((j) =>
+      '<a class="act-row" href="#/schedule"><span class="grow"><span class="t">' + esc(j.task || "Scheduled job") + "</span>" +
+      '<span class="s">' + esc(j.agent || "scheduled") + "</span></span>" +
+      '<span class="pill">scheduled</span></a>'
+    ).join("");
+    const procs = bg && bg.processes && bg.processes.length
+      ? '<div class="panel"><div class="panel-head"><span class="panel-title">Background processes</span></div>' +
+        bg.processes.map((pr) =>
+          '<div class="act-row"><span class="grow"><span class="t mono">pid ' + esc(String(pr.pid)) + "</span>" +
+          '<span class="s mono">' + esc(shortId(pr.run_id)) + '</span></span><a class="btn small" href="#/runs/' +
+          encodeURIComponent(pr.run_id) + '">Open run</a></div>').join("") + "</div>"
+      : "";
+    const commitRows = (commits.commitments || []).map((c) =>
+      '<div class="act-row"><span class="grow"><span class="t">' + esc(c.title) + "</span>" +
+      '<span class="s">' + esc(c.kind) + (c.schedule ? " \u00b7 " + esc(c.schedule) : "") +
+      (c.kind === "habit" ? " \u00b7 streak " + (c.streak || 0) : "") + " \u00b7 " + esc(c.status || "active") + "</span></span>" +
+      (c.kind === "habit" ? '<button class="btn small" data-checkin="' + esc(c.id) + '">Check in</button>' : "") +
+      '<button class="btn small danger" data-commit-del="' + esc(c.id) + '" data-label="' + esc(c.title) + '">Delete</button></div>'
+    ).join("");
+    const cpRows = (checkpoints.checkpoints || []).flatMap((cp) =>
+      (cp.files || []).map((f) =>
+        '<div class="act-row"><span class="grow"><span class="t mono">' + esc(f.path) + "</span>" +
+        '<span class="s">checkpoint ' + esc(shortId(cp.id)) + " \u00b7 " + relTime(cp.created_ms) +
+        (f.existed ? "" : " \u00b7 new file") + (f.kept ? " \u00b7 kept" : "") + "</span></span>" +
+        (f.kept ? '<span class="pill" data-s="ok">kept</span>'
+          : '<button class="btn small" data-cp-keep="' + esc(cp.id) + '" data-path="' + esc(f.path) + '">Keep</button>' +
+            '<button class="btn small danger" data-cp-revert="' + esc(cp.id) + '" data-path="' + esc(f.path) + '">Revert file</button>') +
+        "</div>")
+    ).join("");
+    $("#act-body").innerHTML =
+      '<div class="act-grid"><div>' +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Needs you</span></div>' +
+      actRunRows(act.needs_you, "Nothing needs you", "Failures and runs waiting on approval land here first.") + "</div>" +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Running</span></div>' +
+      actRunRows(act.running, "Nothing running", "Live runs show here and in the inspector.") + "</div>" +
+      procs +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Finished recently</span></div>' +
+      actRunRows(act.finished, "Nothing finished yet", "") + "</div>" +
+      '</div><div>' +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Coming up</span>' +
+      '<a class="card-link" href="#/schedule">schedule</a></div>' +
+      (upcoming || emptyState("Nothing scheduled", "Jobs you schedule appear here.")) + "</div>" +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Commitments</span></div>' +
+      '<div class="panel-body"><div class="toolbar" style="margin:0">' +
+      '<input id="cm-title" class="input" placeholder="a goal or habit to keep in focus" style="flex:1;min-width:160px" aria-label="commitment title">' +
+      '<select id="cm-kind" class="select" aria-label="commitment kind"><option value="goal">goal</option><option value="habit">habit</option></select>' +
+      '<button class="btn primary" id="cm-add">Add</button></div></div>' +
+      (commitRows || emptyState("No commitments", "Goals and habits the agent keeps in focus.")) + "</div>" +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Checkpoint review</span></div>' +
+      (cpRows || emptyState("No checkpoints", "Files the agent writes get a checkpoint you can revert or keep.")) + "</div>" +
+      "</div></div>";
+    $("#cm-add").onclick = async () => {
+      const title = $("#cm-title").value.trim();
+      if (!title) { $("#cm-title").focus(); return; }
+      try {
+        await api("POST", "/api/commitments", { title, kind: $("#cm-kind").value });
+        toast("Commitment added", "ok");
+        renderers.activity();
+      } catch (e) { toast(e.message, "err"); }
+    };
+    $$("[data-checkin]").forEach((b) => {
+      b.onclick = async () => {
+        try { await api("POST", "/api/commitments/" + encodeURIComponent(b.dataset.checkin) + "/checkin"); renderers.activity(); }
+        catch (e) { toast(e.message, "err"); }
+      };
+    });
+    $$("[data-commit-del]").forEach((b) => {
+      b.onclick = async () => {
+        const ok = await confirmDialog({ title: "Delete commitment?", body: '<p class="m-sub">' + esc(b.dataset.label) + "</p>", confirmLabel: "Delete", danger: true });
+        if (!ok) return;
+        try { await api("DELETE", "/api/commitments/" + encodeURIComponent(b.dataset.commitDel)); renderers.activity(); }
+        catch (e) { toast(e.message, "err"); }
+      };
+    });
+    $$("[data-cp-keep]").forEach((b) => {
+      b.onclick = async () => {
+        try { await api("POST", "/api/checkpoints/" + encodeURIComponent(b.dataset.cpKeep) + "/keep-file", { path: b.dataset.path }); renderers.activity(); }
+        catch (e) { toast(e.message, "err"); }
+      };
+    });
+    $$("[data-cp-revert]").forEach((b) => {
+      b.onclick = async () => {
+        const ok = await confirmDialog({
+          title: "Revert this file?",
+          body: '<p class="m-sub mono">' + esc(b.dataset.path) + '</p><p>The file goes back to how it was before the checkpoint. This cannot be undone from here.</p>',
+          confirmLabel: "Revert file", danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api("POST", "/api/checkpoints/" + encodeURIComponent(b.dataset.cpRevert) + "/revert-file", { path: b.dataset.path });
+          toast("File reverted", "ok");
+          renderers.activity();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+  } catch (e) {
+    $("#act-body").innerHTML = errorState(e.message, true);
+    $("[data-retry]").onclick = () => renderers.activity();
+  }
+};
+
+renderers.rooms = async function () {
+  if (state.param) return renderRoom(state.param);
+  setView(viewHead("Rooms", "a shared thread several agents sit in",
+    '<button class="btn primary" id="room-new">New room</button>') +
+    '<div id="rooms-body">' + loading("rooms") + "</div>");
+  $("#room-new").onclick = async () => {
+    const root = $("#modal-root");
+    root.innerHTML =
+      '<div class="modal-veil"><div class="modal" role="dialog" aria-modal="true" aria-label="New room"><h3>New room</h3>' +
+      '<div class="field"><label for="rm-title">Title</label><input id="rm-title" class="input" placeholder="launch"></div>' +
+      '<div class="field"><label for="rm-members">Members (comma separated)</label><input id="rm-members" class="input" placeholder="nyx, forge"></div>' +
+      '<div class="field"><label for="rm-lead">Lead</label><input id="rm-lead" class="input" placeholder="who answers when nobody is named"></div>' +
+      '<div class="field"><label for="rm-who">Who answers</label><select id="rm-who" class="select">' +
+      '<option value="lead">lead</option><option value="everyone">everyone</option><option value="automatic">automatic</option></select></div>' +
+      '<div class="m-actions"><button class="btn" data-x>Cancel</button><button class="btn primary" data-ok>Create room</button></div></div></div>';
+    const close = () => { root.innerHTML = ""; };
+    $("[data-x]", root).onclick = close;
+    $("[data-ok]", root).onclick = async () => {
+      const title = $("#rm-title").value.trim();
+      if (!title) { $("#rm-title").focus(); return; }
+      try {
+        const room = await api("POST", "/api/rooms", {
+          title,
+          members: $("#rm-members").value.split(",").map((x) => x.trim()).filter(Boolean),
+          lead: $("#rm-lead").value.trim(),
+          who_answers: $("#rm-who").value,
+        });
+        close();
+        location.hash = "#/rooms/" + encodeURIComponent(room.id);
+      } catch (e) { toast(e.message, "err"); }
+    };
+    $("#rm-title").focus();
+  };
+  try {
+    const data = await api("GET", "/api/rooms");
+    const rooms = data.rooms || [];
+    $("#rooms-body").innerHTML = rooms.length
+      ? '<div class="panel">' + rooms.map((r) =>
+          '<a class="act-row" href="#/rooms/' + encodeURIComponent(r.id) + '">' +
+          '<span class="sess-av">' + esc((r.title || "R").trim().charAt(0).toUpperCase()) + "</span>" +
+          '<span class="grow"><span class="t">' + esc(r.title) + "</span>" +
+          '<span class="s">' + esc((r.members || []).join(", ") || "no members yet") +
+          " \u00b7 " + (r.messages ? r.messages.length : 0) + " messages</span></span>" +
+          '<span class="pill">' + esc(r.who_answers || "lead") + " answers</span></a>"
+        ).join("") + "</div>"
+      : emptyState("No rooms yet", "Create one and several agents share the thread. @name routes a message, @all routes to everyone.");
+  } catch (e) {
+    $("#rooms-body").innerHTML = errorState(e.message, true);
+    $("[data-retry]").onclick = () => renderers.rooms();
+  }
+};
+
+async function renderRoom(id) {
+  setView(viewHead("Room", "") + loading("room"));
+  try {
+    const room = await api("GET", "/api/rooms/" + encodeURIComponent(id));
+    const msgs = (room.messages || []).map((m) =>
+      '<div class="room-msg"><span class="who">' + esc(m.from || "you") + "</span> " +
+      '<span class="routed">to ' + esc((m.routed_to || []).join(", ") || "nobody") + " \u00b7 " + relTime(m.ts_ms) + "</span>" +
+      "<p>" + esc(m.text) + "</p></div>"
+    ).join("");
+    setView(viewHead(room.title, (room.members || []).join(", ") + " \u00b7 " + (room.who_answers || "lead") + " answers",
+      '<a class="btn small" href="#/rooms">' + icon("back", 14) + ' Rooms</a>' +
+      '<button class="btn small danger" id="room-del">Delete room</button>') +
+      '<div class="honest-note">Messages are stored with who they route to. An agent answering is a normal run, started through Runs; posting here does not invent a reply.</div>' +
+      '<div class="panel">' + (msgs || emptyState("No messages yet", "Say something below. @name routes to that member, @all to everyone.")) + "</div>" +
+      '<div class="panel"><div class="panel-body"><div style="display:flex;gap:8px">' +
+      '<input id="room-msg" class="input" placeholder="Message the room... @all reaches everyone" style="flex:1" aria-label="room message">' +
+      '<button class="btn primary" id="room-send">Send</button></div></div></div>');
+    const send = async () => {
+      const text = $("#room-msg").value.trim();
+      if (!text) return;
+      try {
+        await api("POST", "/api/rooms/" + encodeURIComponent(id) + "/messages", { text, from: "you" });
+        renderRoom(id);
+      } catch (e) { toast(e.message, "err"); }
+    };
+    $("#room-send").onclick = send;
+    $("#room-msg").addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+    $("#room-del").onclick = async () => {
+      const ok = await confirmDialog({ title: "Delete room?", body: '<p class="m-sub">' + esc(room.title) + " and its messages go.</p>", confirmLabel: "Delete", danger: true });
+      if (!ok) return;
+      try { await api("DELETE", "/api/rooms/" + encodeURIComponent(id)); location.hash = "#/rooms"; }
+      catch (e) { toast(e.message, "err"); }
+    };
+  } catch (e) {
+    setView(viewHead("Room", "") + errorState(e.message, true));
+    $("[data-retry]").onclick = () => renderRoom(id);
+  }
+}
+
+renderers.devices = async function () {
+  setView(viewHead("Devices", "what a phone may send this server, and registered devices") +
+    '<div id="dev-body">' + loading("devices") + "</div>");
+  try {
+    const [sharing, devices] = await Promise.all([
+      api("GET", "/api/device-sharing"),
+      api("GET", "/api/devices").catch(() => ({ devices: [] })),
+    ]);
+    const cats = sharing.categories || {};
+    const catRows = Object.keys(cats).map((cat) => {
+      const c = cats[cat] || {};
+      return '<div class="switch-row"><span class="grow"><span class="t">' + esc(cat) + "</span>" +
+        '<span class="s" style="display:block">' + (c.enabled ? "on" : "off") +
+        " \u00b7 precision " + esc(c.precision || "full") + " \u00b7 retention " + esc(c.retention || "until_deleted") +
+        (c.enabled ? "" : " \u00b7 turning off deletes what it already sent") + "</span></span>" +
+        '<button class="btn small' + (c.enabled ? " danger" : " primary") + '" data-share="' + esc(cat) +
+        '" data-on="' + (c.enabled ? "1" : "") + '">' + (c.enabled ? "Turn off" : "Turn on") + "</button></div>";
+    }).join("");
+    const devRows = (devices.devices || []).map((d) =>
+      '<div class="act-row"><span class="grow"><span class="t">' + esc(d.name || "phone") + "</span>" +
+      '<span class="s">' + esc(d.platform || "") + " \u00b7 registered " + relTime(d.created_ms) + "</span></span>" +
+      '<span class="pill" data-s="warn" title="Registration is stored; push delivery through a relay does not exist yet">registered only</span>' +
+      '<button class="btn small danger" data-dev-del="' + esc(d.id) + '" data-label="' + esc(d.name || "phone") + '">Remove</button></div>'
+    ).join("");
+    $("#dev-body").innerHTML =
+      '<div class="honest-note">Push delivery is <strong>registered only</strong>: devices can register and preferences are stored, but no relay sends notifications yet. Nothing here claims a push was delivered.</div>' +
+      '<div class="act-grid"><div class="panel"><div class="panel-head"><span class="panel-title">Device sharing</span></div>' +
+      catRows + "</div>" +
+      '<div class="panel"><div class="panel-head"><span class="panel-title">Registered devices</span></div>' +
+      (devRows || emptyState("No devices registered", "A phone registers itself from the mobile app.")) + "</div></div>";
+    $$("[data-share]").forEach((b) => {
+      b.onclick = async () => {
+        const cat = b.dataset.share;
+        const turnOn = !b.dataset.on;
+        if (!turnOn) {
+          const ok = await confirmDialog({
+            title: "Turn off " + cat + "?",
+            body: '<p class="m-sub">Off means gone: what this category already sent is deleted, not just paused.</p>',
+            confirmLabel: "Turn off and delete", danger: true,
+          });
+          if (!ok) return;
+        }
+        try {
+          const body = {};
+          body[cat] = { enabled: turnOn };
+          await api("PUT", "/api/device-sharing", body);
+          renderers.devices();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+    $$("[data-dev-del]").forEach((b) => {
+      b.onclick = async () => {
+        const ok = await confirmDialog({ title: "Remove device?", body: '<p class="m-sub">' + esc(b.dataset.label) + "</p>", confirmLabel: "Remove", danger: true });
+        if (!ok) return;
+        try { await api("DELETE", "/api/devices/" + encodeURIComponent(b.dataset.devDel)); renderers.devices(); }
+        catch (e) { toast(e.message, "err"); }
+      };
+    });
+  } catch (e) {
+    $("#dev-body").innerHTML = errorState(e.message, true);
+    $("[data-retry]").onclick = () => renderers.devices();
+  }
+};
+
 (function boot() {
   if ("serviceWorker" in navigator) {
     // Registration failure is surfaced, never swallowed: a dead
@@ -3463,6 +4073,20 @@ renderers.experts = async function () {
   async function start() {
     $("#app").hidden = false;
     $("#theme-toggle").onclick = toggleTheme;
+    const appEl = $("#app");
+    const setInspector = (open) => {
+      appEl.classList.toggle("inspector-closed", !open);
+      $("#inspector-toggle").setAttribute("aria-expanded", String(open));
+      localStorage.setItem("pantheon_inspector", open ? "open" : "closed");
+    };
+    /* The inspector collapses, never disappears silently: the toggle
+       stays in the titlebar and the choice is remembered. On narrow
+       windows it starts closed so the work pane keeps the width. */
+    setInspector(localStorage.getItem("pantheon_inspector") === "open" ||
+      (localStorage.getItem("pantheon_inspector") !== "closed" && window.innerWidth > 1240));
+    $("#inspector-toggle").onclick = () =>
+      setInspector(appEl.classList.contains("inspector-closed"));
+    $("#new-chat").onclick = openNewChat;
     // Topbar search: jump straight into the runs view with the query.
     $("#topsearch-form").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -3474,14 +4098,29 @@ renderers.experts = async function () {
       $("#topsearch").blur();
     });
     document.addEventListener("keydown", (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
         e.preventDefault();
-        $("#topsearch").focus();
-        $("#topsearch").select();
+        openPalette();
+      } else if (key === "n") {
+        e.preventDefault();
+        openNewChat();
+      } else if (key === "\\") {
+        e.preventDefault();
+        $("#inspector-toggle").click();
+      } else if (["1", "2", "3", "4"].includes(key)) {
+        e.preventDefault();
+        location.hash = "#/" + SHORTCUT_VIEWS[+key - 1];
+      } else if (key === ".") {
+        /* Stop the run in the inspector, when one is live. */
+        const stop = $("[data-stop-run]");
+        if (stop) { e.preventDefault(); stop.click(); }
       }
     });
     refreshStatus();
-    setInterval(refreshStatus, 30000);
+    setInterval(refreshStatus, 15000);
     navigate();
   }
 })();
