@@ -138,25 +138,53 @@ fn expect_recommended_setup(value: &toml::Value) {
     let browser_id = recommended_row(&setup_providers::browser_providers()).id;
     let computer_id = recommended_row(&setup_providers::computer_providers()).id;
 
-    assert_eq!(
-        value["websearch"]["provider"].as_str(),
-        Some(websearch_id.as_str()),
-        "[websearch] must record the recommended provider"
-    );
-    assert_eq!(
-        value["browser"]["backend"].as_str(),
-        Some(browser_id.as_str()),
-        "[browser] must record the recommended backend"
-    );
+    // A recommended local backend whose binary is missing is skipped
+    // and writes no section (honest setup, complaints 54/55); when it
+    // is present the section records the recommended provider.
+    let websearch_answer =
+        default_answer(&recommended_row(&setup_providers::websearch_providers()));
+    if websearch_answer.skipped {
+        assert!(
+            value.get("websearch").is_none(),
+            "skipped websearch writes no section"
+        );
+    } else {
+        assert_eq!(
+            value["websearch"]["provider"].as_str(),
+            Some(websearch_id.as_str()),
+            "[websearch] must record the recommended provider"
+        );
+    }
+    let browser_answer = default_answer(&recommended_row(&setup_providers::browser_providers()));
+    if browser_answer.skipped {
+        assert!(
+            value.get("browser").is_none(),
+            "skipped browser writes no section"
+        );
+    } else {
+        assert_eq!(
+            value["browser"]["backend"].as_str(),
+            Some(browser_id.as_str()),
+            "[browser] must record the recommended backend"
+        );
+    }
     assert!(
         value.get("memory").is_none(),
         "native is the runtime default: no [memory] section"
     );
-    assert_eq!(
-        value["computer_use"]["driver"].as_str(),
-        Some(computer_id.as_str()),
-        "[computer_use] must record the recommended driver"
-    );
+    let computer_answer = default_answer(&recommended_row(&setup_providers::computer_providers()));
+    if computer_answer.skipped {
+        assert!(
+            value.get("computer_use").is_none(),
+            "skipped computer use writes no section"
+        );
+    } else {
+        assert_eq!(
+            value["computer_use"]["driver"].as_str(),
+            Some(computer_id.as_str()),
+            "[computer_use] must record the recommended driver"
+        );
+    }
     assert!(value.get("stt").is_none(), "Voice off: no [stt] section");
     assert!(value.get("tts").is_none(), "Voice off: no [tts] section");
 
@@ -204,6 +232,7 @@ fn full_mode_still_writes_stt_and_tts() {
     let stt = default_answer(&recommended_row(&setup_providers::stt_providers()));
     let tts = default_answer(&recommended_row(&setup_providers::tts_providers()));
     let (stt_id, tts_id) = (stt.id.clone(), tts.id.clone());
+    let (stt_skipped, tts_skipped) = (stt.skipped, tts.skipped);
 
     let mut answers = recommended_answers();
     answers.tools = Some(ToolGroup::all().to_vec());
@@ -212,16 +241,26 @@ fn full_mode_still_writes_stt_and_tts() {
     run_setup(dir.path(), answers);
 
     let value = read_config(dir.path());
-    assert_eq!(
-        value["stt"]["backend"].as_str(),
-        Some(stt_id.as_str()),
-        "[stt] must record the chosen backend"
-    );
-    assert_eq!(
-        value["tts"]["backend"].as_str(),
-        Some(tts_id.as_str()),
-        "[tts] must record the chosen backend"
-    );
+    // Missing local voice binaries are skipped honestly: no section
+    // claiming a backend that cannot run.
+    if stt_skipped {
+        assert!(value.get("stt").is_none(), "skipped stt writes no section");
+    } else {
+        assert_eq!(
+            value["stt"]["backend"].as_str(),
+            Some(stt_id.as_str()),
+            "[stt] must record the chosen backend"
+        );
+    }
+    if tts_skipped {
+        assert!(value.get("tts").is_none(), "skipped tts writes no section");
+    } else {
+        assert_eq!(
+            value["tts"]["backend"].as_str(),
+            Some(tts_id.as_str()),
+            "[tts] must record the chosen backend"
+        );
+    }
     assert!(
         value.get("tools").is_none(),
         "all groups on writes no [tools] section"
