@@ -329,6 +329,10 @@ pub mod http {
         /// dashboard is bound to a non-loopback address. Empty means no web
         /// client is trusted for mutations on this listener.
         trusted_hosts: Vec<String>,
+        /// Directory holding `access-tokens.json` (named tokens minted by
+        /// `pantheon token create`). Checked on every request so a revoke
+        /// takes effect without restarting the listener.
+        token_store_dir: Option<std::path::PathBuf>,
     }
 
     impl AuthCtx {
@@ -339,6 +343,7 @@ pub mod http {
                 bind_all,
                 sessions: SessionStore::default(),
                 trusted_hosts: Vec::new(),
+                token_store_dir: None,
             }
         }
 
@@ -359,6 +364,22 @@ pub mod http {
             trusted.dedup();
             self.trusted_hosts = trusted;
             self
+        }
+
+        /// Accept named access tokens from this data dir as well as the
+        /// per-instance token.
+        pub fn with_token_store(mut self, data_dir: std::path::PathBuf) -> Self {
+            self.token_store_dir = Some(data_dir);
+            self
+        }
+
+        /// The per-instance token, or a live named access token.
+        pub fn token_ok(&self, provided: &str) -> bool {
+            token_eq(provided, &self.token)
+                || self
+                    .token_store_dir
+                    .as_deref()
+                    .is_some_and(|dir| access_tokens::verify(dir, provided))
         }
 
         /// Mint a session id valid for [`SESSION_TTL_SECS`].
@@ -425,7 +446,7 @@ pub mod http {
                 let ok = req
                     .headers
                     .get("x-pantheon-token")
-                    .is_some_and(|t| token_eq(t, &ctx.token));
+                    .is_some_and(|t| ctx.token_ok(t));
                 if !ok {
                     return Response::unauthorized();
                 }
@@ -495,7 +516,7 @@ pub mod http {
         match group {
             AuthGroup::Public => Ok(()),
             AuthGroup::DashboardApi => {
-                let header_ok = token_of(req).is_some_and(|t| token_eq(t, &ctx.token));
+                let header_ok = token_of(req).is_some_and(|t| ctx.token_ok(t));
                 if !header_ok && !ctx.valid_session(req) {
                     return Err(Response::unauthorized());
                 }
@@ -526,7 +547,7 @@ pub mod http {
                     .get("authorization")
                     .and_then(|v| v.strip_prefix("Bearer ").map(str::trim))
                     .or_else(|| req.headers.get("x-pantheon-token").map(String::as_str));
-                if !provided.is_some_and(|t| token_eq(t, &ctx.token)) && !ctx.valid_session(req) {
+                if !provided.is_some_and(|t| ctx.token_ok(t)) && !ctx.valid_session(req) {
                     return Err(agui_unauthorized());
                 }
                 Ok(())
@@ -1748,6 +1769,110 @@ pub mod http {
             }
             assert!(!limiter.allow(peer), "over-budget peer must be refused");
             assert!(limiter.allow(other), "another peer keeps its own budget");
+        }
+    }
+    /// Named access tokens for phones and other clients: `pantheon token
+    /// create` mints one, only its hash is stored, and the listener checks
+    /// the store on every request so `pantheon token revoke` bites at once.
+    pub mod access_tokens {
+        use serde::{Deserialize, Serialize};
+        use std::path::{Path, PathBuf};
+
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub struct AccessToken {
+            pub id: String,
+            pub name: String,
+            /// sha256 hex of the token; the token itself is shown once.
+            pub hash: String,
+            pub created_unix: u64,
+        }
+
+        fn store_path(data_dir: &Path) -> PathBuf {
+            data_dir.join("access-tokens.json")
+        }
+
+        pub fn list(data_dir: &Path) -> Vec<AccessToken> {
+            std::fs::read_to_string(store_path(data_dir))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        }
+
+        fn save(data_dir: &Path, tokens: &[AccessToken]) -> Result<(), String> {
+            std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+            let tmp = data_dir.join(".access-tokens.json.tmp");
+            std::fs::write(
+                &tmp,
+                serde_json::to_string_pretty(tokens).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            std::fs::rename(&tmp, store_path(data_dir)).map_err(|e| e.to_string())
+        }
+
+        /// Mint a token; returns (record, plaintext shown once).
+        pub fn create(data_dir: &Path, name: &str) -> Result<(AccessToken, String), String> {
+            let plain = format!("pth_{}", super::generate_token());
+            let record = AccessToken {
+                id: super::generate_token()[..12].to_string(),
+                name: if name.trim().is_empty() {
+                    "device".to_string()
+                } else {
+                    name.trim().to_string()
+                },
+                hash: pantheon_api::approval::bytes_hash(plain.as_bytes()),
+                created_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            };
+            let mut tokens = list(data_dir);
+            tokens.push(record.clone());
+            save(data_dir, &tokens)?;
+            Ok((record, plain))
+        }
+
+        pub fn revoke(data_dir: &Path, id_or_name: &str) -> Result<bool, String> {
+            let mut tokens = list(data_dir);
+            let before = tokens.len();
+            tokens.retain(|t| t.id != id_or_name && t.name != id_or_name);
+            if tokens.len() == before {
+                return Ok(false);
+            }
+            save(data_dir, &tokens)?;
+            Ok(true)
+        }
+
+        pub fn verify(data_dir: &Path, provided: &str) -> bool {
+            if !provided.starts_with("pth_") {
+                return false;
+            }
+            let hash = pantheon_api::approval::bytes_hash(provided.as_bytes());
+            list(data_dir)
+                .iter()
+                .any(|t| super::token_eq(&hash, &t.hash))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            #[test]
+            fn created_token_verifies_and_revoked_one_does_not() {
+                let dir = std::env::temp_dir()
+                    .join(format!("pantheon-token-test-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let (record, plain) = super::create(&dir, "phone").unwrap();
+                assert!(plain.starts_with("pth_"));
+                assert!(super::verify(&dir, &plain));
+                assert!(!super::verify(&dir, "pth_wrong"));
+                assert_eq!(super::list(&dir).len(), 1);
+                assert!(super::revoke(&dir, &record.id).unwrap());
+                assert!(!super::verify(&dir, &plain));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 }

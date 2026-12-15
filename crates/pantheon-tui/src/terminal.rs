@@ -1373,6 +1373,7 @@ fn run_synthetic(
     say: &Option<String>,
     tool: Option<String>,
     fail: Option<String>,
+    output_format: OutputFormat,
 ) {
     if say.is_none() && tool.is_none() && fail.is_none() {
         eprintln!("run: --synthetic needs --say, --tool, or --fail to have something to record");
@@ -1390,7 +1391,7 @@ fn run_synthetic(
         eprintln!("start: {e}");
         std::process::exit(1);
     });
-    if recovered {
+    if recovered && output_format != OutputFormat::Json {
         println!("(recovered unfinished run {run_id})");
     }
     if let Some(t) = tool {
@@ -1421,6 +1422,7 @@ fn run_synthetic(
         })
         .unwrap_or_else(|e| die(&format!("ledger: {e}")));
     }
+    let failed = fail.is_some();
     if let Some(code) = fail {
         sup.fail(&run_id, &code)
             .unwrap_or_else(|e| die(&format!("ledger: {e}")));
@@ -1428,7 +1430,18 @@ fn run_synthetic(
         sup.complete(&run_id)
             .unwrap_or_else(|e| die(&format!("ledger: {e}")));
     }
-    println!("{run_id}");
+    match output_format {
+        OutputFormat::Json => print_json(
+            "run",
+            &serde_json::json!({
+                "run_id": run_id,
+                "status": if failed { "failed" } else { "answered" },
+                "answer": say.clone().unwrap_or_default(),
+                "synthetic": true,
+            }),
+        ),
+        _ => println!("{run_id}"),
+    }
 }
 
 /// How `pantheon run` reports a real turn's result.
@@ -1628,6 +1641,73 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     Ok(out)
 }
 
+/// `pantheon://session/<id>` (also `pantheon://runs/<id>`): the session
+/// deep link phones and other clients hand back to this binary.
+pub fn parse_session_link(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("pantheon://")?;
+    let (kind, id) = rest.split_once('/')?;
+    if !matches!(kind, "session" | "sessions" | "run" | "runs") {
+        return None;
+    }
+    let id = id.trim_end_matches('/').split(['?', '#']).next()?;
+    (!id.is_empty() && !id.contains('/')).then(|| id.to_string())
+}
+
+/// `pantheon token create|list|revoke`: named access tokens for phones.
+/// Only the hash is stored; the token prints once at creation.
+fn cmd_token(args: &[String]) {
+    use pantheon_gateway::http::access_tokens;
+    let dir = data_dir();
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let name = args.get(1).map(String::as_str).unwrap_or("device");
+            match access_tokens::create(&dir, name) {
+                Ok((record, plain)) => {
+                    println!("{plain}");
+                    eprintln!(
+                        "token {} ({}) created. Paste it into the app; it will not be shown again.",
+                        record.id, record.name
+                    );
+                }
+                Err(e) => {
+                    eprintln!("token create: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("list") => {
+            let tokens = access_tokens::list(&dir);
+            if tokens.is_empty() {
+                println!("no access tokens - `pantheon token create [name]` makes one");
+            }
+            for t in tokens {
+                println!("{}  {}  created {}", t.id, t.name, t.created_unix);
+            }
+        }
+        Some("revoke") => match args.get(1) {
+            Some(id) => match access_tokens::revoke(&dir, id) {
+                Ok(true) => println!("revoked {id}"),
+                Ok(false) => {
+                    eprintln!("token revoke: no token with id or name {id:?}");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("token revoke: {e}");
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                eprintln!("usage: pantheon token revoke <id|name>");
+                std::process::exit(2);
+            }
+        },
+        _ => {
+            eprintln!("usage: pantheon token create [name] | list | revoke <id|name>");
+            std::process::exit(2);
+        }
+    }
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     // Canonical namespaces are rewritten to the legacy argv shape before
@@ -1794,7 +1874,34 @@ pub fn run() {
         crate::entry::run_with_profile(&args[2], model);
         return;
     }
+    // A deep link handed straight to the binary: `pantheon pantheon://session/<id>`
+    if let Some(id) = parse_session_link(&args[1]) {
+        let prompt = (args.len() > 2).then(|| args[2..].join(" "));
+        crate::entry::run_with_resume_and_prompt(Some(id), prompt, model);
+        return;
+    }
     match args[1].as_str() {
+        "token" => cmd_token(&args[2..]),
+        "link" => match args.get(2).map(String::as_str) {
+            Some(id) if !id.starts_with('-') => {
+                println!("pantheon://session/{id}");
+            }
+            _ => {
+                eprintln!("usage: pantheon link <session-id>");
+                eprintln!("  prints the pantheon:// deep link for that session");
+                std::process::exit(2);
+            }
+        },
+        "open" => match args.get(2).and_then(|a| parse_session_link(a)) {
+            Some(id) => {
+                let prompt = (args.len() > 3).then(|| args[3..].join(" "));
+                crate::entry::run_with_resume_and_prompt(Some(id), prompt, model);
+            }
+            None => {
+                eprintln!("usage: pantheon open pantheon://session/<id> [message]");
+                std::process::exit(2);
+            }
+        },
         "memory" => {
             if args.len() < 3 {
                 memory_help();
@@ -2419,7 +2526,7 @@ timeout_ms = 5000
                     );
                     std::process::exit(2);
                 }
-                return run_synthetic(&id, &say, parsed.tool, parsed.fail);
+                return run_synthetic(&id, &say, parsed.tool, parsed.fail, output_format);
             }
             // Agent profiles, plan/build mode, and the verdict tool are all
             // properties of a real turn, so they are accepted with or without

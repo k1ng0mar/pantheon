@@ -82,6 +82,10 @@ pub mod cli_surface {
         "maintenance",
         "auth",
         "image",
+        "exec",
+        "token",
+        "link",
+        "open",
     ];
 
     /// One-line descriptions for `pantheon --help`, in the same order as
@@ -105,6 +109,13 @@ pub mod cli_surface {
         ("maintenance", "backup, reset, update, uninstall"),
         ("auth", "add/list/remove/priority/status provider keys"),
         ("image", "generation services: list, test, add, select"),
+        (
+            "exec",
+            "one prompt headlessly, JSON out, exit code says how it went",
+        ),
+        ("token", "named access tokens for phones and other clients"),
+        ("link", "print a pantheon:// deep link for a session"),
+        ("open", "open a pantheon:// deep link"),
     ];
 
     /// Historic top-level verbs. They still dispatch, but help no longer
@@ -162,12 +173,14 @@ pub mod cli_surface {
         "dashboard",
         "desktop",
         "doctor",
+        "exec",
         "extensions",
         "fallback",
         "gateway",
         "handoff",
         "hook",
         "init",
+        "link",
         "logs",
         "maintenance",
         "mcp",
@@ -176,6 +189,7 @@ pub mod cli_surface {
         "model",
         "nightly",
         "oauth",
+        "open",
         "pipeline",
         "plugins",
         "provider",
@@ -195,6 +209,7 @@ pub mod cli_surface {
         "stats",
         "swarm",
         "tasks",
+        "token",
         "tools",
         "uninstall",
         "update",
@@ -224,6 +239,9 @@ pub mod cli_surface {
         }
         let verb = argv[1].as_str();
         let sub = argv.get(2).map(String::as_str);
+        if verb == "exec" {
+            return exec_invocation(argv);
+        }
         match verb {
             "session" => one_level(
                 argv,
@@ -366,6 +384,63 @@ pub mod cli_surface {
             _ => Invocation::Command(argv.to_vec()),
         }
     }
+
+    /// `pantheon exec "prompt"`: one headless prompt, JSON on stdout by
+    /// default, exit 0/1/2 from the run path. A thin spelling over
+    /// `run --say`, so there is exactly one turn implementation.
+    fn exec_invocation(argv: &[String]) -> Invocation {
+        let rest = &argv[2..];
+        if rest.is_empty() || matches!(rest[0].as_str(), "--help" | "-h" | "help") {
+            return Invocation::Help(EXEC_HELP);
+        }
+        let mut out = vec![argv[0].clone(), "run".to_string()];
+        let mut prompt: Vec<String> = Vec::new();
+        let mut format: Option<&str> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            let a = rest[i].as_str();
+            match a {
+                "--json" => format = Some("json"),
+                "--plain" | "-p" | "--print" => format = Some("plain"),
+                "--text" => format = Some("text"),
+                "--agent" | "--model" | "--provider" | "--taskID" | "--id" | "--mode"
+                | "--deliver" => {
+                    out.push(a.to_string());
+                    if let Some(v) = rest.get(i + 1) {
+                        out.push(v.clone());
+                        i += 1;
+                    }
+                }
+                "--synthetic" => out.push(a.to_string()),
+                _ if a.starts_with("--output-format=") => {
+                    format = match a.split_once('=').map(|(_, v)| v) {
+                        Some("plain") => Some("plain"),
+                        Some("text") => Some("text"),
+                        _ => Some("json"),
+                    };
+                }
+                _ => prompt.push(rest[i].clone()),
+            }
+            i += 1;
+        }
+        if prompt.is_empty() {
+            return Invocation::Help(EXEC_HELP);
+        }
+        out.push("--say".to_string());
+        out.push(prompt.join(" "));
+        out.push("--output-format".to_string());
+        out.push(format.unwrap_or("json").to_string());
+        Invocation::Command(out)
+    }
+
+    const EXEC_HELP: &str = "\
+    pantheon exec \"prompt\" [--json|--plain|--text] [--agent PROFILE] [--model P/M]
+
+    Run one prompt headlessly and exit. JSON is the default shape:
+    {\"run_id\",\"status\",\"answer\"} on stdout, errors as a JSON object on
+    stderr. Exit 0 when the turn completed, 1 when it failed, 2 on bad
+    usage. `pantheon exec -` reads the prompt from stdin.
+    ";
 
     /// Help for newer namespace groups; older ones keep their richer
     /// command-specific help.
@@ -530,7 +605,7 @@ pub mod cli_surface {
 
         #[test]
         fn public_surface_is_small_and_consistent() {
-            assert_eq!(PUBLIC_VERBS.len(), 15);
+            assert_eq!(PUBLIC_VERBS.len(), 19);
             let from_help: Vec<&str> = PUBLIC_COMMANDS.iter().map(|(name, _)| *name).collect();
             assert_eq!(from_help.as_slice(), PUBLIC_VERBS);
             assert_eq!(

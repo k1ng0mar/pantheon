@@ -705,6 +705,7 @@ impl DashboardMount {
             self.app.bind_all,
         )
         .with_trusted_hosts(trusted)
+        .with_token_store(self.app.data_dir.clone())
     }
 }
 
