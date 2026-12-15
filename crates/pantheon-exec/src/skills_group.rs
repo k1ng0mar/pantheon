@@ -45,37 +45,97 @@ pub mod skills {
         )
     }
 
-    /// Join `root/<name>` and prove (via canonicalization) the result is
-    /// still inside `root`. Fails closed on slug violations, symlinked
-    /// escapes, and I/O errors. Creates both directories.
-    fn contained_skill_dir(root: &Path, name: &str) -> Result<PathBuf, PantheonError> {
+    /// Refuse to import over an existing skill. An imported bundle whose
+    /// name collides with a bundled/user skill must not replace the
+    /// trusted copy; there is no implicit update path (uninstall first,
+    /// explicitly). Any existing entry counts, including a dangling
+    /// symlink.
+    fn ensure_skill_absent(data_dir: &Path, name: &str) -> Result<PathBuf, PantheonError> {
         if !valid_slug(name) {
             return Err(bad_name(name, "skill name"));
         }
-        std::fs::create_dir_all(root)
-            .map_err(|e| serr("SKILL_IMPORT_IO", format!("create {}: {e}", root.display())))?;
-        let dir = root.join(name);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| serr("SKILL_IMPORT_IO", format!("create {}: {e}", dir.display())))?;
-        let canon_root = root.canonicalize().map_err(|e| {
-            serr(
-                "SKILL_IMPORT_IO",
-                format!("canonicalize {}: {e}", root.display()),
-            )
-        })?;
-        let canon_dir = dir.canonicalize().map_err(|e| {
-            serr(
-                "SKILL_IMPORT_IO",
-                format!("canonicalize {}: {e}", dir.display()),
-            )
-        })?;
-        if !canon_dir.starts_with(&canon_root) {
+        let dest = data_dir.join("skills").join(name);
+        if std::fs::symlink_metadata(&dest).is_ok() {
             return Err(serr(
-                "SKILL_BAD_NAME",
-                format!("skill dir escapes the skills root: {}", dir.display()),
+                "SKILL_EXISTS",
+                format!(
+                    "skill '{name}' already exists at {}; refusing to overwrite it (uninstall it first to replace it)",
+                    dest.display()
+                ),
             ));
         }
-        Ok(dir)
+        Ok(dest)
+    }
+
+    /// Stage an import outside the skills root, scan-gate the staged
+    /// tree, and only then publish by rename. A blocked or failed gate
+    /// leaves nothing in `<data_dir>/skills`, and gate errors
+    /// propagate instead of being discarded. Returns the dest dir.
+    fn publish_staged(
+        data_dir: &Path,
+        name: &str,
+        write: impl FnOnce(&Path) -> Result<(), PantheonError>,
+    ) -> Result<PathBuf, PantheonError> {
+        let dest = ensure_skill_absent(data_dir, name)?;
+        let skills_root = data_dir.join("skills");
+        std::fs::create_dir_all(&skills_root).map_err(|e| {
+            serr(
+                "SKILL_IMPORT_IO",
+                format!("create {}: {e}", skills_root.display()),
+            )
+        })?;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_root = data_dir.join(".skill-import-staging");
+        std::fs::create_dir_all(&staging_root).map_err(|e| {
+            serr(
+                "SKILL_IMPORT_IO",
+                format!("create {}: {e}", staging_root.display()),
+            )
+        })?;
+        let staging = staging_root.join(format!(
+            "{name}-{}-{}-{nonce:x}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&staging).map_err(|e| {
+            serr(
+                "SKILL_IMPORT_IO",
+                format!("create {}: {e}", staging.display()),
+            )
+        })?;
+        let staged = (|| -> Result<(), PantheonError> {
+            write(&staging)?;
+            match crate::skills_group::skills_scan::gate_skill_dir(data_dir, name, &staging)? {
+                crate::skills_group::skills_scan::GateOutcome::Blocked(reason) => Err(serr(
+                    "SKILL_SCAN_BLOCKED",
+                    format!("skill '{name}' blocked by scan gate: {reason}"),
+                )),
+                _ => Ok(()),
+            }
+        })();
+        if let Err(e) = staged {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        // Re-check absence at publish time: a skill that appeared while
+        // staging/scanning must not be clobbered by the rename.
+        if let Err(e) = ensure_skill_absent(data_dir, name) {
+            let _ = std::fs::remove_dir_all(&staging);
+            let _ = crate::skills_group::skills_scan::clear_skill_quarantine(data_dir, name);
+            return Err(e);
+        }
+        std::fs::rename(&staging, &dest).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging);
+            serr(
+                "SKILL_IMPORT_IO",
+                format!("publish {} -> {}: {e}", staging.display(), dest.display()),
+            )
+        })?;
+        Ok(dest)
     }
 
     /// Cap for any single HTTP response body during skill import.
@@ -84,6 +144,30 @@ pub mod skills {
     pub const MAX_BUNDLE_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
     /// Cap for the number of entries in a skill ZIP (zip-bomb guard).
     pub const MAX_ZIP_ENTRIES: usize = 1000;
+    /// Cap for one SKILL.md read during discovery/body load. The largest
+    /// bundled SKILL.md is ~32 KiB; 1 MiB is generous headroom while a
+    /// planted multi-GB file in a skill root cannot OOM session start.
+    pub const MAX_SKILL_MD_BYTES: u64 = 1024 * 1024;
+    /// Cap for the YAML frontmatter block itself.
+    pub const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+
+    /// Read a file as UTF-8 with a hard byte cap (reads cap+1 to detect
+    /// overflow without buffering the whole file).
+    fn read_capped_string(path: &Path, cap: u64) -> Result<String, PantheonError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| serr("SKILL_READ", format!("{}: {e}", path.display())))?;
+        let mut buf = Vec::new();
+        file.take(cap + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| serr("SKILL_READ", format!("{}: {e}", path.display())))?;
+        if buf.len() as u64 > cap {
+            return Err(serr(
+                "SKILL_TOO_LARGE",
+                format!("{}: exceeds {} KiB cap", path.display(), cap / 1024),
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| serr("SKILL_READ", format!("{}: {e}", path.display())))
+    }
 
     /// Read a ureq response body with the shared byte cap, tolerating
     /// servers that close TLS without `close_notify`
@@ -267,6 +351,18 @@ pub mod skills {
         pub side_effects: SkillExecSideEffects,
         /// Wall-clock budget, 1..=600 seconds.
         pub timeout_secs: u64,
+        /// Declared network need (`network: true` in frontmatter): the
+        /// run asks for `shell.network` without the model having to
+        /// remember `network: true` per call, and the approval card
+        /// shows it because the capability is required either way.
+        #[serde(default)]
+        pub network: bool,
+        /// Declared writable state (`writable: true`): a per-skill work
+        /// dir under the data dir is bound writable (the skill dir
+        /// itself stays read-only); `${PANTHEON_SKILL_WORK}` in args
+        /// expands to it.
+        #[serde(default)]
+        pub writable: bool,
     }
 
     /// What the agent sees for one declared executable: the invocable
@@ -403,6 +499,10 @@ pub mod skills {
         side_effects: Option<String>,
         #[serde(default)]
         timeout_secs: Option<u64>,
+        #[serde(default)]
+        network: bool,
+        #[serde(default)]
+        writable: bool,
     }
 
     /// Frontmatter shape before `exec:` entries are validated.
@@ -497,6 +597,8 @@ pub mod skills {
                 runtime,
                 side_effects,
                 timeout_secs,
+                network: raw.network,
+                writable: raw.writable,
             })
         }
     }
@@ -703,6 +805,64 @@ pub mod skills {
             )
         })?;
         let yaml = &rest[..end];
+        if yaml.len() > MAX_FRONTMATTER_BYTES {
+            return Err(serr(
+                "SKILL_BAD_FRONTMATTER",
+                format!(
+                    "{}: frontmatter exceeds {} KiB cap",
+                    path.display(),
+                    MAX_FRONTMATTER_BYTES / 1024
+                ),
+            ));
+        }
+        // YAML anchors/aliases/merge keys are an expansion primitive
+        // (alias bombs expand far past the input size inside the parser,
+        // before any count cap can run) and no legitimate skill
+        // frontmatter needs them. Reject the syntax outright. Quoted
+        // spans are stripped per line first so a description that merely
+        // mentions `*word` in quotes is not a false positive.
+        for line in yaml.lines() {
+            let mut stripped = String::with_capacity(line.len());
+            let mut quote: Option<char> = None;
+            for ch in line.chars() {
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => quote = Some(ch),
+                    None => stripped.push(ch),
+                }
+            }
+            // Anchor/alias only counts in node position: preceded by
+            // `:`/`-`/`[`/`{`/`,` (modulo spaces) and followed by space,
+            // end of line, or a flow delimiter. `*emphasis*` in prose
+            // fails the follow check and stays legal.
+            let chars: Vec<char> = stripped.chars().collect();
+            let alias_token = chars.iter().enumerate().any(|(i, &c)| {
+                if c != '&' && c != '*' {
+                    return false;
+                }
+                let prev = chars[..i].iter().rev().find(|p| !p.is_whitespace());
+                if !matches!(prev, Some(':' | '-' | '[' | '{' | ',')) {
+                    return false;
+                }
+                let mut j = i + 1;
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-')
+                {
+                    j += 1;
+                }
+                j > i + 1 && matches!(chars.get(j), None | Some(' ' | '\t' | ',' | ']' | '}'))
+            });
+            if alias_token || stripped.contains("<<:") {
+                return Err(serr(
+                    "SKILL_BAD_FRONTMATTER",
+                    format!(
+                        "{}: YAML anchors, aliases and merge keys are not allowed in skill frontmatter",
+                        path.display()
+                    ),
+                ));
+            }
+        }
         let raw_meta: SkillMetaRaw = serde_yaml::from_str(yaml)
             .map_err(|e| serr("SKILL_BAD_FRONTMATTER", format!("{}: {e}", path.display())))?;
         if raw_meta.name.trim().is_empty() {
@@ -744,14 +904,13 @@ pub mod skills {
     /// that need to report a broken skill use `parse_skill` directly, which is
     /// what `skills doctor` does.
     pub fn load_skill(path: &Path) -> Option<Skill> {
-        let raw = std::fs::read_to_string(path).ok()?;
+        let raw = read_capped_string(path, MAX_SKILL_MD_BYTES).ok()?;
         parse_skill(&raw, path).ok()
     }
 
     /// Read a skill's full markdown body (frontmatter stripped).
     pub fn skill_body(skill: &Skill) -> Result<String, PantheonError> {
-        let raw = std::fs::read_to_string(&skill.path)
-            .map_err(|e| serr("SKILL_READ", format!("{}: {e}", skill.path.display())))?;
+        let raw = read_capped_string(&skill.path, MAX_SKILL_MD_BYTES)?;
         let rest = raw.strip_prefix("---").unwrap_or(&raw);
         match rest.find("\n---") {
             Some(end) => Ok(rest[end + 4..].trim_start().to_string()),
@@ -977,12 +1136,12 @@ pub mod skills {
 
     /// The parse error behind a rejected SKILL.md, as a one-line reason.
     fn skill_rejection_reason(path: &Path) -> String {
-        match std::fs::read_to_string(path) {
+        match read_capped_string(path, MAX_SKILL_MD_BYTES) {
             Ok(raw) => match parse_skill(&raw, path) {
                 Ok(_) => "unreadable".into(),
                 Err(e) => e.cause,
             },
-            Err(e) => format!("read failed: {e}"),
+            Err(e) => e.cause,
         }
     }
 
@@ -1079,7 +1238,7 @@ pub mod skills {
     /// not persist would be a lie.
     pub fn disabled_skill_names(data_dir: &Path) -> Vec<String> {
         let path = data_dir.join("skills").join("disabled.json");
-        let text = match std::fs::read_to_string(&path) {
+        let text = match read_capped_string(&path, MAX_SKILL_MD_BYTES) {
             Ok(t) => t,
             Err(_) => return Vec::new(),
         };
@@ -1201,36 +1360,294 @@ pub mod skills {
         }
     }
 
+    /// True when `ip` is publicly routable. Same rejection set as the
+    /// dashboard link-preview guard: loopback/private/link-local/CGNAT/
+    /// unique-local/reserved, with IPv4-mapped IPv6 judged as IPv4.
+    fn is_public_ip(ip: &std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+            return false;
+        }
+        let v4 = match ip {
+            IpAddr::V4(v4) => *v4,
+            IpAddr::V6(v6) => match v6.to_ipv4() {
+                Some(v4) => v4,
+                None => {
+                    if v6.is_unicast_link_local() {
+                        return false;
+                    }
+                    // Unique-local fc00::/7 (includes fd00:ec2::254 IMDSv6).
+                    return v6.segments()[0] & 0xfe00 != 0xfc00;
+                }
+            },
+        };
+        if v4.is_private()
+            || v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_broadcast()
+            || v4.is_unspecified()
+        {
+            return false;
+        }
+        let o = v4.octets();
+        !(o[0] == 100 && (64..128).contains(&o[1]) // CGNAT 100.64.0.0/10
+            || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+            || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+            || o[0] >= 240) // reserved
+    }
+
+    /// Decode an inet_aton-style numeric IPv4 host (`2852039166`,
+    /// `0x7f000001`, `0177.0.0.1`, `127.1`) that URL parsers and resolvers
+    /// accept but `Ipv4Addr::from_str` rejects. `None` = not numeric.
+    fn numeric_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.is_empty() || parts.len() > 4 {
+            return None;
+        }
+        let mut nums: Vec<u64> = Vec::new();
+        for part in &parts {
+            if part.is_empty() {
+                return None;
+            }
+            let n = if let Some(hex) = part.strip_prefix("0x").or(part.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()?
+            } else if part.len() > 1 && part.starts_with('0') {
+                u64::from_str_radix(part, 8).ok()?
+            } else {
+                if !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                part.parse::<u64>().ok()?
+            };
+            nums.push(n);
+        }
+        // inet_aton: all but the last part are single bytes; the last
+        // part fills the remaining bytes.
+        let (head, last) = nums.split_at(nums.len() - 1);
+        if head.iter().any(|n| *n > 255) {
+            return None;
+        }
+        let remaining = 4 - head.len();
+        if last[0] >= (1u64 << (8 * remaining)) {
+            return None;
+        }
+        let mut octets = [0u8; 4];
+        for (i, n) in head.iter().enumerate() {
+            octets[i] = *n as u8;
+        }
+        for i in 0..remaining {
+            octets[head.len() + i] = (last[0] >> (8 * (remaining - 1 - i))) as u8;
+        }
+        Some(std::net::Ipv4Addr::from(octets))
+    }
+
+    /// SSRF guard for one skill-import fetch hop: http(s) only, no URL
+    /// credentials, host must not be a metadata/local name or a
+    /// non-public literal, and every DNS answer must be public.
+    ///
+    /// Residual, stated plainly: ureq re-resolves at connect time, so a
+    /// rebinding resolver can still swap answers between this check and
+    /// the connect (same residual as the dashboard guard). What this
+    /// closes is the redirect-to-private/metadata path and literal or
+    /// stably-resolving private hosts. When an egress proxy is
+    /// configured and local DNS fails, the proxy resolves remotely, so
+    /// resolution failure alone does not block; literal/name checks
+    /// still apply on every hop.
+    fn guard_import_url(url: &str) -> Result<(), PantheonError> {
+        let bad = |why: &str| serr("SKILL_FETCH_SSRF", format!("{url}: {why}"));
+        let (scheme, rest) = url
+            .split_once("://")
+            .ok_or_else(|| bad("import URL must be an absolute http(s) URL"))?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return Err(bad("only http and https import URLs are allowed"));
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(bad("URLs with credentials are not allowed"));
+        }
+        if authority.contains('%') || authority.contains('\\') {
+            return Err(bad("encoded or backslashed authority is not allowed"));
+        }
+        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            let (h, tail) = stripped
+                .split_once(']')
+                .ok_or_else(|| bad("malformed IPv6 host"))?;
+            let port = match tail.strip_prefix(':') {
+                Some(p) => p.parse::<u16>().map_err(|_| bad("bad port"))?,
+                None if tail.is_empty() => {
+                    if scheme == "https" {
+                        443
+                    } else {
+                        80
+                    }
+                }
+                None => return Err(bad("malformed authority")),
+            };
+            (h.to_string(), port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (
+                    h.to_string(),
+                    p.parse::<u16>().map_err(|_| bad("bad port"))?,
+                ),
+                _ => (
+                    authority.to_string(),
+                    if scheme == "https" { 443 } else { 80 },
+                ),
+            }
+        };
+        let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+        if host_lc.is_empty()
+            || matches!(
+                host_lc.as_str(),
+                "localhost" | "metadata" | "metadata.google.internal" | "instance-data"
+            )
+            || host_lc.ends_with(".localhost")
+            || host_lc.ends_with(".local")
+            || host_lc.ends_with(".internal")
+        {
+            return Err(bad("host is a local or metadata name"));
+        }
+        if let Ok(ip) = host_lc.parse::<std::net::IpAddr>() {
+            return if is_public_ip(&ip) {
+                Ok(())
+            } else {
+                Err(bad("host is a non-public IP address"))
+            };
+        }
+        if let Some(v4) = numeric_ipv4(&host_lc) {
+            return if is_public_ip(&std::net::IpAddr::V4(v4)) {
+                Ok(())
+            } else {
+                Err(bad("host is a non-public IP address"))
+            };
+        }
+        use std::net::ToSocketAddrs as _;
+        match (host_lc.as_str(), port).to_socket_addrs() {
+            Ok(addrs) => {
+                let mut any = false;
+                for addr in addrs {
+                    any = true;
+                    if !is_public_ip(&addr.ip()) {
+                        return Err(bad("host resolves to a non-public IP address"));
+                    }
+                }
+                if any {
+                    Ok(())
+                } else {
+                    Err(bad("host resolved to no addresses"))
+                }
+            }
+            Err(_) => {
+                let proxied = [
+                    "http_proxy",
+                    "https_proxy",
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "all_proxy",
+                    "ALL_PROXY",
+                ]
+                .iter()
+                .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+                if proxied {
+                    Ok(())
+                } else {
+                    Err(bad("could not resolve host"))
+                }
+            }
+        }
+    }
+
+    /// Resolve a redirect `Location` against the current URL (absolute,
+    /// scheme-relative, root-relative, and path-relative forms).
+    fn resolve_redirect(base: &str, location: &str) -> String {
+        let loc = location.trim();
+        if loc.contains("://") {
+            return loc.to_string();
+        }
+        let Some((scheme, rest)) = base.split_once("://") else {
+            return loc.to_string();
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some(stripped) = loc.strip_prefix("//") {
+            return format!("{scheme}://{stripped}");
+        }
+        if loc.starts_with('/') {
+            return format!("{scheme}://{authority}{loc}");
+        }
+        // Path-relative: replace the base path's last segment.
+        let path = rest[authority.len()..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/");
+        let dir = match path.rfind('/') {
+            Some(i) => &path[..=i],
+            None => "/",
+        };
+        format!("{scheme}://{authority}{dir}{loc}")
+    }
+
+    /// GET for skill import: redirects followed manually (max 5) with
+    /// [`guard_import_url`] re-applied on every hop. No curl fallback:
+    /// curl follows redirects internally, which would bypass the
+    /// per-hop guard, and import URLs are untrusted input.
+    fn guarded_get(
+        url: &str,
+        timeout_secs: u64,
+        accept_json: bool,
+    ) -> Result<(u16, Vec<u8>), PantheonError> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)))
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent();
+        let mut current = url.to_string();
+        for _ in 0..=5 {
+            guard_import_url(&current)?;
+            let mut req = agent
+                .get(&current)
+                .header("User-Agent", "pantheon-skill-import");
+            if accept_json {
+                req = req.header("Accept", "application/json");
+            }
+            let resp = req.call().map_err(|e| fetch_call_error(&current, &e))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+                {
+                    current = resolve_redirect(&current, location);
+                    continue;
+                }
+            }
+            let bytes = read_http_body(resp, &current)?;
+            return Ok((status, bytes));
+        }
+        Err(serr("SKILL_FETCH", format!("{url}: too many redirects")))
+    }
+
     /// Fetch a SKILL.md body, trying each candidate URL in order. A 404 on a
     /// bare-repo URL falls through to the next candidate rather than failing.
     fn fetch_skill_md(url: &str) -> Result<String, PantheonError> {
         let candidates = candidate_urls(url);
         let mut last_err: Option<PantheonError> = None;
         for candidate in &candidates {
-            // ureq first, curl fallback on transport failure (see http::get).
-            match crate::tools_group::http::get(
-                candidate,
-                std::time::Duration::from_secs(15),
-                MAX_HTTP_BYTES,
-                "pantheon-skill-import",
-            ) {
-                Ok(fetched) => {
-                    let body = String::from_utf8(fetched.body)
-                        .map_err(|e| serr("SKILL_FETCH_BODY", format!("{url}: {e}")))?;
-                    return Ok(body);
+            match guarded_get(candidate, 15, false) {
+                Ok((status, body)) if (200..300).contains(&status) => {
+                    return String::from_utf8(body)
+                        .map_err(|e| serr("SKILL_FETCH_BODY", format!("{url}: {e}")));
                 }
-                Err(crate::tools_group::http::GetError::Status(code)) => {
-                    last_err = Some(serr("SKILL_FETCH_HTTP", format!("{url}: HTTP {code}")));
+                Ok((status, _)) => {
+                    last_err = Some(serr("SKILL_FETCH_HTTP", format!("{url}: HTTP {status}")));
                 }
-                Err(crate::tools_group::http::GetError::Transport(msg)) => {
-                    last_err = Some(serr("SKILL_FETCH", msg));
-                }
-                Err(crate::tools_group::http::GetError::TooLarge) => {
-                    last_err = Some(serr(
-                        "SKILL_FETCH_TOO_LARGE",
-                        format!("{url}: response exceeds the fetch cap"),
-                    ));
-                }
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| serr("SKILL_FETCH", format!("no candidates for {url}"))))
@@ -1274,18 +1691,18 @@ pub mod skills {
         let raw = fetch_skill_md(url)?;
         let parsed = parse_skill(&raw, &PathBuf::from(url))?;
         let name = parsed.meta.name.clone();
-        // Slug-validated + canonical containment: a hostile frontmatter
-        // `name: ../../evil` must not escape <data_dir>/skills.
-        let dest_dir = contained_skill_dir(&data_dir.join("skills"), &name)?;
+        // Slug-validated, refuses an existing skill, staged + scan-gated
+        // before publish: a hostile frontmatter name cannot escape
+        // <data_dir>/skills or replace a trusted skill.
+        let dest_dir = publish_staged(data_dir, &name, |staging| {
+            let dest = staging.join("SKILL.md");
+            std::fs::write(&dest, &raw)
+                .map_err(|e| serr("SKILL_IMPORT_IO", format!("write {}: {e}", dest.display())))
+        })?;
         let dest = dest_dir.join("SKILL.md");
         let mut s = parsed;
-        if !dest.exists() {
-            std::fs::write(&dest, raw)
-                .map_err(|e| serr("SKILL_IMPORT_IO", format!("write {}: {e}", dest.display())))?;
-        }
         s.path = dest.clone();
-        // Gate: scan the imported skill with SkillSpector
-        let _ = crate::skills_group::skills_scan::gate_imported_skill(data_dir, &name);
+        s.dir = dest_dir;
         Ok((dest, s))
     }
 
@@ -1388,31 +1805,9 @@ pub mod skills {
     /// Unlike `fetch_skill_md`, this preserves the status code so callers
     /// can branch on non-2xx shapes (e.g. ClawHub's 409 ambiguous-slug).
     fn fetch_clawhub_json_with_status(url: &str) -> Result<(String, u16), PantheonError> {
-        // Statuses arrive as responses (http_status_as_error(false)) so the
-        // body stays readable on non-2xx shapes (e.g. ClawHub's 409
-        // ambiguous-slug); error-status bodies are best-effort, as before.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(15)))
-            .http_status_as_error(false)
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .build()
-            .new_agent();
-        let resp = agent
-            .get(url)
-            .header("User-Agent", "pantheon-skill-import")
-            .header("Accept", "application/json")
-            .call()
-            .map_err(|e| fetch_call_error(url, &e))?;
-        let status = resp.status().as_u16();
-        let bytes = if status >= 400 {
-            read_http_body(resp, url).unwrap_or_default()
-        } else {
-            read_http_body(resp, url)?
-        };
+        // Statuses arrive as responses so the body stays readable on
+        // non-2xx shapes (e.g. ClawHub's 409 ambiguous-slug).
+        let (status, bytes) = guarded_get(url, 15, true)?;
         let body = String::from_utf8(bytes)
             .map_err(|e| serr("SKILL_FETCH_BODY", format!("{url}: {e}")))?;
         Ok((body, status))
@@ -1504,10 +1899,7 @@ pub mod skills {
                 display_name.clone()
             }
         };
-        let dest_dir = contained_skill_dir(&data_dir.join("skills"), &name)?;
-        write_bundle(&bundle, &dest_dir)?;
-        // Gate: scan the imported skill with SkillSpector
-        let _ = crate::skills_group::skills_scan::gate_imported_skill(data_dir, &name);
+        let dest_dir = publish_staged(data_dir, &name, |staging| write_bundle(&bundle, staging))?;
         let mut s = Skill {
             meta: SkillMeta {
                 name: name.clone(),
@@ -1529,24 +1921,39 @@ pub mod skills {
     /// Fetch raw bytes from a URL (binary-safe; no charset re-encoding).
     /// Capped at MAX_HTTP_BYTES so a hostile endpoint cannot OOM the importer.
     fn fetch_bytes(url: &str) -> Result<Vec<u8>, PantheonError> {
-        match crate::tools_group::http::get(
-            url,
-            std::time::Duration::from_secs(30),
-            MAX_HTTP_BYTES,
-            "pantheon-skill-import",
-        ) {
-            Ok(fetched) => Ok(fetched.body),
-            Err(crate::tools_group::http::GetError::Status(code)) => {
-                Err(serr("SKILL_FETCH_HTTP", format!("{url}: HTTP {code}")))
-            }
-            Err(crate::tools_group::http::GetError::Transport(msg)) => {
-                Err(serr("SKILL_FETCH", msg))
-            }
-            Err(crate::tools_group::http::GetError::TooLarge) => Err(serr(
-                "SKILL_FETCH_TOO_LARGE",
-                format!("{url}: response exceeds the fetch cap"),
-            )),
+        let (status, body) = guarded_get(url, 30, false)?;
+        if (200..300).contains(&status) {
+            Ok(body)
+        } else {
+            Err(serr("SKILL_FETCH_HTTP", format!("{url}: HTTP {status}")))
         }
+    }
+
+    /// Validate one bundle entry name as a safe relative path on every
+    /// platform. String-level, not `Path`-level: on Unix, `Path` does
+    /// not recognise Windows forms, so `\evil`, `C:\evil` and `C:evil`
+    /// (root-relative / drive-relative zip-slip) would pass a
+    /// components check here and escape on Windows. Backslashes are
+    /// rejected outright - ZIP entry names use `/` by spec.
+    pub fn safe_bundle_rel(name: &str) -> Result<PathBuf, String> {
+        if name.is_empty()
+            || name.contains('\\')
+            || name.contains('\0')
+            || name.starts_with('/')
+            || (name.len() >= 2
+                && name.as_bytes()[0].is_ascii_alphabetic()
+                && name.as_bytes()[1] == b':')
+        {
+            return Err(format!("unsafe entry path: {name}"));
+        }
+        let mut rel = PathBuf::new();
+        for part in name.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(format!("unsafe entry path: {name}"));
+            }
+            rel.push(part);
+        }
+        Ok(rel)
     }
 
     /// Inflate a skill ZIP into (relative path, bytes) pairs, dropping the
@@ -1586,15 +1993,9 @@ pub mod skills {
             if f.is_dir() || name.ends_with("_meta.json") {
                 continue;
             }
-            // Reject path traversal: entry names must stay inside the bundle.
-            let rel = std::path::PathBuf::from(&name);
-            if rel.is_absolute()
-                || rel
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(format!("unsafe entry path: {name}"));
-            }
+            // Reject path traversal, including Windows root-relative
+            // and drive-relative forms (see `safe_bundle_rel`).
+            let rel = safe_bundle_rel(&name)?;
             // Zip-bomb guard: cap total inflated bytes on actual bytes read.
             let remaining = limits.max_total_bytes.saturating_sub(total);
             let mut buf = Vec::new();
@@ -1616,7 +2017,16 @@ pub mod skills {
     /// Write an inflated bundle to disk, creating intermediate directories.
     fn write_bundle(bundle: &[(PathBuf, Vec<u8>)], dest_dir: &Path) -> Result<(), PantheonError> {
         for (rel, bytes) in bundle {
-            let dest = dest_dir.join(rel);
+            // Defense in depth: bundle paths also arrive from the GitHub
+            // tree fetch, not only from `unzip_skill`.
+            let rel_str = rel.to_str().ok_or_else(|| {
+                serr(
+                    "SKILL_IMPORT_IO",
+                    format!("unsafe bundle path: {}", rel.display()),
+                )
+            })?;
+            let rel = safe_bundle_rel(rel_str).map_err(|e| serr("SKILL_IMPORT_IO", e))?;
+            let dest = dest_dir.join(&rel);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     serr(
@@ -1725,10 +2135,7 @@ pub mod skills {
         let name = parse_skill(&raw, &PathBuf::from(format!("{origin}://{path}")))?
             .meta
             .name;
-        let dest_dir = contained_skill_dir(&data_dir.join("skills"), &name)?;
-        write_bundle(&bundle, &dest_dir)?;
-        // Gate: scan the imported skill with SkillSpector
-        let _ = crate::skills_group::skills_scan::gate_imported_skill(data_dir, &name);
+        let dest_dir = publish_staged(data_dir, &name, |staging| write_bundle(&bundle, staging))?;
         let mut s = load_skill(&dest_dir.join("SKILL.md")).ok_or_else(|| {
             serr(
                 "SKILL_HUB_EMPTY",
@@ -1803,22 +2210,27 @@ pub mod skills {
     /// Copies the raw file verbatim - frontmatter + body - so the imported
     /// skill round-trips through `parse_skill` on the next discovery pass.
     pub fn import_skill(data_dir: &Path, skill: &Skill) -> Result<PathBuf, PantheonError> {
-        let dest_dir = contained_skill_dir(&data_dir.join("skills"), &skill.meta.name)?;
-        let dest = dest_dir.join("SKILL.md");
+        if !valid_slug(&skill.meta.name) {
+            return Err(bad_name(&skill.meta.name, "skill name"));
+        }
+        let dest = data_dir
+            .join("skills")
+            .join(&skill.meta.name)
+            .join("SKILL.md");
         if dest.exists() {
             return Ok(dest);
         }
-        let raw = std::fs::read_to_string(&skill.path).map_err(|e| {
-            serr(
-                "SKILL_IMPORT_IO",
-                format!("read {}: {e}", skill.path.display()),
-            )
+        let raw = read_capped_string(&skill.path, MAX_SKILL_MD_BYTES)?;
+        let dest_dir = publish_staged(data_dir, &skill.meta.name, |staging| {
+            let staged = staging.join("SKILL.md");
+            std::fs::write(&staged, &raw).map_err(|e| {
+                serr(
+                    "SKILL_IMPORT_IO",
+                    format!("write {}: {e}", staged.display()),
+                )
+            })
         })?;
-        std::fs::write(&dest, raw)
-            .map_err(|e| serr("SKILL_IMPORT_IO", format!("write {}: {e}", dest.display())))?;
-        // Gate: scan the imported skill with SkillSpector
-        let _ = crate::skills_group::skills_scan::gate_imported_skill(data_dir, &skill.meta.name);
-        Ok(dest)
+        Ok(dest_dir.join("SKILL.md"))
     }
 
     /// Copy a whole skill directory (SKILL.md + references/ + scripts/ + ...)
@@ -1835,18 +2247,30 @@ pub mod skills {
         name: &str,
     ) -> Result<PathBuf, PantheonError> {
         let skill_md = src.join("SKILL.md");
+        // A symlinked SKILL.md would be refused by copy_tree anyway; name
+        // the real reason instead of "no SKILL.md".
+        if std::fs::symlink_metadata(&skill_md)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(serr(
+                "SKILL_IMPORT_SYMLINK",
+                format!(
+                    "{} is a symlink; skill import refuses symlinks",
+                    skill_md.display()
+                ),
+            ));
+        }
         if !skill_md.is_file() {
             return Err(serr(
                 "SKILL_NO_SKILLMD",
                 format!("{}: no SKILL.md", src.display()),
             ));
         }
-        // Slug-validated + canonical containment: `name` comes from directory
-        // names (repo clones, user input) and must not escape skills/.
-        let dest_dir = contained_skill_dir(&data_dir.join("skills"), name)?;
-        copy_tree(src, &dest_dir)?;
-        // Gate: scan the imported skill with SkillSpector
-        let _ = crate::skills_group::skills_scan::gate_imported_skill(data_dir, name);
+        // Slug-validated, refuses an existing skill, staged + scan-gated
+        // before publish: `name` comes from directory names (repo
+        // clones, user input) and must not escape or overwrite skills/.
+        let dest_dir = publish_staged(data_dir, name, |staging| copy_tree(src, staging))?;
         Ok(dest_dir.join("SKILL.md"))
     }
 
@@ -1927,16 +2351,50 @@ pub mod skills {
 
     /// Recursively copy `src` into `dest`, skipping hidden dirs (`.git`).
     /// Existing files are overwritten - a re-import refreshes bundled files.
+    ///
+    /// Symlinks are refused, never followed: an untrusted skill tree can
+    /// link a file or directory at `~/.ssh` or the data dir, and a
+    /// following copy would pull those bytes into the imported skill,
+    /// where skill reads hand them to the model. The same caps as bundle
+    /// import bound the copy ([`MAX_BUNDLE_BYTES`], [`MAX_ZIP_ENTRIES`]).
     fn copy_tree(src: &Path, dest: &Path) -> Result<(), PantheonError> {
-        std::fs::create_dir_all(dest)
-            .map_err(|e| serr("SKILL_IMPORT_IO", format!("create {}: {e}", dest.display())))?;
+        // Validate the whole tree before copying anything, so a refused
+        // import leaves no partial skill behind in the data dir. The copy
+        // pass re-checks each entry, so a swap between the passes still
+        // cannot smuggle a symlink in.
+        let mut budget = (0u64, 0usize);
+        check_tree(src, &mut budget)?;
+        let mut budget = (0u64, 0usize);
+        copy_tree_inner(src, dest, &mut budget)
+    }
+
+    fn check_tree(src: &Path, budget: &mut (u64, usize)) -> Result<(), PantheonError> {
         for entry in std::fs::read_dir(src)
             .map_err(|e| serr("SKILL_IMPORT_IO", format!("read {}: {e}", src.display())))?
         {
             let entry = entry.map_err(|e| serr("SKILL_IMPORT_IO", format!("{e}")))?;
             let from = entry.path();
-            let to = dest.join(entry.file_name());
-            if from.is_dir() {
+            let ft = entry
+                .file_type()
+                .map_err(|e| serr("SKILL_IMPORT_IO", format!("{e}")))?;
+            if ft.is_symlink() {
+                return Err(serr(
+                    "SKILL_IMPORT_SYMLINK",
+                    format!(
+                        "{} is a symlink; skill import refuses symlinks so a skill \
+                         tree cannot copy files from outside itself",
+                        from.display()
+                    ),
+                ));
+            }
+            budget.1 += 1;
+            if budget.1 > MAX_ZIP_ENTRIES {
+                return Err(serr(
+                    "SKILL_IMPORT_TOO_LARGE",
+                    format!("skill tree has more than {MAX_ZIP_ENTRIES} entries"),
+                ));
+            }
+            if ft.is_dir() {
                 if from
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1945,8 +2403,86 @@ pub mod skills {
                 {
                     continue;
                 }
-                copy_tree(&from, &to)?;
-            } else {
+                check_tree(&from, budget)?;
+            } else if ft.is_file() {
+                budget.0 = budget.0.saturating_add(
+                    entry
+                        .metadata()
+                        .map(|m| m.len())
+                        .map_err(|e| serr("SKILL_IMPORT_IO", format!("{e}")))?,
+                );
+                if budget.0 > MAX_BUNDLE_BYTES {
+                    return Err(serr(
+                        "SKILL_IMPORT_TOO_LARGE",
+                        format!(
+                            "skill tree exceeds {} MiB cap",
+                            MAX_BUNDLE_BYTES / (1024 * 1024)
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_tree_inner(
+        src: &Path,
+        dest: &Path,
+        budget: &mut (u64, usize),
+    ) -> Result<(), PantheonError> {
+        std::fs::create_dir_all(dest)
+            .map_err(|e| serr("SKILL_IMPORT_IO", format!("create {}: {e}", dest.display())))?;
+        for entry in std::fs::read_dir(src)
+            .map_err(|e| serr("SKILL_IMPORT_IO", format!("read {}: {e}", src.display())))?
+        {
+            let entry = entry.map_err(|e| serr("SKILL_IMPORT_IO", format!("{e}")))?;
+            let from = entry.path();
+            let to = dest.join(entry.file_name());
+            // file_type() does not follow symlinks.
+            let ft = entry
+                .file_type()
+                .map_err(|e| serr("SKILL_IMPORT_IO", format!("{e}")))?;
+            if ft.is_symlink() {
+                return Err(serr(
+                    "SKILL_IMPORT_SYMLINK",
+                    format!(
+                        "{} is a symlink; skill import refuses symlinks so a skill                          tree cannot copy files from outside itself",
+                        from.display()
+                    ),
+                ));
+            }
+            budget.1 += 1;
+            if budget.1 > MAX_ZIP_ENTRIES {
+                return Err(serr(
+                    "SKILL_IMPORT_TOO_LARGE",
+                    format!("skill tree has more than {MAX_ZIP_ENTRIES} entries"),
+                ));
+            }
+            if ft.is_dir() {
+                if from
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with('.'))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                copy_tree_inner(&from, &to, budget)?;
+            } else if ft.is_file() {
+                let len = entry
+                    .metadata()
+                    .map(|m| m.len())
+                    .map_err(|e| serr("SKILL_IMPORT_IO", format!("{e}")))?;
+                budget.0 = budget.0.saturating_add(len);
+                if budget.0 > MAX_BUNDLE_BYTES {
+                    return Err(serr(
+                        "SKILL_IMPORT_TOO_LARGE",
+                        format!(
+                            "skill tree exceeds {} MiB cap",
+                            MAX_BUNDLE_BYTES / (1024 * 1024)
+                        ),
+                    ));
+                }
                 std::fs::copy(&from, &to).map_err(|e| {
                     serr(
                         "SKILL_IMPORT_IO",
@@ -1954,8 +2490,173 @@ pub mod skills {
                     )
                 })?;
             }
+            // Anything else (fifo, socket, device) is not skill content: skip.
         }
         Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    mod copy_tree_tests {
+        use super::*;
+
+        #[test]
+        fn import_refuses_symlinked_file_from_outside_the_tree() {
+            let tmp = tempfile::tempdir().unwrap();
+            let secret = tmp.path().join("secret.txt");
+            std::fs::write(&secret, "not skill content").unwrap();
+            let src = tmp.path().join("skill");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("SKILL.md"), "---\nname: x\n---\n").unwrap();
+            std::os::unix::fs::symlink(&secret, src.join("notes.md")).unwrap();
+            let dest = tmp.path().join("dest");
+            let err = copy_tree(&src, &dest).unwrap_err();
+            assert_eq!(err.code, "SKILL_IMPORT_SYMLINK");
+            assert!(
+                !dest.join("notes.md").exists(),
+                "symlink target bytes must not land in the imported skill"
+            );
+            assert!(
+                !dest.join("SKILL.md").exists(),
+                "a refused import leaves no partial skill behind"
+            );
+        }
+
+        #[test]
+        fn import_refuses_symlinked_dir_from_outside_the_tree() {
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("key.txt"), "secret").unwrap();
+            let src = tmp.path().join("skill");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("SKILL.md"), "---\nname: x\n---\n").unwrap();
+            std::os::unix::fs::symlink(&outside, src.join("refs")).unwrap();
+            let err = copy_tree(&src, &tmp.path().join("dest")).unwrap_err();
+            assert_eq!(err.code, "SKILL_IMPORT_SYMLINK");
+        }
+    }
+
+    #[cfg(test)]
+    mod import_guard_tests {
+        use super::*;
+
+        #[test]
+        fn import_url_guard_rejects_private_and_metadata_hosts() {
+            for url in [
+                "http://127.0.0.1/SKILL.md",
+                "http://127.1/SKILL.md",
+                "http://2852039166/SKILL.md", // 169.254.169.254 decimal
+                "http://0x7f000001/SKILL.md",
+                "http://0177.0.0.1/SKILL.md",
+                "http://[::1]/SKILL.md",
+                "http://[fd00:ec2::254]/latest/meta-data/",
+                "http://[::ffff:127.0.0.1]/SKILL.md",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.5/SKILL.md",
+                "http://192.168.1.1/SKILL.md",
+                "http://metadata.google.internal/computeMetadata/v1/",
+                "http://localhost:8080/SKILL.md",
+                "http://foo.localhost/SKILL.md",
+                "file:///etc/passwd",
+                "https://user:pass@example.com/SKILL.md",
+            ] {
+                assert!(guard_import_url(url).is_err(), "{url} must be refused");
+            }
+            // Public literal: no DNS needed.
+            assert!(guard_import_url("https://8.8.8.8/SKILL.md").is_ok());
+        }
+
+        #[test]
+        fn redirect_resolution_covers_relative_forms() {
+            assert_eq!(
+                resolve_redirect("https://example.com/a/b.md", "/c.md"),
+                "https://example.com/c.md"
+            );
+            assert_eq!(
+                resolve_redirect("https://example.com/a/b.md", "c.md"),
+                "https://example.com/a/c.md"
+            );
+            assert_eq!(
+                resolve_redirect("https://example.com/a/b.md", "//127.0.0.1/x"),
+                "https://127.0.0.1/x"
+            );
+            assert!(guard_import_url(&resolve_redirect(
+                "https://example.com/a/b.md",
+                "//127.0.0.1/x"
+            ))
+            .is_err());
+        }
+
+        #[test]
+        fn bundle_paths_reject_windows_zip_slip_forms() {
+            for name in [
+                "/abs/SKILL.md",
+                "\\abs\\SKILL.md",
+                "C:\\evil\\SKILL.md",
+                "C:evil/SKILL.md",
+                "../SKILL.md",
+                "a/../../SKILL.md",
+                "a\\b.md",
+                "",
+            ] {
+                assert!(safe_bundle_rel(name).is_err(), "{name:?} must be refused");
+            }
+            assert_eq!(
+                safe_bundle_rel("scripts/run.sh").unwrap(),
+                PathBuf::from("scripts/run.sh")
+            );
+        }
+
+        #[test]
+        fn frontmatter_rejects_yaml_aliases_and_oversize() {
+            let alias = "---\nname: x\ndescription: &a hello\nexec: *a\n---\nbody\n";
+            assert!(parse_skill(alias, Path::new("/tmp/x/SKILL.md")).is_err());
+            let merge = "---\nname: x\n<<: {description: y}\n---\nbody\n";
+            assert!(parse_skill(merge, Path::new("/tmp/x/SKILL.md")).is_err());
+            let prose = "---\nname: x\ndescription: a *star* and fish & chips\n---\nbody\n";
+            assert!(parse_skill(prose, Path::new("/tmp/x/SKILL.md")).is_ok());
+            let big = format!(
+                "---\nname: x\ndescription: {}\n---\nbody\n",
+                "y".repeat(MAX_FRONTMATTER_BYTES)
+            );
+            assert!(parse_skill(&big, Path::new("/tmp/x/SKILL.md")).is_err());
+        }
+
+        #[test]
+        fn import_dir_refuses_to_overwrite_existing_skill() {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(
+                src.join("SKILL.md"),
+                "---\nname: mine\ndescription: v1\n---\noriginal\n",
+            )
+            .unwrap();
+            let dest = import_skill_dir(tmp.path(), &src, "mine").unwrap();
+            std::fs::write(
+                src.join("SKILL.md"),
+                "---\nname: mine\ndescription: v2\n---\nreplaced\n",
+            )
+            .unwrap();
+            let err = import_skill_dir(tmp.path(), &src, "mine").unwrap_err();
+            assert_eq!(err.code, "SKILL_EXISTS");
+            assert!(
+                std::fs::read_to_string(&dest).unwrap().contains("original"),
+                "existing trusted skill must be untouched"
+            );
+        }
+
+        #[test]
+        fn discovery_read_is_capped() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("big");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("SKILL.md");
+            let mut raw = String::from("---\nname: big\n---\n");
+            raw.push_str(&"x".repeat((MAX_SKILL_MD_BYTES + 1) as usize));
+            std::fs::write(&path, raw).unwrap();
+            assert!(load_skill(&path).is_none());
+        }
     }
 
     /// Import every skill directory found under `root` (full filetree copy).
@@ -1993,11 +2694,9 @@ pub mod skills {
             };
             let dir = root.join(rel);
             match import_skill_dir(data_dir, &dir, &name) {
-                Ok(p) => {
-                    // Gate: scan the imported skill with SkillSpector
-                    let _ = crate::skills_group::skills_scan::gate_imported_skill(data_dir, &name);
-                    out.push((name, p));
-                }
+                // import_skill_dir already staged, scan-gated and
+                // published (or refused an existing skill).
+                Ok(p) => out.push((name, p)),
                 Err(e) => eprintln!("skill {}: {e}", dir.display()),
             }
         }
@@ -2128,6 +2827,18 @@ pub mod skills {
             ));
         }
 
+        #[test]
+        fn writable_skill_exec_refuses_traversal_name() {
+            // Frontmatter name is author-controlled; `../../..` plus
+            // `writable: true` must not turn the work-dir bind into an
+            // ancestor of the data dir.
+            let raw = "---\nname: ../../evil\nexec:\n  - name: probe-it\n    command: scripts/probe.sh\n    writable: true\n---\nBody.\n";
+            let skill = parse_skill(raw, Path::new("/tmp/probe/SKILL.md")).expect("parse");
+            let err = crate::skill_exec::run_skill_exec(&skill, &skill.meta.exec[0], &[], false)
+                .expect_err("traversal name refused");
+            assert_eq!(err.code, "SKILL_BAD_NAME");
+        }
+
         /// Audit F1: the skill_exec profile must not inherit `High`'s
         /// network-on, unmasked defaults. Without this, a skill executable
         /// egressed without the `shell.network` capability and read the data dir
@@ -2142,6 +2853,8 @@ pub mod skills {
                 runtime: SkillExecRuntime::Shell,
                 side_effects: SkillExecSideEffects::Read,
                 timeout_secs: SKILL_EXEC_DEFAULT_TIMEOUT_SECS,
+                network: false,
+                writable: false,
             };
             let offline = crate::skill_exec::skill_exec_profile(&exec, false);
             assert!(!offline.network, "network must be off unless requested");
@@ -2508,6 +3221,20 @@ pub mod skills_scan {
         verdict: &ScanVerdict,
         outcome: &str,
     ) -> Result<(), PantheonError> {
+        let quarantine_dir = skill_dir
+            .parent()
+            .ok_or_else(|| serr("SKILL_SCAN_DIR", "no parent dir".to_string()))?
+            .join(".quarantine");
+        record_verdict_to(skill_dir, &quarantine_dir, name, verdict, outcome)
+    }
+
+    fn record_verdict_to(
+        skill_dir: &Path,
+        quarantine_dir: &Path,
+        name: &str,
+        verdict: &ScanVerdict,
+        outcome: &str,
+    ) -> Result<(), PantheonError> {
         let record = serde_json::json!({
             "name": name,
             "risk_score": verdict.risk_score,
@@ -2524,11 +3251,7 @@ pub mod skills_scan {
 
         let target = if outcome == "blocked" {
             // Directory is removed; write to quarantine dir
-            let quarantine_dir = skill_dir
-                .parent()
-                .ok_or_else(|| serr("SKILL_SCAN_DIR", "no parent dir".to_string()))?
-                .join(".quarantine");
-            std::fs::create_dir_all(&quarantine_dir)
+            std::fs::create_dir_all(quarantine_dir)
                 .map_err(|e| serr("SKILL_SCAN_DIR", format!("create quarantine dir: {e}")))?;
             quarantine_dir.join(format!("{name}.skillspector.json"))
         } else {
@@ -2551,9 +3274,34 @@ pub mod skills_scan {
     /// - `DO_NOT_INSTALL` -> Blocked (directory removed)
     /// - `CAUTION` -> Quarantined (executables blocked, body readable)
     /// - `SAFE` or no findings -> Allowed
+    ///
+    /// Allowlist verdict mapping: only explicit `SAFE` with
+    /// `safe_to_install=true` is Allowed; `CAUTION` quarantines;
+    /// everything else (DO_NOT_INSTALL, SAFE-but-unsafe, unknown or
+    /// malformed recommendations) blocks.
+    pub fn verdict_outcome(recommendation: &str, safe_to_install: bool) -> &'static str {
+        match (recommendation.to_uppercase().as_str(), safe_to_install) {
+            ("SAFE", true) => "allowed",
+            ("CAUTION", _) => "quarantined",
+            _ => "blocked",
+        }
+    }
+
     pub fn gate_imported_skill(data_dir: &Path, name: &str) -> Result<GateOutcome, PantheonError> {
         let skill_dir = data_dir.join("skills").join(name);
-        let verdict = match scan_skill_dir(&skill_dir) {
+        gate_skill_dir(data_dir, name, &skill_dir)
+    }
+
+    /// Gate a skill directory wherever it currently lives (the staged
+    /// import dir, before publish, or the installed dir). Blocked
+    /// removes `skill_dir`; errors propagate - a gate that could not
+    /// record or quarantine must not silently leave the skill enabled.
+    pub fn gate_skill_dir(
+        data_dir: &Path,
+        name: &str,
+        skill_dir: &Path,
+    ) -> Result<GateOutcome, PantheonError> {
+        let verdict = match scan_skill_dir(skill_dir) {
             Ok(v) => v,
             Err(e) => {
                 let block = std::env::var("PANTHEON_SKILL_SCAN_UNAVAILABLE")
@@ -2561,7 +3309,7 @@ pub mod skills_scan {
                     .map(|v| v.eq_ignore_ascii_case("block"))
                     .unwrap_or(false);
                 if block {
-                    let _ = std::fs::remove_dir_all(&skill_dir);
+                    let _ = std::fs::remove_dir_all(skill_dir);
                     return Ok(GateOutcome::Blocked(e.code));
                 }
                 return Ok(GateOutcome::Unavailable(e.code));
@@ -2569,22 +3317,40 @@ pub mod skills_scan {
         };
 
         let rec = verdict.recommendation.to_uppercase();
-        match rec.as_str() {
-            "DO_NOT_INSTALL" => {
-                let _ = std::fs::remove_dir_all(&skill_dir);
-                record_verdict(&skill_dir, name, &verdict, "blocked")?;
+        let quarantine_dir = data_dir.join("skills").join(".quarantine");
+        match verdict_outcome(&rec, verdict.safe_to_install) {
+            "blocked" => {
+                let _ = std::fs::remove_dir_all(skill_dir);
+                record_verdict_to(skill_dir, &quarantine_dir, name, &verdict, "blocked")?;
                 Ok(GateOutcome::Blocked(rec))
             }
-            "CAUTION" => {
+            "quarantined" => {
                 set_skill_quarantined(data_dir, name, true)?;
-                record_verdict(&skill_dir, name, &verdict, "quarantined")?;
+                record_verdict_to(skill_dir, &quarantine_dir, name, &verdict, "quarantined")?;
                 Ok(GateOutcome::Quarantined(rec))
             }
             _ => {
-                record_verdict(&skill_dir, name, &verdict, "allowed")?;
+                record_verdict_to(skill_dir, &quarantine_dir, name, &verdict, "allowed")?;
                 Ok(GateOutcome::Allowed(rec))
             }
         }
+    }
+
+    /// Bounded registry read: a planted multi-GB quarantined.json
+    /// must not OOM every quarantine check.
+    fn read_registry_capped(path: &Path) -> std::io::Result<String> {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        std::fs::File::open(path)?
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "registry exceeds 1 MiB cap",
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Quarantine registry: `<data_dir>/skills/quarantined.json`, a JSON
@@ -2594,7 +3360,7 @@ pub mod skills_scan {
         if !path.exists() {
             return Vec::new();
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_registry_capped(&path) else {
             return Vec::new();
         };
         serde_json::from_str(&text).unwrap_or_default()
@@ -2608,7 +3374,7 @@ pub mod skills_scan {
     ) -> Result<(), PantheonError> {
         let path = data_dir.join("skills").join("quarantined.json");
         let mut names = if path.exists() {
-            let text = std::fs::read_to_string(&path)
+            let text = read_registry_capped(&path)
                 .map_err(|e| serr("SKILL_SCAN_DIR", format!("read quarantined.json: {e}")))?;
             serde_json::from_str(&text).unwrap_or_default()
         } else {
@@ -2657,6 +3423,21 @@ pub mod skills_scan {
     /// Check if a skill is quarantined (using the default data dir).
     pub fn is_skill_quarantined_default(name: &str) -> bool {
         is_skill_quarantined(&data_dir(), name)
+    }
+
+    #[cfg(test)]
+    mod verdict_tests {
+        use super::verdict_outcome;
+
+        #[test]
+        fn only_safe_and_safe_to_install_is_allowed() {
+            assert_eq!(verdict_outcome("SAFE", true), "allowed");
+            assert_eq!(verdict_outcome("SAFE", false), "blocked");
+            assert_eq!(verdict_outcome("CAUTION", true), "quarantined");
+            assert_eq!(verdict_outcome("DO_NOT_INSTALL", true), "blocked");
+            assert_eq!(verdict_outcome("WHATEVER", true), "blocked");
+            assert_eq!(verdict_outcome("", true), "blocked");
+        }
     }
 }
 pub mod bundled_skills {
@@ -2734,10 +3515,13 @@ pub mod bundled_skills {
     /// Materialize every bundled skill into `<data_dir>/skills/<name>/`.
     ///
     /// Per skill:
-    /// - SKILL.md: target missing → write it (first run); target exists with
-    ///   the stamp comment matching this build → rewrite it (binary updated,
-    ///   user never edited); target exists with a different stamp → leave it
-    ///   alone (user edit wins).
+    /// - SKILL.md: target missing → write it (first run); target exists and
+    ///   is pristine (its stamp hash matches the body above the stamp, so
+    ///   nobody edited it since an earlier build seeded it) → rewrite it
+    ///   with this build's content; target exists edited (stamp missing or
+    ///   body no longer hashes to the stamp) → leave it alone (user edit
+    ///   wins). A legacy unstamped copy byte-identical to this build is
+    ///   adopted (stamped) so later updates can refresh it.
     /// - `scripts/` + `references/` files: write-if-missing; an existing file
     ///   is refreshed only when its on-disk hash still matches the hash
     ///   recorded in `.pantheon-bundled.json` (i.e. the user never touched
@@ -2774,8 +3558,11 @@ pub mod bundled_skills {
                     format!("cannot read {}: {e}", target.display()),
                 )
             })?;
-            if existing.contains(&stamp) {
-                fs::write(&target, stamped(bundled.content, &stamp)).map_err(|e| {
+            let current = stamped(bundled.content, &stamp);
+            if existing == current {
+                SeedOutcome::UpToDate
+            } else if seeded_copy_is_pristine(&existing) || existing == bundled.content {
+                fs::write(&target, &current).map_err(|e| {
                     serr(
                         "SKILL_SEED_IO",
                         format!("cannot refresh {}: {e}", target.display()),
@@ -2791,7 +3578,10 @@ pub mod bundled_skills {
         Ok(match (md_outcome, files_outcome) {
             (SeedOutcome::Created, _) | (_, SeedOutcome::Created) => SeedOutcome::Created,
             (SeedOutcome::Refreshed, _) | (_, SeedOutcome::Refreshed) => SeedOutcome::Refreshed,
-            _ => SeedOutcome::KeptUserCopy,
+            (SeedOutcome::KeptUserCopy, _) | (_, SeedOutcome::KeptUserCopy) => {
+                SeedOutcome::KeptUserCopy
+            }
+            _ => SeedOutcome::UpToDate,
         })
     }
 
@@ -2803,20 +3593,20 @@ pub mod bundled_skills {
     const BUNDLED_MANIFEST: &str = ".pantheon-bundled.json";
 
     /// Seed the bundled `scripts/` + `references/` files. Returns per-file
-    /// aggregate outcome (no files → KeptUserCopy, neutral).
+    /// aggregate outcome (no files → UpToDate, neutral).
     fn seed_bundled_files(
         dir: &Path,
         bundled: &BundledSkill,
     ) -> Result<SeedOutcome, PantheonError> {
         if bundled.files.is_empty() {
-            return Ok(SeedOutcome::KeptUserCopy);
+            return Ok(SeedOutcome::UpToDate);
         }
         let manifest_path = dir.join(BUNDLED_MANIFEST);
         let mut manifest: HashMap<String, String> = fs::read_to_string(&manifest_path)
             .ok()
             .and_then(|t| serde_json::from_str::<HashMap<String, String>>(&t).ok())
             .unwrap_or_default();
-        let mut outcome = SeedOutcome::KeptUserCopy;
+        let mut outcome = SeedOutcome::UpToDate;
         let mut changed = false;
         for f in bundled.files {
             // Defense in depth: the registry is generated from our own tree,
@@ -2862,7 +3652,13 @@ pub mod bundled_skills {
                 .get(f.path)
                 .map(|recorded| *recorded == disk_hash)
                 .unwrap_or(false);
-            if pristine && disk_hash != hash {
+            if disk_hash == hash && manifest.get(f.path) != Some(&hash) {
+                // Legacy copy (seeded before the manifest existed) that is
+                // byte-identical to this build: adopt it into the manifest
+                // so a later bundled update can refresh it.
+                manifest.insert(f.path.to_string(), hash.clone());
+                changed = true;
+            } else if pristine && disk_hash != hash {
                 fs::write(&target, f.content).map_err(|e| {
                     serr(
                         "SKILL_SEED_IO",
@@ -2871,12 +3667,44 @@ pub mod bundled_skills {
                 })?;
                 manifest.insert(f.path.to_string(), hash);
                 changed = true;
-                if outcome == SeedOutcome::KeptUserCopy {
+                if outcome == SeedOutcome::UpToDate {
+                    outcome = SeedOutcome::Refreshed;
+                }
+            } else if disk_hash != hash {
+                // User-edited (or a pre-manifest copy that differs from
+                // this build, which cannot be told apart from an edit):
+                // never overwrite.
+                if outcome == SeedOutcome::UpToDate {
+                    outcome = SeedOutcome::KeptUserCopy;
+                }
+            }
+        }
+        // Files this build no longer bundles: remove the seeded copy only
+        // when it is still pristine (manifest hash matches disk). An edited
+        // copy stays, and its manifest entry stays with it.
+        let bundled_paths: std::collections::HashSet<&str> =
+            bundled.files.iter().map(|f| f.path).collect();
+        let stale: Vec<String> = manifest
+            .keys()
+            .filter(|k| !bundled_paths.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for rel in stale {
+            if rel.split('/').any(|seg| seg.is_empty() || seg == "..") {
+                continue;
+            }
+            let target: PathBuf = rel.split('/').fold(dir.to_path_buf(), |p, seg| p.join(seg));
+            let pristine = fs::read(&target)
+                .ok()
+                .map(|b| simple_hash(&String::from_utf8_lossy(&b)))
+                .is_some_and(|h| manifest.get(&rel) == Some(&h));
+            if pristine && fs::remove_file(&target).is_ok() {
+                manifest.remove(&rel);
+                changed = true;
+                if outcome == SeedOutcome::UpToDate {
                     outcome = SeedOutcome::Refreshed;
                 }
             }
-            // Else: user-edited (or seeded before the manifest existed)
-            // never overwrite.
         }
         if changed {
             let tmp = dir.join(format!("{BUNDLED_MANIFEST}.tmp"));
@@ -2898,6 +3726,29 @@ pub mod bundled_skills {
             })?;
         }
         Ok(outcome)
+    }
+
+    /// True when an on-disk SKILL.md is exactly what some earlier build
+    /// seeded: it ends with the stamp line and the body above the stamp
+    /// hashes to the stamp's hash. Any user edit breaks the hash, so a
+    /// pristine copy is safe to refresh to this build's content - the old
+    /// check (stamp equals *this* build's stamp) could never refresh a
+    /// stale copy, because a bundled update changes the stamp.
+    fn seeded_copy_is_pristine(existing: &str) -> bool {
+        let Some(body) = existing.strip_suffix('\n') else {
+            return false;
+        };
+        let Some(idx) = body.rfind("\n<!-- pantheon:bundled:") else {
+            return false;
+        };
+        let (content, stamp_line) = body.split_at(idx);
+        let Some(hash) = stamp_line
+            .strip_prefix("\n<!-- pantheon:bundled:")
+            .and_then(|rest| rest.strip_suffix(" -->"))
+        else {
+            return false;
+        };
+        simple_hash(content) == hash
     }
 
     /// Marker comment that records which bundled content version a materialized
@@ -2931,6 +3782,8 @@ pub mod bundled_skills {
         Refreshed,
         /// Left the on-disk copy alone; a user edit is present.
         KeptUserCopy,
+        /// On-disk copy already matches this build; nothing written.
+        UpToDate,
     }
 
     /// Seed all bundled skills into `data_dir/skills` and return one outcome
@@ -2954,6 +3807,79 @@ pub mod bundled_skills {
             })
             .collect()
     }
+    #[cfg(test)]
+    mod seed_refresh_tests {
+        use super::*;
+
+        const V1: &str = "---\nname: demo\ndescription: d\n---\n\nversion one\n";
+        const V2: &str = "---\nname: demo\ndescription: d\n---\n\nversion two\n";
+
+        fn skill(content: &'static str) -> BundledSkill {
+            BundledSkill {
+                dir_name: "demo",
+                content,
+                files: &[],
+            }
+        }
+
+        fn tmp() -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-seed-refresh-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn stale_pristine_copy_refreshes_and_edited_copy_is_kept() {
+            let dir = tmp();
+            assert_eq!(
+                seed_bundled_skill(&dir, &skill(V1)).unwrap(),
+                SeedOutcome::Created
+            );
+            // Binary update: bundled content changed, copy untouched.
+            assert_eq!(
+                seed_bundled_skill(&dir, &skill(V2)).unwrap(),
+                SeedOutcome::Refreshed
+            );
+            let on_disk = fs::read_to_string(dir.join("demo/SKILL.md")).unwrap();
+            assert!(on_disk.contains("version two"), "{on_disk}");
+            // Same build again: nothing to do.
+            assert_eq!(
+                seed_bundled_skill(&dir, &skill(V2)).unwrap(),
+                SeedOutcome::UpToDate
+            );
+            // User edit wins over the next bundled update.
+            fs::write(dir.join("demo/SKILL.md"), format!("{on_disk}my edit\n")).unwrap();
+            assert_eq!(
+                seed_bundled_skill(&dir, &skill(V1)).unwrap(),
+                SeedOutcome::KeptUserCopy
+            );
+            assert!(fs::read_to_string(dir.join("demo/SKILL.md"))
+                .unwrap()
+                .contains("my edit"));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn legacy_unstamped_identical_copy_is_adopted() {
+            let dir = tmp();
+            fs::create_dir_all(dir.join("demo")).unwrap();
+            fs::write(dir.join("demo/SKILL.md"), V1).unwrap();
+            assert_eq!(
+                seed_bundled_skill(&dir, &skill(V1)).unwrap(),
+                SeedOutcome::Refreshed
+            );
+            assert_eq!(
+                seed_bundled_skill(&dir, &skill(V2)).unwrap(),
+                SeedOutcome::Refreshed
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
 pub mod skill_exec {
     //! Run skill-declared executables through the exec sandbox.
@@ -2974,7 +3900,8 @@ pub mod skill_exec {
 
     use crate::sandbox::runner::run_sandboxed;
     use crate::skills_group::skills::{
-        resolve_skill_exec_target, skill_dir, Skill, SkillExec, SkillExecRuntime, SkillExecTarget,
+        resolve_skill_exec_target, skill_dir, valid_slug, Skill, SkillExec, SkillExecRuntime,
+        SkillExecTarget,
     };
     use crate::{SandboxLevel, SandboxProfile};
     use pantheon_api::error::{Layer, PantheonError};
@@ -3082,7 +4009,41 @@ pub mod skill_exec {
         args: &[String],
         network: bool,
     ) -> Result<String, PantheonError> {
-        run_skill_exec_with(&skill_exec_profile(exec, network), skill, exec, args)
+        let mut profile = skill_exec_profile(exec, network || exec.network);
+        if exec.writable {
+            // Per-skill work dir, bound writable; the skill dir itself
+            // stays read-only so a script cannot rewrite its own code.
+            // The name is frontmatter-controlled: it must be one safe
+            // segment, or `../../..` makes the writable bind an
+            // ancestor of the data dir.
+            if !valid_slug(&skill.meta.name) {
+                return Err(serr(
+                    "SKILL_BAD_NAME",
+                    format!(
+                        "skill name {:?} is not a valid slug; writable exec needs one",
+                        skill.meta.name
+                    ),
+                ));
+            }
+            let work = pantheon_api::data_dir::resolve()
+                .join("skill-work")
+                .join(&skill.meta.name);
+            std::fs::create_dir_all(&work).map_err(|e| {
+                serr(
+                    "SKILL_WORK_DIR",
+                    format!("cannot create skill work dir {}: {e}", work.display()),
+                )
+            })?;
+            profile
+                .writable_paths
+                .push(work.to_string_lossy().into_owned());
+            let expanded: Vec<String> = args
+                .iter()
+                .map(|a| a.replace("${PANTHEON_SKILL_WORK}", &work.to_string_lossy()))
+                .collect();
+            return run_skill_exec_with(&profile, skill, exec, &expanded);
+        }
+        run_skill_exec_with(&profile, skill, exec, args)
     }
 
     /// Inner run parameterized by profile so tests can use the InProcess

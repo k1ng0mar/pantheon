@@ -59,3 +59,6 @@ desktop/src-tauri/gen/
 /brag-output/
 /desktop/brag-output/
 /desktop/work/
+
+# leaked extension test fixtures
+crates/pantheon-extensions/pantheon-ext-drain-test-*/

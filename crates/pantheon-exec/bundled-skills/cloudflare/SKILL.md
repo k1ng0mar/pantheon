@@ -2,7 +2,7 @@
 name: cloudflare
 description: "Operate Cloudflare infrastructure through the cf CLI: inspect zones, DNS, Workers, KV, R2, WAF, and access policy; plan changes and apply them through the approval flow. Trigger when the user mentions Cloudflare, a zone, DNS records, Workers, wrangler, or asks what Cloudflare resources they have."
 origin: bundled
-prerequisites: ["the cf CLI (installed by `pantheon cloudflare setup`)", "CLOUDFLARE_API_TOKEN resolved through the secrets broker"]
+prerequisites: ["the cf CLI on PATH", "CLOUDFLARE_API_TOKEN resolved through the secrets broker", "the cf-ops plugin enabled"]
 ---
 
 # Cloudflare
@@ -96,10 +96,12 @@ cf kv namespaces list
 
 ## Setup and status
 
-`pantheon cloudflare setup` checks node/npm, offers to install `cf`,
-imports Cloudflare's official skills, and writes the `[cloudflare]`
-config section. `pantheon cloudflare status` reports what is present,
-authenticated, and enabled.
+There is no `pantheon cloudflare` verb and no `[cloudflare]` config
+section. Setup is manual: install the `cf` CLI, store
+`CLOUDFLARE_API_TOKEN` through the secrets broker, list it in
+`[secrets].plugin_env_allowlist`, and enable the bundled plugin
+(`pantheon tools plugins enable cf-ops`). Check state with
+`cf auth whoami` and `pantheon tools plugins list`.
 
 ## Ideal State
 

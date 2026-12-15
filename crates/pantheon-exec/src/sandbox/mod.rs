@@ -29,8 +29,8 @@ pub use terminal::{
     check_remote_backend, docker_found, effective_shell_network, effective_shell_network_for,
     probe_bubblewrap, probe_docker, probe_ssh, sandbox_backend_selected,
     sandbox_backend_selected_for, shell_writable_paths, shell_writable_paths_for, ssh_found,
-    terminal_config, terminal_config_full, BubblewrapProbe, TerminalBackend, TerminalProfile,
-    TerminalSettings,
+    terminal_config, terminal_config_full, valid_docker_image, valid_ssh_host, BubblewrapProbe,
+    TerminalBackend, TerminalProfile, TerminalSettings,
 };
 
 /// Serializes tests that mutate process-global sandbox state: the
@@ -67,6 +67,28 @@ pub fn sensitive_paths(
     out.extend(data_dir_secret_paths(data_dir));
     out.extend(home_secret_paths(home));
     out
+}
+
+/// Fill a spawn profile's `hidden_paths` with the credential locations
+/// shell/skill already mask, so plugin, MCP and hook processes cannot
+/// read the data dir's secrets, SSH keys or cloud creds through the
+/// read-only root bind. Masks both the caller's data dir and the
+/// resolved operator data dir when they differ (a spawn handed a
+/// scratch data dir must not unmask the real one). Existing entries are
+/// kept; duplicates are not added.
+pub fn mask_sensitive_paths(profile: &mut SandboxProfile, data_dir: &std::path::Path) {
+    let home = home_dir();
+    let mut paths = sensitive_paths(data_dir, home.as_deref());
+    let resolved = pantheon_api::data_dir::resolve();
+    if resolved != data_dir {
+        paths.extend(sensitive_paths(&resolved, None));
+    }
+    for path in paths {
+        let text = path.to_string_lossy().into_owned();
+        if !profile.hidden_paths.contains(&text) {
+            profile.hidden_paths.push(text);
+        }
+    }
 }
 
 /// secret stores Pantheon writes under its data dir
@@ -151,59 +173,17 @@ pub const SENSITIVE_HOME_PATHS: &[&str] = &[
 /// fails the runner fails closed w/ `SANDBOX_UNAVAILABLE`, which is correct;
 /// callers that want "host can't do this" vs "code is broken" ask here first.
 pub fn boundary_available(boundary: ExecutionBoundary) -> bool {
-    use std::process::{Command, Stdio};
-    use std::sync::OnceLock;
-
-    static UNSHARE: OnceLock<bool> = OnceLock::new();
-    static BWRAP: OnceLock<bool> = OnceLock::new();
-
-    let probe = |args: &[&str]| -> bool {
-        let Ok(status) = Command::new(args[0])
-            .args(&args[1..])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        else {
-            return false;
-        };
-        status.success()
+    // Probe the real wrapper shape, not just namespace creation:
+    // `unshare --map-root-user true` succeeds on hosts where the mount
+    // setup script still cannot make the tree read-only, and a caller
+    // told "available" then hits SANDBOX_UNAVAILABLE on the first run.
+    let level = match boundary {
+        ExecutionBoundary::InProcess => return true,
+        ExecutionBoundary::IsolatedProcess => SandboxLevel::Medium,
+        ExecutionBoundary::Container => SandboxLevel::High,
+        ExecutionBoundary::StrictNamespaces => SandboxLevel::VeryHigh,
     };
-
-    match boundary {
-        ExecutionBoundary::InProcess => true,
-        ExecutionBoundary::IsolatedProcess => *UNSHARE.get_or_init(|| {
-            runner::find_binary("unshare")
-                .map(|u| {
-                    probe(&[
-                        u.to_string_lossy().as_ref(),
-                        "--map-root-user",
-                        "--pid",
-                        "--mount",
-                        "--fork",
-                        "true",
-                    ])
-                })
-                .unwrap_or(false)
-        }),
-        ExecutionBoundary::Container | ExecutionBoundary::StrictNamespaces => {
-            *BWRAP.get_or_init(|| {
-                runner::find_binary("bwrap")
-                    .map(|b| {
-                        probe(&[
-                            b.to_string_lossy().as_ref(),
-                            "--unshare-user",
-                            "--cap-drop",
-                            "ALL",
-                            "--ro-bind",
-                            "/",
-                            "/",
-                            "true",
-                        ])
-                    })
-                    .unwrap_or(false)
-            })
-        }
-    }
+    runner::wrapper_initializes(&level.profile(), "/tmp")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

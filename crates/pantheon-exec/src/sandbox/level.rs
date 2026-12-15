@@ -92,9 +92,10 @@ pub struct SandboxProfile {
     #[serde(default)]
     pub writable_paths: Vec<String>,
     /// masked inside bwrap (Container, StrictNamespaces): dirs get an empty
-    /// tmpfs, files get /dev/null. shell/terminal fill this from [`sensitive_paths`]
-    /// so a model-run command can't read the data dir's secrets, ssh keys, or cloud
-    /// creds through the read-only root bind. empty for plugin and mcp profiles.
+    /// tmpfs, files get /dev/null. every spawn path fills this from
+    /// `sensitive_paths` (see `mask_sensitive_paths`) so no child process
+    /// can read the data dir's secrets, ssh keys, or cloud creds through
+    /// the read-only root bind. empty only before a spawn path fills it.
     #[serde(default)]
     pub hidden_paths: Vec<String>,
 }

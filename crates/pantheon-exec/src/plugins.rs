@@ -1263,10 +1263,14 @@ pub fn uninstall_plugin(
     }
     let user_root = data_dir.join("plugins");
     let project_plugins = project_root.join(".pantheon").join("plugins");
-    let (dir, scope) = if user_root.join(name).is_dir() {
-        (user_root.join(name), user_root)
+    let (dir, scope, location) = if user_root.join(name).is_dir() {
+        (user_root.join(name), user_root, PluginLocation::User)
     } else if project_plugins.join(name).is_dir() {
-        (project_plugins.join(name), project_plugins)
+        (
+            project_plugins.join(name),
+            project_plugins,
+            PluginLocation::Project,
+        )
     } else {
         return Err(merr(
             "PLUGIN_NOT_INSTALLED",
@@ -1277,13 +1281,24 @@ pub fn uninstall_plugin(
             ),
         ));
     };
+    // Load before deleting: a project plugin's approval lives in the
+    // operator data dir, not beside the plugin, so revoking needs the
+    // discovered plugin to find the right store.
+    let discovered = load_plugin(&dir, location);
     std::fs::remove_dir_all(&dir)
         .map_err(|e| merr("PLUGIN_UNINSTALL_IO", format!("{}: {e}", dir.display())))?;
     // The config entry and the approval describe code that is gone; leaving
     // either behind makes `plugins list` and the approval store disagree with
     // the disk.
     forget_plugin_entry(data_dir, name)?;
-    let _ = pantheon_api::approval::revoke_approval_for(&scope, name);
+    match &discovered {
+        Some(plugin) => {
+            let _ = crate::plugin_approval::revoke_approval(plugin);
+        }
+        None => {
+            let _ = pantheon_api::approval::revoke_approval_for(&scope, name);
+        }
+    }
     Ok(dir)
 }
 

@@ -245,7 +245,7 @@ that genuinely scrolls may run long with `data-scroll`.
 ## Step 5: Shoot, scan, critique
 
 ```bash
-# if it says playwright-core is missing: ask the operator first, then install the pinned version: (cd <skill> && npm install)
+# if it says playwright-core is missing: ask the operator first, then install the pinned version: (cd <skill> && npm ci)
 node <skill>/scripts/shoot.mjs mockup.html --out shots/r1
 node <skill>/scripts/shoot.mjs mockup.html --out shots/r1-se --width 375 --height 667   # small phone, scanned too
 ```

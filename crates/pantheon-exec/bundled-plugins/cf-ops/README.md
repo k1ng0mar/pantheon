@@ -32,9 +32,10 @@ is no `[cloudflare]` switch: the credential is present or it is not.
 
 ## Setup
 
-The cf CLI and the token are prerequisites: `pantheon cloudflare setup`
-checks them, offers the install, imports Cloudflare's official skills,
-and writes the config section. This plugin's `enabled` flag in
+The cf CLI and the token are prerequisites, set up manually: install
+`cf`, store `CLOUDFLARE_API_TOKEN` through the secrets broker, and list
+it in `[secrets].plugin_env_allowlist`. There is no
+`pantheon cloudflare` verb. This plugin's `enabled` flag in
 `[plugins]` is the usual bundled gate; shipping in the catalog does not
 enable it (bundled plugins ship off).
 

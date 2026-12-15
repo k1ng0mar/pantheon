@@ -6,11 +6,13 @@
 //   stdout -> {"call_id": "...", "result": ...}
 //          or {"call_id": "...", "error": {"code": "...", "cause": "..."}}
 //
-// Tools: cf_read, cf_write, cf_destroy. All three run the same binary;
-// the difference is intent, which the HOST enforces (capability gates and
-// approvals park mutating calls). The runner never decides what is safe:
-// it validates that argv stays argv (no shell metacharacters, no injection)
-// and hands the array to cf as exec args, not a shell string.
+// Tools: cf_read, cf_write, cf_destroy. All three run the same binary.
+// The HOST enforces the tier (dynamic capability classification parks
+// mutating calls for approval); this runner is the second wall: each
+// tool name is a ceiling, so cf_read rejects anything that does not
+// classify Read and cf_write rejects Destroy, whatever the caller
+// claimed. Classification mirrors the host classifier (strictest verb
+// wins, unknown fails closed to Destroy).
 //
 // The token never appears here: cf resolves CLOUDFLARE_API_TOKEN from its
 // own environment, which the host passes to this runner only when the
@@ -38,9 +40,56 @@ function badToken(tok) {
   return typeof tok !== "string" || tok === "" || /[\0\r\n]/.test(tok);
 }
 
-async function runCf(callId, args) {
+
+// Verb tables mirroring the host classifier. Keep in sync: a verb the
+// host calls Write/Destroy must not read as Read here.
+const READ_VERBS = new Set("list get show describe search status whoami view scan scan-list scan-review preview check info events logs tail metrics analytics validate verify test help complete version".split(" "));
+const WRITE_VERBS = new Set("create update put patch add set import enable disable attach detach rename copy migrate init deploy upload download purge rotate activate deactivate pause resume trigger run start stop restart register bind link invite complete-upload push rollback login new edit dev scan-trigger generate fork clone sync unlock lock restore recover".split(" "));
+const DESTROY_VERBS = new Set("delete destroy remove drop purge-all reset logout revoke deprovision cancel wipe".split(" "));
+const DESTROY_PRODUCTS = new Set("dns registrar zones zone firewall waf rulesets rate-limits ruleset access gateway warp identity zero-trust teams tokens token secrets certificates ssl mtls billing subscriptions members".split(" "));
+const FLAG_VALUE = new Set(["--profile", "-z", "--zone", "-m", "--mode", "--persist-to", "--env"]);
+
+// 0 = Read, 1 = Write, 2 = Destroy. Unknown shapes are Destroy.
+function classify(args) {
+  const path = [];
+  let skip = false;
+  for (const tok of args) {
+    if (skip) { skip = false; continue; }
+    if (FLAG_VALUE.has(tok)) { skip = true; continue; }
+    if (tok.startsWith("-")) continue;
+    path.push(tok);
+  }
+  if (path.length === 0) return 0;
+  const lower = path.map((w) => w.toLowerCase());
+  if (lower[0] === "help" || lower[0] === "complete" ||
+      (lower[0] === "cli" && lower[1] === "search")) return 0;
+  let op = null;
+  for (const w of lower) {
+    if (/[/.=:]/ .test(w)) continue;
+    const c = READ_VERBS.has(w) ? 0 : WRITE_VERBS.has(w) ? 1 : DESTROY_VERBS.has(w) ? 2 : null;
+    if (c !== null) op = op === null ? c : Math.max(op, c);
+  }
+  let cls = op === null ? 2 : op;
+  if (lower.some((w) => DESTROY_PRODUCTS.has(w))) {
+    if (cls !== 0) cls = 2;
+  } else if (cls === 0 && lower.some((w) => ["init", "deploy", "migrate"].includes(w))) {
+    cls = 1;
+  }
+  return cls;
+}
+
+const TIER_CEILING = { cf_read: 0, cf_write: 1, cf_destroy: 2 };
+const TIER_NAME = ["read", "write", "destroy"];
+
+async function runCf(callId, tool, args) {
   if (!Array.isArray(args) || args.length === 0 || args.some(badToken)) {
     fail(callId, "CF_OPS_BAD_ARGS", "args must be a non-empty array of plain strings");
+    return;
+  }
+  const cls = classify(args);
+  if (cls > TIER_CEILING[tool]) {
+    fail(callId, "CF_OPS_TIER",
+      `${tool} refuses ${TIER_NAME[cls]}-class argv; use cf_${TIER_NAME[cls]} so the call parks for the matching approval`);
     return;
   }
   const child = spawn("cf", args, {
@@ -108,7 +157,7 @@ process.stdin.on("data", (chunk) => {
       fail(callId, "CF_OPS_UNKNOWN_TOOL", `unknown tool ${tool}`);
       continue;
     }
-    runCf(callId, args);
+    runCf(callId, tool, args);
   }
 });
 process.stdin.on("end", () => {});

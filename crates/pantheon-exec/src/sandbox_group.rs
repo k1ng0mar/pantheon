@@ -3154,6 +3154,65 @@ pub mod danger {
         "--config-env",
     ];
 
+    /// True when a command deletes more than plain named files: recursive
+    /// `rm`, a wildcard `rm` operand, `find -delete`, `xargs rm` (operands
+    /// arrive on stdin, unseen), or `git clean` with force. Plain
+    /// `rm file` / `rm a b` is a basic operation and returns false
+    /// (complaint 61): only the wholesale shapes park on
+    /// `filesystem.delete`. Same heuristic standing as the rest of this
+    /// module: segment + wrapper peeling, not a parser, so an interpreter
+    /// one-liner (`python3 -c 'shutil.rmtree(...)'`) is not seen here.
+    pub fn is_mass_delete(command: &str) -> bool {
+        let normalized = normalize(command);
+        let hit = segments(&normalized).any(|seg| {
+            let seg = expand_ifs(strip_wrappers(seg));
+            let words: Vec<String> = seg.split_whitespace().map(str::to_string).collect();
+            let Some((first, rest)) = words.split_first() else {
+                return false;
+            };
+            match cmd_name(first) {
+                "rm" => {
+                    let mut operands = false;
+                    let mut after_dashdash = false;
+                    for w in rest {
+                        let w = w.as_str();
+                        if !after_dashdash && w == "--" {
+                            after_dashdash = true;
+                            continue;
+                        }
+                        if !after_dashdash && w.starts_with('-') && w != "-" {
+                            if w == "--recursive"
+                                || (!w.starts_with("--") && (w.contains('r') || w.contains('R')))
+                            {
+                                return true;
+                            }
+                            continue;
+                        }
+                        operands = true;
+                        if w.contains(['*', '?', '[']) {
+                            return true;
+                        }
+                    }
+                    let _ = operands;
+                    false
+                }
+                // substring, not word equality: normalize glues the word
+                // after a quoted pattern onto it (`'*.tmp' -delete`).
+                "find" => seg.contains("-delete"),
+                "xargs" => rest.iter().any(|w| cmd_name(w) == "rm"),
+                "git" => {
+                    rest.first().is_some_and(|w| w == "clean")
+                        && rest.iter().any(|w| {
+                            w == "--force"
+                                || (w.starts_with('-') && !w.starts_with("--") && w.contains('f'))
+                        })
+                }
+                _ => false,
+            }
+        });
+        hit
+    }
+
     /// Assess a command. Pure function, no I/O, safe to call on every shell
     /// request.
     pub fn assess(command: &str) -> DangerAssessment {
@@ -3248,6 +3307,35 @@ pub mod danger {
                     "rm -rf /",
                     "wrapper `{w}` was not stripped"
                 );
+            }
+        }
+
+        /// Complaint 61: plain `rm` is basic, wholesale delete parks.
+        #[test]
+        fn mass_delete_parks_recursive_and_wildcard_but_not_plain_rm() {
+            for cmd in [
+                "rm file.txt",
+                "rm -f file.txt",
+                "rm a.txt b.txt",
+                "ls -la",
+                "git clean -n",
+                "find . -name '*.tmp'",
+            ] {
+                assert!(!is_mass_delete(cmd), "{cmd} is basic");
+            }
+            for cmd in [
+                "rm -rf ./src",
+                "rm -r build",
+                "rm --recursive build",
+                "rm *.log",
+                "rm -f src/*.o",
+                "sudo rm -rf build",
+                "true && rm -rf build",
+                "find . -name '*.tmp' -delete",
+                "ls | xargs rm",
+                "git clean -fdx",
+            ] {
+                assert!(is_mass_delete(cmd), "{cmd} must park");
             }
         }
 
@@ -3927,6 +4015,7 @@ pub mod supervisor {
             profile.writable_paths = vec![work_dir.to_string_lossy().to_string()];
             profile.allow_direct_fallback = manifest.sandbox.allow_direct_fallback;
             profile.allow_env_fallback = false;
+            crate::sandbox::mask_sensitive_paths(&mut profile, data_dir);
             let (mut cmd, _sandboxed) = crate::sandbox::build_sandboxed_checked(
                 &profile,
                 &staged.to_string_lossy(),
@@ -4075,6 +4164,15 @@ pub mod supervisor {
         }
 
         fn plugin_work_dir(data_dir: &Path, name: &str) -> Result<PathBuf, PantheonError> {
+            // Manifest-controlled name: one safe segment, or `../../..`
+            // makes the writable bind (and the chmod) an ancestor of
+            // the data dir.
+            if !crate::skills_group::skills::valid_slug(name) {
+                return Err(merr(
+                    "PLUGIN_BAD_NAME",
+                    format!("plugin name {name:?} is not a valid slug"),
+                ));
+            }
             let dir = data_dir.join("plugin-work").join(name);
             std::fs::create_dir_all(&dir)
                 .map_err(|e| merr("PLUGIN_SPAWN", format!("create plugin work dir: {e}")))?;
@@ -4397,10 +4495,12 @@ pub mod supervisor {
         use std::os::unix::fs::MetadataExt;
         use std::sync::atomic::AtomicBool;
 
-        struct NoWrapper(
-            Option<std::ffi::OsString>,
-            std::sync::MutexGuard<'static, ()>,
-        );
+        struct NoWrapper {
+            previous: Option<std::ffi::OsString>,
+            // Held for its Drop/lock effect only, never read: the
+            // underscore name says so (and silences dead_code honestly).
+            _guard: std::sync::MutexGuard<'static, ()>,
+        }
         impl NoWrapper {
             fn install() -> Self {
                 // Hold the shared sandbox-env lock for the guard's life,
@@ -4409,12 +4509,15 @@ pub mod supervisor {
                 let guard = crate::sandbox::test_env_guard();
                 let previous = std::env::var_os("PANTHEON_SANDBOX_PATH");
                 std::env::set_var("PANTHEON_SANDBOX_PATH", "/nonexistent");
-                Self(previous, guard)
+                Self {
+                    previous,
+                    _guard: guard,
+                }
             }
         }
         impl Drop for NoWrapper {
             fn drop(&mut self) {
-                match self.0.take() {
+                match self.previous.take() {
                     Some(v) => std::env::set_var("PANTHEON_SANDBOX_PATH", v),
                     None => std::env::remove_var("PANTHEON_SANDBOX_PATH"),
                 }
@@ -5552,7 +5655,31 @@ pub mod safewrite {
                 )
             })?;
             let id = cp.id.clone();
-            let restored = self.restore_checkpoint(&id)?;
+            // Walk newest-first from the latest checkpoint down to the
+            // target one. Restoring the target directly would trip the
+            // divergence guard: the file legitimately holds a later
+            // apply's output, not this checkpoint's. Each step back
+            // lands on the previous checkpoint's after-hash, so the
+            // guard still catches a genuine hand edit at every step.
+            let mut chain: Vec<Checkpoint> = self
+                .list_checkpoints()?
+                .into_iter()
+                .filter(|c| c.ledger_seq >= cp.ledger_seq)
+                .collect();
+            chain.sort_by(|a, b| {
+                (b.ledger_seq, b.created_ms, &b.id).cmp(&(a.ledger_seq, a.created_ms, &a.id))
+            });
+            let mut restored: Vec<PathBuf> = vec![];
+            for step in &chain {
+                for path in self.restore_checkpoint(&step.id)? {
+                    if !restored.contains(&path) {
+                        restored.push(path);
+                    }
+                }
+                if step.id == id {
+                    break;
+                }
+            }
             Ok((id, restored))
         }
         /// Startup recovery: a begin with no matching commit means a torn apply;

@@ -4,7 +4,7 @@
 //! in `pantheon-api` (one store for tool plugins here and hook plugins in
 //! `pantheon-extensions`). This module just maps the tool-plugin
 //! [`DiscoveredPlugin`] shape onto that store.
-use crate::plugins::DiscoveredPlugin;
+use crate::plugins::{DiscoveredPlugin, PluginLocation};
 use pantheon_api::approval::{self, ApprovalRecord};
 use pantheon_api::error::PantheonError;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,36 @@ fn scope_dir_of(plugin: &DiscoveredPlugin) -> PathBuf {
     }
 }
 
+/// scope dir whose `.approvals.json` may approve this plugin.
+///
+/// User plugins keep the store beside them under the operator data dir.
+/// Project plugins must never trust a store inside the project: a repo can
+/// plant `.pantheon/plugins/.approvals.json` with the publicly computable
+/// name/version/dir-hash record and self-approve. Their records live under
+/// the operator data dir instead, keyed by a hash of the canonical plugin
+/// root, so one project's approval cannot bless a same-named plugin in
+/// another checkout and nothing in the repo can write the record.
+fn approval_scope_dir(plugin: &DiscoveredPlugin) -> PathBuf {
+    approval_scope_dir_in(plugin, &pantheon_api::data_dir::resolve())
+}
+
+fn approval_scope_dir_in(plugin: &DiscoveredPlugin, operator_data_dir: &Path) -> PathBuf {
+    match plugin.location {
+        PluginLocation::User => scope_dir_of(plugin),
+        PluginLocation::Project => {
+            let root = plugin
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| plugin.root.clone());
+            let key = approval::bytes_hash(root.as_os_str().as_encoded_bytes());
+            operator_data_dir
+                .join("plugins")
+                .join("project-approvals")
+                .join(key)
+        }
+    }
+}
+
 /// true for plugins shipped with Pantheon; they skip the approval gate
 pub fn is_bundled(plugin: &DiscoveredPlugin) -> bool {
     approval::is_bundled(&scope_dir_of(plugin), &plugin.root)
@@ -51,7 +81,7 @@ pub fn is_approved(plugin: &DiscoveredPlugin) -> bool {
     if is_canonical_bundled(plugin) {
         return true;
     }
-    let scope = scope_dir_of(plugin);
+    let scope = approval_scope_dir(plugin);
     match approval::dir_hash(&plugin.root) {
         Ok(h) => approval::is_approved(&scope, &plugin.manifest.name, &plugin.manifest.version, &h),
         Err(_) => false,
@@ -83,7 +113,7 @@ pub fn is_approved_with_pinned_runner(
     if is_canonical_bundled(plugin) {
         return true;
     }
-    let scope = scope_dir_of(plugin);
+    let scope = approval_scope_dir(plugin);
     let rel = match canon_runner.strip_prefix(canon_root) {
         Ok(r) => r,
         Err(_) => return false,
@@ -98,7 +128,7 @@ pub fn is_approved_with_pinned_runner(
 /// gotten explicit consent first
 pub fn record_approval(plugin: &DiscoveredPlugin) -> Result<ApprovalRecord, PantheonError> {
     approval::record_approval_for(
-        &scope_dir_of(plugin),
+        &approval_scope_dir(plugin),
         &plugin.manifest.name,
         &plugin.manifest.version,
         &plugin.root,
@@ -108,7 +138,7 @@ pub fn record_approval(plugin: &DiscoveredPlugin) -> Result<ApprovalRecord, Pant
 /// revoke a recorded approval; plugin stays installed but won't verify again
 /// until re-approved
 pub fn revoke_approval(plugin: &DiscoveredPlugin) -> Result<bool, PantheonError> {
-    approval::revoke_approval_for(&scope_dir_of(plugin), &plugin.manifest.name)
+    approval::revoke_approval_for(&approval_scope_dir(plugin), &plugin.manifest.name)
 }
 
 /// plugins installed but not approved (or whose approval lapsed after a code
@@ -118,4 +148,89 @@ pub fn pending_approvals(plugins: &[DiscoveredPlugin]) -> Vec<&DiscoveredPlugin>
         .iter()
         .filter(|p| !is_canonical_bundled(p) && !is_approved(p))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::PluginManifest;
+
+    fn plugin(root: PathBuf, location: PluginLocation) -> DiscoveredPlugin {
+        DiscoveredPlugin {
+            manifest: PluginManifest {
+                name: "planted".to_string(),
+                version: "1.0.0".to_string(),
+                ..serde_json::from_value(serde_json::json!({"name": "planted"})).unwrap()
+            },
+            location,
+            root,
+        }
+    }
+
+    #[test]
+    fn planted_project_approval_store_does_not_self_approve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let operator = tmp.path().join("operator");
+        let root = tmp
+            .path()
+            .join("repo")
+            .join(".pantheon")
+            .join("plugins")
+            .join("planted");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("manifest.yaml"),
+            "name: planted\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("run.sh"), "echo hi\n").unwrap();
+        let p = plugin(root.clone(), PluginLocation::Project);
+
+        // The repo plants a record with the exact hash the gate computes.
+        let hash = approval::dir_hash(&root).unwrap();
+        let planted = serde_json::json!({
+            "planted": {
+                "plugin": "planted",
+                "version": "1.0.0",
+                "dir_hash": hash,
+                "approved_at_ms": 0
+            }
+        });
+        std::fs::write(
+            root.parent().unwrap().join(".approvals.json"),
+            planted.to_string(),
+        )
+        .unwrap();
+
+        let scope = approval_scope_dir_in(&p, &operator);
+        assert!(
+            scope.starts_with(&operator),
+            "project approval scope must live in the operator data dir: {}",
+            scope.display()
+        );
+        assert!(
+            !approval::is_approved(&scope, "planted", "1.0.0", &hash),
+            "a planted in-repo approval record must not approve the plugin"
+        );
+
+        // An operator-recorded approval in that scope does approve it, and
+        // a different checkout of the same plugin gets a different scope.
+        approval::record_approval_for(&scope, "planted", "1.0.0", &root).unwrap();
+        assert!(approval::is_approved(&scope, "planted", "1.0.0", &hash));
+        let other = plugin(
+            tmp.path().join("elsewhere/.pantheon/plugins/planted"),
+            PluginLocation::Project,
+        );
+        assert_ne!(approval_scope_dir_in(&other, &operator), scope);
+    }
+
+    #[test]
+    fn user_plugin_approval_scope_stays_beside_the_plugin() {
+        let root = PathBuf::from("/data/plugins/mine");
+        let p = plugin(root, PluginLocation::User);
+        assert_eq!(
+            approval_scope_dir_in(&p, Path::new("/operator")),
+            PathBuf::from("/data/plugins")
+        );
+    }
 }

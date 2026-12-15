@@ -2341,7 +2341,10 @@ pub mod python_runner {
     use crate::manifest::PluginManifest;
     use pantheon_api::capability::{Capability, Policy};
     use pantheon_api::error::{Layer, PantheonError};
-    use pantheon_exec::sandbox::{build_sandboxed_checked, enforce, Enforcement};
+    use pantheon_exec::sandbox::{
+        build_sandboxed_checked, enforce, mask_sensitive_paths, profile_for, Enforcement,
+        SandboxLevel,
+    };
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -2796,8 +2799,14 @@ print(json.dumps(result))
                     ))
                 }
             },
-            // No policy, or an already-authorized bundled plugin: no extra
-            // spawn gate (the same behaviour as before the policy bridge).
+            // Bundled and already enabled: no approval gate, but the
+            // spawn still runs inside the same VeryHigh boundary as a
+            // third-party hook. Shipped bytes are verified, yet a shipped
+            // hook bug must not mean unsandboxed host access with the
+            // data dir handed over.
+            Some(_) if plugin.bundled => Some(profile_for(SandboxLevel::VeryHigh)),
+            // No policy configured (standalone/operator-direct use): no
+            // spawn gate, as before.
             _ => None,
         };
         // Plugin and hook spawns never honor the ambient env fallback:
@@ -2809,6 +2818,25 @@ print(json.dumps(result))
         // this off at spawn; hooks get the same treatment here.
         if let Some(p) = profile.as_mut() {
             p.allow_env_fallback = false;
+            // Mask credential locations inside the boundary, like shell
+            // and skill spawns. The plugin dir itself is the cwd, which
+            // the runner binds back read-only; the rest of the data dir
+            // and home credential stores stay hidden.
+            let data_dir = cfg
+                .data_dir
+                .clone()
+                .unwrap_or_else(pantheon_api::data_dir::resolve);
+            mask_sensitive_paths(p, &data_dir);
+            if plugin.bundled {
+                // The one data-dir write shipped hooks make: learnings
+                // under `<data_dir>/.learnings`. Bind exactly that dir
+                // writable so masking the data dir does not break it.
+                let learnings = data_dir.join(".learnings");
+                if std::fs::create_dir_all(&learnings).is_ok() {
+                    p.writable_paths
+                        .push(learnings.to_string_lossy().into_owned());
+                }
+            }
         }
         let arg_dir = {
             // Re-verify immediately before spawn: canonicalize, prove

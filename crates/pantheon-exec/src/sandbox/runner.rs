@@ -206,6 +206,21 @@ pub fn build_sandboxed(
     args: &[&str],
     cwd: &str,
 ) -> Command {
+    // Mask credential locations on every namespace spawn, here at the
+    // one builder all paths share, so a caller that forgets
+    // `mask_sensitive_paths` (plugin/MCP/hook/LSP historically did)
+    // cannot leave the data dir and home credential stores readable
+    // through the read-only root bind. The program file, cwd and
+    // declared writable paths are bound back by `push_hidden_masks`
+    // and the writable binds below, so basic operation is preserved.
+    let mut owned_profile;
+    let profile = if profile.boundary == super::ExecutionBoundary::InProcess {
+        profile
+    } else {
+        owned_profile = profile.clone();
+        super::mask_sensitive_paths(&mut owned_profile, &pantheon_api::data_dir::resolve());
+        &owned_profile
+    };
     // VeryHigh's seccomp program, staged for bwrap's `--seccomp FD`
     // (applied to the payload, not the wrapper). When it is wanted and
     // cannot be staged, the strict boundary builds unwrapped, so the
@@ -313,7 +328,7 @@ pub fn build_sandboxed(
                 cmd.arg("--tmpfs").arg("/tmp");
                 cmd.arg("--tmpfs").arg("/var/tmp");
 
-                push_hidden_masks(&mut cmd, profile, cwd);
+                push_hidden_masks(&mut cmd, profile, cwd, program);
 
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
@@ -373,7 +388,7 @@ pub fn build_sandboxed(
                     .arg("/proc")
                     .arg("--tmpfs")
                     .arg("/tmp");
-                push_hidden_masks(&mut cmd, profile, cwd);
+                push_hidden_masks(&mut cmd, profile, cwd, program);
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
                 }
@@ -469,6 +484,9 @@ fn docker_command(
     image: &str,
     extra_env: &[(String, String)],
 ) -> Option<Command> {
+    if !super::terminal::valid_docker_image(image) {
+        return None;
+    }
     let docker = find_binary("docker")?;
     let mut cmd = Command::new(docker);
     cmd.arg("run").arg("--rm");
@@ -519,6 +537,9 @@ fn ssh_command(
     extra_env: &[(String, String)],
 ) -> Option<Command> {
     use super::terminal::shell_quote;
+    if !super::terminal::valid_ssh_host(host) {
+        return None;
+    }
     let ssh = find_binary("ssh")?;
     let mut remote = format!("cd {} &&", shell_quote(cwd));
     for (k, v) in extra_env {
@@ -746,7 +767,7 @@ fn build_sandboxed_checked_with_env(
 /// still works; writable binds come after this and re-expose their own
 /// paths. Paths are canonicalized so a symlinked `~/.ssh` masks its real
 /// target.
-fn push_hidden_masks(cmd: &mut Command, profile: &SandboxProfile, cwd: &str) {
+fn push_hidden_masks(cmd: &mut Command, profile: &SandboxProfile, cwd: &str, program: &str) {
     let mut masked_dirs: Vec<std::path::PathBuf> = Vec::new();
     for hidden in &profile.hidden_paths {
         let path = std::path::Path::new(hidden);
@@ -764,6 +785,16 @@ fn push_hidden_masks(cmd: &mut Command, profile: &SandboxProfile, cwd: &str) {
             masked_dirs.push(real);
         } else {
             cmd.arg("--ro-bind").arg("/dev/null").arg(&real);
+        }
+    }
+    // The program itself is operator-chosen (a staged plugin runner
+    // under the data dir, an MCP server binary), never model input, so
+    // when it lives under a masked directory that one file is bound back
+    // read-only; everything around it stays hidden. Arguments are not
+    // re-bound: on some paths they are model-influenced.
+    if let Ok(program_real) = std::fs::canonicalize(program) {
+        if program_real.is_file() && masked_dirs.iter().any(|d| program_real.starts_with(d)) {
+            cmd.arg("--ro-bind").arg(&program_real).arg(&program_real);
         }
     }
     let cwd_real = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.into());
@@ -1208,7 +1239,7 @@ struct ProbeResult {
 /// command before it runs, so [`run_sandboxed`] fails closed (or takes
 /// the opt-in direct fallback) instead of running each command
 /// un-isolated.
-fn wrapper_initializes(profile: &SandboxProfile, cwd: &str) -> bool {
+pub(crate) fn wrapper_initializes(profile: &SandboxProfile, cwd: &str) -> bool {
     wrapper_probe(profile, cwd).ok
 }
 
@@ -1353,6 +1384,15 @@ fn probe_wrapper(profile: &SandboxProfile, cwd: &str) -> ProbeResult {
 /// invisible. The profile flag is silent because it is explicit in code.
 fn direct_fallback_allowed(profile: &SandboxProfile) -> bool {
     if profile.allow_direct_fallback {
+        return true;
+    }
+    // The operator's explicit `direct` backend choice propagates to
+    // every spawn, not only shell: plugins, MCP servers, hooks and
+    // skill exec were dead without bwrap even after that opt-in
+    // (audit B). It is checked before the env gate because plugin/MCP
+    // profiles set `allow_env_fallback = false` to ignore the env var;
+    // a configured backend is not the env var.
+    if super::terminal::terminal_config().0 == super::terminal::TerminalBackend::Direct {
         return true;
     }
     if !profile.allow_env_fallback {
@@ -1703,6 +1743,43 @@ mod sandbox_escape_tests {
     /// must announce itself exactly once per process. This module never
     /// sets the real env var (other tests rely on the fail-closed
     /// default), which is why the env half is a pure function here.
+    /// A caller that forgets `mask_sensitive_paths` still gets masking:
+    /// the builder fills it in, so plugin/MCP/hook/LSP spawns cannot read
+    /// credential stores through the read-only root bind.
+    #[test]
+    fn builder_masks_sensitive_paths_even_when_profile_forgets() {
+        if find_binary("bwrap").is_none() {
+            return;
+        }
+        let _guard = crate::sandbox::test_env_guard();
+        let home = std::env::temp_dir().join(format!(
+            "pantheon-sb-mask-home-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let saved_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        let profile = SandboxLevel::High.profile();
+        assert!(profile.hidden_paths.is_empty());
+        let cmd = build_sandboxed(&profile, "/bin/true", &[], "/tmp");
+        match saved_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let ssh = std::fs::canonicalize(home.join(".ssh")).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == ssh.to_string_lossy()),
+            "~/.ssh must be masked by the builder: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn env_var_fallback_opt_in_is_flagged_once() {
         // Shares ENV_FALLBACK_WARNED with the once-primitive test below.
@@ -2205,7 +2282,10 @@ mod sandbox_escape_tests {
             err.to_string().contains("SANDBOX_UNAVAILABLE"),
             "expected SANDBOX_UNAVAILABLE, got: {err}"
         );
-        assert!(err.to_string().contains("no SSH host"), "got: {err}");
+        assert!(
+            err.to_string().contains("no valid SSH host configured"),
+            "got: {err}"
+        );
     }
 
     #[test]

@@ -12,8 +12,10 @@
  * Exit code 1 if the scan finds any FAIL. Warnings never fail the run.
  *
  * Uses the installed Chrome (so SF Pro and New York render as on a Mac) via
- * playwright-core, resolved from the cwd first, then from this skill folder.
- * If neither has it, ask the operator first, then run `npm install` in this
+ * playwright-core, resolved only from this skill folder's own pinned copy.
+ * The cwd is the project being rendered, which is untrusted: loading a
+ * dependency from there would run project code in this process.
+ * If it is missing, ask the operator first, then run `npm ci` in this
  * skill folder: it installs the pinned playwright-core 1.64.0.
  */
 import fs from "node:fs";
@@ -22,12 +24,21 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const skill = path.join(here, "..");
 let chromium;
-for (const base of [process.cwd(), path.join(here, "..")]) {
-  try { ({ chromium } = createRequire(path.join(base, "package.json"))("playwright-core")); break; } catch {}
-}
+try {
+  const req = createRequire(path.join(skill, "package.json"));
+  // Resolve first and prove the copy is the skill folder's own: Node's
+  // resolution walks up parent directories, so a bare require could land
+  // in a node_modules above the skill (or in the project, via a symlink).
+  const resolved = fs.realpathSync(req.resolve("playwright-core"));
+  const pinned = fs.realpathSync(path.join(skill, "node_modules", "playwright-core"));
+  if (resolved === pinned || resolved.startsWith(pinned + path.sep)) {
+    ({ chromium } = req(resolved));
+  }
+} catch {}
 if (!chromium) {
-  console.error("playwright-core not found. Ask the operator first, then run `npm install` in " + path.join(here, "..") + " (installs the pinned playwright-core 1.64.0), or in your project.");
+  console.error("playwright-core not found in the skill folder. Ask the operator first, then run `npm ci` in " + skill + " (installs the pinned playwright-core 1.64.0).");
   process.exit(2);
 }
 

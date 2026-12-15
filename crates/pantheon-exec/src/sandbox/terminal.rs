@@ -193,7 +193,7 @@ impl TerminalProfile {
         }
     }
 
-    /// One line for the setup wizard, in the project's wording.
+    /// One line for the setup wizard.
     pub fn description(&self) -> &'static str {
         match self {
             Self::Restricted => "read-only, loopback only",
@@ -270,6 +270,20 @@ pub fn terminal_config_full() -> (TerminalBackend, TerminalProfile, TerminalSett
     {
         settings.ssh_port = Some(port);
     }
+    // Option-injection guard, applied to every source (env and config):
+    // the host and image travel as bare argv words to `ssh`/`docker run`,
+    // so a leading dash would be parsed as a flag (`-oProxyCommand=...`
+    // runs a local command). An invalid host is dropped (the ssh backend
+    // then fails closed with no host); an invalid image falls back to
+    // the default. The spawn builders re-check, defence in depth.
+    if let Some(host) = &settings.ssh_host {
+        if !valid_ssh_host(host) {
+            settings.ssh_host = None;
+        }
+    }
+    if !valid_docker_image(&settings.docker_image) {
+        settings.docker_image = TerminalSettings::default().docker_image;
+    }
     (
         backend
             .or(configured.as_ref().map(|c| c.0))
@@ -279,6 +293,27 @@ pub fn terminal_config_full() -> (TerminalBackend, TerminalProfile, TerminalSett
             .unwrap_or_default(),
         settings,
     )
+}
+
+/// An ssh destination that cannot be read as an option: no leading dash,
+/// no whitespace or control characters, only the characters a
+/// `user@host`, host alias, or `[ipv6]` destination uses.
+pub fn valid_ssh_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | ':' | '[' | ']' | '%')
+        })
+}
+
+/// A docker image reference that cannot be read as a `docker run` flag:
+/// no leading dash, no whitespace or control characters.
+pub fn valid_docker_image(image: &str) -> bool {
+    !image.is_empty()
+        && !image.starts_with('-')
+        && image
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '@'))
 }
 
 /// Whether a backend is a sandbox backend: bubblewrap, docker and ssh
@@ -463,15 +498,32 @@ pub fn probe_bubblewrap() -> BubblewrapProbe {
     } else {
         None
     };
+    // Mirror the real Container boundary (runner.rs): --proc/--dev/
+    // tmpfs mounts and the pid/cgroup/uts/ipc namespaces. The old
+    // probe only unshared the user namespace, so it passed on hosts
+    // where a real Execute then died mounting proc (complaint 56).
     let Some((started, output)) = run_with_timeout(
         "bwrap",
         &[
-            "--unshare-user",
-            "--cap-drop",
-            "ALL",
+            "--die-with-parent",
             "--ro-bind",
             "/",
             "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/var/tmp",
+            "--unshare-user",
+            "--cap-drop",
+            "ALL",
+            "--unshare-pid",
+            "--unshare-cgroup",
+            "--unshare-uts",
+            "--unshare-ipc",
             "--",
             "/bin/true",
         ],
@@ -540,6 +592,12 @@ pub struct BackendProbe {
 /// a missing image is a failure, not a silent pull, so setup never
 /// starts a multi-hundred-megabyte download the operator did not ask for.
 pub fn probe_docker(image: &str) -> BackendProbe {
+    if !valid_docker_image(image) {
+        return BackendProbe {
+            ok: false,
+            reason: format!("docker image {image:?} is not a valid image reference."),
+        };
+    }
     let Some(docker) = super::runner::find_binary("docker") else {
         return BackendProbe {
             ok: false,
@@ -583,11 +641,11 @@ pub fn probe_docker(image: &str) -> BackendProbe {
 /// prompt ever: a host that needs one fails here with the fix, instead
 /// of hanging the wizard.
 pub fn probe_ssh(host: Option<&str>, port: Option<u16>) -> BackendProbe {
-    let Some(host) = host.filter(|h| !h.trim().is_empty()) else {
+    let Some(host) = host.filter(|h| valid_ssh_host(h)) else {
         return BackendProbe {
             ok: false,
-            reason: "no SSH host configured. Set [sandbox] ssh_host (user@host) in \
-                 setup, or choose another backend."
+            reason: "no valid SSH host configured. Set [sandbox] ssh_host (user@host) \
+                 in setup, or choose another backend."
                 .to_string(),
         };
     };
@@ -716,6 +774,23 @@ pub fn check_remote_backend() -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_host_and_docker_image_reject_option_injection() {
+        assert!(valid_ssh_host("user@host.example"));
+        assert!(valid_ssh_host("my-alias"));
+        assert!(valid_ssh_host("user@[::1]"));
+        assert!(!valid_ssh_host("-oProxyCommand=evil"));
+        assert!(!valid_ssh_host("-luser"));
+        assert!(!valid_ssh_host("host name"));
+        assert!(!valid_ssh_host(""));
+        assert!(valid_docker_image("ubuntu:24.04"));
+        assert!(valid_docker_image("ghcr.io/owner/image@sha256:abc123"));
+        assert!(!valid_docker_image("--privileged"));
+        assert!(!valid_docker_image("-v/:/host"));
+        assert!(!valid_docker_image("image name"));
+        assert!(!valid_docker_image(""));
+    }
 
     // These tests mutate process env and the session-applied config, so
     // they run one at a time under one lock. Other tests never touch
@@ -938,7 +1013,7 @@ mod tests {
         let no_host = probe_ssh(None, None);
         assert!(!no_host.ok);
         assert!(
-            no_host.reason.contains("no SSH host configured"),
+            no_host.reason.contains("no valid SSH host configured"),
             "{}",
             no_host.reason
         );

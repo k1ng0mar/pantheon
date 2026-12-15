@@ -1,6 +1,6 @@
 # ai-slop-tells
 
-The owner's list of habits that mark generated work, used as a rejection
+A list of habits that mark generated work, used as a rejection
 checklist before shipping prose, UI copy, or a design deliverable.
 
 ## Licence

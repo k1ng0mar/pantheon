@@ -31,7 +31,16 @@ console.log(`Web Designer doctor · ${os.type()} ${os.release()} · node ${proce
 const major = +process.versions.node.split(".")[0];
 say(major >= 18, `Node ${process.versions.node}${major >= 18 ? "" : " (need 18 or newer: https://nodejs.org)"}`);
 
-const load = () => { try { return createRequire(path.join(SKILL, "package.json"))("playwright-core"); } catch { return null; } };
+// Only the skill folder's own pinned copy, never a node_modules found by
+// walking up from it (the cwd/project is untrusted input here).
+const load = () => {
+  try {
+    const req = createRequire(path.join(SKILL, "package.json"));
+    const resolved = fs.realpathSync(req.resolve("playwright-core"));
+    const pinned = fs.realpathSync(path.join(SKILL, "node_modules", "playwright-core"));
+    return resolved === pinned || resolved.startsWith(pinned + path.sep) ? req(resolved) : null;
+  } catch { return null; }
+};
 let pw = load();
 
 // --fix downloads and installs software. That is the operator's call, so
@@ -49,7 +58,7 @@ if (FIX && !YES && !(await confirm("\ndoctor --fix will download and install sof
   FIX = false;
   ENGINES = false;
 }
-if (!pw && FIX) { run("npm", ["install", "--no-audit", "--no-fund"]); pw = load(); }
+if (!pw && FIX) { run("npm", ["ci", "--no-audit", "--no-fund"]); pw = load(); }
 say(!!pw, pw ? "playwright-core installed" : `playwright-core missing. Run: node "${path.join(SKILL, "scripts", "doctor.mjs")}" --fix`);
 if (!pw) process.exit(1);
 
@@ -58,17 +67,21 @@ const found = [];
 for (const [label, opts] of [["Google Chrome", { channel: "chrome" }], ["Microsoft Edge", { channel: "msedge" }], ["Playwright Chromium", {}]]) {
   if (await tryLaunch(pw.chromium, opts)) found.push(label);
 }
+// Browser downloads go through the skill folder's own pinned
+// playwright-core CLI, never `npx playwright-core` (unpinned, and npx
+// resolution can land in the untrusted project).
+const pwCli = path.join(SKILL, "node_modules", "playwright-core", "cli.js");
+const pwInstall = (...browsers) => run(process.execPath, [pwCli, "install", ...browsers]);
 if (!found.length && FIX) {
-  const args = ["playwright-core", "install", "chromium"];
-  if (process.platform === "linux") console.log("  On Linux, if Chromium then fails to start, installing its system dependencies needs sudo and is the operator's call: run `npx playwright-core install-deps chromium` yourself if you want it.");
-  run("npx", ["--yes", ...args]);
+  if (process.platform === "linux") console.log(`  On Linux, if Chromium then fails to start, installing its system dependencies needs sudo and is the operator's call: run \`node "${pwCli}" install-deps chromium\` yourself if you want it.`);
+  pwInstall("chromium");
   if (await tryLaunch(pw.chromium, {})) found.push("Playwright Chromium");
 }
 say(found.length > 0, found.length ? `Chromium-family browser: ${found.join(", ")}` : "No Chrome, Edge or Chromium could start. Install Google Chrome, or run doctor.mjs --fix");
 
 // The video recorder (record.mjs) needs Playwright's small ffmpeg build.
-if (FIX) run("npx", ["--yes", "playwright-core", "install", "ffmpeg"]);
-if (ENGINES) run("npx", ["--yes", "playwright-core", "install", "firefox", "webkit"]);
+if (FIX) pwInstall("ffmpeg");
+if (ENGINES) pwInstall("firefox", "webkit");
 for (const [name, type] of [["Firefox", pw.firefox], ["WebKit (Safari)", pw.webkit]]) {
   const has = await tryLaunch(type, {});
   console.log(`  ${has ? "ok  " : "--  "}  ${name}${has ? "" : " not installed (optional, for the matrix: doctor.mjs --engines)"}`);

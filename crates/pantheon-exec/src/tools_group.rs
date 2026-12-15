@@ -172,12 +172,207 @@ pub mod cloudflare {
     /// are not verbs. Flags and their values are skipped first. Unknown
     /// operations classify Destroy: fail closed.
     pub fn classify(cmd: &str) -> CfOp {
-        let argv = split_argv(cmd);
-        // argv[0] must be `cf` for this classification to apply at all; the
-        // caller guarantees that, but a defensive check keeps this pure.
-        if argv.first().map(|a| a.as_str()) != Some("cf") {
-            return CfOp::Destroy;
+        // Compound shell: every segment is classified and the strictest
+        // wins, so `cf help x; cf kv namespace delete y` is Destroy,
+        // never Read. No cf segment at all stays Destroy (fail closed
+        // for direct callers); `classify_shell` is the None-returning
+        // form the shell hooks use.
+        classify_shell(cmd).unwrap_or(CfOp::Destroy)
+    }
+
+    /// Classify a whole shell command line: segment on operators,
+    /// classify each segment that actually invokes `cf` (leading,
+    /// wrapped, pathed, after a shell keyword, via `xargs`, or inside
+    /// a `-c` string / substitution), strictest wins. `None` when no
+    /// segment invokes `cf` - a `cf` word in argument position
+    /// (`echo cf workers delete`) is not an invocation.
+    pub fn classify_shell(cmd: &str) -> Option<CfOp> {
+        classify_shell_vars(cmd, &mut std::collections::HashMap::new())
+    }
+
+    /// [`classify_shell`] with shell variables tracked across
+    /// segments, so `C=cf; $C workers delete x` resolves the command
+    /// word the shell would actually run.
+    fn classify_shell_vars(
+        cmd: &str,
+        vars: &mut std::collections::HashMap<String, String>,
+    ) -> Option<CfOp> {
+        let mut strictest: Option<CfOp> = None;
+        for segment in split_segments(cmd) {
+            if let Some(op) = classify_segment(&segment, vars) {
+                strictest = Some(match (strictest, op) {
+                    (None, op) => op,
+                    (Some(CfOp::Destroy), _) | (_, CfOp::Destroy) => CfOp::Destroy,
+                    (Some(CfOp::Write), _) | (_, CfOp::Write) => CfOp::Write,
+                    (Some(CfOp::Read), CfOp::Read) => CfOp::Read,
+                });
+            }
         }
+        strictest
+    }
+
+    /// Split a shell line on top-level operators (`;`, `&`, `|`,
+    /// newline, parentheses, backticks, `$(...)`), respecting quotes.
+    /// A substitution inside double quotes still executes, so `$(` and
+    /// backticks split there too; inside single quotes nothing does.
+    fn split_segments(cmd: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let chars: Vec<char> = cmd.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if escaped {
+                cur.push(c);
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if c == '\\' && quote != Some('\'') {
+                cur.push(c);
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            // Command substitution executes even inside double quotes.
+            if quote != Some('\'') && ((c == '$' && chars.get(i + 1) == Some(&'(')) || c == '`') {
+                out.push(std::mem::take(&mut cur));
+                i += if c == '$' { 2 } else { 1 };
+                continue;
+            }
+            match quote {
+                Some(q) => {
+                    cur.push(c);
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '\'' | '"' => {
+                        quote = Some(c);
+                        cur.push(c);
+                    }
+                    ';' | '&' | '|' | '\n' | '(' | ')' => {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                    _ => cur.push(c),
+                },
+            }
+            i += 1;
+        }
+        out.push(cur);
+        out
+    }
+
+    fn is_cf_word(tok: &str) -> bool {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        base == "cf" || base == "cf.exe"
+    }
+
+    /// `NAME=value` with a valid shell name (any case), split at `=`.
+    fn assignment(tok: &str) -> Option<(&str, &str)> {
+        let (name, value) = tok.split_once('=')?;
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        valid.then_some((name, value))
+    }
+
+    /// Classify one shell segment, or `None` when it does not invoke cf.
+    fn classify_segment(
+        segment: &str,
+        vars: &mut std::collections::HashMap<String, String>,
+    ) -> Option<CfOp> {
+        let argv = split_argv(segment);
+        // Shell keywords / grouping that precede the real command word.
+        let mut start = 0;
+        while argv.get(start).is_some_and(|t| {
+            matches!(
+                t.as_str(),
+                "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "{" | "}"
+            )
+        }) {
+            start += 1;
+        }
+        let argv = &argv[start..];
+        if argv.is_empty() {
+            return None;
+        }
+        // A segment of pure assignments (optionally via export/declare
+        // and friends) records variables for later segments:
+        // `C=cf; $C workers delete x` is a cf invocation.
+        let assign_words: &[String] = match argv[0].as_str() {
+            "export" | "declare" | "local" | "typeset" | "readonly" => {
+                let rest: Vec<&String> = argv[1..].iter().filter(|t| !t.starts_with('-')).collect();
+                if !rest.is_empty() && rest.iter().all(|t| assignment(t).is_some()) {
+                    for tok in rest {
+                        let (name, value) = assignment(tok).expect("checked");
+                        vars.insert(name.to_string(), value.to_string());
+                    }
+                    return None;
+                }
+                argv
+            }
+            _ => argv,
+        };
+        if assign_words.iter().all(|t| assignment(t).is_some()) {
+            for tok in assign_words {
+                let (name, value) = assignment(tok).expect("checked");
+                vars.insert(name.to_string(), value.to_string());
+            }
+            return None;
+        }
+        // `sh -c '<command>'` (also `-lc`, `su -c`): the quoted string
+        // is a command line of its own (split_argv already unquoted
+        // it into words). `eval` likewise re-parses its arguments.
+        let base = argv[0].rsplit('/').next().unwrap_or(&argv[0]);
+        if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "su") {
+            if let Some(pos) = argv
+                .iter()
+                .position(|t| t.starts_with('-') && !t.starts_with("--") && t[1..].contains('c'))
+            {
+                if pos + 1 < argv.len() {
+                    return classify_shell_vars(&argv[pos + 1..].join(" "), vars);
+                }
+            }
+            if base != "su" {
+                return None;
+            }
+        }
+        if base == "eval" && argv.len() > 1 {
+            return classify_shell_vars(&argv[1..].join(" "), vars);
+        }
+        // `xargs [flags] cf ...` really does run cf, with stdin words
+        // appended: classify the cf argv that is present.
+        if base == "xargs" {
+            if let Some(pos) = argv.iter().position(|t| is_cf_word(t)) {
+                return Some(classify_argv(&argv[pos..]));
+            }
+            return None;
+        }
+        let peeled = peel_to_command(argv, vars);
+        if peeled.first().is_some_and(|t| is_cf_word(t)) {
+            return Some(classify_argv(&peeled));
+        }
+        None
+    }
+
+    /// Classify a cf argv given as separate tokens (the cf-ops plugin
+    /// path): `args` is everything after the `cf` word. No shell
+    /// joining, so a token cannot smuggle operators into the parse.
+    pub fn classify_argv_tokens(args: &[String]) -> CfOp {
+        let mut argv = vec!["cf".to_string()];
+        argv.extend(args.iter().cloned());
+        classify_argv(&argv)
+    }
+
+    /// Classify one cf argv (argv[0] is the cf word, possibly pathed).
+    fn classify_argv(argv: &[String]) -> CfOp {
         // Skip global flags and their values so `cf -z zone.com dns records
         // list` reads the verb path, not the flag values.
         let mut path: Vec<String> = Vec::new();
@@ -268,91 +463,205 @@ pub mod cloudflare {
             .any(|p| WRITE_PRODUCTS.contains(&p.to_ascii_lowercase().as_str()))
     }
 
-    /// True when the command line is a `cf` invocation this module handles.
+    /// True when any segment of the command line invokes `cf`.
     pub fn is_cf_command(cmd: &str) -> bool {
-        let argv = split_argv(cmd);
-        peel_to_command(&argv).first().map(|a| a.as_str()) == Some("cf")
+        classify_shell(cmd).is_some()
     }
 
-    /// Wrappers whose next word is the command.
+    /// Wrappers whose next non-flag word is the command. Their own
+    /// flags (and flag values) must be skipped too: peeling only the
+    /// wrapper word leaves `env -i cf ...` / `sudo -n cf ...` /
+    /// `command -p cf ...` / `exec -a name cf ...` unclassified.
     const FLAG_ONLY_WRAPPERS: &[&str] = &[
-        "sudo", "env", "nohup", "setsid", "time", "builtin", "command", "exec",
+        "sudo", "env", "nohup", "setsid", "time", "builtin", "command", "exec", "runuser",
     ];
 
     /// Wrappers that take flags (some with values) and then one operand
     /// before the command.
     const OPERAND_WRAPPERS: &[&str] = &["timeout", "nice", "stdbuf"];
 
-    /// Flags that consume the following word as their value.
-    const VALUE_FLAGS: &[&str] = &[
-        "-n",
-        "--adjustment",
-        "-o",
-        "--output",
-        "-i",
-        "--input",
-        "-e",
-        "--error",
-    ];
+    /// Short flags that consume the following word as their value,
+    /// per wrapper. Combined forms (`env -iu NAME`, `sudo -nu root`)
+    /// consume it when the value flag is last.
+    fn wrapper_value_flags(wrapper: &str) -> &'static str {
+        match wrapper {
+            // env -u NAME, -C dir, -S string, --unset/--chdir/--split-string
+            "env" => "uCS",
+            // sudo -u/-g/-h/-p/-C/-T/-D/-R/-U value
+            "sudo" | "runuser" => "ughpCTDRU",
+            // exec -a name
+            "exec" => "a",
+            // timeout -k/-s value; nice -n value; stdbuf -i/-o/-e value
+            "timeout" => "ks",
+            "nice" => "n",
+            "stdbuf" => "ioe",
+            _ => "",
+        }
+    }
 
-    /// Drop leading wrappers and assignments so the caller sees the real command
-    /// word.
+    fn wrapper_long_value_flags(wrapper: &str) -> &'static [&'static str] {
+        match wrapper {
+            "env" => &["--unset", "--chdir", "--split-string"],
+            "sudo" => &[
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--command-timeout",
+                "--chdir",
+                "--chroot",
+                "--other-user",
+            ],
+            "timeout" => &["--kill-after", "--signal"],
+            "nice" => &["--adjustment"],
+            "stdbuf" => &["--input", "--output", "--error"],
+            _ => &[],
+        }
+    }
+
+    /// Skip one wrapper's flags at the head of `rest`. Returns false
+    /// when the flags mean nothing executes (`command -v cf` only
+    /// prints a path). `env -S '<string>'` splices its split string
+    /// in as the command words.
+    fn skip_wrapper_flags(wrapper: &str, rest: &mut Vec<String>) -> bool {
+        let value_letters = wrapper_value_flags(wrapper);
+        while let Some(flag) = rest.first().cloned() {
+            if flag == "--" {
+                rest.remove(0);
+                break;
+            }
+            if !flag.starts_with('-') || flag == "-" {
+                break;
+            }
+            // `command -v/-V` is a lookup, not an execution.
+            if wrapper == "command"
+                && !flag.starts_with("--")
+                && flag[1..].chars().any(|c| c == 'v' || c == 'V')
+            {
+                return false;
+            }
+            if let Some((name, value)) = flag.split_once('=') {
+                rest.remove(0);
+                if wrapper == "env" && name == "--split-string" {
+                    let mut spliced = split_argv(value);
+                    spliced.append(rest);
+                    *rest = spliced;
+                    break;
+                }
+                continue;
+            }
+            let takes_value = wrapper_long_value_flags(wrapper).contains(&flag.as_str())
+                || (!flag.starts_with("--")
+                    && flag.len() >= 2
+                    && flag[1..]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| value_letters.contains(c)));
+            rest.remove(0);
+            if takes_value {
+                if rest.is_empty() {
+                    break;
+                }
+                let value = rest.remove(0);
+                if wrapper == "env"
+                    && (flag == "-S"
+                        || flag == "--split-string"
+                        || (!flag.starts_with("--") && flag.ends_with('S')))
+                {
+                    let mut spliced = split_argv(&value);
+                    spliced.append(rest);
+                    *rest = spliced;
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// Drop leading wrappers, assignments and variable command words
+    /// so the caller sees the real command word.
     ///
     /// This must agree with the wrapper table in `sandbox_group`: when the two
     /// disagree, a wrapped command slips past classification. Peeling only
     /// `env`/`sudo`/`nohup` misses `timeout 30 cf workers delete`, so the destroy
     /// classification never runs, no `cloudflare.destroy` capability is required,
     /// and the delete proceeds unattended under the coder policy. Same for `setsid`,
-    /// `exec`, `command`, and `nice -n 5`.
-    fn peel_to_command(argv: &[String]) -> Vec<String> {
+    /// `exec`, `command`, and `nice -n 5` - and for flag-carrying forms
+    /// (`env -i`, `sudo -n`, `command -p`, `exec -a name`), `coproc`,
+    /// and a command word held in a variable (`C=cf; $C ...`).
+    fn peel_to_command(
+        argv: &[String],
+        vars: &std::collections::HashMap<String, String>,
+    ) -> Vec<String> {
         let mut rest = argv.to_vec();
         loop {
             let Some(first) = rest.first().cloned() else {
                 return Vec::new();
             };
-            // Uppercase-only `NAME=value` assignments. A bare `=` or a
-            // lowercase name is a shell word, not an assignment.
-            let is_assign = first.contains('=')
-                && first
-                    .split('=')
-                    .next()
-                    .map(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
-                    .unwrap_or(false);
-            if is_assign || FLAG_ONLY_WRAPPERS.contains(&first.as_str()) {
+            // Prefix assignments set the command's environment; they
+            // do not change expansions in the same command, so they
+            // are dropped without recording.
+            if assignment(&first).is_some() {
                 rest.remove(0);
                 continue;
             }
-            if OPERAND_WRAPPERS.contains(&first.as_str()) {
-                rest.remove(0);
-                // Its own flags. Two shapes matter:
-                //   `-n 5`  the flag takes the NEXT word as its value
-                //   `-o0`   the value is attached to the flag
-                // Consuming a following word that is not a flag is what
-                // handled `timeout 30`, but it must only happen for the
-                // split form, otherwise `cf` gets eaten as `nice`'s operand.
-                let mut consumed_value = false;
-                while rest.first().map(|a| a.starts_with('-')).unwrap_or(false) {
-                    let flag = rest[0].clone();
-                    if VALUE_FLAGS.contains(&flag.as_str()) {
-                        rest.remove(0);
-                        if !rest.is_empty() {
-                            rest.remove(0);
-                            consumed_value = true;
-                        }
-                    } else if flag.len() > 2
-                        && VALUE_FLAGS.contains(&flag[..2].as_ref())
-                        && flag[2..].chars().all(|c| !c.is_ascii_alphabetic())
-                    {
-                        // Attached value: `-o0`, `-n5`.
-                        rest.remove(0);
-                        consumed_value = true;
-                    } else {
-                        rest.remove(0);
+            // A variable command word resolves through assignments
+            // recorded from earlier segments. The value word-splits
+            // like the shell's unquoted expansion.
+            let var_name = first
+                .strip_prefix("${")
+                .and_then(|t| t.strip_suffix('}'))
+                .or_else(|| first.strip_prefix('$'));
+            if let Some(name) = var_name {
+                match vars.get(name) {
+                    Some(value) => {
+                        let mut spliced = split_argv(value);
+                        spliced.extend(rest.drain(1..));
+                        rest = spliced;
+                        continue;
                     }
+                    // Unknown variable: the command is whatever the
+                    // environment holds; not classifiable as cf here.
+                    None => return rest,
                 }
-                // A bare operand, the `timeout 30` form, only when no flag
-                // already supplied the value.
-                if !consumed_value && !rest.is_empty() && !rest[0].starts_with('-') {
+            }
+            if first == "{" || first == "}" {
+                rest.remove(0);
+                continue;
+            }
+            let base = first.rsplit('/').next().unwrap_or(&first).to_string();
+            if base == "coproc" {
+                rest.remove(0);
+                // `coproc NAME cf ...`: NAME is a label, not the
+                // command, when what follows it is the real command.
+                let labelled = rest.len() > 1
+                    && !is_cf_word(&rest[0])
+                    && (rest[1] == "{"
+                        || is_cf_word(&rest[1])
+                        || FLAG_ONLY_WRAPPERS
+                            .contains(&rest[1].rsplit('/').next().unwrap_or(&rest[1])));
+                if labelled {
+                    rest.remove(0);
+                }
+                continue;
+            }
+            if FLAG_ONLY_WRAPPERS.contains(&base.as_str()) {
+                rest.remove(0);
+                if !skip_wrapper_flags(&base, &mut rest) {
+                    return Vec::new();
+                }
+                continue;
+            }
+            if OPERAND_WRAPPERS.contains(&base.as_str()) {
+                rest.remove(0);
+                if !skip_wrapper_flags(&base, &mut rest) {
+                    return Vec::new();
+                }
+                // One bare operand (`timeout 30`, `nice 5`) before the
+                // command - but never eat the command itself
+                // (`nice -n 5 cf ...`, `stdbuf -o0 cf ...`).
+                if !rest.is_empty() && !rest[0].starts_with('-') && !is_cf_word(&rest[0]) {
                     rest.remove(0);
                 }
                 continue;
@@ -397,19 +706,95 @@ pub mod cloudflare {
             }
         }
 
-        /// `xargs` takes its command from stdin, not from argv, so a `cf`
-        /// word in the argument list is not a cf invocation. Treating it as
-        /// one would demand approval for unrelated commands.
+        /// `xargs cf ...` really runs cf with stdin words appended, so
+        /// the cf argv present must classify.
         #[test]
-        fn xargs_argv_is_not_a_cf_command() {
-            assert!(!is_cf_command("xargs cf workers delete x"));
+        fn xargs_cf_is_a_cf_command() {
+            assert!(is_cf_command("xargs cf workers delete x"));
+            assert_eq!(classify("echo x | xargs cf workers delete"), CfOp::Destroy);
+        }
+
+        #[test]
+        fn compound_shell_classifies_strictest_segment() {
+            for (cmd, want) in [
+                ("cf help x; cf kv namespace delete y", CfOp::Destroy),
+                ("echo ok; cf workers delete x", CfOp::Destroy),
+                ("cf zones list && cf dns records delete r1", CfOp::Destroy),
+                ("cf zones list || cf kv namespace create c", CfOp::Write),
+                ("cf zones list | head", CfOp::Read),
+                ("$(cf workers delete x)", CfOp::Destroy),
+                ("echo \"$(cf workers delete x)\"", CfOp::Destroy),
+                ("`cf workers delete x`", CfOp::Destroy),
+                ("/usr/local/bin/cf workers delete x", CfOp::Destroy),
+                ("bash -c 'cf workers delete x'", CfOp::Destroy),
+                ("if true; then cf workers delete x; fi", CfOp::Destroy),
+                ("cf zones list\ncf workers delete x", CfOp::Destroy),
+                // Quoted operators are argument text, not segments.
+                ("cf cli search \"a; cf workers delete\"", CfOp::Read),
+                ("echo 'cf workers delete'", CfOp::Destroy), // classify() fail-closed: no cf segment
+            ] {
+                assert_eq!(classify(cmd), want, "{cmd}");
+            }
+            // No cf invocation at all: hooks see None, no capability.
+            assert_eq!(classify_shell("echo cf workers delete"), None);
+            assert_eq!(classify_shell("ls -la"), None);
+            assert_eq!(classify_shell("cf zones list"), Some(CfOp::Read));
+            // A wrapped read stays a read.
+            assert_eq!(classify("timeout 30 cf zones list"), CfOp::Read);
         }
 
         /// A lowercase `name=value` is a shell word, not an assignment, so
         /// it must not be peeled and mistaken for a wrapper prefix.
         #[test]
         fn lowercase_assignment_is_not_peeled() {
-            assert!(!is_cf_command("foo=bar cf workers delete x"));
+            // `foo=bar cf ...` really does run cf with foo set, any
+            // case: the assignment peels and the destroy classifies.
+            assert!(is_cf_command("foo=bar cf workers delete x"));
+            assert_eq!(classify("foo=bar cf workers delete x"), CfOp::Destroy);
+            // A bare `=` is not an assignment.
+            assert!(!is_cf_command("=bar cf workers delete x"));
+        }
+
+        /// Flag-carrying wrappers, coproc and variable command words
+        /// must not hide a destroy (deeper-pass variant).
+        #[test]
+        fn flag_wrappers_coproc_and_variable_command_classify() {
+            for cmd in [
+                "env -i cf workers delete x",
+                "env -i FOO=1 cf workers delete x",
+                "env -u FOO cf workers delete x",
+                "env --ignore-environment cf workers delete x",
+                "/usr/bin/env -i cf workers delete x",
+                "sudo -n cf workers delete x",
+                "sudo -n -u root cf workers delete x",
+                "sudo --non-interactive cf workers delete x",
+                "command -p cf workers delete x",
+                "exec -a cf cf workers delete x",
+                "exec -a name cf workers delete x",
+                "coproc cf workers delete x",
+                "coproc NAME cf workers delete x",
+                "coproc NAME { cf workers delete x; }",
+                "C=cf; $C workers delete x",
+                "C=cf; ${C} workers delete x",
+                "c=/usr/local/bin/cf; $c workers delete x",
+                "export C=cf; $C workers delete x",
+                "C='cf workers'; $C delete x",
+                "eval cf workers delete x",
+                "eval 'cf workers delete x'",
+                "bash -lc 'cf workers delete x'",
+                "timeout -k 5 30 cf workers delete x",
+                "env -S 'cf workers delete x'",
+            ] {
+                assert_eq!(classify(cmd), CfOp::Destroy, "{cmd}");
+                assert!(is_cf_command(cmd), "{cmd}");
+            }
+            // Wrapped reads stay reads; lookups execute nothing.
+            assert_eq!(classify("env -i cf zones list"), CfOp::Read);
+            assert_eq!(classify("sudo -n cf zones list"), CfOp::Read);
+            assert_eq!(classify_shell("command -v cf"), None);
+            assert_eq!(classify_shell("echo $C workers delete"), None);
+            // Reassignment wins: the last value is what runs.
+            assert_eq!(classify_shell("C=cf; C=echo; $C workers delete x"), None);
         }
 
         #[test]

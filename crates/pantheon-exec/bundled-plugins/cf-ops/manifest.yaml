@@ -5,7 +5,7 @@ maintainer: Pantheon
 capabilities:
   - name: cf_read
     capability: ShellExecute
-    description: Run a read-only `cf` CLI command (list/get/describe/search/whoami) and return its JSON output. Pass the full argument list after `cf`; the leading `cf` is supplied by the runner.
+    description: Run a read-only `cf` CLI command (list/get/describe/search/whoami) and return its JSON output. The host classifies the argv and the runner rejects anything that is not read-class; use cf_write/cf_destroy for mutations. Pass the full argument list after `cf`; the leading `cf` is supplied by the runner.
     parameters:
       type: object
       required: [args]

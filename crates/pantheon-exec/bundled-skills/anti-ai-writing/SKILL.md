@@ -1,16 +1,16 @@
 ---
 name: anti-ai-writing
-description: "Use when writing any prose for the user. Anti-slop rules."
+description: "Use when writing any prose. Anti-slop rules."
 origin: bundled
 ---
 
 # Anti AI writing
 
-Everything written for the user is prose a sharp, plain-spoken human would write. Applies to prose, docs, READMEs, comments, commit messages, PR bodies, emails, captions, UI copy, and error strings. Not to code identifiers.
+Everything written here is prose a sharp, plain-spoken human would write. Applies to prose, docs, READMEs, comments, commit messages, PR bodies, emails, captions, UI copy, and error strings. Not to code identifiers.
 
 Apply silently. Do not recite these rules back or announce compliance.
 
-The test: if you can cut a word and keep the meaning, cut it. A second test from a correction: clinical precision with no human reaction is still slop. When replying to someone's personal account, name a concrete detail from it first, then think; do not lead with the correction.
+The test: if you can cut a word and keep the meaning, cut it. A second test, from a correction to an earlier draft: clinical precision with no human reaction is still slop. When replying to someone's personal account, name a concrete detail from it first, then think; do not lead with the correction.
 
 ## Hard rules
 
@@ -51,7 +51,7 @@ To check a file for AI tells, run the slop-check.py checker from the anti-ai-wri
 
 ## Ideal State
 
-- Prose written for the user passes slop-check.py, or the grep fallback for banned vocabulary, em dashes, curly quotes, and the ellipsis character, with every hit in prose fixed.
+- Prose written here passes slop-check.py, or the grep fallback for banned vocabulary, em dashes, curly quotes, and the ellipsis character, with every hit in prose fixed.
 - Every sentence carries a fact, a number, or a concrete example, and any word that can be cut without losing meaning is cut.
 - Untouched repo files keep their existing style; only text authored in the run follows these rules.
 

@@ -1,6 +1,6 @@
 ---
 name: ai-slop-tells
-description: "Use when writing or designing for the user. Reject AI tells."
+description: "Use when writing or designing. Reject AI tells."
 origin: bundled
 dependencies: [anti-ai-writing]
 license: MIT
@@ -8,11 +8,11 @@ license: MIT
 
 ## When to Use
 
-Use before writing prose, UI copy, or any design deliverable for the user. Use when reviewing a page, a screenshot, or a component. This is a rejection checklist, not a style guide.
+Use before writing prose, UI copy, or any design deliverable. Use when reviewing a page, a screenshot, or a component. This is a rejection checklist, not a style guide.
 
 # AI slop tells
 
-The owner sent this list as habits that mark generated work. Apply it before shipping prose, UI, or a screenshot. Apply it silently.
+This list was collected as habits that mark generated work. Apply it before shipping prose, UI, or a screenshot. Apply it silently.
 
 Use `anti-ai-writing` for sentence level rules. This skill covers visible tells in copy and interface.
 
@@ -64,7 +64,7 @@ Use `anti-ai-writing` for sentence level rules. This skill covers visible tells 
 
 Check each section you write or build. If a tell is present, remove it or defend it in one line. Do not add a tell while fixing another.
 
-This is called a 20 point list. The list sent contains 19 items.
+Called a 20-point list; it contains 19 items.
 
 ## Ideal State
 

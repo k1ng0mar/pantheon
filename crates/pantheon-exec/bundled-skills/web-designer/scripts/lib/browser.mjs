@@ -13,9 +13,20 @@ export const SKILL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 let pw;
 export function playwright() {
   if (pw) return pw;
-  for (const base of [process.cwd(), SKILL]) {
-    try { pw = createRequire(path.join(base, "package.json"))("playwright-core"); return pw; } catch {}
-  }
+  try {
+    // Only the skill folder's own pinned copy. The cwd is the project
+    // being rendered, which is untrusted: loading a dependency from there
+    // would run project code in this process. Resolve first and prove
+    // containment, because Node's resolution walks up parent directories
+    // and a symlinked copy could point back into the project.
+    const req = createRequire(path.join(SKILL, "package.json"));
+    const resolved = fs.realpathSync(req.resolve("playwright-core"));
+    const pinned = fs.realpathSync(path.join(SKILL, "node_modules", "playwright-core"));
+    if (resolved === pinned || resolved.startsWith(pinned + path.sep)) {
+      pw = req(resolved);
+      return pw;
+    }
+  } catch {}
   console.error(`playwright-core is not installed. Run once:\n  node "${path.join(SKILL, "scripts", "doctor.mjs")}" --fix`);
   process.exit(2);
 }
