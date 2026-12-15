@@ -3887,6 +3887,9 @@ pub mod setup_providers {
                 if p.recommended {
                     item = item.tag("recommended");
                 }
+                if let Some(env) = p.key_env() {
+                    item = item.meta(env.to_string());
+                }
                 item
             })
             .collect();

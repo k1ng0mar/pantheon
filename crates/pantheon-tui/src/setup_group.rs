@@ -748,14 +748,18 @@ pub mod setup {
                         println!("make sure {env} is exported before starting a session");
                     }
                 } else if let Some(provider) = cfg.model.as_ref().map(|m| m.provider.as_str()) {
-                    // A bare endpoint is not evidence that it is unauthenticated.
-                    // Local servers usually need no key, but a hosted
-                    // OpenAI-compatible gateway almost always does, and guessing
-                    // wrong costs the user a confusing 401 on first chat.
-                    println!(
-                        "no API key configured for {provider}; if it needs one, \
-                         rerun with --api-key-env <NAME> --key <SECRET>"
-                    );
+                    if provider == "local" || provider == "lmstudio" {
+                        println!("no API key needed for {provider}");
+                    } else {
+                        // A bare endpoint is not evidence that it is
+                        // unauthenticated. A hosted OpenAI-compatible gateway
+                        // almost always needs a key, and guessing wrong costs
+                        // the user a confusing 401 on first chat.
+                        println!(
+                            "no API key configured for {provider}; if it needs one, \
+                             rerun with --api-key-env <NAME> --key <SECRET>"
+                        );
+                    }
                 } else {
                     println!("no API key configured");
                 }
@@ -1603,6 +1607,12 @@ pub mod setup_wizard {
     /// run. A cancelled run writes no config; only key values already
     /// pasted to `.env` persist, as before.
     pub fn run_setup_flow(data_dir: &Path) {
+        crate::prompt::begin_setup_steps();
+        run_setup_flow_inner(data_dir);
+        crate::prompt::end_setup_steps();
+    }
+
+    fn run_setup_flow_inner(data_dir: &Path) {
         // An existing install gets its settings first: the wizard is also the
         // configuration manager, and a rerun that changed something nobody
         // asked about would make the whole command unsafe to run.
@@ -2219,11 +2229,16 @@ pub mod setup_wizard {
             println!("pantheon: model is {}/{}", m.provider, m.model);
         }
         if let Some(sandbox) = &cfg.sandbox {
-            println!(
-                "pantheon: sandbox: {} ({})",
-                sandbox.backend.as_deref().unwrap_or("bubblewrap"),
-                sandbox.profile.as_deref().unwrap_or("workspace")
-            );
+            match sandbox.profile.as_deref() {
+                Some(profile) => println!(
+                    "pantheon: sandbox: {} ({profile})",
+                    sandbox.backend.as_deref().unwrap_or("bubblewrap")
+                ),
+                None => println!(
+                    "pantheon: sandbox: {}",
+                    sandbox.backend.as_deref().unwrap_or("bubblewrap")
+                ),
+            }
         }
         // Auxiliary model pins are not asked in the wizard: they are managed
         // anytime with `pantheon model`.
@@ -2257,7 +2272,8 @@ pub mod setup_wizard {
         let chrome = Chrome::part("Setup")
             .question("Set up Pantheon now?")
             .status("Set up later writes no model and leaves every tool group off");
-        crate::prompt::pick_with(chrome, items).map(|v| v == "now")
+        crate::prompt::pick_with_hint(chrome, items, "↑↓ move · enter select · esc cancel")
+            .map(|v| v == "now")
     }
 
     /// The mode screen. `None` means Esc: the user changed their mind
@@ -2276,13 +2292,15 @@ pub mod setup_wizard {
         let chrome = Chrome::part("Setup")
             .question("How much setup do you want?")
             .status(
-                "Recommended asks four questions · Full asks everything · Blank creates the runtime only",
+                "Recommended asks provider, model and sandbox, then optional extras you can skip · Full asks everything that applies · Blank creates the runtime only. The step count follows the screens your choices actually open.",
             );
-        crate::prompt::pick_with(chrome, items).map(|v| match v.as_str() {
-            "full" => Mode::Full,
-            "blank" => Mode::Blank,
-            _ => Mode::Recommended,
-        })
+        crate::prompt::pick_with_hint(chrome, items, "↑↓ move · enter select · esc cancel").map(
+            |v| match v.as_str() {
+                "full" => Mode::Full,
+                "blank" => Mode::Blank,
+                _ => Mode::Recommended,
+            },
+        )
     }
 
     /// The wizard's sandbox screen answer: backend + (for bubblewrap) the
@@ -2884,7 +2902,7 @@ pub mod setup_wizard {
             );
             let chrome = Chrome::part("Agent")
                 .answer("part", "provider")
-                .status("esc leaves setup · enter on a provider keeps its catalog URL");
+                .status("esc back to mode · enter on a provider keeps its catalog URL");
             let chosen = crate::prompt::pick_with(chrome, items)?;
             if chosen == "__show_all__" {
                 match pick_provider_full() {
@@ -3250,10 +3268,17 @@ pub mod setup_wizard {
                 )
             }
             Some(Err(crate::model_catalog::FetchError::Auth)) => {
-                // No key at all: try keyless, then name the unset var so the
-                // fix is obvious.
+                // No key at all: try keyless. A keyless provider (local)
+                // must not be blamed on an unset API key; the endpoint
+                // simply did not answer with a model list.
                 match crate::model_catalog::fetch_live_models(&base_url) {
                     Ok(l) => (l, None),
+                    Err(_) if key_env.is_none() => (
+                        Vec::new(),
+                        Some(format!(
+                            "could not list models from {label} at {base_url}; name the model to use"
+                        )),
+                    ),
                     Err(_) => (
                         Vec::new(),
                         Some(format!(

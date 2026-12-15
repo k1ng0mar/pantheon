@@ -28,10 +28,10 @@ use super::theme::Theme;
 use super::TuiState;
 
 /// Most rows the strip may take. The transcript keeps everything else.
-/// Eight is the approval list at its tallest: a headline, two detail
-/// rows, four options and the hint row. The trust pick is a headline,
-/// five detail rows and the hint row, inside the same cap.
-pub const MAX_ROWS: u16 = 8;
+/// Wrapped detail and option hints at phone width need more than the
+/// old eight: clipping the trust contract or an approval scope is
+/// worse than taking a few more rows above the composer.
+pub const MAX_ROWS: u16 = 16;
 
 /// How many rows the strip needs this frame. The layout reserves exactly this
 /// many, from the same rows [`render`] draws, so the composer cannot be pushed
@@ -100,12 +100,12 @@ fn rows(state: &TuiState, width: usize) -> Vec<Row> {
             2
         };
         for line in interaction.detail.iter().take(detail_cap) {
-            out.push(Row::Text(detail_row(th, interaction, line)));
+            out.extend(detail_rows(th, interaction, line, width));
         }
         // The approval decision is a list, not key letters: the option
         // rows sit between the detail and the hint, in the same rail.
         out.extend(approval_option_rows(state, th, interaction, width));
-        out.push(Row::Text(hint_row(th, interaction)));
+        out.extend(hint_rows(th, interaction, width));
     } else if let Some(settled) = center.settled_recent() {
         out.push(Row::Text(settled_row(th, settled)));
     }
@@ -137,12 +137,19 @@ fn headline(th: &Theme, interaction: &Interaction) -> Line<'static> {
     ])
 }
 
-/// Context row: what the action is, and what it acts on.
-fn detail_row(th: &Theme, interaction: &Interaction, text: &str) -> Line<'static> {
-    Line::from(vec![
-        gutter(interaction.priority(), th),
-        Span::styled(format!("   {text}"), Style::default().fg(th.body)),
-    ])
+/// Context rows: what the action is, and what it acts on. Long detail
+/// wraps inside the gutter instead of clipping at the right edge.
+fn detail_rows(th: &Theme, interaction: &Interaction, text: &str, width: usize) -> Vec<Row> {
+    let budget = width.saturating_sub(4).max(12);
+    super::error_banner::wrap_words(text, budget)
+        .into_iter()
+        .map(|line| {
+            Row::Text(Line::from(vec![
+                gutter(interaction.priority(), th),
+                Span::styled(format!("   {line}"), Style::default().fg(th.body)),
+            ]))
+        })
+        .collect()
 }
 
 /// Approval option rows: the vertical list the operator answers with.
@@ -185,52 +192,103 @@ fn approval_option_rows(
     for (i, opt) in options.iter().enumerate().take(end).skip(start) {
         let win_row = i - start;
         let selected = i == sel;
-        let mut spans = vec![gutter(interaction.priority(), th)];
-        if selected {
-            spans.push(Span::styled(
-                " ▸ ",
-                Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                opt.label,
-                Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
-            ));
+        let label_style = if selected {
+            Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
         } else {
-            spans.push(Span::styled("   ", Style::default()));
-            spans.push(Span::styled(opt.label, Style::default().fg(th.dim)));
+            Style::default().fg(th.dim)
+        };
+        let marker = if selected { " ▸ " } else { "   " };
+        let marker_style = if selected {
+            Style::default().fg(th.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let first_text = if opt.hint.is_empty() {
+            opt.label.to_string()
+        } else {
+            format!("{} — {}", opt.label, opt.hint)
+        };
+        // Gutter (1) + marker (3) + optional scrollbar (1).
+        let budget = width.saturating_sub(5).max(12);
+        let wrapped = super::error_banner::wrap_words(&first_text, budget);
+        for (line_idx, chunk) in wrapped.into_iter().enumerate() {
+            let mut spans = vec![gutter(interaction.priority(), th)];
+            if line_idx == 0 {
+                spans.push(Span::styled(marker, marker_style));
+                // Keep the label emphasis on the first chunk; the hint
+                // portion is dim when it shares the line.
+                if let Some((label, hint)) = chunk.split_once(" — ") {
+                    spans.push(Span::styled(label.to_string(), label_style));
+                    spans.push(Span::styled(
+                        format!(" — {hint}"),
+                        Style::default().fg(th.dim),
+                    ));
+                } else {
+                    spans.push(Span::styled(chunk, label_style));
+                }
+            } else {
+                spans.push(Span::styled("   ", Style::default()));
+                spans.push(Span::styled(chunk, Style::default().fg(th.dim)));
+            }
+            if overflow && width >= 24 && line_idx == 0 {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                let pad = width.saturating_sub(used + 1);
+                spans.push(Span::raw(" ".repeat(pad)));
+                let thumb = win_row >= thumb_pos && win_row < thumb_pos + thumb_h;
+                spans.push(Span::styled(
+                    if thumb { "█" } else { "│" },
+                    Style::default().fg(th.dim),
+                ));
+            }
+            out.push(Row::Text(Line::from(spans)));
         }
-        if !opt.hint.is_empty() {
-            spans.push(Span::styled(
-                format!(" — {}", opt.hint),
-                Style::default().fg(th.dim),
-            ));
+    }
+    if overflow {
+        let mut notes = Vec::new();
+        if start > 0 {
+            notes.push(format!("↑ {start} more above"));
         }
-        if overflow && width >= 24 {
-            // Scrollbar on the right edge, only when the list overflows:
-            // track │, thumb █ over the visible window.
-            let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-            let pad = width.saturating_sub(used + 1);
-            spans.push(Span::raw(" ".repeat(pad)));
-            let thumb = win_row >= thumb_pos && win_row < thumb_pos + thumb_h;
-            spans.push(Span::styled(
-                if thumb { "█" } else { "│" },
-                Style::default().fg(th.dim),
-            ));
+        if end < options.len() {
+            notes.push(format!("↓ {} more below", options.len() - end));
         }
-        out.push(Row::Text(Line::from(spans)));
+        if !notes.is_empty() {
+            out.push(Row::Text(Line::from(vec![
+                gutter(interaction.priority(), th),
+                Span::styled(
+                    format!("   {}", notes.join(" · ")),
+                    Style::default().fg(th.dim),
+                ),
+            ])));
+        }
     }
     out
 }
 
-/// Hint row: exactly the keys the handler accepts for this kind.
-fn hint_row(th: &Theme, interaction: &Interaction) -> Line<'static> {
+/// Hint rows: exactly the keys the handler accepts for this kind,
+/// packed onto as many rows as the width needs.
+fn hint_rows(th: &Theme, interaction: &Interaction, width: usize) -> Vec<Row> {
+    let budget = width.saturating_sub(4).max(12);
+    let mut rows = Vec::new();
     let mut spans = vec![
         gutter(interaction.priority(), th),
         Span::styled("   ", Style::default()),
     ];
-    for (i, Hint { key, action }) in interaction.hints().into_iter().enumerate() {
-        if i > 0 {
+    let mut used = 0usize;
+    for Hint { key, action } in interaction.hints() {
+        let text = format!("[{key}] {action}");
+        let len = text.chars().count();
+        let sep = if used == 0 { 0 } else { 3 };
+        if used > 0 && used + sep + len > budget {
+            rows.push(Row::Text(Line::from(spans)));
+            spans = vec![
+                gutter(interaction.priority(), th),
+                Span::styled("   ", Style::default()),
+            ];
+            used = 0;
+        }
+        if used > 0 {
             spans.push(Span::styled("   ", Style::default().fg(th.dim)));
+            used += 3;
         }
         spans.push(Span::styled(
             format!("[{key}]"),
@@ -240,8 +298,10 @@ fn hint_row(th: &Theme, interaction: &Interaction) -> Line<'static> {
             format!(" {action}"),
             Style::default().fg(th.dim),
         ));
+        used += len;
     }
-    Line::from(spans)
+    rows.push(Row::Text(Line::from(spans)));
+    rows
 }
 
 /// Outcome of an interaction that just settled, held for a beat so the answer
@@ -290,7 +350,11 @@ fn execution_row(state: &TuiState, now: u64) -> Line<'static> {
         "✦ ",
         Style::default().fg(th.primary).add_modifier(Modifier::BOLD),
     )];
-    spans.extend(shimmer_spans(&action, now, th));
+    if crate::logo::reduced_motion() {
+        spans.push(Span::styled(action.clone(), Style::default().fg(th.body)));
+    } else {
+        spans.extend(shimmer_spans(&action, now, th));
+    }
     if let Some(target) = target {
         if !target.trim().is_empty() {
             spans.push(Span::styled(
@@ -532,7 +596,11 @@ mod tests {
         assert!(drawn.contains("Trust this tool"), "{drawn}");
         assert!(!drawn.contains("Deny"), "fifth row must scroll: {drawn}");
         assert!(drawn.contains("Run this tool call once"), "{drawn}");
-        assert!(drawn.contains("Auto-approve Execute until exit"), "{drawn}");
+        assert!(
+            drawn.contains("This exact call only, auto-approved until exit"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("↓ 1 more below"), "{drawn}");
         assert!(drawn.contains("[↑↓] move"), "{drawn}");
         assert!(drawn.contains("[enter] confirm"), "{drawn}");
         assert!(drawn.contains("[esc] deny"), "{drawn}");
@@ -541,8 +609,8 @@ mod tests {
         assert!(drawn.contains('█'), "overflow needs a scrollbar: {drawn}");
         assert_eq!(
             height(&state, 80),
-            8,
-            "headline, 2 detail, 4 options, hints"
+            9,
+            "headline, 2 detail, 4 options, more-below, hints"
         );
     }
 
@@ -563,7 +631,11 @@ mod tests {
             !drawn.contains("Allow once"),
             "first row scrolled out: {drawn}"
         );
-        assert_eq!(height(&state, 80), 8, "window stays four rows");
+        assert_eq!(
+            height(&state, 80),
+            9,
+            "window stays four rows plus more-above"
+        );
     }
 
     #[test]
@@ -672,7 +744,7 @@ mod tests {
         assert!(drawn.contains("[s] session"), "{drawn}");
         assert!(drawn.contains("[p] project"), "{drawn}");
         assert!(drawn.contains("[g] global"), "{drawn}");
-        assert!(drawn.contains("policy.toml"), "{drawn}");
+        assert!(drawn.contains("saved 90 days"), "{drawn}");
     }
 
     #[test]

@@ -90,17 +90,52 @@ pub mod render {
     /// columns: the question on one line, the subtitle wrapped under it.
     /// A long probe reason wraps instead of clipping mid-word, and the
     /// modal grows to fit it.
+    /// Word-wrapped line count. Character count divided by width
+    /// undercounts whenever a long word pushes the next word to a new
+    /// line, which used to clip the last status line.
+    fn wrapped_line_count(text: &str, width: usize) -> u16 {
+        let width = width.max(1);
+        let mut lines = 0usize;
+        for paragraph in text.split('\n') {
+            if paragraph.trim().is_empty() {
+                lines += 1;
+                continue;
+            }
+            let mut line_len = 0usize;
+            for word in paragraph.split_whitespace() {
+                let word_len = word.chars().count();
+                if line_len == 0 {
+                    lines += word_len.div_ceil(width).max(1);
+                    line_len = word_len % width;
+                    if line_len == 0 && word_len > 0 {
+                        line_len = width;
+                    }
+                } else if line_len + 1 + word_len <= width {
+                    line_len += 1 + word_len;
+                } else {
+                    lines += word_len.div_ceil(width).max(1);
+                    line_len = word_len % width;
+                    if line_len == 0 && word_len > 0 {
+                        line_len = width;
+                    }
+                }
+            }
+        }
+        lines.max(1) as u16
+    }
+
     fn question_block_height(chrome: &Chrome, body_width: u16) -> u16 {
         if chrome.question.is_empty() {
             return 0;
         }
         let width = body_width.max(1) as usize;
+        let question_lines = wrapped_line_count(&chrome.question, width);
         let subtitle_lines = if chrome.subtitle.is_empty() {
             0
         } else {
-            (chrome.subtitle.chars().count().div_ceil(width)).max(1) as u16
+            wrapped_line_count(&chrome.subtitle, width)
         };
-        1 + subtitle_lines
+        question_lines + subtitle_lines
     }
 
     /// Lines the status note needs at `width`: it wraps instead of
@@ -109,12 +144,63 @@ pub mod render {
         if status.is_empty() {
             0
         } else {
-            status
-                .chars()
-                .count()
-                .div_ceil(width.max(1) as usize)
-                .max(1) as u16
+            wrapped_line_count(status, width.max(1) as usize)
         }
+    }
+
+    fn clip_ellipsis(text: &str, width: usize) -> String {
+        if text.chars().count() <= width {
+            return text.to_string();
+        }
+        if width == 0 {
+            return String::new();
+        }
+        if width == 1 {
+            return "…".to_string();
+        }
+        let mut out: String = text.chars().take(width - 1).collect();
+        out.push('…');
+        out
+    }
+
+    /// Footer hints shorten before they clip: losing "type to filter"
+    /// on a phone is fine, losing the Esc instruction is not.
+    fn fit_hint(hint: &str, width: usize) -> String {
+        if hint.chars().count() <= width {
+            return hint.to_string();
+        }
+        let without_note = match hint.rfind("  (") {
+            Some(idx) if hint.ends_with(')') => hint[..idx].to_string(),
+            _ => hint.to_string(),
+        };
+        let mut candidates = vec![
+            without_note.clone(),
+            without_note.replace("up/down navigate  ", "↑↓ · "),
+            without_note.replace("  type to filter  ", " · type filter · "),
+            without_note
+                .replace("up/down navigate  ", "↑↓ · ")
+                .replace("  type to filter  ", " · type filter · ")
+                .replace("  enter select  ", "enter · ")
+                .replace("  esc back", "esc back"),
+            hint.replace("type to filter · ", ""),
+            hint.replace("type to filter  ", ""),
+            hint.replace("move · ", ""),
+            hint.replace("navigate  ", ""),
+        ];
+        if hint.contains("esc cancel") {
+            candidates.push("↑↓ · enter · esc cancel".to_string());
+        } else if hint.contains("esc close") {
+            candidates.push("↑↓ · enter · esc close".to_string());
+        } else if hint.contains("esc") {
+            candidates.push("↑↓ · enter · esc back".to_string());
+            candidates.push("enter · esc back".to_string());
+        }
+        for candidate in candidates {
+            if candidate.chars().count() <= width {
+                return candidate;
+            }
+        }
+        clip_ellipsis(hint, width)
     }
 
     fn draw_wizard_frame(
@@ -124,7 +210,7 @@ pub mod render {
     ) -> (Rect, Rect, Rect, Rect) {
         f.render_widget(Clear, area);
         let panel = wizard_box(&c.part);
-        let inner = panel.inner(area);
+        let inner = panel.inner(area).inner(ratatui::layout::Margin::new(1, 0));
         f.render_widget(panel, area);
         let question_lines = question_block_height(c, inner.width);
         let [head, question, body, status, foot] = Layout::vertical([
@@ -156,7 +242,9 @@ pub mod render {
     /// [`draw_wizard_frame`] lays out. Matching the two is what keeps
     /// `set_visible_rows` from asking for rows the draw will clip.
     fn wizard_body_rect(area: Rect, c: &Chrome) -> Rect {
-        let inner = wizard_box(&c.part).inner(area);
+        let inner = wizard_box(&c.part)
+            .inner(area)
+            .inner(ratatui::layout::Margin::new(1, 0));
         let question_lines = question_block_height(c, inner.width);
         let [_head, _question, body, _status, _foot] = Layout::vertical([
             Constraint::Length(1),
@@ -190,76 +278,164 @@ pub mod render {
     /// rows wrap at the panel width instead of clipping mid-word; the
     /// paragraph that draws them wraps, so a wrapped row costs two
     /// lines on a narrow terminal and one on a wide one.
+    #[cfg(test)]
     fn row_line(r: &Row, label_width: usize) -> Line<'static> {
+        row_lines_at_width(r, label_width, usize::MAX)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Line::from(""))
+    }
+
+    /// Rows fitted to the body width. The description gives way first;
+    /// the tag and meta (key env var, price, availability) stay visible.
+    /// When even label + tag + meta cannot share a phone-width line,
+    /// meta moves to its own indented line instead of wrapping alone
+    /// against the border.
+    fn row_lines_at_width(r: &Row, label_width: usize, width: usize) -> Vec<Line<'static>> {
         if r.header {
-            return Line::from(Span::styled(
-                format!("─ {} ─", r.label),
+            return vec![Line::from(Span::styled(
+                clip_ellipsis(&format!("─ {} ─", r.label), width),
                 Style::default()
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
-            ));
+            ))];
         }
         let dim = Style::default().fg(Color::DarkGray);
-        let mut head: Vec<Span<'static>> = Vec::new();
+        let mut prefix: Vec<Span<'static>> = Vec::new();
         if !r.marker.is_empty() {
-            head.push(Span::raw(format!("{} ", r.marker)));
+            prefix.push(Span::raw(format!("{} ", r.marker)));
         }
         match r.radio {
-            // A radio row shows two separate states: the cursor (›) is what
-            // the user is hovering over, the radio ((●)/(○)) is what is
-            // currently saved. A row with no radio keeps the old cursor-only
-            // marker, so every other list draws exactly as before.
             Some(active) => {
-                head.push(Span::raw(if r.selected { "› " } else { "  " }));
-                head.push(Span::raw(if active { "(●) " } else { "(○) " }));
+                prefix.push(Span::raw(if r.selected { "› " } else { "  " }));
+                prefix.push(Span::raw(if active { "(●) " } else { "(○) " }));
             }
             None => {
-                head.push(Span::raw(if r.selected {
+                prefix.push(Span::raw(if r.selected {
                     "● ".to_string()
                 } else {
                     "  ".to_string()
                 }));
             }
         }
-        let pad = label_width.saturating_sub(r.label.chars().count());
+        let prefix_len: usize = prefix.iter().map(|s| s.content.chars().count()).sum();
         let label_style = if r.selected {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         };
-        head.push(Span::styled(
-            format!("{}{}", r.label, " ".repeat(pad)),
-            label_style,
-        ));
-        if !r.desc.is_empty() {
-            head.push(Span::styled(format!("  {}", r.desc), dim));
+        let tag_part = if r.tag.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", r.tag)
+        };
+        let meta_part = if r.meta.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", r.meta)
+        };
+        let unavailable_part = if !r.enabled && r.tag.is_empty() {
+            "  (unavailable)".to_string()
+        } else {
+            String::new()
+        };
+        // At phone width a long meta (env var) moves to its own indented
+        // line before the label is truncated to a fragment.
+        let meta_second_line = width != usize::MAX
+            && !r.meta.is_empty()
+            && prefix_len
+                + r.label.chars().count()
+                + tag_part.chars().count()
+                + unavailable_part.chars().count()
+                + meta_part.chars().count()
+                > width
+            && prefix_len
+                + r.label.chars().count()
+                + tag_part.chars().count()
+                + unavailable_part.chars().count()
+                <= width;
+        let suffix_len = tag_part.chars().count()
+            + if meta_second_line {
+                0
+            } else {
+                meta_part.chars().count()
+            }
+            + unavailable_part.chars().count();
+        // Keep the label column, but never let a long label push the
+        // tag/meta off the row: it ellipsises inside its column.
+        let mut shown_label_width = label_width;
+        if width != usize::MAX {
+            let room_for_label = width.saturating_sub(prefix_len + suffix_len).max(4);
+            // The label is the choice itself: it may exceed the aligned
+            // label column before it ellipsises, and the description
+            // gives way instead.
+            shown_label_width = label_width
+                .max(r.label.chars().count().min(room_for_label))
+                .min(room_for_label);
         }
-        if !r.tag.is_empty() {
-            head.push(Span::styled(
-                format!("  [{}]", r.tag),
-                Style::default().fg(ACCENT),
+        let label = clip_ellipsis(&r.label, shown_label_width.max(1));
+        let pad = shown_label_width.saturating_sub(label.chars().count());
+        let head_len = prefix_len + shown_label_width;
+        let mut desc = r.desc.clone();
+        if width != usize::MAX && !desc.is_empty() {
+            let room = width.saturating_sub(head_len + 2 + suffix_len);
+            if room < 8 {
+                desc.clear();
+            } else {
+                desc = clip_ellipsis(&desc, room);
+            }
+        }
+        let build = |desc: &str, meta: &str| -> Line<'static> {
+            let mut spans = prefix.clone();
+            spans.push(Span::styled(
+                format!("{}{}", label, " ".repeat(pad)),
+                label_style,
             ));
+            if !desc.is_empty() {
+                spans.push(Span::styled(format!("  {desc}"), dim));
+            }
+            if !tag_part.is_empty() {
+                spans.push(Span::styled(tag_part.clone(), Style::default().fg(ACCENT)));
+            }
+            if !meta.is_empty() {
+                spans.push(Span::styled(format!("  {meta}"), dim));
+            }
+            if !unavailable_part.is_empty() {
+                spans.push(Span::styled(unavailable_part.clone(), dim));
+            }
+            let line = Line::from(spans);
+            if r.enabled {
+                line
+            } else {
+                Line::from(
+                    line.spans
+                        .into_iter()
+                        .map(|s| Span::styled(s.content, dim))
+                        .collect::<Vec<_>>(),
+                )
+            }
+        };
+        let line = build(&desc, if meta_second_line { "" } else { &r.meta });
+        let line_len: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+        if meta_second_line {
+            let indent = " ".repeat(prefix_len.min(6));
+            let meta = clip_ellipsis(&r.meta, width.saturating_sub(indent.chars().count()));
+            return vec![
+                line,
+                Line::from(Span::styled(format!("{indent}{meta}"), dim)),
+            ];
         }
-        if !r.meta.is_empty() {
-            head.push(Span::styled(format!("  {}", r.meta), dim));
+        if width == usize::MAX || line_len <= width {
+            return vec![line];
         }
-        let line = Line::from(head);
-        if r.enabled {
-            return line;
-        }
-        // Grey the whole row and say why, rather than letting the user pick it
-        // and hit a silent refusal. When the row already carries a tag
-        // ("not installed"), the tag is the reason and "(unavailable)"
-        // would only wrap the row onto a second line in a compact modal.
-        let mut spans: Vec<Span<'static>> = line
-            .spans
-            .into_iter()
-            .map(|s| Span::styled(s.content, dim))
-            .collect();
-        if r.tag.is_empty() {
-            spans.push(Span::styled("  (unavailable)", dim));
-        }
-        Line::from(spans)
+        // Still too wide: meta gets an indented second line.
+        let first = build("", "");
+        let indent = " ".repeat(prefix_len.min(6));
+        let meta = clip_ellipsis(&r.meta, width.saturating_sub(indent.chars().count()));
+        vec![
+            first,
+            Line::from(Span::styled(format!("{indent}{meta}"), dim)),
+        ]
     }
 
     /// The shared list surface: a title, the rows, a hint footer. With the
@@ -314,7 +490,10 @@ pub mod render {
                 .unwrap_or(0)
                 .min(28)
                 .min(body.width.saturating_sub(20).max(8) as usize);
-            let lines: Vec<Line> = rows.iter().map(|r| row_line(r, label_width)).collect();
+            let lines: Vec<Line> = rows
+                .iter()
+                .flat_map(|r| row_lines_at_width(r, label_width, body.width as usize))
+                .collect();
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
         }
         if status.height > 0 {
@@ -327,16 +506,18 @@ pub mod render {
                 status,
             );
         }
-        let filter_note = if filter.is_empty() {
-            String::new()
+        let footer = if filter.is_empty() {
+            fit_hint(hint, foot.width as usize)
+        } else if foot.width >= 56 {
+            fit_hint(&format!("{hint}  filter: {filter}"), foot.width as usize)
         } else {
-            format!("  filter: {filter}")
+            fit_hint(
+                &format!("filter: {filter} · ↑↓ · enter · esc back"),
+                foot.width as usize,
+            )
         };
         f.render_widget(
-            Paragraph::new(Span::styled(
-                format!("{hint}{filter_note}"),
-                Style::default().fg(Color::DarkGray),
-            )),
+            Paragraph::new(Span::styled(footer, Style::default().fg(Color::DarkGray))),
             foot,
         );
     }
@@ -378,11 +559,7 @@ pub mod render {
             .min(28)
             .min(body_width.saturating_sub(20).max(8) as usize);
         rows.iter()
-            .map(|r| {
-                let line = row_line(r, label_width);
-                let chars: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-                chars.div_ceil(width).max(1) as u16
-            })
+            .map(|r| row_lines_at_width(r, label_width, width).len() as u16)
             .sum()
     }
 
@@ -399,7 +576,7 @@ pub mod render {
                 } else {
                     (area.width - 2).min(68)
                 };
-                let body_width = width.saturating_sub(2);
+                let body_width = width.saturating_sub(4);
                 let rows = crate::widget::select_rows(s);
                 let rows_height = compact_rows_height(&rows, body_width);
                 let question_lines = question_block_height(chrome, body_width);
@@ -488,12 +665,16 @@ pub mod render {
                         Paragraph::new(Span::styled(
                             c.status.clone(),
                             Style::default().fg(Color::DarkGray),
-                        )),
+                        ))
+                        .wrap(Wrap { trim: true }),
                         status,
                     );
                 }
                 f.render_widget(
-                    Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                    Paragraph::new(Span::styled(
+                        fit_hint(&hint, foot.width as usize),
+                        Style::default().fg(Color::DarkGray),
+                    )),
                     foot,
                 );
             }
@@ -507,7 +688,10 @@ pub mod render {
                 let inner = flat_body(main);
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
                 f.render_widget(
-                    Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                    Paragraph::new(Span::styled(
+                        fit_hint(&hint, foot.width as usize),
+                        Style::default().fg(Color::DarkGray),
+                    )),
                     foot,
                 );
             }
@@ -545,18 +729,28 @@ pub mod render {
                         Paragraph::new(Span::styled(
                             chrome.status.clone(),
                             Style::default().fg(Color::DarkGray),
-                        )),
+                        ))
+                        .wrap(Wrap { trim: true }),
                         status,
                     );
                 }
                 f.render_widget(
-                    Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                    Paragraph::new(Span::styled(
+                        fit_hint(&hint, foot.width as usize),
+                        Style::default().fg(Color::DarkGray),
+                    )),
                     foot,
                 );
             }
             None => {
+                // Long questions wrap; the box grows so the y/n hint is
+                // never the line that clips away.
+                let question_lines =
+                    wrapped_line_count(&c.question, area.width.saturating_sub(2).max(1) as usize);
+                let main_height = (question_lines + 5).min(area.height.saturating_sub(1).max(1));
                 let [main, foot] =
-                    Layout::vertical([Constraint::Length(6), Constraint::Length(1)]).areas(area);
+                    Layout::vertical([Constraint::Length(main_height), Constraint::Length(1)])
+                        .areas(area);
                 f.render_widget(Clear, area);
                 f.render_widget(frame_box(&c.title), main);
                 let inner = flat_body(main);
@@ -752,18 +946,21 @@ pub mod render {
             );
         }
 
-        /// A long description wraps instead of clipping: the same rows
-        /// cost more lines on a phone than on a desktop.
+        /// A long description ellipsises on a phone instead of wrapping
+        /// the row: labels stay whole and every row stays one line, so
+        /// the modal height does not balloon at narrow widths.
         #[test]
         fn compact_rows_height_wraps_on_narrow_terminals() {
             let rows = backend_rows();
             let desktop = compact_rows_height(&rows, 66);
             let phone = compact_rows_height(&rows, 36);
-            assert!(
-                phone > desktop,
-                "phone {phone} must exceed desktop {desktop}"
-            );
+            assert_eq!(phone, desktop, "phone {phone} vs desktop {desktop}");
             assert_eq!(desktop, 3, "one line per row on a desktop: {desktop}");
+            let phone_row = row_lines_at_width(&rows[1], 10, 36);
+            assert_eq!(phone_row.len(), 1);
+            let text = line_text(&phone_row[0]);
+            assert!(text.contains("Bubblewrap"), "{text}");
+            assert!(text.chars().count() <= 36, "{text}");
             assert_eq!(compact_rows_height(&[], 40), 1, "empty list is one line");
         }
 

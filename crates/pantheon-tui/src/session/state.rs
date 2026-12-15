@@ -894,10 +894,9 @@ fn wanted_from(facts: &Facts) -> Vec<Wanted> {
                 "[o] one time — this call only, no rule kept, next call asks again".to_string(),
                 "[s] session — capability-wide until pantheon exits, not saved".to_string(),
                 format!(
-                    "[p] project — capability-wide in {workspace} only, saved in policy.toml, expires in 90 days, revoke in /permissions"
+                    "[p] project — capability-wide in {workspace} only, saved 90 days, revoke in /permissions"
                 ),
-                "[g] global — capability-wide in every workspace, saved in global policy.toml, expires in 90 days, revoke in /permissions".to_string(),
-                "capability-wide is wider than Always allow, which remembers one exact invocation in this workspace".to_string(),
+                "[g] global — capability-wide everywhere, saved 90 days, revoke in /permissions".to_string(),
             ],
             options: vec![
                 "one time".to_string(),
@@ -1129,11 +1128,11 @@ mod tests {
             "until pantheon exits",
             "not saved",
             "/work/project-a only",
-            "every workspace",
-            "expires in 90 days",
+            "everywhere",
+            "saved 90 days",
             "/permissions",
-            "wider than Always allow",
-            "one exact invocation",
+            "capability-wide",
+            "revoke in",
         ] {
             assert!(
                 detail.contains(needle),

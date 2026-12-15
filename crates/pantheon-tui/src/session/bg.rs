@@ -159,7 +159,14 @@ pub fn status_segment(tasks: &[BgTask]) -> Option<String> {
     if n == 0 {
         None
     } else {
-        Some(format!("bg {n} {}", spinner_frame(now_ms())))
+        Some(format!(
+            "bg {n} {}",
+            if crate::logo::reduced_motion() {
+                '⠋'
+            } else {
+                spinner_frame(now_ms())
+            }
+        ))
     }
 }
 

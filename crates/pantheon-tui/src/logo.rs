@@ -98,10 +98,15 @@ enum Mode {
     Static,
 }
 
+pub fn reduced_motion() -> bool {
+    static REDUCED: OnceLock<bool> = OnceLock::new();
+    *REDUCED.get_or_init(|| std::env::var_os("PANTHEON_REDUCED_MOTION").is_some_and(|v| v != "0"))
+}
+
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        if std::env::var_os("PANTHEON_REDUCED_MOTION").is_some_and(|v| v != "0") {
+        if reduced_motion() {
             return Mode::Static;
         }
         match std::env::var("PANTHEON_LOGO").as_deref() {

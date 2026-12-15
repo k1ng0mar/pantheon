@@ -1214,7 +1214,7 @@ impl PanelState {
     /// The skills footer: keybinds only, never a diagnostic count. The
     /// inspector carries the lint message for the selected skill.
     fn skills_footer() -> String {
-        "← → tab · ↑↓ move · type filter · Enter run · Esc close".to_string()
+        "← → tab · ↑↓ move · type filter · Enter insert · Esc close".to_string()
     }
 
     /// Whether a skills row matches the live filter: the name or the
@@ -2021,7 +2021,7 @@ fn expiry_note(expires_at_ms: Option<u64>, now_ms: u64) -> String {
 ///
 /// The panel edits the *live session* policy as you go (space cycles a
 /// decision) and writes `policy.toml` on save, so the change survives the
-/// session; nothing is written until `s` is pressed. Trust rules are
+/// session; nothing is written until `S` is pressed. Trust rules are
 /// shown with their scope and expiry, and `G`/`P`/`X` revoke the global,
 /// project, or session grant for the selected capability: one scope at a
 /// time, never the others. A one-time trust is spent on its call and is
@@ -2187,10 +2187,18 @@ impl PermissionsPanel {
         let d = row
             .decision
             .unwrap_or_else(|| self.working().check(&row.capability));
-        let mut parts = vec![format!("{}: {}", row.capability.token(), d.describe())];
+        let mut parts = vec![if row.overridden {
+            format!(
+                "{}: {} (unsaved draft; S saves to policy.toml)",
+                row.capability.token(),
+                d.describe()
+            )
+        } else {
+            format!("{}: {}", row.capability.token(), d.describe())
+        }];
         for rule in self.rules_for(&row.capability) {
             parts.push(format!(
-                "{} {} ({})",
+                "saved {} {} ({})",
                 rule.scope_label(),
                 rule.decision,
                 expiry_note(rule.expires_at_ms, now_ms)
@@ -2200,7 +2208,11 @@ impl PermissionsPanel {
             parts.push("session allow (not saved, dies at exit)".to_string());
         }
         if parts.len() == 1 {
-            parts.push("no trust rule; one-time trust is never saved".to_string());
+            parts.push(if row.overridden {
+                "no saved trust rule yet".to_string()
+            } else {
+                "no saved trust rule; one-time trust is never saved".to_string()
+            });
         }
         parts.join(" · ")
     }
@@ -2230,7 +2242,7 @@ impl PermissionsPanel {
     }
 
     /// Revoke one trust scope for the selected capability. The file
-    /// change is a panel edit like any other: it lands on save (`s`),
+    /// change is a panel edit like any other: it lands on save (`S`),
     /// and the live decision moves now to the fallback. Session
     /// revocation has no file to write and is complete immediately.
     /// Project revocation takes this workspace's rule when there is
@@ -2316,7 +2328,7 @@ impl PermissionsPanel {
                     capability: cap,
                     decision,
                     message: format!(
-                        "{token}: {} rule revoked (s saves); now {} (other scopes untouched)",
+                        "{token}: {} rule revoked (S saves); now {} (other scopes untouched)",
                         target.scope_label(),
                         decision.as_str()
                     ),
@@ -3949,12 +3961,11 @@ pub enum ApprovalChoice {
 /// The approval list for the pending approval, in order. Trust stays: it
 /// opens the existing trust-scope pick for the tool, it is not dropped.
 pub fn approval_options(state: &TuiState) -> Vec<ApprovalOption> {
-    let tool = state
+    let _tool = state
         .pending_approval
         .as_ref()
         .and_then(|(_, scope)| parse_scope(scope))
-        .map(|(_, t, _)| activity::tool_display_name(t))
-        .unwrap_or_else(|| "this tool".to_string());
+        .map(|(_, t, _)| t.to_string());
     // When the card cannot show the whole call, no allow choice may
     // present itself as informed.
     let too_large = state
@@ -3978,7 +3989,7 @@ pub fn approval_options(state: &TuiState) -> Vec<ApprovalOption> {
             hint: if too_large {
                 uninformed.to_string()
             } else {
-                format!("Auto-approve {tool} until exit")
+                "This exact call only, auto-approved until exit".to_string()
             },
             choice: ApprovalChoice::Session,
         },
@@ -3987,14 +3998,13 @@ pub fn approval_options(state: &TuiState) -> Vec<ApprovalOption> {
             hint: if too_large {
                 uninformed.to_string()
             } else {
-                "Save rule to workspace permissions".to_string()
+                "This exact call in this workspace, saved for 90 days".to_string()
             },
             choice: ApprovalChoice::Always,
         },
         ApprovalOption {
             label: "Trust this tool",
-            hint: "Pick how far: one time, session, project, or global (capability-wide, unlike Always allow)"
-                .to_string(),
+            hint: "Capability-wide: one time, session, project, or global".to_string(),
             choice: ApprovalChoice::Trust,
         },
         ApprovalOption {
@@ -4345,8 +4355,14 @@ mod approval_card_tests {
             ]
         );
         assert_eq!(options[0].hint, "Run this tool call once");
-        assert_eq!(options[1].hint, "Auto-approve Image until exit");
-        assert_eq!(options[2].hint, "Save rule to workspace permissions");
+        assert_eq!(
+            options[1].hint,
+            "This exact call only, auto-approved until exit"
+        );
+        assert_eq!(
+            options[2].hint,
+            "This exact call in this workspace, saved for 90 days"
+        );
         assert_eq!(options[4].hint, "Skip and tell the model why");
         assert_eq!(options[4].choice, ApprovalChoice::Deny);
     }
@@ -7109,10 +7125,7 @@ impl TuiState {
     pub fn tick(&mut self) {
         self.elapsed = self.start_time.elapsed();
         // Reduced motion freezes the spinner frame; timers still run.
-        static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*REDUCED
-            .get_or_init(|| std::env::var_os("PANTHEON_REDUCED_MOTION").is_some_and(|v| v != "0"))
-        {
+        if !crate::logo::reduced_motion() {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
         }
         // Startup warnings: drained here instead of printed, so nothing
@@ -8374,8 +8387,27 @@ fn render_panel(f: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         Vec::new()
     };
+    let footer_text = if panel.kind == PanelKind::Skills && !panel.rows.is_empty() {
+        let position = format!("{}/{}", panel.sel + 1, panel.rows.len());
+        let filter = if panel.filter.is_empty() {
+            String::new()
+        } else {
+            format!("filter '{}' · ", panel.filter)
+        };
+        if area.width >= 72 {
+            format!(
+                "{position} · {filter}← → tab · ↑↓ move · type filter · Enter insert · Esc close"
+            )
+        } else if area.width >= 48 {
+            format!("{position} · {filter}←→ · ↑↓ · Enter insert · Esc")
+        } else {
+            format!("{position} · {filter}Enter insert · Esc")
+        }
+    } else {
+        panel.status.clone()
+    };
     let footer = Line::from(Span::styled(
-        panel.status.clone(),
+        clip_to_width(&footer_text, area.width.saturating_sub(2) as usize),
         Style::default().fg(th.dim),
     ));
     body.extend(lines);
@@ -10099,21 +10131,21 @@ fn render_permissions(f: &mut Frame, area: Rect, state: &TuiState) {
     // instead of losing keys. The longest footer that actually
     // fits wins, so no tier can itself clip.
     let full = if changed == 0 {
-        "  space cycles   r clears   G/P/X revoke scope   s save   Esc close".to_string()
+        "  space cycles   R clears   G/P/X revoke scope   S save   Esc close".to_string()
     } else {
-        format!("  space cycles   r clears   G/P/X revoke   s save ({changed} changed)   Esc close")
+        format!("  space cycles   R clears   G/P/X revoke   S save ({changed} changed)   Esc close")
     };
     let medium = if changed == 0 {
-        "  space · r clear · G/P/X revoke · s save · Esc".to_string()
+        "  space · R clear · G/P/X revoke · S save · Esc".to_string()
     } else {
-        format!("  space · r · G/P/X revoke · s save ({changed}) · Esc")
+        format!("  space · R · G/P/X revoke · S save ({changed}) · Esc")
     };
     let footer = if full.chars().count() <= inner {
         full
     } else if medium.chars().count() <= inner {
         medium
     } else {
-        "  space · r · G/P/X · s · Esc".to_string()
+        "  space · R · G/P/X · S · Esc".to_string()
     };
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -10930,8 +10962,20 @@ fn composer_provider_spans(
     th: &theme::Theme,
     max_w: usize,
 ) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled("Provider: ", Style::default().fg(th.dim))];
-    spans.extend(composer_variant_spans(state, th, max_w.saturating_sub(10)));
+    let mut spans = Vec::new();
+    let prefix_len = if max_w >= 44 {
+        spans.push(Span::styled("Provider: ", Style::default().fg(th.dim)));
+        10
+    } else {
+        0
+    };
+    // Reserve the mode word so a long provider/model cannot push it out.
+    let mode_len = if state.plan_mode { 4 } else { 5 };
+    spans.extend(composer_variant_spans(
+        state,
+        th,
+        max_w.saturating_sub(prefix_len + 3 + mode_len),
+    ));
     spans.push(Span::styled(" · ", Style::default().fg(th.dim)));
     spans.push(Span::styled(
         if state.plan_mode { "Plan" } else { "Build" },
@@ -11049,11 +11093,17 @@ fn composer_live_extras(state: &TuiState, th: &theme::Theme) -> Vec<Span<'static
 fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> Vec<Span<'static>> {
     // ONE threshold, shared with the sidebar meter (`build_agent_view_lines`):
     // `[tui] context_warn_pct`, 80 by default.
+    let perm = pantheon_api::ui_copy::permission(state.permission_mode).label;
     let mut left: Vec<Span<'static>> = Vec::new();
-    left.extend(composer_provider_spans(state, th, budget));
+    // Reserve permission posture before sizing provider/model: at phone
+    // width the safety state must not be the part that clips away.
+    left.extend(composer_provider_spans(
+        state,
+        th,
+        budget.saturating_sub(3 + perm.chars().count()),
+    ));
     // Permission posture rides next to Build/Plan: Shift+Tab cycles it, so
     // leaving it invisible made a safety toggle silent.
-    let perm = pantheon_api::ui_copy::permission(state.permission_mode).label;
     left.push(Span::styled(
         format!(" · {perm}"),
         permission_style(state.permission_mode, th),
@@ -11696,7 +11746,11 @@ fn render_splash(f: &mut Frame, area: Rect, state: &TuiState) {
     if state.model == "no model configured" {
         head.push(centered_line(
             Line::from(Span::styled(
-                "No model configured — type /model to pick a provider and model",
+                if w < 64 {
+                    "No model yet — type /model"
+                } else {
+                    "No model configured — type /model to pick a provider and model"
+                },
                 Style::default()
                     .fg(th.emphasis)
                     .add_modifier(Modifier::BOLD),
@@ -18442,14 +18496,14 @@ fn tui_loop(
                             {
                                 action = PermissionsKeyAction::Cycle(panel.cycle_selected());
                             }
-                            KeyCode::Char('r')
+                            KeyCode::Char('R')
                                 if !key
                                     .modifiers
                                     .contains(crossterm::event::KeyModifiers::CONTROL) =>
                             {
                                 action = PermissionsKeyAction::Clear(panel.clear_selected());
                             }
-                            KeyCode::Char('s')
+                            KeyCode::Char('S')
                                 if !key
                                     .modifiers
                                     .contains(crossterm::event::KeyModifiers::CONTROL) =>
@@ -18516,7 +18570,7 @@ fn tui_loop(
                                 ""
                             };
                             state.add_status(format!(
-                                "{} → {} (unsaved; s saves, Esc discards){trust_note}",
+                                "{} → {} (unsaved; S saves to policy.toml, Esc keeps it active this session only){trust_note}",
                                 cap.token(),
                                 decision.as_str()
                             ));
@@ -31823,7 +31877,10 @@ mod skills_panel_tabs_tests {
             "description drawn:\n{text}"
         );
         assert!(text.contains("section is missing"), "lint drawn:\n{text}");
-        assert!(text.contains("Esc closes"), "footer still drawn:\n{text}");
+        assert!(
+            text.contains("1/5") && text.contains("Esc"),
+            "footer still drawn:\n{text}"
+        );
     }
 
     #[test]

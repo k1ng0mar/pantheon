@@ -2146,9 +2146,48 @@ pub mod prompt {
 
     use crate::app::{Screen, TuiApp};
     use crate::widget::{Chrome, Confirm, Item, MultiSelect, Select, TextInput};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Screens presented by the active setup run. There is deliberately
+        /// no denominator: provider, sandbox, tool and follow-up branches
+        /// change how many screens exist, so a fixed total would lie.
+        static SETUP_STEP: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub fn begin_setup_steps() {
+        SETUP_STEP.with(|step| step.set(Some(0)));
+    }
+
+    pub fn end_setup_steps() {
+        SETUP_STEP.with(|step| step.set(None));
+    }
+
+    fn next_setup_step() -> Option<usize> {
+        SETUP_STEP.with(|step| {
+            let next = step.get().map(|n| n + 1)?;
+            step.set(Some(next));
+            Some(next)
+        })
+    }
+
+    fn stepped_title(title: &str) -> String {
+        match next_setup_step() {
+            Some(step) => format!("{title} · step {step}"),
+            None => title.to_string(),
+        }
+    }
+
+    fn stepped_chrome(mut chrome: Chrome) -> Chrome {
+        if let Some(step) = next_setup_step() {
+            chrome.part = format!("{} · step {step}", chrome.part);
+        }
+        chrome
+    }
 
     /// Draw and run a `Select` until the user chooses. `None` means cancelled.
     pub fn pick_one(title: &str, subtitle: &str, items: Vec<Item>) -> Option<String> {
+        let title = stepped_title(title);
         let widget = Select::new(title, items).hint(format!(
             "up/down navigate  type to filter  enter select  esc back  ({subtitle})"
         ));
@@ -2162,6 +2201,7 @@ pub mod prompt {
 
     /// Draw and run a `TextInput`. `None` means cancelled.
     pub fn pick_text(title: &str, subtitle: &str, placeholder: &str) -> Option<String> {
+        let title = stepped_title(title);
         let widget = TextInput::new(title)
             .label(subtitle.to_string())
             .hint("enter confirm  esc back".to_string())
@@ -2177,6 +2217,7 @@ pub mod prompt {
     /// Draw and run a `Confirm`. `None` means the run errored; esc submits
     /// `false`, so cancelling is always the safe answer.
     pub fn pick_confirm(title: &str, question: &str, default_yes: bool) -> Option<bool> {
+        let title = stepped_title(title);
         let widget = Confirm::new(title, question).default_yes(default_yes);
         let mut app = TuiApp::new();
         app.push(Screen::confirm(question, widget));
@@ -2195,12 +2236,21 @@ pub mod prompt {
     /// The wizard's single-choice screen. `None` means Esc: step back one
     /// screen.
     pub fn pick_with(chrome: Chrome, items: Vec<Item>) -> Option<String> {
+        pick_with_hint(
+            chrome,
+            items,
+            "↑↓ move · type to filter · enter select · esc back",
+        )
+    }
+
+    pub fn pick_with_hint(chrome: Chrome, items: Vec<Item>, hint: &str) -> Option<String> {
+        let chrome = stepped_chrome(chrome);
         // Short screens shrink-wrap: two choices stretched over a full
         // terminal read as a broken page, not a question. Long lists
         // (providers, models) keep the full screen and its filter.
         let compact = items.len() <= 6;
         let mut widget = Select::new(chrome.part.clone(), items)
-            .hint("↑↓ move · type to filter · enter select · esc back")
+            .hint(hint.to_string())
             .chrome(chrome);
         if compact {
             widget = widget.compact();
@@ -2224,6 +2274,7 @@ pub mod prompt {
         hint: &str,
         initial: usize,
     ) -> Option<String> {
+        let chrome = stepped_chrome(chrome);
         let mut widget = Select::new(chrome.part.clone(), items)
             .hint(hint.to_string())
             .chrome(chrome)
@@ -2243,6 +2294,7 @@ pub mod prompt {
         items: Vec<Item>,
         preselected: &[&str],
     ) -> Option<Vec<String>> {
+        let chrome = stepped_chrome(chrome);
         let widget = MultiSelect::new(chrome.part.clone(), items, preselected)
             .hint("↑↓ move · space toggle · enter confirm · esc back")
             .chrome(chrome);
@@ -2256,6 +2308,7 @@ pub mod prompt {
 
     /// One field of the wizard's form: a text answer.
     pub fn text_with(chrome: Chrome, placeholder: &str) -> Option<String> {
+        let chrome = stepped_chrome(chrome);
         let widget = TextInput::new(chrome.part.clone())
             .hint("enter confirm · esc back one field".to_string())
             .placeholder(placeholder.to_string())
@@ -2271,6 +2324,7 @@ pub mod prompt {
     /// One field of the wizard's form that holds a secret: the display is dots,
     /// the value is real.
     pub fn secret_with(chrome: Chrome, placeholder: &str) -> Option<String> {
+        let chrome = stepped_chrome(chrome);
         let widget = TextInput::new(chrome.part.clone())
             .hint("enter confirm · esc back one field".to_string())
             .placeholder(placeholder.to_string())
