@@ -1,4 +1,4 @@
-// New task: computer, project, harness + model, effort, mode, worktree, prompt → task.start.
+// New task: computer, project, runtime + model, effort, mode, worktree, prompt → task.start.
 import * as Haptics from 'expo-haptics';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useState, type ReactNode } from 'react';
@@ -59,7 +59,7 @@ export default function NewTask() {
       <View style={[styles.group, { backgroundColor: colors.card }]}>
         <Row label="Computer"><Choice value={deviceId} options={hosts.map(h => ({ value: h.id, label: h.name }))} onChange={id => { setDevicePick(id); setChosen({}); setProviderPick(undefined); }} /></Row>
         <Row label="Project">{list ? <Choice value={projectId} options={list.projects.map(p => ({ value: p.id, label: p.name }))} onChange={id => pick({ projectId: id })} /> : <ActivityIndicator />}</Row>
-        <Row label="Harness">{options.loaded ? <Choice value={effectiveProvider} options={options.harnesses} onChange={p => { setProviderPick(p); pick({ model: 'default', effort: null }); }} /> : <ActivityIndicator />}</Row>
+        <Row label="Runtime">{options.loaded ? <Choice value={effectiveProvider} options={options.harnesses} onChange={p => { setProviderPick(p); pick({ model: 'default', effort: null }); }} /> : <ActivityIndicator />}</Row>
         <Row label="Model"><Choice value={model} options={[{ value: 'default', label: 'Default' }, ...options.models.filter(m => m.value !== 'default')]} onChange={m => pick({ model: m, effort: options.defaultEffort(m) })} /></Row>
         {efforts.length > 0 && <Row label="Effort"><Choice value={effort ?? ''} options={efforts} onChange={e => pick({ effort: e })} /></Row>}
         <Row label="Permissions"><Choice value={mode} options={MODES.map(m => ({ value: m.id, label: m.label }))} onChange={m => pick({ mode: m })} /></Row>

@@ -110,6 +110,7 @@ const render = ({ item }: { item: Message }) => <MessageRow message={item} />;
 
 /** Inverted list: newest at the bottom, the live run below the last stored message. */
 export function Transcript({ deviceId, sessionId, footer }: { deviceId: string; sessionId: string; footer?: number }) {
+  const colors = useColors();
   const messages = useMessages(deviceId, sessionId);
   const data = useMemo(() => [...messages].reverse(), [messages]);
   return (
@@ -119,6 +120,7 @@ export function Transcript({ deviceId, sessionId, footer }: { deviceId: string; 
       keyExtractor={key}
       renderItem={render}
       ListHeaderComponent={<LiveRun deviceId={deviceId} sessionId={sessionId} />}
+      ListEmptyComponent={<Text style={[styles.empty, { color: colors.secondary }]}>No messages yet. Send one below, or wait for the computer to sync this task.</Text>}
       contentContainerStyle={[styles.list, { paddingTop: footer ?? 0 }]}
       keyboardDismissMode="interactive"
       contentInsetAdjustmentBehavior="automatic"
@@ -141,4 +143,5 @@ const styles = StyleSheet.create({
   toolBody: { borderRadius: 10, padding: 10, gap: 8, marginBottom: 4 },
   code: { fontFamily: mono, fontSize: 12, lineHeight: 16 },
   activity: { flexDirection: 'row', alignItems: 'center', gap: 8, marginVertical: 8 },
+  empty: { fontSize: 15, textAlign: 'center', marginTop: 40, transform: [{ scaleY: -1 }] },
 });

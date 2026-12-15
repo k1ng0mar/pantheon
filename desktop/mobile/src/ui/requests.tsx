@@ -36,6 +36,11 @@ export function Button({ label, onPress, kind = 'plain', disabled }: { label: st
 export function ApprovalCard({ deviceId, sessionId, request }: { deviceId: string; sessionId: string; request: PendingRequest }) {
   const colors = useColors();
   const [busy, send] = useSend();
+  const [expanded, setExpanded] = useState(false);
+  const toolText = request.tool ? `${request.tool.name}${request.tool.input ? `\n${request.tool.input}` : ''}` : '';
+  // Approval is a decision: the full tool input must be readable before
+  // approving, not cut at six lines with no way to see the rest.
+  const truncatable = toolText.split('\n').length > 6 || toolText.length > 360;
   const answer = (approve: boolean) => send(async () => {
     void Haptics.notificationAsync(approve ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Warning);
     await connect.respondApproval(deviceId, sessionId, request.requestId, approve);
@@ -44,11 +49,17 @@ export function ApprovalCard({ deviceId, sessionId, request }: { deviceId: strin
     <Glass style={styles.card}>
       <Text style={[styles.title, { color: colors.secondary }]}>Approval needed</Text>
       <Markdown text={request.text || 'The agent asks to continue.'} />
-      {!!request.tool && <Text style={[styles.tool, { color: colors.secondary, fontFamily: mono }]} numberOfLines={6} selectable>{request.tool.name}{request.tool.input ? `\n${request.tool.input}` : ''}</Text>}
+      {!!request.tool && <Text style={[styles.tool, { color: colors.secondary, fontFamily: mono }]} numberOfLines={expanded ? undefined : 6} selectable>{toolText}</Text>}
+      {truncatable && (
+        <Pressable onPress={() => setExpanded(e => !e)} accessibilityRole="button" accessibilityState={{ expanded }} hitSlop={8} style={styles.expand}>
+          <Text style={[styles.expandText, { color: colors.tint }]}>{expanded ? 'Show less' : 'Show full request'}</Text>
+        </Pressable>
+      )}
       <View style={styles.actions}>
         {busy ? <ActivityIndicator /> : <>
           <Button label="Deny" kind="danger" onPress={() => answer(false)} />
-          <Button label="Approve" kind="primary" onPress={() => answer(true)} />
+          {/* Approve only once the full request is readable. */}
+          {(!truncatable || expanded) && <Button label="Approve" kind="primary" onPress={() => answer(true)} />}
         </>}
       </View>
     </Glass>
@@ -204,14 +215,16 @@ const styles = StyleSheet.create({
   title: { fontSize: 13, fontWeight: '600', textTransform: 'uppercase' },
   header: { fontSize: 13, fontWeight: '600' },
   actions: { flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 8, marginTop: 4, flexWrap: 'wrap' },
-  button: { borderRadius: 999, paddingHorizontal: 16, paddingVertical: 9, minHeight: 38, justifyContent: 'center', alignItems: 'center' },
+  button: { borderRadius: 999, paddingHorizontal: 16, paddingVertical: 9, minHeight: 44, justifyContent: 'center', alignItems: 'center' },
   buttonText: { fontSize: 15, fontWeight: '600' },
   question: { gap: 6 },
   options: { gap: 6 },
-  option: { borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9 },
+  option: { borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, minHeight: 44, justifyContent: 'center' },
   optionLabel: { fontSize: 15, fontWeight: '500' },
   optionDetail: { fontSize: 13, marginTop: 2 },
   field: { borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10, fontSize: 16 },
   error: { fontSize: 14 },
   tool: { fontSize: 12 },
+  expand: { minHeight: 44, justifyContent: 'center', alignSelf: 'flex-start' },
+  expandText: { fontSize: 15, fontWeight: '600' },
 });

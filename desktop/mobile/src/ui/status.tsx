@@ -32,10 +32,12 @@ export function ago(ms: number): string {
   return `${Math.floor(s / 86400)}d`;
 }
 
+// Same modes, same names as desktop (approval-modes.ts). Retired
+// 'auto'/'review' are not offered; Choice shows a saved retired value
+// as-is until the user picks a current one.
 export const MODES = [
-  { id: 'ask', label: 'Standard' },
-  { id: 'auto', label: 'Auto-approve edits' },
-  { id: 'plan', label: 'Plan only' },
+  { id: 'ask', label: 'Ask first' },
+  { id: 'plan', label: 'Plan mode' },
   { id: 'full', label: 'Full access' },
 ];
 
