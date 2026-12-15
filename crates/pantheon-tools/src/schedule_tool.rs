@@ -116,7 +116,7 @@ fn run(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|a| !a.is_empty())
-                .unwrap_or("nyx");
+                .unwrap_or("");
             let mut job = Job::new(&id, kind, agent);
             job.task = task;
             job.deliver = v

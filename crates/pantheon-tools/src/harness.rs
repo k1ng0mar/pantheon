@@ -316,6 +316,45 @@ fn check_read_only(input: Option<&str>) -> Result<(), HarnessError> {
     let Some(input) = input else {
         return Ok(());
     };
+    // CLI meta-commands (sqlite3 `.shell`, `.output`, `.read`, ...) are
+    // not SQL: the word scan below never sees them and a read-only
+    // database open does not stop them. Refuse a dot at the start of
+    // the input or of any line / statement segment, after whitespace
+    // or a leading comment. Fail closed: a string literal containing a
+    // newline followed by `.word` is refused too, which costs a rewrite
+    // of one query, never a shell.
+    for segment in input.split(['\n', ';']) {
+        let mut rest = segment.trim_start();
+        loop {
+            if let Some(after) = rest.strip_prefix("--") {
+                // Line comment runs to the segment end (segments are
+                // already split on newlines).
+                rest = after;
+                break;
+            }
+            if let Some(after) = rest.strip_prefix("/*") {
+                match after.find("*/") {
+                    Some(end) => {
+                        rest = after[end + 2..].trim_start();
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            break;
+        }
+        if rest.starts_with('.')
+            && rest[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return Err(HarnessError::new(
+                "read-only tool refuses CLI dot-commands".to_string(),
+                "pass a plain SELECT statement".to_string(),
+            ));
+        }
+    }
     for word in sql_words(input) {
         if WRITE_STATEMENT_WORDS.contains(&word.as_str()) {
             return Err(HarnessError::new(
@@ -999,6 +1038,35 @@ mod tests {
         let tool = h.find_tool("query").expect("query tool");
         let err = run_tool(&h, tool, &db, Some("DROP TABLE t;")).unwrap_err();
         assert!(err.message.contains("read-only"), "{}", err.message);
+    }
+
+    #[test]
+    fn query_refuses_sqlite_dot_commands() {
+        // Dot-commands are CLI meta-commands, not SQL: `.shell` runs a
+        // shell and `.output` writes a file, neither stopped by the
+        // read-only open or the write-word scan.
+        let (_dir, db) = temp_db();
+        let h = sqlite();
+        let tool = h.find_tool("query").expect("query tool");
+        for input in [
+            ".shell id",
+            "  .output /tmp/x",
+            "\n.read /etc/passwd",
+            "SELECT 1;\n.shell id",
+            "/*x*/ .shell id",
+            "-- note\n.shell id",
+        ] {
+            let err = run_tool(&h, tool, &db, Some(input)).unwrap_err();
+            assert!(
+                err.message.contains("dot-commands"),
+                "{input:?} -> {}",
+                err.message
+            );
+        }
+        // Ordinary reads, including a dotted column and a decimal,
+        // still pass the guard.
+        assert!(check_read_only(Some("SELECT t.id, 0.5 FROM t")).is_ok());
+        assert!(check_read_only(Some("SELECT '.shell'")).is_ok());
     }
 
     #[test]

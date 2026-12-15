@@ -255,6 +255,56 @@ pub fn egress_policy() -> EgressPolicy {
     EGRESS.read().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// Parse an `[egress]` section. An unrecognised mode is a typo, not an
+/// instruction to run unrestricted: it fails closed (`Offline`) and the
+/// caller surfaces the warning. Empty/`off` is the explicit unrestricted
+/// spelling.
+fn egress_policy_from_section(
+    section: Option<&pantheon_api::config::EgressSection>,
+) -> (EgressPolicy, Option<String>) {
+    let Some(section) = section else {
+        return (EgressPolicy::default(), None);
+    };
+    let mode = match section.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => EgressMode::Off,
+        "allowlist" => EgressMode::Allowlist,
+        "offline" => EgressMode::Offline,
+        other => {
+            return (
+                EgressPolicy {
+                    mode: EgressMode::Offline,
+                    allowlist: Vec::new(),
+                },
+                Some(format!(
+                    "pantheon: [egress] mode {other:?} is not off/allowlist/offline; \
+                     provider egress is blocked until it is fixed"
+                )),
+            );
+        }
+    };
+    (
+        EgressPolicy {
+            mode,
+            allowlist: section.allowlist.clone(),
+        },
+        None,
+    )
+}
+
+/// Install `[egress]` and `[admin]` from config, process-wide. Every
+/// entrypoint (TUI, serve/dashboard, gateway, nightly, delivered task)
+/// calls this once config is loaded; before this lived only on the
+/// delivered-task path, so the main surfaces ran unrestricted no matter
+/// what the operator configured.
+pub fn install_policies_from_config(cfg: &pantheon_api::config::Config) {
+    let (policy, warning) = egress_policy_from_section(cfg.egress.as_ref());
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    set_egress_policy(policy);
+    pantheon_api::config::set_admin_policy(cfg.admin.clone());
+}
+
 /// Check whether `host` is permitted by the policy.
 fn egress_allows_host(host: &str) -> bool {
     let policy = egress_policy();
@@ -962,6 +1012,37 @@ mod tests {
         let err = validate_url("https://example.com/v1").unwrap_err();
         assert_eq!(err.code, "EGRESS_BLOCKED");
         set_egress_policy(saved);
+    }
+
+    #[test]
+    fn egress_mode_typo_fails_closed_not_off() {
+        use pantheon_api::config::EgressSection;
+        let section = |mode: &str| EgressSection {
+            mode: mode.into(),
+            allowlist: vec!["api.openai.com".into()],
+        };
+        assert_eq!(
+            egress_policy_from_section(None).0.mode,
+            EgressMode::Off,
+            "absent section stays unrestricted"
+        );
+        assert_eq!(
+            egress_policy_from_section(Some(&section("off"))).0.mode,
+            EgressMode::Off
+        );
+        assert_eq!(
+            egress_policy_from_section(Some(&section(" Allowlist ")))
+                .0
+                .mode,
+            EgressMode::Allowlist
+        );
+        let (policy, warning) = egress_policy_from_section(Some(&section("allow-list")));
+        assert_eq!(
+            policy.mode,
+            EgressMode::Offline,
+            "typo must not open egress"
+        );
+        assert!(warning.is_some(), "typo must be surfaced");
     }
 
     #[test]

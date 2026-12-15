@@ -99,7 +99,7 @@ pub enum ModelEvent {
         cause: String,
     },
     /// The chain is retrying the SAME provider/model after a retryable
-    /// failure (project spec: up to 3 retries per chain entry, exponential
+    /// failure (locked policy: up to 3 retries per chain entry, exponential
     /// backoff + jitter, Retry-After honored). `attempt` is the 1-based
     /// retry number, `max_attempts` the retry budget for this entry.
     /// Emitted BEFORE the backoff wait, so the UI can show

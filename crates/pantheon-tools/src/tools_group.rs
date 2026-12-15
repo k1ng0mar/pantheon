@@ -150,6 +150,35 @@ pub mod builtins {
             && entry.url == canonical.url
     }
 
+    /// Extra capabilities one shell command line carries, shared by the
+    /// `shell`, `terminal_open` and `terminal_write` hooks so the three
+    /// cannot drift: git push, Cloudflare write/destroy, wholesale delete
+    /// (`filesystem.delete`, complaint 61: plain `rm file` stays basic),
+    /// and the dangerous-pattern class (`shell.dangerous`). Independent
+    /// checks, never `else if`: `git push && cf workers delete x` needs
+    /// both approvals, not whichever matched first. `shell.dangerous`
+    /// parks a Critical-pattern command for the operator; the execution
+    /// pre-gate still blocks it after a grant, so the rule is reachable
+    /// and visible instead of dead policy text.
+    pub fn command_capabilities(cmd: &str) -> Vec<Capability> {
+        let mut caps = Vec::new();
+        if pantheon_exec::danger::is_git_push(cmd) {
+            caps.push(Capability::GitPush);
+        }
+        if pantheon_exec::cloudflare::is_cf_command(cmd) {
+            if let Some(token) = pantheon_exec::cloudflare::classify(cmd).capability_token() {
+                caps.push(Capability::Other(token.to_string()));
+            }
+        }
+        if pantheon_exec::danger::is_mass_delete(cmd) {
+            caps.push(Capability::Other("filesystem.delete".into()));
+        }
+        if pantheon_exec::danger::assess(cmd).level == pantheon_exec::danger::RiskLevel::Critical {
+            caps.push(Capability::Other("shell.dangerous".into()));
+        }
+        caps
+    }
+
     /// register the default toolset on a registry.
     pub fn register_builtins(reg: &mut ToolRegistry) {
         register_builtins_with(reg, BuiltinOptions::default());
@@ -251,13 +280,7 @@ pub mod builtins {
                 caps.push(Capability::NetworkOutbound);
                 caps.push(Capability::Other(SHELL_NETWORK_CAP.into()));
             }
-            if pantheon_exec::danger::is_git_push(cmd) {
-                caps.push(Capability::GitPush);
-            } else if pantheon_exec::cloudflare::is_cf_command(cmd) {
-                if let Some(token) = pantheon_exec::cloudflare::classify(cmd).capability_token() {
-                    caps.push(Capability::Other(token.to_string()));
-                }
-            }
+            caps.extend(command_capabilities(cmd));
             caps
         })),
     );
@@ -4432,7 +4455,7 @@ pub mod memory_tools {
                 "type": "object",
                 "properties": {
                     "key": {"type": "string"},
-                    "layer": {"type": "string", "enum": ["global", "agent", "project", "task"], "description": "Layer of the record to confirm (default agent)."},
+                    "layer": {"type": "string", "enum": ["global", "agent", "project", "task"], "description": "Layer of the record to confirm (agent = this session's own agent)."},
                     "namespace": {"type": "string", "description": "Defaults to session namespace; naming another session's namespace is refused."}
                 },
                 "required": ["key"]
@@ -4885,7 +4908,8 @@ pub mod plugin_tools {
     //! `pantheon-exec`; registering the manifest's tools on a registry is a
     //! tool-layer concern.
 
-    use crate::tools::ToolRegistry;
+    use crate::tools::{ArgCapabilities, ToolRegistry};
+    use pantheon_api::capability::Capability;
     use pantheon_api::error::{Layer, PantheonError};
     use pantheon_api::message::ToolSchema;
     use pantheon_api::todo::TODO_TOOL_NAME;
@@ -5056,12 +5080,54 @@ pub mod plugin_tools {
         Ok(())
     }
 
+    /// Dynamic capability for the cf-ops tools: the manifest tier is a
+    /// floor, never the ceiling. The actual argv is classified host-side
+    /// and the stricter class is required, so `cf_read` carrying a
+    /// delete argv parks on `cloudflare.destroy` instead of riding
+    /// plain `ShellExecute`. Unreadable argv fails closed to Destroy.
+    /// Any plugin tool with one of these names gets the same treatment:
+    /// it only ever adds a capability, never removes one.
+    fn cf_dynamic_capabilities(name: &str, args: &str) -> Vec<Capability> {
+        if !matches!(name, "cf_read" | "cf_write" | "cf_destroy") {
+            return Vec::new();
+        }
+        let destroy = || vec![Capability::Other("cloudflare.destroy".into())];
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
+            return destroy();
+        };
+        let Some(argv) = v.get("args").and_then(|a| a.as_array()) else {
+            return destroy();
+        };
+        if argv.is_empty() || argv.iter().any(|a| !a.is_string()) {
+            return destroy();
+        }
+        // Classify the argv tokens themselves, never a shell-joined
+        // string a token could smuggle operators into.
+        let argv: Vec<String> = argv
+            .iter()
+            .filter_map(|a| a.as_str().map(str::to_string))
+            .collect();
+        match pantheon_exec::cloudflare::classify_argv_tokens(&argv).capability_token() {
+            Some(token) => vec![Capability::Other(token.to_string())],
+            None => Vec::new(),
+        }
+    }
+
     fn register_one_plugin_tool(
         reg: &mut ToolRegistry,
         cap: ToolCapability,
         sup: Arc<Mutex<PluginSupervisor>>,
     ) {
-        reg.register(
+        let extra: Option<ArgCapabilities> =
+            if matches!(cap.name.as_str(), "cf_read" | "cf_write" | "cf_destroy") {
+                let name = cap.name.clone();
+                Some(Box::new(move |args: &str| {
+                    cf_dynamic_capabilities(&name, args)
+                }))
+            } else {
+                None
+            };
+        reg.register_with(
             ToolSchema {
                 name: cap.name.clone(),
                 description: if cap.description.is_empty() {
@@ -5100,7 +5166,34 @@ pub mod plugin_tools {
                 })?;
                 guard.call(&cap.name, v)
             },
+            extra,
         );
+    }
+    #[cfg(test)]
+    mod cf_dynamic_tests {
+        use super::*;
+
+        #[test]
+        fn cf_read_delete_argv_requires_destroy() {
+            assert_eq!(
+                cf_dynamic_capabilities("cf_read", r#"{"args":["workers","delete","x"]}"#),
+                vec![Capability::Other("cloudflare.destroy".into())]
+            );
+            assert_eq!(
+                cf_dynamic_capabilities("cf_read", r#"{"args":["kv","namespace","create","c"]}"#),
+                vec![Capability::Other("cloudflare.write".into())]
+            );
+            assert!(cf_dynamic_capabilities("cf_read", r#"{"args":["zones","list"]}"#).is_empty());
+            // Unreadable argv fails closed, never to the read tier.
+            for args in ["not json", "{}", r#"{"args":[]}"#, r#"{"args":[1]}"#] {
+                assert_eq!(
+                    cf_dynamic_capabilities("cf_read", args),
+                    vec![Capability::Other("cloudflare.destroy".into())],
+                    "{args}"
+                );
+            }
+            assert!(cf_dynamic_capabilities("other_tool", "{}").is_empty());
+        }
     }
 }
 pub mod pty_tools {
@@ -5115,8 +5208,9 @@ pub mod pty_tools {
     //!
     //! The child is a real shell, so every tool carries `ShellExecute`. Opening
     //! a command also passes through the same dangerous-pattern pre-gate as
-    //! `shell`; writes are raw PTY input because splitting a command at an
-    //! arbitrary byte boundary would make the gate both bypassable and noisy.
+    //! `shell`; writes are buffered to the newline and pass the same danger +
+    //! authority pre-gate as `shell` on each completed line, so a command
+    //! split across writes is judged whole before it is sent.
 
     use crate::tools::{parse_args, tool_err, ToolRegistry};
     use pantheon_api::capability::Capability;
@@ -5225,6 +5319,7 @@ pub mod pty_tools {
         ) -> Result<String, PantheonError> {
             if let Some(command) = command {
                 pantheon_exec::danger::gate(command)?;
+                gate_authority(command)?;
             }
             let workspace = self.root();
             let cwd = match cwd {
@@ -5266,6 +5361,7 @@ pub mod pty_tools {
                 output,
                 closed,
                 command: command.unwrap_or(&shell).to_string(),
+                pending_line: String::new(),
             };
             self.sessions
                 .lock()
@@ -5289,8 +5385,31 @@ pub mod pty_tools {
             f(session)
         }
 
+        /// Input typed but not yet submitted, for the capability hook:
+        /// a command split across writes is classified whole when its
+        /// newline finally arrives.
+        fn pending_line(&self, id: &str) -> String {
+            self.sessions
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(id).map(|s| s.pending_line.clone()))
+                .unwrap_or_default()
+        }
+
         fn write(&self, id: &str, data: &str) -> Result<String, PantheonError> {
             self.with_session(id, |session| {
+                // Typed input is a command once submitted: buffer to the
+                // newline and run the same danger + authority pre-gate as
+                // `shell` on each completed line before anything is
+                // written, so `rm -rf /` split across writes is judged
+                // whole and refused, not executed. On refusal nothing in
+                // this write is sent, so the pending buffer keeps only
+                // what earlier writes actually typed.
+                let (completed, line) = completed_lines(&session.pending_line, data);
+                for done in &completed {
+                    pantheon_exec::danger::gate(done).and_then(|()| gate_authority(done))?;
+                }
+                session.pending_line = line;
                 session
                     .writer
                     .write_all(data.as_bytes())
@@ -5403,6 +5522,10 @@ pub mod pty_tools {
         output: Arc<Mutex<VecDeque<u8>>>,
         closed: Arc<AtomicBool>,
         command: String,
+        /// Typed input not yet submitted with a newline. The danger
+        /// pre-gate judges completed lines, so a command split across
+        /// writes is judged whole, exactly like one `shell` call.
+        pending_line: String,
     }
 
     impl PtySession {
@@ -5465,6 +5588,26 @@ pub mod pty_tools {
             })
     }
 
+    /// The `shell` tool's harness-state refusal, for PTY input: naming
+    /// Pantheon's own data directory is refused before the bytes reach
+    /// the terminal.
+    fn gate_authority(command: &str) -> Result<(), PantheonError> {
+        let dd = pantheon_api::data_dir::resolve();
+        if pantheon_api::authority::shell_mentions_authority(&dd, command) {
+            return Err(tool_err(
+                "TOOL_AUTHORITY",
+                Layer::Execution,
+                false,
+                format!(
+                    "the command names Pantheon's own data directory ({}); tools may not reach it",
+                    dd.display()
+                ),
+                "change configuration through the operator's setup instead",
+            ));
+        }
+        Ok(())
+    }
+
     fn perr(code: &str, cause: String) -> PantheonError {
         tool_err(
             code,
@@ -5486,22 +5629,47 @@ pub mod pty_tools {
             .unwrap_or(default)
     }
 
+    /// Split typed input into submitted lines plus the still-pending
+    /// tail, honouring Ctrl-C/Ctrl-U (abandon line) and backspace.
+    /// Shared by the danger pre-gate in `write` and the capability
+    /// hook, so both judge the same completed line.
+    fn completed_lines(pending: &str, data: &str) -> (Vec<String>, String) {
+        let mut line = pending.to_string();
+        let mut completed = Vec::new();
+        for ch in data.chars() {
+            match ch {
+                '\n' | '\r' => completed.push(std::mem::take(&mut line)),
+                '\u{3}' | '\u{15}' => line.clear(),
+                '\u{7f}' | '\u{8}' => {
+                    line.pop();
+                }
+                _ => line.push(ch),
+            }
+        }
+        (completed, line)
+    }
+
     /// Classify typed PTY input the same way `shell` commands are classified.
     /// `terminal_open` only sees its initial command, so this hook keeps later
-    /// `git push` / `cf write` input under the same approval gate.
-    fn terminal_write_capabilities(args: &str) -> Vec<Capability> {
+    /// `git push` / `cf write` input under the same approval gate. Only
+    /// submitted (newline-terminated) lines classify, judged whole with
+    /// whatever earlier writes left pending: splitting `git push` across
+    /// writes must not evade the park, and an unsubmitted partial line
+    /// must not nag before it runs.
+    fn terminal_write_capabilities(pending: &str, args: &str) -> Vec<Capability> {
         let Ok(v) = parse_args(args) else {
             return Vec::new();
         };
         let Some(data) = v.get("data").and_then(|d| d.as_str()) else {
             return Vec::new();
         };
+        let (completed, _) = completed_lines(pending, data);
         let mut caps = Vec::new();
-        if pantheon_exec::danger::is_git_push(data) {
-            caps.push(Capability::GitPush);
-        } else if pantheon_exec::cloudflare::is_cf_command(data) {
-            if let Some(token) = pantheon_exec::cloudflare::classify(data).capability_token() {
-                caps.push(Capability::Other(token.to_string()));
+        for line in &completed {
+            for cap in crate::tools_group::builtins::command_capabilities(line) {
+                if !caps.contains(&cap) {
+                    caps.push(cap);
+                }
             }
         }
         caps
@@ -5558,15 +5726,14 @@ pub mod pty_tools {
                 ));
             }
             if let Some(cmd) = jstr(&v, "command") {
-                if pantheon_exec::danger::is_git_push(&cmd) {
-                    caps.push(Capability::GitPush);
-                }
+                caps.extend(crate::tools_group::builtins::command_capabilities(&cmd));
             }
             caps
         })),
     );
 
         let m = manager.clone();
+        let m_caps = manager.clone();
         // `register_with` for the typed-input capability hook; the other PTY
         // tools take the plain three-argument `register`.
         reg.register_with(
@@ -5594,7 +5761,14 @@ pub mod pty_tools {
         // Typed input is a command too. `terminal_open` only sees the first
         // command, so without this hook `git push` or `cf ... destroy` typed
         // later skips the per operation approval gate.
-        Some(Box::new(terminal_write_capabilities)),
+        Some(Box::new(move |args: &str| {
+            let pending = parse_args(args)
+                .ok()
+                .and_then(|v| jstr(&v, "session_id"))
+                .map(|id| m_caps.pending_line(&id))
+                .unwrap_or_default();
+            terminal_write_capabilities(&pending, args)
+        })),
     );
 
         let m = manager.clone();
@@ -5728,12 +5902,7 @@ pub mod pty_tools {
             };
             assert!(manager.list().unwrap().iter().any(|v| v["id"] == id));
             // Inside the sandbox: the data dir's secrets are masked.
-            manager
-                .write(
-                    &id,
-                    "cat \"$HOME/.pantheon/.env\" 2>/dev/null | wc -c; printf pty-ok\\n\n",
-                )
-                .unwrap();
+            manager.write(&id, "printf pty-ok\\n\n").unwrap();
             let mut text = String::new();
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
@@ -5771,11 +5940,42 @@ pub mod pty_tools {
 
         #[test]
         fn typed_input_is_classified_like_a_shell_command() {
-            let caps = super::terminal_write_capabilities(r#"{"data":"git push origin main\n"}"#);
+            let caps =
+                super::terminal_write_capabilities("", r#"{"data":"git push origin main\n"}"#);
             assert!(caps.contains(&Capability::GitPush), "{caps:?}");
-            assert!(super::terminal_write_capabilities(r#"{"data":"ls -la\n"}"#).is_empty());
+            assert!(super::terminal_write_capabilities("", r#"{"data":"ls -la\n"}"#).is_empty());
             // An unparseable frame is left to the handler's error path.
-            assert!(super::terminal_write_capabilities("not json").is_empty());
+            assert!(super::terminal_write_capabilities("", "not json").is_empty());
+            // Complaint 61: plain rm is basic, recursive rm parks on
+            // filesystem.delete; a push and a cf destroy in one line
+            // carry both caps (no else-if shadowing).
+            assert!(
+                super::terminal_write_capabilities("", r#"{"data":"rm file.txt\n"}"#).is_empty()
+            );
+            let caps = super::terminal_write_capabilities("", r#"{"data":"rm -rf build\n"}"#);
+            assert!(
+                caps.contains(&Capability::Other("filesystem.delete".into())),
+                "{caps:?}"
+            );
+            let caps = crate::tools_group::builtins::command_capabilities(
+                "git push origin main && cf workers delete x",
+            );
+            assert!(caps.contains(&Capability::GitPush), "{caps:?}");
+            assert!(
+                caps.contains(&Capability::Other("cloudflare.destroy".into())),
+                "{caps:?}"
+            );
+            // Split across writes: the submitting chunk is judged with
+            // the pending prefix, so `git pu` + `sh ...\n` still parks;
+            // the unsubmitted partial alone does not nag.
+            assert!(super::terminal_write_capabilities("", r#"{"data":"git pu"}"#).is_empty());
+            let caps =
+                super::terminal_write_capabilities("git pu", r#"{"data":"sh origin main\n"}"#);
+            assert!(caps.contains(&Capability::GitPush), "{caps:?}");
+            // Split plain rm stays basic (complaint 61).
+            assert!(
+                super::terminal_write_capabilities("rm fi", r#"{"data":"le.txt\n"}"#).is_empty()
+            );
         }
     }
 }
@@ -6625,7 +6825,16 @@ pub mod skill_tools {
                             .map_err(|e| bad("SKILL_WRITE_IO", format!("write temp: {e}")))?;
                         std::fs::rename(&tmp, &skill_md)
                             .map_err(|e| bad("SKILL_WRITE_IO", format!("commit: {e}")))?;
-                        let _ = pantheon_exec::skills_scan::gate_imported_skill(&root, &name);
+                        match pantheon_exec::skills_scan::gate_imported_skill(&root, &name) {
+                            Ok(pantheon_exec::skills_scan::GateOutcome::Blocked(reason)) => {
+                                return Err(bad(
+                                    "SKILL_SCAN_BLOCKED",
+                                    format!("patched skill '{name}' blocked by scan gate: {reason}"),
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(e) => return Err(bad("SKILL_SCAN", e.to_string())),
+                        }
                         Ok(format!("Patched skill '{name}'."))
                     }
                     "write_file" => {

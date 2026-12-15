@@ -128,7 +128,9 @@ pub mod client {
     };
     use pantheon_api::capability::{Capability, Policy};
     use pantheon_api::message::ToolSchema;
-    use pantheon_exec::sandbox::{build_sandboxed_checked, enforce, Enforcement};
+    use pantheon_exec::sandbox::{
+        build_sandboxed_checked, enforce, mask_sensitive_paths, Enforcement,
+    };
     use serde_json::Value;
     use std::collections::HashMap;
     use std::fmt;
@@ -173,6 +175,9 @@ pub mod client {
         /// so this struct never sees a ref it cannot resolve. Never logged:
         /// only the variable names travel in errors.
         pub env: HashMap<String, String>,
+        /// Declared writable state: cwd is a per-server work dir under
+        /// the data dir, bound writable in the sandbox.
+        pub writable: bool,
     }
 
     impl McpServerConfig {
@@ -185,6 +190,7 @@ pub mod client {
                 request_timeout: DEFAULT_REQUEST_TIMEOUT,
                 max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
                 env: HashMap::new(),
+                writable: false,
             }
         }
 
@@ -200,6 +206,11 @@ pub mod client {
 
         pub fn with_timeout(mut self, timeout: Duration) -> Self {
             self.request_timeout = timeout;
+            self
+        }
+
+        pub fn with_writable(mut self, writable: bool) -> Self {
+            self.writable = writable;
             self
         }
     }
@@ -389,7 +400,7 @@ pub mod client {
         ) -> Result<Self, McpError> {
             // Sandbox enforcement: the capability policy owns *whether* the
             // server process may run at all.
-            let profile = match policy {
+            let mut profile = match policy {
                 Some(policy) => match enforce(policy, &Capability::McpEnable) {
                     Enforcement::Run(profile) => Some(profile),
                     Enforcement::Deny { reason, .. } => {
@@ -403,12 +414,50 @@ pub mod client {
                 },
                 None => None,
             };
+            // Mask credential locations inside the boundary, like shell
+            // and skill spawns: an approved server still must not read
+            // the data dir's secrets or ~/.ssh through the root bind.
+            if let Some(p) = profile.as_mut() {
+                mask_sensitive_paths(p, &pantheon_api::data_dir::resolve());
+            }
             let args: Vec<&str> = config.args.iter().map(|s| s.as_str()).collect();
-            // The sandbox builder needs an explicit cwd; inheriting the
-            // process cwd preserves the previous (unset-cwd) behavior.
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| ".".to_string());
+            // Declared writable state: per-server work dir as cwd, bound
+            // writable. Otherwise inheriting the process cwd preserves
+            // the previous (unset-cwd) behavior.
+            let cwd = if config.writable {
+                // Server name must be one path segment (dots are fine,
+                // separators and `..` are not): it becomes a writable
+                // bind under the data dir.
+                let name_path = std::path::Path::new(&config.name);
+                let single_segment = matches!(
+                    name_path.components().collect::<Vec<_>>().as_slice(),
+                    [std::path::Component::Normal(_)]
+                );
+                if !single_segment {
+                    return Err(McpError::Spawn(format!(
+                        "mcp server {:?}: name is not a single path segment;                          writable state dir refused",
+                        config.name
+                    )));
+                }
+                let work = pantheon_api::data_dir::resolve()
+                    .join("mcp-work")
+                    .join(&config.name);
+                std::fs::create_dir_all(&work).map_err(|e| {
+                    McpError::Spawn(format!(
+                        "mcp server '{}': cannot create work dir {}: {e}",
+                        config.name,
+                        work.display()
+                    ))
+                })?;
+                if let Some(p) = profile.as_mut() {
+                    p.writable_paths.push(work.to_string_lossy().into_owned());
+                }
+                work.to_string_lossy().into_owned()
+            } else {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| ".".to_string())
+            };
             let mut cmd = match &profile {
                 // Policy allowed it: the enforcement's sandbox profile decides
                 // how isolated the child runs. `build_sandboxed_checked` applies
@@ -1533,18 +1582,33 @@ pub mod http {
 
     /// Read one SSE event from a buffered stream. `Ok(None)` is clean EOF.
     fn next_sse_event<R: BufRead>(r: &mut R) -> Result<Option<SseEvent>, String> {
+        // Same 10 MiB cap as stdio framing: an endless SSE line or event
+        // must not grow memory without bound.
+        const MAX_SSE_EVENT_BYTES: u64 = 10 * 1024 * 1024;
         let mut event = String::new();
         let mut data: Vec<String> = Vec::new();
+        let mut total: u64 = 0;
         loop {
             let mut line = String::new();
-            match r.read_line(&mut line) {
+            let read = {
+                use std::io::Read;
+                r.by_ref()
+                    .take(MAX_SSE_EVENT_BYTES + 1 - total.min(MAX_SSE_EVENT_BYTES + 1))
+                    .read_line(&mut line)
+            };
+            match read {
                 Ok(0) => {
                     if event.is_empty() && data.is_empty() {
                         return Ok(None);
                     }
                     break;
                 }
-                Ok(_) => {}
+                Ok(n) => {
+                    total += n as u64;
+                    if total > MAX_SSE_EVENT_BYTES {
+                        return Err("sse event exceeds 10 MiB cap".to_string());
+                    }
+                }
                 Err(e) => return Err(e.to_string()),
             }
             let line = line.trim_end_matches(['\r', '\n']);
@@ -1575,15 +1639,37 @@ pub mod http {
 
     /// Resolve the `endpoint` event payload against the SSE base URL. The
     /// spec allows a relative path; absolutize against the base's origin.
-    fn resolve_endpoint(base: &str, endpoint: &str) -> String {
-        if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-            return endpoint.to_string();
+    /// An absolute endpoint must be same-origin with the configured URL:
+    /// POSTs to it carry the configured auth headers, so a server (or a
+    /// compromised one) must not redirect them to another origin.
+    fn resolve_endpoint(base: &str, endpoint: &str) -> Option<String> {
+        fn origin(url: &str) -> Option<String> {
+            let (scheme, rest) = url.split_once("://")?;
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return None;
+            }
+            let authority = rest.split(['/', '?', '#']).next()?;
+            // Userinfo would hide the real host; never accept it here.
+            if authority.is_empty() || authority.contains('@') {
+                return None;
+            }
+            Some(format!(
+                "{}://{}",
+                scheme.to_ascii_lowercase(),
+                authority.to_ascii_lowercase()
+            ))
         }
-        let origin = base.split('/').take(3).collect::<Vec<_>>().join("/");
+        let base_origin = origin(base)?;
+        let endpoint = endpoint.trim();
+        if endpoint.contains("://") || endpoint.starts_with("//") {
+            return (origin(endpoint)? == base_origin).then(|| endpoint.to_string());
+        }
         if let Some(path) = endpoint.strip_prefix('/') {
-            format!("{origin}/{path}")
+            Some(format!("{base_origin}/{path}"))
+        } else if endpoint.is_empty() {
+            None
         } else {
-            format!("{origin}/{endpoint}")
+            Some(format!("{base_origin}/{endpoint}"))
         }
     }
 
@@ -1594,7 +1680,10 @@ pub mod http {
     fn http_agent(timeout: Duration) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
-            .max_redirects(5)
+            // No redirects: a 3xx would carry the configured auth headers
+            // and JSON-RPC body to a location the operator never chose.
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .http_status_as_error(false)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -1806,7 +1895,13 @@ pub mod http {
                             Err(RecvTimeoutError::Disconnected) => return Err(McpError::Closed),
                         }
                     };
-                    (resolve_endpoint(url, &endpoint), Some(rx))
+                    let post_url = resolve_endpoint(url, &endpoint).ok_or_else(|| {
+                        McpError::Framing(format!(
+                            "sse endpoint {endpoint:?} is not same-origin with {url:?}; \
+                             refusing to send auth headers there"
+                        ))
+                    })?;
+                    (post_url, Some(rx))
                 }
             };
             let mut client = Self {
@@ -2330,6 +2425,38 @@ pub mod http {
         use std::net::TcpListener;
 
         #[test]
+        fn sse_endpoint_must_stay_same_origin() {
+            let base = "https://mcp.example.com:8443/sse";
+            assert_eq!(
+                resolve_endpoint(base, "/messages?sid=1").as_deref(),
+                Some("https://mcp.example.com:8443/messages?sid=1")
+            );
+            assert_eq!(
+                resolve_endpoint(base, "https://mcp.example.com:8443/messages").as_deref(),
+                Some("https://mcp.example.com:8443/messages")
+            );
+            for evil in [
+                "https://evil.example/messages",
+                "http://mcp.example.com:8443/messages",
+                "https://mcp.example.com/messages",
+                "//evil.example/messages",
+                "https://mcp.example.com@evil.example/messages",
+            ] {
+                assert_eq!(resolve_endpoint(base, evil), None, "{evil}");
+            }
+        }
+
+        #[test]
+        fn sse_event_line_is_capped() {
+            let big = format!("data: {}\n\n", "x".repeat(11 * 1024 * 1024));
+            let mut reader = std::io::Cursor::new(big.into_bytes());
+            assert!(next_sse_event(&mut reader).is_err());
+            let mut ok = std::io::Cursor::new(b"event: endpoint\ndata: /m\n\n".to_vec());
+            let ev = next_sse_event(&mut ok).unwrap().unwrap();
+            assert_eq!(ev.data, "/m");
+        }
+
+        #[test]
         fn tools_list_follows_next_cursor_over_streamable_http() {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
@@ -2556,6 +2683,8 @@ pub mod manager {
         pub scopes: Vec<String>,
         /// Pre-registered OAuth client id; `None` permits dynamic registration.
         pub client_id: Option<String>,
+        /// Declared writable state dir (see config `writable = true`).
+        pub writable: bool,
     }
 
     impl std::fmt::Debug for McpServerSpec {
@@ -2598,6 +2727,7 @@ pub mod manager {
                 auth: McpAuth::parse(e.auth.as_deref())?,
                 scopes: e.scopes.clone(),
                 client_id: e.client_id.clone(),
+                writable: e.writable,
             })
         }
 
@@ -2614,7 +2744,8 @@ pub mod manager {
     ///
     /// A spec is exempt from the consent store only when its name is a
     /// bundled catalog name AND the spec matches the canonical recipe
-    /// exactly (transport, command, args, env, url) - i.e. it is what
+    /// exactly (transport, command, args, env, url, headers, auth,
+    /// scopes, client_id) - i.e. it is what
     /// [`BundledMcpServer`](crate::bundled::BundledMcpServer)::to_config_entry
     /// materializes via the single canonical writer. `enabled` and the
     /// timeout are operator-controlled and excluded from the comparison;
@@ -2638,6 +2769,11 @@ pub mod manager {
             && spec.args == canonical.args
             && spec.env == canonical.env
             && spec.url == canonical.url
+            && spec.headers == canonical.headers
+            && spec.auth == McpAuth::parse(canonical.auth.as_deref()).unwrap_or_default()
+            && spec.scopes == canonical.scopes
+            && spec.client_id == canonical.client_id
+            && spec.writable == canonical.writable
     }
 
     /// The name-collision attack shape: `name` borrows a bundled recipe
@@ -2902,23 +3038,85 @@ pub mod manager {
         matches!(base, "npx" | "bunx" | "pnpx" | "uvx" | "docker" | "podman")
     }
 
-    /// Content hash the approval binds for one spec.
+    /// Content hash the approval binds for one spec: the code that runs
+    /// plus the full configuration it runs with.
     ///
-    /// For stdio the hash is the server binary (plus any argument that
-    /// resolves to a file, so `python3 server.py` binds `server.py` too)
-    /// except when the command is a launcher shim (`npx`, `uvx`, `docker`,
-    /// ...), where the shim binary says nothing about the server code that
-    /// actually runs. For shims the hash covers the command plus the full
-    /// argument list instead: the package spec (`name@pin`) and flags are
-    /// what determine the code that runs, so a pin bump or an arg change
-    /// lapses the approval. For remote transports the hash is the endpoint
-    /// URL. Names only, never values, in errors.
+    /// For stdio the code part is the server binary (plus any argument
+    /// that resolves to a file, so `python3 server.py` binds `server.py`
+    /// too) except when the command is a launcher shim (`npx`, `uvx`,
+    /// `docker`, ...), where the shim binary says nothing about the
+    /// server code that actually runs. For shims the hash covers the
+    /// command plus the full argument list instead: the package spec
+    /// (`name@pin`) and flags are what determine the code that runs, so a
+    /// pin bump or an arg change lapses the approval. For remote
+    /// transports the code part is the endpoint URL.
+    ///
+    /// Either way the configuration is bound too: transport, command,
+    /// every argument, `env`, `headers`, `auth`, `scopes` and
+    /// `client_id`. Approval used to bind code only, so editing config
+    /// after approval to add `env = { LD_PRELOAD = ... }` or an
+    /// `Authorization` header carrying a secret to an approved URL never
+    /// lapsed it. Only `enabled` and the timeout are excluded: they are
+    /// operator switches, not code or credentials. Values enter the hash
+    /// only, never an error or a log line.
     ///
     /// Honest limit: for launcher shims this binds the *requested* package
     /// spec, not the bytes the registry served - registry-fetched code can
     /// change under a pin (mutable tags, cache poisoning), so the approval
     /// binds intent, not bytes. A local binary's hash binds the actual bytes
     /// on disk.
+    /// Append the approval-relevant configuration to the hash input:
+    /// transport, command, args, env, headers, auth, scopes, client_id.
+    /// Fields are length-prefixed and maps sorted, so distinct specs
+    /// cannot collide by concatenation and map order never matters.
+    /// `enabled` and the timeout are deliberately excluded.
+    fn bind_spec_config(spec: &McpServerSpec, bytes: &mut Vec<u8>) {
+        fn field(bytes: &mut Vec<u8>, label: &str, value: &str) {
+            bytes.extend_from_slice(label.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.push(0);
+        }
+        fn map(bytes: &mut Vec<u8>, label: &str, entries: &HashMap<String, String>) {
+            let mut pairs: Vec<(&String, &String)> = entries.iter().collect();
+            pairs.sort();
+            field(bytes, label, &pairs.len().to_string());
+            for (k, v) in pairs {
+                field(bytes, "key", k);
+                field(bytes, "value", v);
+            }
+        }
+        bytes.extend_from_slice(b"mcp-spec-config\0");
+        field(bytes, "transport", spec.transport.as_str());
+        field(bytes, "command", spec.command.as_deref().unwrap_or(""));
+        field(bytes, "args", &spec.args.len().to_string());
+        for a in &spec.args {
+            field(bytes, "arg", a);
+        }
+        map(bytes, "env", &spec.env);
+        field(bytes, "url", spec.url.as_deref().unwrap_or(""));
+        map(bytes, "headers", &spec.headers);
+        field(
+            bytes,
+            "auth",
+            match spec.auth {
+                McpAuth::None => "none",
+                McpAuth::OAuth => "oauth",
+            },
+        );
+        field(bytes, "scopes", &spec.scopes.len().to_string());
+        for scope in &spec.scopes {
+            field(bytes, "scope", scope);
+        }
+        field(bytes, "client_id", spec.client_id.as_deref().unwrap_or(""));
+        field(
+            bytes,
+            "writable",
+            if spec.writable { "true" } else { "false" },
+        );
+    }
+
     fn content_hash(spec: &McpServerSpec) -> Result<String, McpError> {
         match spec.transport {
             McpTransport::Stdio => {
@@ -2934,58 +3132,63 @@ pub mod manager {
                         bytes.push(0);
                         bytes.extend_from_slice(a.as_bytes());
                     }
-                    return Ok(approval::bytes_hash(&bytes));
                 }
-                match resolve_command(cmd) {
-                    Some(p) => {
-                        // Bind the resolved path as well as the bytes:
-                        // identical bytes at a different path are a
-                        // different installation, not the same approval.
-                        bytes.extend_from_slice(p.as_os_str().as_encoded_bytes());
-                        bytes.push(0);
-                        match std::fs::read(&p) {
-                            Ok(b) => bytes.extend_from_slice(&b),
-                            Err(e) => {
-                                return Err(McpError::Io(format!("hash {}: {e}", p.display())))
+                if !is_launcher_shim(cmd) {
+                    match resolve_command(cmd) {
+                        Some(p) => {
+                            // Bind the resolved path as well as the bytes:
+                            // identical bytes at a different path are a
+                            // different installation, not the same approval.
+                            bytes.extend_from_slice(p.as_os_str().as_encoded_bytes());
+                            bytes.push(0);
+                            match std::fs::read(&p) {
+                                Ok(b) => bytes.extend_from_slice(&b),
+                                Err(e) => {
+                                    return Err(McpError::Io(format!("hash {}: {e}", p.display())))
+                                }
+                            }
+                        }
+                        None => {
+                            // Fallback, honest limit: the command could not
+                            // be resolved to a file (e.g. PATH differs at
+                            // approval time), so only the command string is
+                            // bound. A swapped binary under the same name
+                            // would not lapse approval.
+                            bytes.extend_from_slice(cmd.as_bytes());
+                            bytes.push(0);
+                        }
+                    }
+                    // Bind script files passed as arguments: the interpreter
+                    // binary alone would not lapse approval when the script
+                    // changes. An unreadable script file fails the hash
+                    // instead of silently contributing nothing to it.
+                    for a in &spec.args {
+                        let p = Path::new(a);
+                        if p.is_file() {
+                            match std::fs::read(p) {
+                                Ok(b) => {
+                                    bytes.push(0);
+                                    bytes.extend_from_slice(&b);
+                                }
+                                Err(e) => {
+                                    return Err(McpError::Io(format!("hash {}: {e}", p.display())))
+                                }
                             }
                         }
                     }
-                    None => {
-                        // Fallback, honest limit: the command could not
-                        // be resolved to a file (e.g. PATH differs at
-                        // approval time), so only the command string is
-                        // bound. A swapped binary under the same name
-                        // would not lapse approval.
-                        bytes.extend_from_slice(cmd.as_bytes());
-                        bytes.push(0);
-                    }
                 }
-                // Bind script files passed as arguments: the interpreter
-                // binary alone would not lapse approval when the script
-                // changes. An unreadable script file fails the hash
-                // instead of silently contributing nothing to it.
-                for a in &spec.args {
-                    let p = Path::new(a);
-                    if p.is_file() {
-                        match std::fs::read(p) {
-                            Ok(b) => {
-                                bytes.push(0);
-                                bytes.extend_from_slice(&b);
-                            }
-                            Err(e) => {
-                                return Err(McpError::Io(format!("hash {}: {e}", p.display())))
-                            }
-                        }
-                    }
-                }
+                bind_spec_config(spec, &mut bytes);
                 Ok(approval::bytes_hash(&bytes))
             }
             McpTransport::Sse | McpTransport::Http => {
-                // Honest limit: a remote transport has no bytes to bind,
-                // so only the endpoint URL is hashed. Server code changing
-                // at the same URL never lapses approval.
+                // Honest limit: a remote transport has no server bytes to
+                // bind, so the endpoint URL plus the configuration below
+                // is what approval covers. Server code changing at the
+                // same URL never lapses approval.
                 let url = spec.url.as_deref().unwrap_or("");
-                Ok(approval::bytes_hash(url.as_bytes()))
+                let mut bytes = url.as_bytes().to_vec();
+                bind_spec_config(spec, &mut bytes);
+                Ok(approval::bytes_hash(&bytes))
             }
         }
     }
@@ -3061,6 +3264,75 @@ pub mod manager {
         fn live_path(&self) -> PathBuf {
             self.scope_dir().join("live.json")
         }
+    }
+
+    /// File name of the per-tool disable store, under `<data_dir>/mcp/`.
+    /// A JSON object mapping server name to the tool names the operator
+    /// turned off: `{ "github": ["create_issue"] }`.
+    pub const DISABLED_TOOLS_FILE: &str = "disabled-tools.json";
+
+    /// Read the per-tool disable store. A missing or malformed file means
+    /// nothing is disabled, so a torn file can never wedge registration.
+    pub fn read_disabled_tools(scope_dir: &Path) -> HashMap<String, HashSet<String>> {
+        let text = match std::fs::read_to_string(scope_dir.join(DISABLED_TOOLS_FILE)) {
+            Ok(t) => t,
+            Err(_) => return HashMap::new(),
+        };
+        let parsed: HashMap<String, Vec<String>> = match serde_json::from_str(&text) {
+            Ok(p) => p,
+            Err(_) => return HashMap::new(),
+        };
+        parsed
+            .into_iter()
+            .map(|(server, tools)| (server, tools.into_iter().collect()))
+            .collect()
+    }
+
+    /// A server or tool name as it may appear in the disable store: a bare
+    /// token, no path separators, no parent traversal. Names come from the
+    /// operator's command line, and the store is read back into a file path
+    /// only as a fixed file name, but a bad name would still corrupt the
+    /// lookup, so it is refused here rather than stored.
+    fn valid_disabled_tool_name(name: &str) -> bool {
+        !name.trim().is_empty()
+            && name == name.trim()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..")
+            && !name.contains(char::is_whitespace)
+    }
+
+    /// Write the per-tool disable store atomically (temp file + rename in
+    /// the same directory). Empty servers drop out of the file, and an
+    /// empty store removes the file, so the directory never accumulates a
+    /// stale empty object.
+    fn write_disabled_tools(
+        scope_dir: &Path,
+        store: &HashMap<String, HashSet<String>>,
+    ) -> Result<(), McpError> {
+        let _ = std::fs::create_dir_all(scope_dir);
+        let mut kept: HashMap<String, Vec<String>> = HashMap::new();
+        for (server, tools) in store {
+            if tools.is_empty() {
+                continue;
+            }
+            let mut names: Vec<String> = tools.iter().cloned().collect();
+            names.sort();
+            kept.insert(server.clone(), names);
+        }
+        let path = scope_dir.join(DISABLED_TOOLS_FILE);
+        if kept.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
+        }
+        let text = serde_json::to_string_pretty(&kept)
+            .map_err(|e| McpError::Io(format!("encode {DISABLED_TOOLS_FILE}: {e}")))?;
+        let tmp = scope_dir.join(format!("{DISABLED_TOOLS_FILE}.tmp"));
+        std::fs::write(&tmp, &text)
+            .map_err(|e| McpError::Io(format!("write {}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| McpError::Io(format!("rename {}: {e}", path.display())))?;
+        Ok(())
     }
 
     /// Manages MCP server lifecycles for one session: connect, health,
@@ -3225,6 +3497,69 @@ pub mod manager {
                 .lock()
                 .map(|i| i.specs.iter().map(|s| s.name.clone()).collect())
                 .unwrap_or_default()
+        }
+
+        /// Tools the operator turned off per server, from the durable
+        /// store (`<data_dir>/mcp/disabled-tools.json`). Registration
+        /// filters these out; the server connection is never touched, so
+        /// toggling a tool costs zero reconnects.
+        pub fn disabled_tools(&self) -> HashMap<String, HashSet<String>> {
+            let Ok(inner) = self.inner.lock() else {
+                return HashMap::new();
+            };
+            read_disabled_tools(&inner.scope_dir())
+        }
+
+        /// True when this server/tool pair is in the disable store.
+        pub fn is_tool_disabled(&self, server: &str, tool: &str) -> bool {
+            self.disabled_tools()
+                .get(server)
+                .is_some_and(|tools| tools.contains(tool))
+        }
+
+        /// Turn one server tool off or back on in the durable store.
+        /// Returns whether the stored set changed. The server name must
+        /// be configured; the tool name is shape-checked only, because
+        /// the server may be down when the operator wants it off, and a
+        /// down server cannot confirm its tool list. The next registry
+        /// build picks the change up with no reconnect.
+        pub fn set_tool_disabled(
+            &self,
+            server: &str,
+            tool: &str,
+            disabled: bool,
+        ) -> Result<bool, McpError> {
+            if !valid_disabled_tool_name(server) || !valid_disabled_tool_name(tool) {
+                return Err(McpError::Protocol(format!(
+                    "bad server or tool name: '{server}' / '{tool}'"
+                )));
+            }
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| McpError::Io("mcp manager lock poisoned".to_string()))?;
+            if !inner.states.contains_key(server) {
+                return Err(McpError::Protocol(format!(
+                    "mcp server '{server}' is not configured"
+                )));
+            }
+            let scope = inner.scope_dir();
+            drop(inner);
+            let mut store = read_disabled_tools(&scope);
+            let entry = store.entry(server.to_string()).or_default();
+            let changed = if disabled {
+                entry.insert(tool.to_string())
+            } else {
+                entry.remove(tool)
+            };
+            if !changed {
+                return Ok(false);
+            }
+            if entry.is_empty() {
+                store.remove(server);
+            }
+            write_disabled_tools(&scope, &store)?;
+            Ok(true)
         }
 
         /// Enabled servers with no hash-matching approval record: the set
@@ -3708,8 +4043,20 @@ pub mod manager {
                     st.failures = 0;
                     st.last_error = None;
                 }
+                // Operator-disabled tools never reach the registry. The
+                // filter sits after the connect, on the cached tool list,
+                // so toggling a tool neither reconnects the server nor
+                // drops the rest of its tools for the turn.
+                let disabled: HashSet<String> = read_disabled_tools(&inner.scope_dir())
+                    .remove(&name)
+                    .unwrap_or_default();
+                let mut disabled_count = 0usize;
                 let san_server = sanitize_segment(&name);
                 for def in &tools {
+                    if disabled.contains(&def.name) {
+                        disabled_count += 1;
+                        continue;
+                    }
                     let mut ns = namespaced_tool_name(&name, &def.name);
                     let mut n = 2u32;
                     while !used.insert(ns.clone()) {
@@ -3754,6 +4101,12 @@ pub mod manager {
                         Ok(crate::result_text(&value))
                     });
                     report.registered.push(ns);
+                }
+                if disabled_count > 0 {
+                    report.skipped.push((
+                        name.clone(),
+                        format!("{disabled_count} tool(s) disabled by operator"),
+                    ));
                 }
             }
             drop(inner);
@@ -4382,7 +4735,8 @@ pub mod manager {
                     let cfg = McpServerConfig::new(&spec.name, command)
                         .with_args(spec.args.clone())
                         .with_env(env)
-                        .with_timeout(spec.timeout);
+                        .with_timeout(spec.timeout)
+                        .with_writable(spec.writable);
                     Ok(Box::new(McpClient::connect_with(
                         &cfg,
                         policy.as_ref(),
@@ -4640,6 +4994,137 @@ pub mod manager {
                 Capability::McpUnclassified
             );
         }
+
+        fn disabled_store_dir(tag: &str) -> PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-mcp-disabled-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(dir.join("mcp")).expect("scratch mcp dir");
+            dir
+        }
+
+        #[test]
+        fn disabled_tool_store_round_trips_and_cleans_up() {
+            let dd = disabled_store_dir("roundtrip");
+            let scope = dd.join("mcp");
+            assert!(read_disabled_tools(&scope).is_empty());
+            let mut store = read_disabled_tools(&scope);
+            store
+                .entry("github".to_string())
+                .or_default()
+                .insert("create_issue".to_string());
+            write_disabled_tools(&scope, &store).expect("write");
+            let back = read_disabled_tools(&scope);
+            assert!(back["github"].contains("create_issue"));
+            // Re-enabling the last tool removes the server entry, and an
+            // empty store removes the file.
+            let mut store = back;
+            store.get_mut("github").unwrap().remove("create_issue");
+            write_disabled_tools(&scope, &store).expect("write");
+            assert!(read_disabled_tools(&scope).is_empty());
+            assert!(!scope.join(DISABLED_TOOLS_FILE).exists());
+            let _ = std::fs::remove_dir_all(&dd);
+        }
+
+        #[test]
+        fn content_hash_binds_env_headers_and_auth() {
+            let base = McpServerSpec {
+                name: "srv".to_string(),
+                transport: McpTransport::Http,
+                command: None,
+                args: Vec::new(),
+                env: HashMap::new(),
+                url: Some("https://example.com/mcp".to_string()),
+                enabled: true,
+                timeout: Duration::from_secs(30),
+                headers: HashMap::new(),
+                auth: McpAuth::None,
+                scopes: Vec::new(),
+                client_id: None,
+                writable: false,
+            };
+            let hash = content_hash(&base).unwrap();
+
+            // Operator switches do not lapse approval.
+            let mut toggled = base.clone();
+            toggled.enabled = false;
+            toggled.timeout = Duration::from_secs(5);
+            assert_eq!(content_hash(&toggled).unwrap(), hash);
+
+            // Configuration that carries code or credentials does.
+            let mut with_header = base.clone();
+            with_header
+                .headers
+                .insert("Authorization".to_string(), "env:SECRET".to_string());
+            assert_ne!(content_hash(&with_header).unwrap(), hash);
+
+            let mut with_env = base.clone();
+            with_env
+                .env
+                .insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+            assert_ne!(content_hash(&with_env).unwrap(), hash);
+
+            let mut with_auth = base.clone();
+            with_auth.auth = McpAuth::OAuth;
+            assert_ne!(content_hash(&with_auth).unwrap(), hash);
+
+            let mut with_scopes = base.clone();
+            with_scopes.scopes = vec!["read".to_string()];
+            assert_ne!(content_hash(&with_scopes).unwrap(), hash);
+
+            let mut with_client = base.clone();
+            with_client.client_id = Some("client-1".to_string());
+            assert_ne!(content_hash(&with_client).unwrap(), hash);
+        }
+
+        #[test]
+        fn disabled_tool_store_tolerates_a_torn_file() {
+            let dd = disabled_store_dir("torn");
+            let scope = dd.join("mcp");
+            std::fs::write(scope.join(DISABLED_TOOLS_FILE), "{not json").expect("write torn file");
+            assert!(read_disabled_tools(&scope).is_empty());
+            let _ = std::fs::remove_dir_all(&dd);
+        }
+
+        #[test]
+        fn set_tool_disabled_needs_a_configured_server_and_a_clean_name() {
+            let dd = disabled_store_dir("set");
+            let m = McpManager::new(dd.clone());
+            let entry = pantheon_api::config::McpServerEntry {
+                transport: "stdio".to_string(),
+                command: Some("true".to_string()),
+                args: Vec::new(),
+                env: HashMap::new(),
+                url: None,
+                enabled: true,
+                timeout_secs: None,
+                headers: HashMap::new(),
+                auth: None,
+                scopes: Vec::new(),
+                client_id: None,
+                writable: false,
+            };
+            let spec = McpServerSpec::from_entry("github", &entry).expect("spec builds");
+            m.configure(vec![spec]);
+            assert!(m.set_tool_disabled("missing", "a_tool", true).is_err());
+            assert!(m.set_tool_disabled("github", "bad name", true).is_err());
+            assert!(m.set_tool_disabled("github", "../escape", true).is_err());
+            assert!(m.set_tool_disabled("github", "create_issue", true).unwrap());
+            assert!(m.is_tool_disabled("github", "create_issue"));
+            assert!(!m.is_tool_disabled("github", "other_tool"));
+            // Disabling twice is a no-op, not an error.
+            assert!(!m.set_tool_disabled("github", "create_issue", true).unwrap());
+            assert!(m
+                .set_tool_disabled("github", "create_issue", false)
+                .unwrap());
+            assert!(!m.is_tool_disabled("github", "create_issue"));
+            let _ = std::fs::remove_dir_all(&dd);
+        }
     }
 }
 
@@ -4690,7 +5175,7 @@ pub mod oauth {
         scopes_supported: Vec<String>,
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Serialize, Deserialize)]
     struct StoredMeta {
         /// Server name is stored so a sanitized-key collision cannot make one
         /// server read another server's tokens.
@@ -4701,6 +5186,11 @@ pub mod oauth {
         scopes: Vec<String>,
         resource: Option<String>,
         token_type: String,
+        /// Configured server URL at login. The token is bound to it:
+        /// repointing the same server name at another URL must not send
+        /// this token there. `None` only on tokens stored before binding.
+        #[serde(default)]
+        server_url: Option<String>,
     }
 
     /// A stored OAuth token: access token, refresh token (optional), metadata,
@@ -4844,6 +5334,20 @@ pub mod oauth {
                 spec.name, meta.server, spec.name
             )));
         }
+        if !token_bound_to_spec(&meta, spec) {
+            return Err(McpError::Unauthorized(format!(
+                "mcp server '{}': stored OAuth token was issued for a different server URL; \
+                 run `pantheon mcp login {}`",
+                spec.name, spec.name
+            )));
+        }
+        if !valid_oauth_endpoint(&meta.token_endpoint) {
+            return Err(McpError::Unauthorized(format!(
+                "mcp server '{}': stored OAuth token endpoint is not https (or loopback); \
+                 run `pantheon mcp login {}`",
+                spec.name, spec.name
+            )));
+        }
         if !expired(meta.expires_at) {
             return Ok((access, meta.token_type));
         }
@@ -4860,6 +5364,21 @@ pub mod oauth {
                     spec.name, spec.name
                 ))
             })?;
+        // Logout/re-login may have landed while the refresh was in
+        // flight. Saving now would resurrect a deleted token (or clobber
+        // the fresh login), so only save over the exact record we read.
+        match store.load()? {
+            Some(current)
+                if current.meta.server == spec.name
+                    && current.refresh.as_deref() == Some(refresh.as_str()) => {}
+            _ => {
+                return Err(McpError::Unauthorized(format!(
+                    "mcp server '{}': OAuth token changed during refresh; \
+                     run `pantheon mcp login {}`",
+                    spec.name, spec.name
+                )));
+            }
+        }
         let mut next_meta = meta;
         next_meta.expires_at = expires_at_from_response(&new_access);
         // A refresh can re-issue the token under a different scheme;
@@ -4894,6 +5413,23 @@ pub mod oauth {
             .cloned()
             .unwrap_or_else(|| origin(resource_url).unwrap_or_else(|| resource_url.to_string()));
         let auth = discover_auth_server(&auth_server)?;
+        // Discovery is server-controlled: endpoints that will receive the
+        // code, refresh token or client secret must be https (loopback
+        // excepted for local dev servers), never plaintext/internal http.
+        for endpoint in [
+            Some(auth.authorization_endpoint.as_str()),
+            Some(auth.token_endpoint.as_str()),
+            auth.registration_endpoint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !valid_oauth_endpoint(endpoint) {
+                return Err(McpError::Unauthorized(format!(
+                    "authorization server advertised a non-https endpoint {endpoint:?}; refusing"
+                )));
+            }
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| McpError::Io(format!("oauth callback bind: {e}")))?;
@@ -4956,6 +5492,7 @@ pub mod oauth {
             scopes,
             resource: Some(resource_param),
             token_type: token.token_type.clone(),
+            server_url: Some(resource_url.to_string()),
         };
         TokenStore::new(broker, &spec.name).save(
             &token.access_token,
@@ -4986,7 +5523,7 @@ pub mod oauth {
         }
         let store = TokenStore::new(broker, &spec.name);
         match store.load()? {
-            Some(tok) if tok.meta.server == spec.name => {
+            Some(tok) if tok.meta.server == spec.name && token_bound_to_spec(&tok.meta, spec) => {
                 Ok((true, tok.meta.scopes, tok.meta.expires_at))
             }
             _ => Ok((false, Vec::new(), None)),
@@ -5028,7 +5565,9 @@ pub mod oauth {
             Err(_) => None,
         };
         if let Some(challenge) = challenge {
-            if let Some(url) = header_param(&challenge, "resource_metadata") {
+            if let Some(url) =
+                header_param(&challenge, "resource_metadata").filter(|u| valid_oauth_endpoint(u))
+            {
                 if let Some(v) = get_json_opt(&url)? {
                     return Ok(resource_from(&v));
                 }
@@ -5337,7 +5876,10 @@ pub mod oauth {
     fn http_agent() -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(HTTP_TIMEOUT))
-            .max_redirects(5)
+            // No redirects: token/registration POSTs carry secrets, and a
+            // discovery redirect must not move them to another origin.
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .http_status_as_error(false)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -5364,6 +5906,53 @@ pub mod oauth {
             .read_json()
             .map_err(|e| McpError::Protocol(format!("{url}: bad JSON: {e}")))?;
         Ok(Some(v))
+    }
+
+    /// An OAuth endpoint that may receive codes/tokens/secrets: https, or
+    /// http on loopback only (local dev authorization servers). No
+    /// userinfo, which would hide the real host.
+    fn valid_oauth_endpoint(url: &str) -> bool {
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        if scheme.eq_ignore_ascii_case("https") {
+            return true;
+        }
+        if !scheme.eq_ignore_ascii_case("http") {
+            return false;
+        }
+        let host = authority
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority)
+            .trim_matches(['[', ']']);
+        host.eq_ignore_ascii_case("localhost")
+            || host == "::1"
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false)
+    }
+
+    /// Whether a stored token may be sent to the spec's current URL.
+    /// New tokens bind the exact configured URL; legacy tokens bind the
+    /// resource origin recorded at login.
+    fn token_bound_to_spec(meta: &StoredMeta, spec: &McpServerSpec) -> bool {
+        let Some(url) = spec.url.as_deref().filter(|u| !u.trim().is_empty()) else {
+            return false;
+        };
+        let norm = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+        if let Some(bound) = &meta.server_url {
+            return norm(bound) == norm(url);
+        }
+        match &meta.resource {
+            Some(resource) => origin(resource) == origin(url),
+            None => false,
+        }
     }
 
     fn origin(url: &str) -> Option<String> {
@@ -5531,6 +6120,60 @@ pub mod oauth {
             let parsed = parse_query(&q);
             assert_eq!(parsed.get("scope").map(String::as_str), Some("a b/c"));
             assert_eq!(parsed.get("state").map(String::as_str), Some("xyz"));
+        }
+
+        #[test]
+        fn oauth_endpoints_require_https_or_loopback() {
+            assert!(valid_oauth_endpoint("https://auth.example.com/token"));
+            assert!(valid_oauth_endpoint("http://127.0.0.1:8080/token"));
+            assert!(valid_oauth_endpoint("http://localhost/token"));
+            assert!(!valid_oauth_endpoint("http://auth.example.com/token"));
+            assert!(!valid_oauth_endpoint("http://169.254.169.254/token"));
+            assert!(!valid_oauth_endpoint(
+                "https://auth.example.com@evil.example/token"
+            ));
+            assert!(!valid_oauth_endpoint("ftp://auth.example.com/token"));
+        }
+
+        #[test]
+        fn token_binding_refuses_repointed_server_url() {
+            let meta = StoredMeta {
+                server: "srv".into(),
+                expires_at: None,
+                token_endpoint: "https://auth.example.com/token".into(),
+                client_id: "cid".into(),
+                scopes: Vec::new(),
+                resource: Some("https://mcp.example.com/mcp".into()),
+                token_type: "Bearer".into(),
+                server_url: Some("https://mcp.example.com/mcp".into()),
+            };
+            let mut spec = McpServerSpec {
+                name: "srv".into(),
+                transport: crate::manager::McpTransport::Http,
+                command: None,
+                args: Vec::new(),
+                env: std::collections::HashMap::new(),
+                url: Some("https://mcp.example.com/mcp/".into()),
+                enabled: true,
+                timeout: Duration::from_secs(30),
+                headers: std::collections::HashMap::new(),
+                auth: McpAuth::OAuth,
+                scopes: Vec::new(),
+                client_id: None,
+                writable: false,
+            };
+            assert!(token_bound_to_spec(&meta, &spec));
+            spec.url = Some("https://evil.example/mcp".into());
+            assert!(!token_bound_to_spec(&meta, &spec));
+            // Legacy token (no server_url): origin binding still applies.
+            let legacy = StoredMeta {
+                server_url: None,
+                ..meta.clone()
+            };
+            spec.url = Some("https://mcp.example.com/other".into());
+            assert!(token_bound_to_spec(&legacy, &spec));
+            spec.url = Some("https://evil.example/mcp".into());
+            assert!(!token_bound_to_spec(&legacy, &spec));
         }
 
         #[test]

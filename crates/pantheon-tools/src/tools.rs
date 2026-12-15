@@ -192,6 +192,27 @@ impl ToolRegistry {
         self.loaded.is_empty() || self.loaded.contains(name)
     }
 
+    /// The one canonical form of a call's arguments: repaired and
+    /// schema-coerced exactly once, before classification. The gate,
+    /// the approval scope, the pre-state snapshot and execution all
+    /// consume these bytes unchanged, so nothing can classify one
+    /// call and run another. Idempotent: canonical bytes pass through
+    /// untouched. Unknown tool = args unchanged (the caller reports
+    /// the unknown name).
+    pub fn canonical_args(&self, name: &str, args: &str) -> String {
+        let Some(tool) = self.tools.get(name) else {
+            return args.to_string();
+        };
+        let (canonical, note) = crate::arg_repair::repair_args(args, &tool.schema.parameters);
+        if note.fired() {
+            pantheon_api::logging::warn(
+                "tool",
+                format!("{name}: repaired arguments ({})", note.summary()),
+            );
+        }
+        canonical
+    }
+
     /// execute by name. unknown tool = structured error, never a panic.
     pub fn execute(&self, name: &str, args: &str) -> Result<String, PantheonError> {
         let tool = self.tools.get(name).ok_or_else(|| {
@@ -203,16 +224,9 @@ impl ToolRegistry {
                 "check tool name and arguments",
             )
         })?;
-        // Repair the common JSON malformations and coerce values to the
-        // schema before the tool sees them. A malformed call should cost one
-        // rewrite, not a failed turn.
-        let (args, note) = crate::arg_repair::repair_args(args, &tool.schema.parameters);
-        if note.fired() {
-            pantheon_api::logging::warn(
-                "tool",
-                format!("{name}: repaired arguments ({})", note.summary()),
-            );
-        }
+        // Canonicalize here too so direct callers get the same bytes
+        // the gate classified; already-canonical args are unchanged.
+        let args = self.canonical_args(name, args);
         (tool.run)(&args)
     }
 
@@ -247,7 +261,22 @@ impl ToolRegistry {
         };
         let mut caps = vec![tool.capability.clone()];
         if let Some(extra) = &tool.extra_capabilities {
-            for c in extra(args) {
+            // Classify the canonical bytes `execute` will hand the
+            // tool, never the raw model output: a trailing comma or a
+            // fenced payload must not hide a git push / cf destroy /
+            // networked shell from the approval gate while execution
+            // repairs it back into a runnable call.
+            let canonical = self.canonical_args(name, args);
+            // Still unparseable after repair: the hook cannot see what
+            // this call does, so it must park for the operator rather
+            // than ride the static capability alone. The policy marks
+            // this token Approval; an unlisted policy denies it.
+            if !canonical.trim().is_empty()
+                && serde_json::from_str::<serde_json::Value>(&canonical).is_err()
+            {
+                caps.push(Capability::Other("tool.malformed_args".into()));
+            }
+            for c in extra(&canonical) {
                 if !caps.contains(&c) {
                     caps.push(c);
                 }
@@ -284,6 +313,8 @@ impl ToolRegistry {
                 "check tool name and arguments",
             ));
         }
+        // One canonical form for gate and execution alike.
+        let args = &self.canonical_args(name, args);
         let required = self.required_capabilities(name, args);
         for cap in &required {
             match policy.check(cap) {
@@ -465,6 +496,82 @@ mod call_context_tests {
             "no fake grant command: {}",
             denied.cause
         );
+    }
+
+    #[test]
+    fn required_capabilities_classify_repaired_args() {
+        // Malformed JSON that execution repairs must classify the same
+        // way the repaired call will run: trailing comma, code fence,
+        // and a string-coerced boolean all used to hide extra caps.
+        let mut reg = ToolRegistry::new();
+        reg.register_with(
+            ToolSchema {
+                name: "shell".into(),
+                description: "x".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "network": {"type": "boolean"}
+                    }
+                }),
+            },
+            Capability::ShellExecute,
+            |_| Ok("ran".into()),
+            Some(Box::new(|args: &str| {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
+                    return Vec::new();
+                };
+                let mut caps = Vec::new();
+                if v.get("command").and_then(|c| c.as_str()) == Some("git push origin main") {
+                    caps.push(Capability::GitPush);
+                }
+                if v.get("network").and_then(|n| n.as_bool()) == Some(true) {
+                    caps.push(Capability::Other("shell.network".into()));
+                }
+                caps
+            })),
+        );
+        for args in [
+            r#"{"command":"git push origin main",}"#,
+            "```json\n{\"command\":\"git push origin main\"}\n```",
+            r#"{"command":"git push origin main","network":"true"}"#,
+        ] {
+            let caps = reg.required_capabilities("shell", args);
+            assert!(caps.contains(&Capability::GitPush), "{args} -> {caps:?}");
+        }
+        let caps = reg.required_capabilities(
+            "shell",
+            r#"{"command":"git push origin main","network":"true"}"#,
+        );
+        assert!(
+            caps.contains(&Capability::Other("shell.network".into())),
+            "coerced network flag must classify: {caps:?}"
+        );
+        // execute_gated gates on the repaired classification too.
+        let err = reg
+            .execute_gated(
+                &Policy::baseline(),
+                "shell",
+                r#"{"command":"git push origin main",}"#,
+            )
+            .expect_err("malformed push parks, never runs");
+        assert_eq!(err.code, "TOOL_DENIED");
+        // Unrepairable args cannot be classified at all: they park on
+        // tool.malformed_args instead of riding ShellExecute alone.
+        let caps = reg.required_capabilities("shell", "{command: git push");
+        assert!(
+            caps.contains(&Capability::Other("tool.malformed_args".into())),
+            "{caps:?}"
+        );
+        assert_eq!(
+            Policy::baseline().check(&Capability::Other("tool.malformed_args".into())),
+            Decision::Approval
+        );
+        // Canonical form is stable: gate and execution see one bytes.
+        let canonical = reg.canonical_args("shell", r#"{"command":"git push origin main",}"#);
+        assert_eq!(reg.canonical_args("shell", &canonical), canonical);
+        assert_eq!(reg.execute("shell", &canonical).expect("runs"), "ran");
     }
 
     #[test]

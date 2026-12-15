@@ -233,6 +233,18 @@ fn options_get<'a>(options: &'a HashMap<String, String>, key: &str) -> Option<&'
         .filter(|s| !s.trim().is_empty())
 }
 
+/// `base_url` option override for a native vendor endpoint (proxy /
+/// self-hosted gateway); absent/blank keeps the vendor default. Trailing
+/// slashes are trimmed so callers can append `/path`.
+fn base_url_option(options: &HashMap<String, String>, default: &str) -> String {
+    options_get(options, "base_url")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or(default)
+        .trim_end_matches('/')
+        .to_string()
+}
+
 fn require_option<'a>(
     options: &'a HashMap<String, String>,
     key: &'static str,
@@ -854,7 +866,19 @@ pub const DEEPGRAM_LISTEN_URL: &str = "https://api.deepgram.com/v1/listen";
 /// Build the `/v1/listen` URL: every option is a query param. Always pass
 /// an explicit model - the API default is the weaker `base` model.
 pub fn deepgram_listen_url(model: &str, language: Option<&str>, diarize: bool) -> String {
-    let mut url = format!("{DEEPGRAM_LISTEN_URL}?model={model}&smart_format=true");
+    deepgram_listen_url_at("https://api.deepgram.com/v1", model, language, diarize)
+}
+
+pub fn deepgram_listen_url_at(
+    base: &str,
+    model: &str,
+    language: Option<&str>,
+    diarize: bool,
+) -> String {
+    let mut url = format!(
+        "{}/listen?model={model}&smart_format=true",
+        base.trim_end_matches('/')
+    );
     if let Some(l) = language {
         url.push_str(&format!("&language={l}"));
     }
@@ -1073,7 +1097,14 @@ pub fn parse_assemblyai_duration(body: &str) -> Option<f64> {
 /// (`aura-2-thalia-en`). Omitting it silently defaults to the weaker
 /// Aura-1 voice - always set it.
 pub fn deepgram_speak_url(model: &str, encoding: &str) -> String {
-    format!("https://api.deepgram.com/v1/speak?model={model}&encoding={encoding}")
+    deepgram_speak_url_at("https://api.deepgram.com/v1", model, encoding)
+}
+
+pub fn deepgram_speak_url_at(base: &str, model: &str, encoding: &str) -> String {
+    format!(
+        "{}/speak?model={model}&encoding={encoding}",
+        base.trim_end_matches('/')
+    )
 }
 
 /// Map the requested [`AudioFormat`] to Deepgram `/v1/speak` query
@@ -1237,6 +1268,10 @@ pub fn fishaudio_output_format(format: AudioFormat) -> &'static str {
 
 pub fn elevenlabs_tts_url(voice_id: &str) -> String {
     format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}")
+}
+
+pub fn elevenlabs_tts_url_at(base: &str, voice_id: &str) -> String {
+    format!("{}/text-to-speech/{voice_id}", base.trim_end_matches('/'))
 }
 
 /// Map the requested [`AudioFormat`] to ElevenLabs' `output_format` query
@@ -1421,6 +1456,8 @@ fn parse_text_body(
 pub struct DeepgramStt {
     pub model: String,
     pub diarize: bool,
+    /// Vendor endpoint base; `base_url` option overrides.
+    pub base_url: String,
     pub api_key: Option<SecretValue>,
 }
 
@@ -1434,6 +1471,7 @@ impl DeepgramStt {
                 .unwrap_or("nova-3")
                 .to_string(),
             diarize: options_get(options, "diarize").is_some_and(|v| v == "true"),
+            base_url: base_url_option(options, "https://api.deepgram.com/v1"),
             api_key,
         })
     }
@@ -1447,7 +1485,12 @@ impl SttProvider for DeepgramStt {
     fn transcribe(&self, req: &SttRequest) -> Result<SttResult, PantheonError> {
         let (audio, filename) = read_audio_input(req)?;
         let key = require_key(&self.api_key, "deepgram", "DEEPGRAM_API_KEY")?;
-        let url = deepgram_listen_url(&self.model, req.language.as_deref(), self.diarize);
+        let url = deepgram_listen_url_at(
+            &self.base_url,
+            &self.model,
+            req.language.as_deref(),
+            self.diarize,
+        );
         let auth = format!("{DEEPGRAM_AUTH_SCHEME} {key}");
         let body = post_bytes(
             &url,
@@ -1474,6 +1517,8 @@ impl SttProvider for DeepgramStt {
 pub struct ElevenLabsStt {
     pub model_id: String,
     pub diarize: bool,
+    /// Vendor endpoint base; `base_url` option overrides.
+    pub base_url: String,
     pub api_key: Option<SecretValue>,
 }
 
@@ -1488,6 +1533,7 @@ impl ElevenLabsStt {
                 .unwrap_or("scribe_v2")
                 .to_string(),
             diarize: options_get(options, "diarize").is_some_and(|v| v == "true"),
+            base_url: base_url_option(options, "https://api.elevenlabs.io/v1"),
             api_key,
         })
     }
@@ -1509,7 +1555,7 @@ impl SttProvider for ElevenLabsStt {
             &audio,
         );
         let body = post_bytes(
-            ELEVENLABS_STT_URL,
+            &format!("{}/speech-to-text", self.base_url),
             &content_type,
             &[(ELEVENLABS_API_KEY_HEADER, key.as_str())],
             &body,
@@ -1533,6 +1579,8 @@ impl SttProvider for ElevenLabsStt {
 
 pub struct XaiStt {
     pub model: String,
+    /// Vendor endpoint base; `base_url` option overrides.
+    pub base_url: String,
     pub api_key: Option<SecretValue>,
 }
 
@@ -1545,6 +1593,7 @@ impl XaiStt {
             model: options_get(options, "model")
                 .unwrap_or("grok-voice-transcribe-2.0")
                 .to_string(),
+            base_url: base_url_option(options, "https://api.x.ai/v1"),
             api_key,
         })
     }
@@ -1562,7 +1611,7 @@ impl SttProvider for XaiStt {
             xai_stt_multipart(&self.model, req.language.as_deref(), &filename, &audio);
         let auth = format!("Bearer {key}");
         let body = post_bytes(
-            XAI_STT_URL,
+            &format!("{}/stt", self.base_url),
             &content_type,
             &[("authorization", auth.as_str())],
             &body,
@@ -1596,6 +1645,8 @@ impl SttProvider for XaiStt {
 
 pub struct AssemblyAiStt {
     pub speech_model: Option<String>,
+    /// Vendor endpoint base; `base_url` option overrides.
+    pub base_url: String,
     pub api_key: Option<SecretValue>,
     pub max_polls: u32,
 }
@@ -1607,6 +1658,7 @@ impl AssemblyAiStt {
     ) -> Result<Self, PantheonError> {
         Ok(Self {
             speech_model: options_get(options, "speech_model").map(str::to_string),
+            base_url: base_url_option(options, "https://api.assemblyai.com"),
             api_key,
             max_polls: options_get(options, "max_polls")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -1626,7 +1678,7 @@ impl SttProvider for AssemblyAiStt {
         let auth = [("authorization", key.as_str())];
 
         // Step 1: upload the audio, get an `upload_url`.
-        let upload_url = format!("{ASSEMBLYAI_BASE_URL}/v2/upload");
+        let upload_url = format!("{}/v2/upload", self.base_url);
         let body = post_bytes(
             &upload_url,
             "application/octet-stream",
@@ -1662,7 +1714,7 @@ impl SttProvider for AssemblyAiStt {
             Some(models.as_slice()),
             req.language.as_deref(),
         );
-        let transcript_url = format!("{ASSEMBLYAI_BASE_URL}/v2/transcript");
+        let transcript_url = format!("{}/v2/transcript", self.base_url);
         let body = post_json(&transcript_url, &auth, &submit, "STT")?;
         let job_id: String =
             serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&body))
@@ -1760,6 +1812,8 @@ impl SttProvider for AssemblyAiStt {
 pub struct ElevenLabsTts {
     pub voice_id: String,
     pub model_id: String,
+    /// Vendor endpoint base; `base_url` option overrides.
+    pub base_url: String,
     pub api_key: Option<SecretValue>,
 }
 
@@ -1773,6 +1827,7 @@ impl ElevenLabsTts {
             model_id: options_get(options, "model")
                 .unwrap_or("eleven_turbo_v2_5")
                 .to_string(),
+            base_url: base_url_option(options, "https://api.elevenlabs.io/v1"),
             api_key,
         })
     }
@@ -1789,7 +1844,7 @@ impl TtsProvider for ElevenLabsTts {
         let (output_format, actual_format) = elevenlabs_output_format(req.format);
         let url = format!(
             "{}?output_format={output_format}",
-            elevenlabs_tts_url(&voice)
+            elevenlabs_tts_url_at(&self.base_url, &voice)
         );
         let body = elevenlabs_tts_body(&req.text, &self.model_id);
         let bytes = post_json(
@@ -1825,6 +1880,8 @@ impl TtsProvider for ElevenLabsTts {
 // NOTE: built from Deepgram docs, not live-tested.
 pub struct DeepgramTts {
     pub voice_model: String,
+    /// Vendor endpoint base; `base_url` option overrides.
+    pub base_url: String,
     pub api_key: Option<SecretValue>,
 }
 
@@ -1838,6 +1895,7 @@ impl DeepgramTts {
                 .or_else(|| options_get(options, "model"))
                 .unwrap_or("aura-2-thalia-en")
                 .to_string(),
+            base_url: base_url_option(options, "https://api.deepgram.com/v1"),
             api_key,
         })
     }
@@ -1857,7 +1915,7 @@ impl TtsProvider for DeepgramTts {
         let (encoding, container, sample_rate) = deepgram_tts_format_params(req.format);
         let mut url = format!(
             "{}&container={container}",
-            deepgram_speak_url(&voice, encoding)
+            deepgram_speak_url_at(&self.base_url, &voice, encoding)
         );
         if let Some(sr) = sample_rate {
             url.push_str(&format!("&sample_rate={sr}"));
@@ -1943,6 +2001,8 @@ impl TtsProvider for GeminiTts {
 pub struct FishAudioTts {
     pub backend_model: String,
     pub reference_id: Option<String>,
+    /// Vendor endpoint base; `base_url` option overrides.
+    pub base_url: String,
     pub api_key: Option<SecretValue>,
 }
 
@@ -1956,6 +2016,7 @@ impl FishAudioTts {
                 .unwrap_or("s2.1-pro")
                 .to_string(),
             reference_id: options_get(options, "voice").map(str::to_string),
+            base_url: base_url_option(options, "https://api.fish.audio/v1"),
             api_key,
         })
     }
@@ -1977,7 +2038,7 @@ impl TtsProvider for FishAudioTts {
         let mut body = fishaudio_tts_body(&req.text, &reference_id);
         body["format"] = serde_json::json!(fishaudio_output_format(req.format));
         let bytes = post_json(
-            FISHAUDIO_TTS_URL,
+            &format!("{}/tts", self.base_url),
             &[
                 ("authorization", auth.as_str()),
                 (FISHAUDIO_MODEL_HEADER, self.backend_model.as_str()),
@@ -2995,4 +3056,27 @@ pub fn tts_from_config(
         }
         _ => open_tts(&section.backend, &section.options, None),
     })
+}
+
+#[cfg(test)]
+mod base_url_tests {
+    use super::*;
+
+    #[test]
+    fn base_url_option_overrides_vendor_default() {
+        let mut options = HashMap::new();
+        assert_eq!(
+            base_url_option(&options, "https://api.deepgram.com/v1"),
+            "https://api.deepgram.com/v1"
+        );
+        options.insert("base_url".to_string(), "https://proxy.test/v1/".to_string());
+        assert_eq!(
+            base_url_option(&options, "https://api.deepgram.com/v1"),
+            "https://proxy.test/v1"
+        );
+        let stt = DeepgramStt::from_options(&options, None).expect("stt");
+        assert_eq!(stt.base_url, "https://proxy.test/v1");
+        assert!(deepgram_listen_url_at(&stt.base_url, "nova-3", None, false)
+            .starts_with("https://proxy.test/v1/listen?"));
+    }
 }

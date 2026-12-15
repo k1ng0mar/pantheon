@@ -1,7 +1,7 @@
 //! Fallback chain (spec §5 locked policy): default first, ordered fallbacks
 //! on failure. Runtime-controlled, never agent-chosen.
 //!
-//! Retry policy (project spec): each chain entry gets the initial attempt
+//! Retry policy: each chain entry gets the initial attempt
 //! plus up to 3 retries on retryable failure (429, 5xx, timeouts,
 //! network errors), with exponential backoff + jitter and the provider's
 //! `Retry-After` honored as a wait floor. Non-retryable failures
@@ -190,7 +190,7 @@ impl KeyRotation {
     }
 }
 
-/// Retry budget + backoff shape for one chain entry (project spec:
+/// Retry budget + backoff shape for one chain entry (locked policy:
 /// retry 3 times before fallback or fail).
 #[derive(Debug, Clone)]
 pub struct RetryConfig {

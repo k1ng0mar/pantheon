@@ -1,11 +1,13 @@
 pub mod embeddings {
-    //! Embeddings auxiliary client: OpenAI-compatible `POST /embeddings`
-    //! plus a local fallback (`Embedder::Local` hashing embedder) so the
-    //! vector recall layer works without any configured provider.
+    //! Embeddings auxiliary client: OpenAI-compatible `POST /embeddings`,
+    //! opt-in only.
     //!
-    //! The auxiliary is resolved from `ModelPolicy.auxiliaries` under
-    //! `AuxiliaryKind::Embeddings` - same scoping rule as title-gen and
-    //! compression. Absent entry = local embedder, never chat.
+    //! Recall defaults to keyword search (FTS5/BM25) with no vector layer
+    //! and no model call. A vector layer exists only when the operator
+    //! pins an `[embeddings]` auxiliary: the entry is resolved from
+    //! `ModelPolicy.auxiliaries` under `AuxiliaryKind::Embeddings`, never
+    //! inherited from the chat model, and there is no local hashing
+    //! fallback pretending to be semantic search.
 
     use crate::catalog::{self, ApiMode};
     use crate::http::{ChatTransport, HttpTransport, WireRequest};
@@ -15,8 +17,6 @@ pub mod embeddings {
     use std::time::Duration;
 
     pub const EMBED_TIMEOUT_SECS: u64 = 15;
-    /// Local fallback dimension (matches the hashing scheme below).
-    pub const LOCAL_DIM: usize = 256;
 
     fn eerr(code: &str, cause: String) -> PantheonError {
         PantheonError::new(
@@ -27,17 +27,6 @@ pub mod embeddings {
             "check the embeddings auxiliary config",
             "",
         )
-    }
-
-    /// Which backend serves embeddings.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Embedder {
-        /// Remote provider resolved through the auxiliary chain.
-        Provider(DefaultModel),
-        /// Local deterministic hashing embedder - no network, no key, works
-        /// everywhere. Weaker semantics than a real embedding model, but it
-        /// turns the vector layer on for every install by default.
-        Local,
     }
 
     /// One text chunk turned into a fixed-dimension vector.
@@ -54,18 +43,20 @@ pub mod embeddings {
     }
 
     pub struct EmbedClient {
-        target: Option<DefaultModel>,
+        target: DefaultModel,
         transport: Box<dyn ChatTransport>,
         api_key: Option<SecretValue>,
     }
 
     impl EmbedClient {
-        /// Build from the policy: `AuxiliaryKind::Embeddings` entry present ->
-        /// provider-backed; absent -> local hashing embedder.
+        /// Build from the policy: `Some` only when an embeddings auxiliary
+        /// is explicitly pinned (`[embeddings]` / env). Absent entry =
+        /// `None`: recall stays keyword-only, no vector layer, and the
+        /// chat model is never borrowed for embeddings.
         pub fn from_policy(
             policy: &pantheon_api::model::ModelPolicy,
             api_key: Option<SecretValue>,
-        ) -> Self {
+        ) -> Option<Self> {
             let target = policy
                 .auxiliaries
                 .iter()
@@ -74,35 +65,20 @@ pub mod embeddings {
                     provider: a.provider.clone(),
                     model: a.model.clone(),
                     key_env: None,
-                });
-            Self {
+                })?;
+            Some(Self {
                 target,
                 transport: Box::new(HttpTransport {
                     timeout: Duration::from_secs(EMBED_TIMEOUT_SECS),
                 }),
                 api_key,
-            }
-        }
-
-        pub fn local() -> Self {
-            Self {
-                target: None,
-                transport: Box::new(HttpTransport::default()),
-                api_key: None,
-            }
+            })
         }
 
         /// Test seam: replay canned responses through any transport.
         pub fn with_transport(mut self, transport: Box<dyn ChatTransport>) -> Self {
             self.transport = transport;
             self
-        }
-
-        fn which(&self) -> Embedder {
-            match &self.target {
-                Some(m) => Embedder::Provider(m.clone()),
-                None => Embedder::Local,
-            }
         }
 
         /// Parse an OpenAI-shape embeddings response (`data[i].embedding`).
@@ -203,67 +179,15 @@ pub mod embeddings {
 
     impl EmbedderClient for EmbedClient {
         fn model_name(&self) -> &str {
-            match &self.target {
-                Some(m) => &m.model,
-                None => "local-hash",
-            }
+            &self.target.model
         }
 
         fn embed(&self, texts: &[String]) -> Result<Vec<Embedding>, PantheonError> {
             if texts.is_empty() {
                 return Ok(Vec::new());
             }
-            match self.which() {
-                Embedder::Provider(m) => self.embed_remote(&m, texts),
-                Embedder::Local => Ok(texts.iter().map(|t| local_embed(t)).collect()),
-            }
+            self.embed_remote(&self.target.clone(), texts)
         }
-    }
-
-    /// Deterministic local embedding: hashed character n-grams into a
-    /// fixed-dimension L2-normalised vector. Zero network, zero key,
-    /// stable across runs. Semantics are bag-of-features, not deep - good
-    /// enough to make the vector layer real for recall, and it is replaced
-    /// wholesale the moment an embeddings auxiliary is configured.
-    fn local_embed(text: &str) -> Embedding {
-        let mut vec = vec![0f32; LOCAL_DIM];
-        let lower = text.to_lowercase();
-        // Character trigrams over words, hashed into buckets.
-        for w in lower.split_whitespace() {
-            let wc: Vec<char> = w.chars().collect();
-            if wc.len() < 3 {
-                // Short token: hash the whole token.
-                let h = fx_hash(&wc.iter().map(|c| *c as u32).collect::<Vec<_>>());
-                vec[(h % LOCAL_DIM as u32) as usize] += 1.0;
-                continue;
-            }
-            for i in 0..=wc.len() - 3 {
-                let tri: Vec<u32> = wc[i..i + 3].iter().map(|c| *c as u32).collect();
-                let h = fx_hash(&tri);
-                vec[(h % LOCAL_DIM as u32) as usize] += 1.0;
-            }
-        }
-        // L2 normalise.
-        let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for x in vec.iter_mut() {
-                *x /= norm;
-            }
-        }
-        Embedding {
-            dim: LOCAL_DIM,
-            vec,
-        }
-    }
-
-    /// FNV-1a-ish 32-bit hash over u32 symbols.
-    fn fx_hash(syms: &[u32]) -> u32 {
-        let mut h: u32 = 0x811c9dc5;
-        for s in syms {
-            h ^= *s;
-            h = h.wrapping_mul(0x01000193);
-        }
-        h
     }
 
     /// Cosine similarity between two equal-dimension vectors.
@@ -278,6 +202,41 @@ pub mod embeddings {
             return 0.0;
         }
         dot / (na * nb)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use pantheon_api::model::{AuxiliaryModel, FallbackChain, ModelPolicy, ReasoningLevel};
+
+        fn policy(auxiliaries: Vec<AuxiliaryModel>) -> ModelPolicy {
+            ModelPolicy {
+                default: DefaultModel {
+                    provider: "chat".into(),
+                    model: "chat-model".into(),
+                    key_env: None,
+                },
+                fallbacks: FallbackChain { fallbacks: vec![] },
+                auxiliaries,
+                reasoning: ReasoningLevel::Off,
+                reasoning_budget: None,
+            }
+        }
+
+        #[test]
+        fn no_embeddings_auxiliary_means_no_vector_layer() {
+            // Default recall is keyword-only: no client, and the chat
+            // model is never borrowed for embeddings.
+            assert!(EmbedClient::from_policy(&policy(vec![]), None).is_none());
+            let pinned = policy(vec![AuxiliaryModel {
+                kind: AuxiliaryKind::Embeddings,
+                provider: "openai".into(),
+                model: "text-embedding-3-small".into(),
+                timeout_secs: 15,
+                target_percent: None,
+            }]);
+            let client = EmbedClient::from_policy(&pinned, None).expect("pinned aux");
+            assert_eq!(client.model_name(), "text-embedding-3-small");
+        }
     }
 }
 pub mod credential_error {
