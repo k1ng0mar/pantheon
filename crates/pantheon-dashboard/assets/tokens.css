@@ -22,11 +22,11 @@
   --rule-soft: oklch(22% 0.008 265);
 
   /* Accent - one job: primary action */
-  --accent: oklch(58% 0.22 290);
+  --accent: #7223ff;
   --accent-strong: oklch(72% 0.18 290);
-  --accent-hover: oklch(52% 0.24 290);
-  --accent-soft: oklch(58% 0.22 290 / 0.14);
-  --accent-border: oklch(58% 0.22 290 / 0.38);
+  --accent-hover: #5f1dff;
+  --accent-soft: rgb(114 35 255 / 0.14);
+  --accent-border: rgb(114 35 255 / 0.38);
   --accent-ink: oklch(99% 0 0);
 
   /* Focus */
@@ -51,7 +51,7 @@
   --shadow: 0 1px 3px oklch(0% 0 0 / 0.25), 0 1px 2px oklch(0% 0 0 / 0.15);
   --shadow-md: 0 4px 14px oklch(0% 0 0 / 0.3);
   --shadow-lg: 0 14px 44px oklch(0% 0 0 / 0.45);
-  --shadow-glow: 0 0 24px oklch(58% 0.22 290 / 0.22);
+  --shadow-glow: 0 0 24px rgb(114 35 255 / 0.22);
 
   /* Type */
   --mono: "Cascadia Code", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
@@ -104,11 +104,11 @@
   --rule: oklch(88% 0.008 265);
   --rule-soft: oklch(92% 0.005 265);
 
-  --accent: oklch(48% 0.24 290);
+  --accent: #7223ff;
   --accent-strong: oklch(42% 0.26 290);
-  --accent-hover: oklch(42% 0.26 290);
-  --accent-soft: oklch(48% 0.24 290 / 0.1);
-  --accent-border: oklch(48% 0.24 290 / 0.32);
+  --accent-hover: #5f1dff;
+  --accent-soft: rgb(114 35 255 / 0.1);
+  --accent-border: rgb(114 35 255 / 0.32);
 
   --green: oklch(52% 0.16 155);
   --green-soft: oklch(52% 0.16 155 / 0.1);

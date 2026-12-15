@@ -220,6 +220,8 @@ a:hover { text-decoration: underline; }
 .topsearch:focus-within {
   border-color: var(--accent-border);
   box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-sm);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .topsearch-icon { flex: none; }
 .topsearch-input {
@@ -858,8 +860,11 @@ code.inline {
   .grid-2 { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .spinner { animation: none; }
-  .ov-card { transition: none; }
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* ---------- run / subagent inspector ---------- */
@@ -1104,6 +1109,8 @@ code.inline {
     position: static;
   }
   .nav { flex-direction: row; flex-wrap: wrap; overflow: visible; }
+  .nav button { width: auto; flex: 0 0 auto; }
+  .sidebar { border-right: 0; border-bottom: 1px solid var(--border-soft); }
   .content { width: 100%; min-width: 0; }
   .topbar { flex-wrap: wrap; }
   .topsearch { flex: 1 1 100%; }

@@ -112,6 +112,12 @@ function headTail(s, max) {
   const head = Math.ceil(max * 0.6), tail = max - head - 3;
   return s.slice(0, head) + " … " + s.slice(-tail);
 }
+/* Run ids share a long prefix (session_2026...), so a plain head slice
+   makes every row look identical. Keep head and tail. */
+function shortId(id) {
+  const s = String(id == null ? "" : id);
+  return s.length <= 18 ? s : s.slice(0, 8) + "…" + s.slice(-8);
+}
 /* Scheme allowlist for URLs that become href attributes. esc() makes a
    URL attribute-safe, but it cannot stop `javascript:alert(1)` - that
    payload needs no metacharacters and executes on click. Mirrors the
@@ -461,8 +467,8 @@ renderers.overview = async function () {
     const recent = runs.runs.map((r) =>
       "<tr class='rowlink' data-run='" + esc(r.id) + "' tabindex='0'>" +
       "<td><span class='agent-id'><span class='agent-avatar'>" + esc((r.title || r.id).trim().charAt(0).toUpperCase() || "R") + "</span>" +
-      "<span><span class='agent-name'>" + esc(r.title || ("Run " + r.id.slice(0, 8))) + "</span><br>" +
-      "<span class='agent-sub'>" + esc(r.id.slice(0, 12)) + "</span></span></span></td>" +
+      "<span><span class='agent-name'>" + esc(r.title || ("Run " + shortId(r.id))) + "</span><br>" +
+      "<span class='agent-sub'>" + esc(shortId(r.id)) + "</span></span></span></td>" +
       "<td>" + statusPill(r.status) + "</td>" +
       "<td class='mono'>" + esc(r.model || " - ") + "</td>" +
       "<td class='mono' style='text-align:right'>" + fmtNum(r.input_tokens + r.output_tokens) + "</td>" +
@@ -483,7 +489,7 @@ renderers.overview = async function () {
     const approvals = appr.approvals.map((a) =>
       "<tr><td><span class='agent-id'><span class='agent-avatar'>" + esc((a.tool || "?").charAt(0).toUpperCase()) + "</span>" +
       "<span><span class='agent-name'>" + esc(a.tool) + "</span><br>" +
-      "<span class='agent-sub'>" + esc(a.run_id.slice(0, 12)) + "</span></span></span></td>" +
+      "<span class='agent-sub'>" + esc(shortId(a.run_id)) + "</span></span></span></td>" +
       "<td class='mono' style='max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(headTail(a.args, 90)) + "</td>" +
       "<td><span class='btn-row'><button class='btn small danger' data-deny='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Deny</button>" +
       "<button class='btn small' data-grant='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Approve</button>" +
@@ -533,7 +539,7 @@ renderers.overview = async function () {
           ic: "runs",
           cls: r.status === "failed" ? "amber" : "",
           title: (r.status === "completed" ? "Run completed" : r.status === "failed" ? "Run failed" : r.status === "running" ? "Run started" : "Run " + r.status),
-          sub: r.title || r.id.slice(0, 12),
+          sub: r.title || shortId(r.id),
         });
       });
       appr.approvals.slice(0, 6).forEach((a) => {
@@ -542,7 +548,7 @@ renderers.overview = async function () {
           ic: "approvals",
           cls: "amber",
           title: "Approval requested",
-          sub: a.tool + " · " + a.run_id.slice(0, 12),
+          sub: a.tool + " · " + shortId(a.run_id),
         });
       });
       items.sort((x, y) => (y.ts || 0) - (x.ts || 0));
@@ -601,7 +607,7 @@ renderers.runs = async function () {
         '<th style="text-align:right">Tokens</th><th style="text-align:right">Cost</th><th>Created</th></tr></thead><tbody>' +
         data.runs.map((r) =>
           "<tr class='rowlink' data-run='" + esc(r.id) + "' tabindex='0'>" +
-          "<td class='mono'>" + esc(r.id.slice(0, 12)) + "</td><td>" + esc(r.title || " - ") + "</td>" +
+          "<td class='mono'>" + esc(shortId(r.id)) + "</td><td>" + esc(r.title || " - ") + "</td>" +
           "<td>" + statusPill(r.status) + "</td><td class='mono'>" + esc(r.model || " - ") + "</td>" +
           "<td class='mono'>" + fmtNum(r.turns) + "</td><td class='mono'>" + fmtNum(r.tool_calls) + "</td>" +
           "<td class='mono' style='text-align:right'>" + fmtNum(r.input_tokens + r.output_tokens) + "</td>" +
@@ -697,7 +703,7 @@ renderers.inspector = async function () {
   try {
     const r = await api("GET", "/api/runs/" + encodeURIComponent(id));
     const timeline = r.timeline || [];
-    const title = r.title || ("Run " + id.slice(0, 12));
+    const title = r.title || ("Run " + shortId(id));
     const TERMINAL = { completed: 1, failed: 1, canceled: 1 };
     const isLive = !TERMINAL[r.status];
 
@@ -1034,7 +1040,7 @@ function renderUiNode(node, ctx) {
     setView(
       '<div class="insp-head"><a class="btn small" href="#/runs">' + icon("back", 14) + " Runs</a>" +
       statusPill(r.status) +
-      '<h1 class="view-title">' + esc(title) + '</h1><span class="mono text-faint">' + esc(id.slice(0, 12)) + "</span>" +
+      '<h1 class="view-title">' + esc(title) + '</h1><span class="mono text-faint">' + esc(shortId(id)) + "</span>" +
       '<span class="spacer"></span><span class="btn-row">' +
       (r.status === "running" || r.status === "paused" || r.status === "awaiting_approval"
         ? '<button class="btn small danger" id="rd-cancel">Cancel</button>'
@@ -1104,7 +1110,7 @@ function renderUiNode(node, ctx) {
     $("#rd-md").onclick = () => download("/api/runs/" + encodeURIComponent(id) + "/export?format=md", "run-" + id + ".md");
     $("#rd-prune").onclick = async () => {
       const ok = await confirmDialog({
-        title: "Prune run " + id.slice(0, 12) + "?",
+        title: "Prune run " + shortId(id) + "?",
         body: '<p class="m-sub">Deletes this run and all its events from the ledger. This cannot be undone.</p>',
         confirmLabel: "Prune run", danger: true,
       });
@@ -1272,7 +1278,7 @@ renderers.approvals = async function () {
         '<div class="panel"><div class="panel-body flush"><table class="grid"><thead><tr>' +
         "<th>Run</th><th>Tool</th><th>Call</th><th>Arguments (redacted)</th><th></th></tr></thead><tbody>" +
         data.approvals.map((a) =>
-          "<tr><td><a class='mono' href='#/runs/" + encodeURIComponent(a.run_id) + "'>" + esc(a.run_id.slice(0, 12)) + "</a>" +
+          "<tr><td><a class='mono' href='#/runs/" + encodeURIComponent(a.run_id) + "'>" + esc(shortId(a.run_id)) + "</a>" +
           (a.run_title ? "<div class='view-sub'>" + esc(a.run_title) + "</div>" : "") + "</td>" +
           "<td class='mono'>" + esc(a.tool) + "</td><td class='mono'>" + esc(a.call_id) + "</td>" +
           "<td class='mono' style='max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(headTail(a.args, 160)) + "</td>" +
@@ -1576,7 +1582,7 @@ renderers.stats = async function () {
         '<div class="section-label">By run</div><div class="panel"><div class="panel-body flush">' +
         (s.by_run.length ? '<table class="grid"><thead><tr><th>Run</th><th>Title</th><th style="text-align:right">Calls</th><th style="text-align:right">In</th><th style="text-align:right">Out</th><th style="text-align:right">Total</th><th style="text-align:right">Cost</th></tr></thead><tbody>' +
           s.by_run.slice(0, 25).map((r) =>
-            "<tr><td class='mono'><a href='#/runs/" + encodeURIComponent(r.run_id) + "'>" + esc(r.run_id.slice(0, 12)) + "</a></td>" +
+            "<tr><td class='mono'><a href='#/runs/" + encodeURIComponent(r.run_id) + "'>" + esc(shortId(r.run_id)) + "</a></td>" +
             "<td>" + esc(r.title || " - ") + "</td>" +
             "<td class='mono' style='text-align:right'>" + fmtNum(r.totals.calls) + "</td>" +
             "<td class='mono' style='text-align:right'>" + fmtNum(r.totals.input_tokens) + "</td>" +
