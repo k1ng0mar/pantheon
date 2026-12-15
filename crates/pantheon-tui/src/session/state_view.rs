@@ -34,8 +34,8 @@ pub const MAX_ROWS: u16 = 8;
 /// How many rows the strip needs this frame. The layout reserves exactly this
 /// many, from the same rows [`render`] draws, so the composer cannot be pushed
 /// off screen by a longer message.
-pub fn height(state: &TuiState) -> u16 {
-    rows(state, 0).len().min(MAX_ROWS as usize) as u16
+pub fn height(state: &TuiState, width: u16) -> u16 {
+    rows(state, width as usize).len().min(MAX_ROWS as usize) as u16
 }
 
 /// Draw the strip into `area` (one row per row; extra rows are ignored).
@@ -109,7 +109,7 @@ fn rows(state: &TuiState, width: usize) -> Vec<Row> {
         out.push(Row::Text(row));
     }
     if let Some(notice) = center.notices().first() {
-        out.push(notice_row(th, notice));
+        out.extend(notice_rows(th, notice, width));
     }
     out
 }
@@ -428,10 +428,12 @@ fn lanes_row(state: &TuiState, now: u64) -> Option<Line<'static>> {
     Some(Line::from(spans))
 }
 
-/// A notice: a bar when it carries a ratio (context), text otherwise.
-fn notice_row(th: &Theme, notice: &Notice) -> Row {
+/// A notice: a bar when it carries a ratio (context), wrapped text
+/// otherwise. The toast used to clip mid-word at the right edge
+/// (complaint 63); it wraps word-wise like the error banner now.
+fn notice_rows(th: &Theme, notice: &Notice, width: usize) -> Vec<Row> {
     match notice.ratio {
-        Some(ratio) => Row::Meter {
+        Some(ratio) => vec![Row::Meter {
             label: format!("  {}", notice.detail),
             ratio,
             style: Style::default().fg(if ratio >= 0.95 {
@@ -439,11 +441,19 @@ fn notice_row(th: &Theme, notice: &Notice) -> Row {
             } else {
                 th.warning
             }),
-        },
-        None => Row::Text(Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(notice.detail.clone(), Style::default().fg(th.warning)),
-        ])),
+        }],
+        None => {
+            let budget = width.saturating_sub(2).max(12);
+            super::error_banner::wrap_words(&notice.detail, budget)
+                .into_iter()
+                .map(|line| {
+                    Row::Text(Line::from(vec![
+                        Span::styled("  ", Style::default()),
+                        Span::styled(line, Style::default().fg(th.warning)),
+                    ]))
+                })
+                .collect()
+        }
     }
 }
 
@@ -489,7 +499,7 @@ mod tests {
     fn an_idle_session_draws_nothing() {
         let mut state = state();
         state.sync_activity();
-        assert_eq!(height(&state), 0, "no permanent empty chrome");
+        assert_eq!(height(&state, 80), 0, "no permanent empty chrome");
         assert!(text(&state).is_empty());
     }
 
@@ -519,7 +529,11 @@ mod tests {
         assert!(!drawn.contains("[y] once"), "no key letters: {drawn}");
         assert!(!drawn.contains("[d] deny"), "no key letters: {drawn}");
         assert!(drawn.contains('█'), "overflow needs a scrollbar: {drawn}");
-        assert_eq!(height(&state), 8, "headline, 2 detail, 4 options, hints");
+        assert_eq!(
+            height(&state, 80),
+            8,
+            "headline, 2 detail, 4 options, hints"
+        );
     }
 
     #[test]
@@ -539,7 +553,7 @@ mod tests {
             !drawn.contains("Allow once"),
             "first row scrolled out: {drawn}"
         );
-        assert_eq!(height(&state), 8, "window stays four rows");
+        assert_eq!(height(&state, 80), 8, "window stays four rows");
     }
 
     #[test]
@@ -586,7 +600,7 @@ mod tests {
             },
         });
         state.sync_activity();
-        assert_eq!(height(&state), 1, "the bar is exactly one row");
+        assert_eq!(height(&state, 80), 1, "the bar is exactly one row");
         let drawn = text(&state);
         assert!(drawn.contains("✦"), "{drawn}");
         assert!(drawn.contains("Reading"), "{drawn}");
@@ -601,11 +615,11 @@ mod tests {
         state.ready = false;
         state.active_run = Some("s1".to_string());
         state.sync_activity();
-        assert!(height(&state) >= 1, "a live turn shows the bar");
+        assert!(height(&state, 80) >= 1, "a live turn shows the bar");
         state.active_run = None;
         state.ready = true;
         state.sync_activity();
-        assert_eq!(height(&state), 0, "idle shows no bar row");
+        assert_eq!(height(&state, 80), 0, "idle shows no bar row");
         assert!(text(&state).is_empty());
     }
 
@@ -676,7 +690,17 @@ mod tests {
         state.sync_activity();
         let drawn = text(&state);
         assert!(drawn.contains("extension 'x' quarantined"), "{drawn}");
-        assert_eq!(height(&state), 1, "a warning is a line, not a card");
+        assert_eq!(height(&state, 80), 1, "a short warning is one line");
+        // A long toast wraps instead of clipping (complaint 63).
+        state.startup_warning = Some((
+            "sandbox fallback is active because bubblewrap cannot mount proc on this host, so commands run with reduced isolation until the host is fixed"
+                .to_string(),
+            std::time::Instant::now(),
+        ));
+        state.sync_activity();
+        assert!(height(&state, 60) > 1, "long toast wraps to more rows");
+        let drawn = text(&state);
+        assert!(drawn.contains("reduced isolation"), "{drawn}");
         // Expired or replaced: the strip keeps no stale line, and the
         // transcript never had one.
         state.startup_warning = None;
@@ -698,6 +722,6 @@ mod tests {
             !drawn.contains("Awaiting approval"),
             "the prompt is gone, only the acknowledgement remains: {drawn}"
         );
-        assert_eq!(height(&state), 1, "one acknowledgement row");
+        assert_eq!(height(&state, 80), 1, "one acknowledgement row");
     }
 }

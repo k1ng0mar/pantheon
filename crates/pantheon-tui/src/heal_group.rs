@@ -1,3 +1,24 @@
+/// RFC3339 in UTC with a `+00:00` offset and fractional seconds in
+/// millisecond/microsecond/nanosecond groups: the shape this output has
+/// always had. (jiff's `Timestamp` display uses `Z` and trims trailing
+/// fractional zeros, which would change the wire shape.)
+fn rfc3339_utc(ts: jiff::Timestamp) -> String {
+    let base = ts.strftime("%Y-%m-%dT%H:%M:%S");
+    let mut nanos = ts.subsec_nanosecond();
+    if nanos < 0 {
+        nanos += 1_000_000_000;
+    }
+    if nanos == 0 {
+        format!("{base}+00:00")
+    } else if nanos % 1_000_000 == 0 {
+        format!("{base}.{:03}+00:00", nanos / 1_000_000)
+    } else if nanos % 1_000 == 0 {
+        format!("{base}.{:06}+00:00", nanos / 1_000)
+    } else {
+        format!("{base}.{nanos:09}+00:00")
+    }
+}
+
 pub mod doctor {
     //! `pantheon doctor`: system diagnostics.
     //!
@@ -685,7 +706,11 @@ pub mod nightly_cli {
                 next = Some(next.map_or(fire, |n: i64| n.min(fire)));
             }
         }
-        next.and_then(|ms| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339()))
+        next.and_then(|ms| {
+            jiff::Timestamp::from_millisecond(ms)
+                .ok()
+                .map(super::rfc3339_utc)
+        })
     }
 
     /// Parsed `/nightly` subcommand (the TUI) / `pantheon nightly`
@@ -754,7 +779,7 @@ pub mod nightly_cli {
         match NightlyState::load(data_dir) {
             Ok(state) if state.last_run_ms > 0 => format!(
                 "{loop_line}\n{state_line}\n{schedule_line}\nlast pass: {} - {} proposed, {} applied, {} pending approval{}",
-                state.last_run_ms,
+                crate::schedule::format_last(Some(state.last_run_ms)),
                 state.last_proposals,
                 state.last_applied,
                 state.last_pending,
@@ -827,8 +852,9 @@ pub mod nightly_cli {
         }
         let mut s = String::from("escalated nightly proposals:");
         for e in esc {
-            let when = chrono::DateTime::from_timestamp_millis(e.at_ms)
-                .map(|t| t.to_rfc3339())
+            let when = jiff::Timestamp::from_millisecond(e.at_ms)
+                .ok()
+                .map(super::rfc3339_utc)
                 .unwrap_or_else(|| e.at_ms.to_string());
             s.push_str(&format!(
                 "\n\n[{}] {} ({})\n  attempts: {}\n  escalated: {}\n  {}",
@@ -1703,7 +1729,7 @@ pub mod repair {
          \n  \
          Finds anything wrong with this install and fixes what can be fixed\n  \
          safely. Diagnose only, no changes:  pantheon doctor\n  \
-         Back up everything before repairing:   pantheon repair --dry-run"
+         See what would change, changing nothing:  pantheon repair --dry-run"
     }
 
     /// Run every fixer against `dd`. Exits 1 when something was found that repair
@@ -2871,8 +2897,8 @@ pub mod schedule {
             let delta = parse_duration(rest)?;
             return Ok(now_ms().saturating_add(delta as i64));
         }
-        chrono::DateTime::parse_from_rfc3339(s)
-            .map(|dt| dt.timestamp_millis())
+        s.parse::<jiff::Timestamp>()
+            .map(|ts| ts.as_millisecond())
             .map_err(|_| {
                 format!(
                     "expected epoch millis, an RFC3339 datetime, or +<duration> (e.g. +30m), got {s:?}"
@@ -2908,7 +2934,7 @@ pub mod schedule {
     /// Schedule a task to run repeatedly.
     pub fn cmd_schedule(args: &[String], data_dir: &Path) {
         if args.len() < 3 {
-            eprintln!("usage: pantheon schedule <task> (--every 30m | --cron '0 9 * * *' | --at <time>) [--agent nyx] [--timeout 10m] [--overlap skip|replace|queue] [--deliver telegram|discord|notify|file:<path>|log] [--model M] [--provider P]");
+            eprintln!("usage: pantheon schedule <task> (--every 30m | --cron '0 9 * * *' | --at <time>) [--agent <name>] [--timeout 10m] [--overlap skip|replace|queue] [--deliver telegram|discord|notify|file:<path>|log] [--model M] [--provider P]");
             eprintln!("       pantheon schedule create --template <name> [--var k=v ...] [--deliver ...] [--every ...|--cron ...|--at ...]");
             eprintln!("       pantheon schedule template list|get <name>|save|delete  - prompt templates (<data_dir>/templates.json)");
             eprintln!("       pantheon schedule nightly (--every 30m | --cron '0 3 * * *' | --at <time>)  - scheduled nightly self-improvement pass (default: [nightly] cron)");
@@ -3730,7 +3756,7 @@ pub mod schedule {
     fn parse_create_args(args: &[String]) -> CreateArgs {
         let mut task = String::new();
         let mut every = None;
-        let mut agent = "nyx".to_string();
+        let mut agent = String::new();
         let mut cron = None;
         let mut at = None;
         let mut model = None;
@@ -3847,12 +3873,10 @@ pub mod schedule {
         match kind {
             ScheduleKind::Interval { every_ms } => format!("every {every_ms}ms"),
             ScheduleKind::Cron { expr } => format!("cron {expr}"),
-            ScheduleKind::OneShot { at_ms } => {
-                match chrono::DateTime::from_timestamp_millis(*at_ms) {
-                    Some(t) => format!("at {}", t.to_rfc3339()),
-                    None => format!("at {at_ms}ms"),
-                }
-            }
+            ScheduleKind::OneShot { at_ms } => match jiff::Timestamp::from_millisecond(*at_ms) {
+                Ok(t) => format!("at {}", super::rfc3339_utc(t)),
+                Err(_) => format!("at {at_ms}ms"),
+            },
         }
     }
 
@@ -3861,7 +3885,7 @@ pub mod schedule {
     /// `last_run` is a wall-clock millisecond timestamp, not a duration. It was
     /// printed as if it were elapsed seconds, so a job that fired a moment ago
     /// reported "last: 1790433286s ago".
-    fn format_last(last: Option<i64>) -> String {
+    pub(crate) fn format_last(last: Option<i64>) -> String {
         let Some(fired_at) = last else {
             return "never".into();
         };
@@ -3948,9 +3972,9 @@ pub mod schedule {
         // without a shell for scheduled runs, not silently widen.
         let policy = crate::config_schema::policy_for_config(&file_cfg);
         let secrets = config::chat_secrets(file_cfg.as_ref());
-        // Honor the scheduled job's agent pin. An empty or default agent
-        // leaves the session on the configured default profile.
-        if !sched.agent.is_empty() && sched.agent != "default" {
+        // Honor the scheduled job's agent pin. An empty agent leaves
+        // the session anonymous, with no profile attached.
+        if !sched.agent.is_empty() {
             if let Some(ref cfg) = file_cfg {
                 if let Err(e) = cfg.resolve_profile(Some(&sched.agent)) {
                     return JobRunReport {
@@ -4188,7 +4212,10 @@ pub mod schedule {
         let dd = data_dir.to_path_buf();
         sched.set_paused_check(Arc::new(move |id: &str| {
             match load_jobs(&dd) {
-                Ok(jobs) => jobs.iter().any(|j| j.job.id == id && j.job.paused),
+                // Paused OR deleted: a queued fire for a job that no
+                // longer exists must drop, not execute from the
+                // snapshot taken when it queued.
+                Ok(jobs) => !jobs.iter().any(|j| j.job.id == id && !j.job.paused),
                 // Fail closed: if the store can't be read, don't fire blind.
                 Err(_) => true,
             }

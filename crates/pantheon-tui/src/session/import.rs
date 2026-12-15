@@ -634,10 +634,11 @@ pub fn display_line(p: &Parsed, stamp: &str) -> String {
 
 /// local-time `YYYY-MM-DD HH:MM` for a millis timestamp
 pub fn stamp(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms)
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
+    jiff::Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|ts| {
+            ts.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         })
         .unwrap_or_else(|| "unknown time".to_string())

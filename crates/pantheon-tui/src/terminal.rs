@@ -20,6 +20,240 @@ fn die(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Resolve `[browser]` for the bridge exactly like the agent loop,
+/// with no silent fallback: an unknown configured backend or a
+/// disabled browser tool is an error, never a different browser.
+/// (`resolve_browser_section` warns and falls back to gsd on an
+/// unknown id, which is fine for a session but not for a caller that
+/// asked for the chosen backend by name.)
+fn browser_bridge_config() -> Result<
+    (
+        pantheon_runtime::BrowserToolConfig,
+        Option<crate::config::Config>,
+    ),
+    String,
+> {
+    let file_cfg = crate::config::Config::load_or_report(&data_dir());
+    let section = file_cfg
+        .as_ref()
+        .and_then(|c| c.browser.clone())
+        .unwrap_or_default();
+    let configured = std::env::var("PANTHEON_BROWSER_BACKEND")
+        .ok()
+        .or_else(|| section.backend.clone());
+    if let Some(id) = &configured {
+        if pantheon_web::browser::BackendKind::parse(id).is_none() {
+            return Err(format!(
+                "unknown [browser] backend '{id}'; refusing to fall back to a different browser"
+            ));
+        }
+    }
+    let tool_cfg = pantheon_runtime::resolve_browser_section(&section);
+    if !tool_cfg.enabled {
+        return Err("browser tool is disabled ([browser] enabled = false)".into());
+    }
+    Ok((tool_cfg, file_cfg))
+}
+
+/// Spawn this binary as the detached holder for one bridge session.
+/// The holder inherits the environment (data dir, backend overrides)
+/// and re-resolves config itself; stdio is detached so it outlives
+/// the invoking process.
+fn spawn_browser_holder(session: &str, backend: &str) -> std::io::Result<std::process::Child> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "browser",
+        "hold",
+        "--session",
+        session,
+        "--backend",
+        backend,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group: terminal signals aimed at the invoking
+        // process must not take the session holder with them.
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP.
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+    }
+    cmd.spawn()
+}
+
+/// `pantheon browser invoke --json [--session NAME] -- <canonical argv...>`
+///
+/// The one bridge skills/scripts use to drive a browser. A detached
+/// holder process per session name owns the configured backend (see
+/// `crate::browser_bridge`), so repeated invocations with the same
+/// `--session` reuse the same browser, page and cookies on every
+/// backend, in-process ones included. The holder idle-expires after
+/// `[browser] idle_timeout_secs`; `-- close` ends a session now.
+/// Output is one JSON object: `{ok, backend, session, result}` or
+/// `{ok:false, error}`.
+///
+/// `pantheon browser hold --session NAME --backend ID` is the holder
+/// itself, spawned by `invoke`; it is not a user command.
+fn cmd_browser(args: &[String]) {
+    fn fail(msg: String, code: i32) -> ! {
+        println!("{}", serde_json::json!({"ok": false, "error": msg}));
+        std::process::exit(code);
+    }
+    match args.get(2).map(String::as_str) {
+        Some("invoke") => {}
+        Some("hold") => {
+            let mut session = String::new();
+            let mut backend = String::new();
+            let mut i = 3;
+            while i + 1 < args.len() {
+                match args[i].as_str() {
+                    "--session" => session = args[i + 1].clone(),
+                    "--backend" => backend = args[i + 1].clone(),
+                    _ => {}
+                }
+                i += 2;
+            }
+            if let Err(e) = crate::browser_bridge::validate_session_name(&session) {
+                eprintln!("browser hold: {e}");
+                std::process::exit(2);
+            }
+            let (tool_cfg, file_cfg) = match browser_bridge_config() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("browser hold: {e}");
+                    std::process::exit(1);
+                }
+            };
+            // The client spawned us for a specific backend; if config
+            // moved since, refuse rather than hold a different browser
+            // under the recorded session.
+            if tool_cfg.backend.id() != backend {
+                eprintln!(
+                    "browser hold: configured backend '{}' does not match requested '{backend}'",
+                    tool_cfg.backend.id()
+                );
+                std::process::exit(1);
+            }
+            let secrets = crate::config::chat_secrets(file_cfg.as_ref());
+            let owned = match pantheon_runtime::build_browser_backend(&tool_cfg, &secrets) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    eprintln!("browser hold: browser tool is disabled");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("browser hold: build browser backend: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let invoke = |argv: &[String]| owned.invoke(argv, &session).map_err(|e| e.to_string());
+            let stop = || owned.stop_daemon(&session).map_err(|e| e.to_string());
+            if let Err(e) = crate::browser_bridge::hold(
+                &data_dir(),
+                &session,
+                &backend,
+                std::time::Duration::from_secs(tool_cfg.idle_timeout_secs.max(1)),
+                &invoke,
+                &stop,
+            ) {
+                eprintln!("browser hold: {e}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!(
+                "usage: pantheon browser invoke --json [--session NAME] -- <canonical argv...>"
+            );
+            std::process::exit(2);
+        }
+    }
+    let mut json = false;
+    let mut session = "default".to_string();
+    let mut argv: Vec<String> = Vec::new();
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" if argv.is_empty() => json = true,
+            "--session" if argv.is_empty() => {
+                i += 1;
+                session = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| fail("--session needs a name".into(), 2));
+            }
+            "--" if argv.is_empty() => {
+                argv.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            _ => {
+                // First bare word starts the canonical argv; the rest is
+                // verbatim (flags belong to the browser command).
+                argv.extend(args[i..].iter().cloned());
+                break;
+            }
+        }
+        i += 1;
+    }
+    if !json {
+        fail(
+            "browser invoke requires --json (machine interface)".into(),
+            2,
+        );
+    }
+    if argv.is_empty() {
+        fail(
+            "browser invoke needs a canonical command after --".into(),
+            2,
+        );
+    }
+    if let Err(e) = crate::browser_bridge::validate_session_name(&session) {
+        fail(e, 2);
+    }
+    // Same navigation guard as the agent tools: the bridge must not be
+    // a way around it. The holder re-checks it on its socket too.
+    if argv.first().map(String::as_str) == Some("navigate") {
+        match argv.get(1) {
+            Some(url) => {
+                if let Err(e) = pantheon_web::browser::tools::guard_navigate_url(url) {
+                    fail(e.to_string(), 1);
+                }
+            }
+            None => fail("navigate needs a URL".into(), 2),
+        }
+    }
+    // Config is resolved on every invoke, holder or not, so disabling
+    // the browser or changing the backend takes effect immediately
+    // instead of being masked by a long-lived holder.
+    let (tool_cfg, _file_cfg) = match browser_bridge_config() {
+        Ok(v) => v,
+        Err(e) => fail(e, 1),
+    };
+    let backend_id = tool_cfg.backend.id();
+    let spawn = || spawn_browser_holder(&session, backend_id);
+    match crate::browser_bridge::invoke(&data_dir(), &session, backend_id, &argv, &spawn) {
+        Ok(result) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "backend": backend_id,
+                    "session": session,
+                    "result": result,
+                })
+            );
+        }
+        Err(e) => fail(e, 1),
+    }
+}
+
 /// `pantheon dashboard [--port 7171] [--host 127.0.0.1] [--open]`.
 /// Starts the web control plane. The dashboard prints a tokenized URL at
 /// startup; that token is the dashboard's password. Binding a
@@ -267,22 +501,13 @@ fn run_delivered_task(
     let run_id = task_id.clone().unwrap_or_else(pantheon_runtime::new_run_id);
 
     let file_cfg = crate::config::Config::load_or_report(&data_dir());
-    if let Some(ref cfg) = file_cfg {
-        if let Some(ref egress) = cfg.egress {
-            let mode = match egress.mode.as_str() {
-                "allowlist" => pantheon_providers::http::EgressMode::Allowlist,
-                "offline" => pantheon_providers::http::EgressMode::Offline,
-                _ => pantheon_providers::http::EgressMode::Off,
-            };
-            pantheon_providers::http::set_egress_policy(pantheon_providers::http::EgressPolicy {
-                mode,
-                allowlist: egress.allowlist.clone(),
-            });
-        }
-        if let Some(ref admin) = cfg.admin {
-            crate::config::set_admin_policy(admin.clone());
-        }
-    }
+    // Re-install from the freshly loaded config (init_env_and_catalog
+    // already did at startup; this picks up a config written since).
+    pantheon_providers::http::install_policies_from_config(
+        file_cfg
+            .as_ref()
+            .unwrap_or(&crate::config::Config::default()),
+    );
     let model_policy = crate::config::build_routed_model_policy(
         file_cfg.as_ref(),
         model.provider.clone(),
@@ -611,6 +836,7 @@ fn take_model_flags(
     words: &[String],
 ) -> Result<(crate::entry::ModelOverride, Vec<String>), String> {
     let mut out = crate::entry::ModelOverride::default();
+    let mut explicit_provider: Option<String> = None;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < words.len() {
@@ -641,12 +867,17 @@ fn take_model_flags(
                     }
                     out.model = split.model;
                 } else {
+                    explicit_provider = Some(value.clone());
                     out.provider = Some(value);
                 }
             }
             _ => rest.push(word.clone()),
         }
         i += 1;
+    }
+    // `--provider` wins over the provider part of `--model`, any order.
+    if explicit_provider.is_some() {
+        out.provider = explicit_provider;
     }
     Ok((out, rest))
 }
@@ -1039,7 +1270,7 @@ fn open_memory() -> MemoryStore {
             let policy = pantheon_api::capability::Policy::default()
                 .allow(pantheon_api::capability::Capability::MemoryRead)
                 .allow(pantheon_api::capability::Capability::MemoryWrite);
-            let _ = pantheon_memory::markdown::import_agent(&store, &policy, "nyx", &md);
+            let _ = pantheon_memory::markdown::import_agent(&store, &policy, "anonymous", &md);
         }
     }
     store
@@ -1291,6 +1522,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         help: false,
         model: crate::entry::ModelOverride::default(),
     };
+    let mut explicit_provider: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         let take_value = |i: &mut usize| -> Option<String> {
@@ -1313,6 +1545,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             }
             "--provider" => {
                 let v = take_value(&mut i).ok_or_else(|| "--provider needs a value".to_string())?;
+                explicit_provider = Some(v.clone());
                 out.model.provider = Some(v);
             }
             // `--taskID` is the documented name; `--id` stays as an
@@ -1388,6 +1621,9 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             other => return Err(format!("run: unexpected argument {other:?}")),
         }
         i += 1;
+    }
+    if explicit_provider.is_some() {
+        out.model.provider = explicit_provider;
     }
     Ok(out)
 }
@@ -1566,7 +1802,7 @@ pub fn run() {
             }
             let store = open_memory();
             let namespace =
-                std::env::var("PANTHEON_MEMORY_NAMESPACE").unwrap_or_else(|_| "nyx".into());
+                std::env::var("PANTHEON_MEMORY_NAMESPACE").unwrap_or_else(|_| "anonymous".into());
             match args[2].as_str() {
                 "import" => {
                     let path = args.get(3).map(PathBuf::from).unwrap_or_else(memory_file);
@@ -2073,11 +2309,12 @@ timeout_ms = 5000
                     );
                     std::process::exit(2);
                 }
-                {
+                let run_workspace = {
                     let sup = Supervisor::open(data_dir()).unwrap_or_else(|e| {
                         eprintln!("open runtime: {e}");
                         std::process::exit(1);
                     });
+                    let workspace = sup.ledger_run_workspace(&run_id).ok().flatten();
                     let res = if is_grant {
                         sup.grant(&run_id, &scope)
                     } else {
@@ -2087,20 +2324,32 @@ timeout_ms = 5000
                         eprintln!("approval: {e}");
                         std::process::exit(1);
                     }
-                }
+                    workspace
+                };
                 // "Always" outlives this call: record the tool and its exact
-                // argument bytes, the same key the app's card writes. The
-                // scope is `call_id:tool:args`.
+                // argument bytes, bound to the run's recorded workspace
+                // (never this process's cwd). Unknown workspace: the
+                // grant stands once, nothing is recorded against a guess.
                 if is_grant && choice == pantheon_api::approval::InvocationChoice::Always {
                     let mut parts = scope.splitn(3, ':');
                     parts.next();
                     let tool = parts.next().unwrap_or("");
                     let args = parts.next().unwrap_or("");
-                    let dd = data_dir();
-                    let mut store = pantheon_api::approval::InvocationApprovals::load(dd.as_path());
-                    if let Err(e) = store.grant(tool, args) {
-                        eprintln!("approval: {e}");
-                        std::process::exit(1);
+                    match run_workspace {
+                        Some(workspace) => {
+                            let dd = data_dir();
+                            let mut store =
+                                pantheon_api::approval::InvocationApprovals::load(dd.as_path());
+                            if let Err(e) =
+                                store.grant_in(tool, args, std::path::Path::new(&workspace))
+                            {
+                                eprintln!("approval: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                        None => eprintln!(
+                            "approval: run has no recorded workspace; always answer not recorded"
+                        ),
                     }
                 }
                 let verb = if is_grant { "granted" } else { "denied" };
@@ -2527,6 +2776,9 @@ timeout_ms = 5000
         "dashboard" => {
             cmd_dashboard(&args);
         }
+        "browser" => {
+            cmd_browser(&args);
+        }
         "gateway" => {
             crate::gateway::cmd_gateway(&args);
         }
@@ -2546,7 +2798,9 @@ timeout_ms = 5000
                 eprintln!(
                     "usage: pantheon handoff <telegram|discord|slack|whatsapp|signal|matrix>"
                 );
-                eprintln!("hands the current session to a messaging platform; the gateway picks it up there.");
+                eprintln!(
+                    "not available yet: no session is handed anywhere; this prints why and exits."
+                );
                 std::process::exit(2);
             }
             if !PLATFORMS.contains(&platform) {
@@ -3114,8 +3368,8 @@ mod recall_and_runs_parse_tests {
     #[test]
     fn recall_query_excludes_the_verb() {
         let args = argv(&["pantheon", "memory", "recall", "zzznomatch"]);
-        let (ns, query) = parse_memory_recall(&args, "nyx");
-        assert_eq!(ns, vec!["nyx".to_string()]);
+        let (ns, query) = parse_memory_recall(&args, "anonymous");
+        assert_eq!(ns, vec!["anonymous".to_string()]);
         assert_eq!(query, "zzznomatch");
     }
 
@@ -3124,7 +3378,7 @@ mod recall_and_runs_parse_tests {
         let args = argv(&[
             "pantheon", "memory", "recall", "--ns", "foo", "hello", "world",
         ]);
-        let (ns, query) = parse_memory_recall(&args, "nyx");
+        let (ns, query) = parse_memory_recall(&args, "anonymous");
         assert_eq!(ns, vec!["foo".to_string()]);
         assert_eq!(query, "hello world");
     }

@@ -8,8 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
-
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event as CtEvent, KeyCode, KeyEventKind,
@@ -65,21 +63,36 @@ fn command_interaction(name: &str) -> CommandInteraction {
 /// feature modules. Declared here, not lib.rs, so a sibling worker editing
 /// lib.rs doesn't conflict with this branch.
 pub mod activity;
+pub mod approval_cmd;
 pub mod bg;
+pub mod browser_cmd;
+pub mod cron_cmd;
 mod editor;
 pub mod error_banner;
 pub mod files;
 pub mod git;
+pub mod history_cmd;
 pub mod import;
+pub mod kanban_cmd;
 pub mod live;
 pub mod loop_cmd;
+pub mod mcp_cmd;
+pub mod memory_cmd;
+pub mod plan_cmd;
+pub mod profile_cmd;
 pub mod recurrence;
+pub mod reload_cmd;
 pub mod search;
+pub mod sethome_cmd;
+pub mod skills_cmd;
 pub mod state;
 pub mod state_view;
 pub mod statusbar;
 pub mod theme;
 mod timeline;
+pub mod tools_cmd;
+pub mod update_cmd;
+pub mod verbose;
 pub mod verify_gate;
 
 /// (command, short description).
@@ -142,8 +155,95 @@ const COMMANDS: &[(&str, &str)] = &[
         "/skills lint",
         "Find skills without a clear goal or anti-goal",
     ),
+    (
+        "/skills list [terms]",
+        "List installed skills matching the terms",
+    ),
+    (
+        "/skills search <terms>",
+        "Find skills by name, description, or origin",
+    ),
+    (
+        "/skills info <name>",
+        "Show one skill: origin, path, description",
+    ),
+    (
+        "/skills install <slug>",
+        "Install a skill from the registry",
+    ),
+    ("/skills on|off <name>", "Enable or disable a skill"),
+    ("/skills pending", "Skill proposals waiting for approval"),
+    (
+        "/skills diff <id>",
+        "Show one pending skill proposal in full",
+    ),
+    (
+        "/skills approve|reject <id>",
+        "Grant or drop a pending skill proposal",
+    ),
+    ("/memory", "Memory lessons waiting for approval"),
+    (
+        "/memory diff <id>",
+        "Show one pending memory lesson in full",
+    ),
+    (
+        "/memory approve|reject <id>",
+        "Grant or drop a pending memory lesson",
+    ),
+    ("/reload", "Re-read .env into this session"),
+    (
+        "/reload mcp [--yes|--always]",
+        "Re-scan MCP servers (asks first, it clears the prompt cache)",
+    ),
+    ("/reload skills", "Re-scan the skills folders"),
+    (
+        "/browser [connect|disconnect|status]",
+        "Attach the browser tools to a running browser",
+    ),
     ("/<skill> [input]", "Run an installed skill by name"),
-    ("/tools [reload]", "Reload the tool list"),
+    (
+        "/tools [list|disable|enable] [name...]",
+        "Manage this session's tools",
+    ),
+    ("/tools list", "List available tools, disabled ones marked"),
+    (
+        "/tools disable <name...>",
+        "Disable tools for this session (resets the session)",
+    ),
+    (
+        "/tools enable <name...>",
+        "Re-enable tools disabled this session",
+    ),
+    (
+        "/History [list|delete <id>|edit <id> <text>]",
+        "The learning journey: learned skills and memories",
+    ),
+    ("/History list", "List learned skills and memories"),
+    ("/History delete <id>", "Delete one learned skill or memory"),
+    (
+        "/History edit <id> <text>",
+        "Rewrite one learned skill or memory",
+    ),
+    (
+        "/verbose [off|new|all|verbose]",
+        "How much tool detail this session shows",
+    ),
+    (
+        "/verbose focus [on|off|status]",
+        "Focus view: just the prompt and the final response",
+    ),
+    (
+        "/verbose details [brief|full]",
+        "How much of each tool card shows",
+    ),
+    (
+        "/verbose density [airy|compact]",
+        "How much air sits between transcript blocks",
+    ),
+    (
+        "/verbose messaging [on|off|status]",
+        "Whether messaging surfaces may show the same detail",
+    ),
     ("/settings", "Show or change settings"),
     ("/gateway", "Show connected chats and queued messages"),
     (
@@ -168,7 +268,14 @@ const COMMANDS: &[(&str, &str)] = &[
         "/swarm",
         "Show swarms, or start one with /swarm <task> or /swarm new <task>",
     ),
-    ("/swarm <task>", "Start a swarm on a task"),
+    (
+        "/swarm <task> [--profiles a,b]",
+        "Start a swarm on a task; named profiles run as agents, no profiles means anonymous subagents",
+    ),
+    (
+        "/swarm new <task> [--count N | --profiles a,b]",
+        "Start a swarm with N subagents or named agent profiles",
+    ),
     ("/swarm <id>", "Show a swarm's agents and verdict"),
     ("/swarm retry <id>", "Restart a swarm"),
     ("/swarm tree", "Show this session's delegation tree"),
@@ -272,12 +379,67 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/tasks", "Show active agents and running tasks"),
     ("/tasks <agent>", "Show an agent's open tasks"),
     ("/inbox", "Show messages sent to this agent"),
-    ("/approvals", "Show pending approvals"),
+    (
+        "/approvals [ask|smart|allow]",
+        "Show pending approvals, or set the approval mode",
+    ),
     ("/permissions", "Show or change what the agent may do"),
     ("/approve <index>", "Approve a pending request"),
     ("/deny <index>", "Deny a pending request"),
     ("/schedule", "Show scheduled jobs"),
-    ("/mcp [reload]", "Show MCP servers or reload them"),
+    (
+        "/plan [task]",
+        "Write an implementation plan to .pantheon/plans/ (planning only)",
+    ),
+    (
+        "/cron [list|add|edit|pause|resume|run|remove]",
+        "Manage scheduled jobs",
+    ),
+    (
+        "/cron add <task> --every 30m|--cron '0 9 * * *'|--at <time>",
+        "Schedule a task",
+    ),
+    (
+        "/cron edit <id> [--task <text>] [--every ...|--cron ...|--at ...]",
+        "Change a scheduled job",
+    ),
+    (
+        "/cron pause|resume|run|remove <id>",
+        "Pause, resume, run now, or remove a scheduled job",
+    ),
+    (
+        "/kanban [list|show|create|comment|unblock|dispatch]",
+        "Drive the collaboration board",
+    ),
+    ("/kanban list", "List the board's tasks"),
+    ("/kanban show <id>", "Show one task with its comments"),
+    (
+        "/kanban create \"title\" [--assignee <profile>]",
+        "Add a task to the board",
+    ),
+    ("/kanban comment <id> \"text\"", "Comment on a task"),
+    (
+        "/kanban unblock <id>",
+        "Move a blocked task back to running",
+    ),
+    (
+        "/kanban dispatch [<id> --assignee <profile>]",
+        "Hand pending work to a profile",
+    ),
+    (
+        "/kanban boards list|create|switch",
+        "List, create, or switch boards",
+    ),
+    ("/profile", "Show the active profile and its home directory"),
+    (
+        "/sethome",
+        "Home-channel marking is not available yet",
+    ),
+    (
+        "/update [--check|--rollback|--version TAG]",
+        "Check for a newer Pantheon release",
+    ),
+    ("/mcp", "MCP servers (CLI only - run `pantheon mcp`)"),
     ("/migrate", "Import settings from another tool"),
     (
         "/oauth [status|logout|login]",
@@ -387,14 +549,19 @@ fn command_group(name: &str) -> &'static str {
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
         | "/export" | "/yank" | "/queue" | "/q" | "/steer" | "/undo" | "/rewind" | "/retry"
         | "/stop" | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project"
-        | "/loop" | "/status" | "/stats" => "Conversation",
-        "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" => "Model and reasoning",
+        | "/loop" | "/status" | "/stats" | "/plan" => "Conversation",
+        "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" | "/verbose" => {
+            "Model and reasoning"
+        }
         "/permissions" | "/approvals" | "/approve" | "/deny" | "/oauth" | "/mcp" | "/agent"
-        | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" => "Access and safety",
+        | "/agents" | "/tasks" | "/inbox" | "/team" | "/swarm" | "/kanban" | "/profile" => {
+            "Access and safety"
+        }
         "/skills" | "/plugins" | "/tools" | "/design" | "/voice" | "/gateway" | "/send"
-        | "/schedule" | "/<skill>" => "Extensions",
+        | "/schedule" | "/cron" | "/sethome" | "/<skill>" | "/browser" => "Extensions",
         "/doctor" | "/settings" | "/learn" | "/remember" | "/recurrences" | "/nightly"
-        | "/reflect" | "/consolidate" | "/migrate" => "Maintenance",
+        | "/reflect" | "/consolidate" | "/migrate" | "/History" | "/memory" | "/reload"
+        | "/update" => "Maintenance",
         _ => "Other",
     }
 }
@@ -583,8 +750,8 @@ fn help_lines(tier: HelpTier) -> Vec<String> {
 }
 
 /// Separator-insensitive form of a command name or query: lowercase with
-/// `-` `_` `:` dropped, so `/adddir` finds `/add-dir` and `/mcp reload`
-/// finds `/mcp`. Matching is on this form, never on the raw string.
+/// `-` `_` `:` dropped, so `/adddir` finds `/add-dir` and `/reloadmcp`
+/// finds `/reload mcp`. Matching is on this form, never on the raw string.
 fn squash(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '-' | '_' | ':'))
@@ -973,6 +1140,10 @@ pub enum PanelKind {
     /// `/skills`: a read-only list of installed skills. Enter puts
     /// `/<name> ` in the composer, so running one is the same as typing it.
     Skills,
+    /// `/History`: the learning journey timeline, one row per learned
+    /// skill or remembered fact. Read-only here; delete and edit run
+    /// from the composer (`/History delete <id>`, `/History edit <id>`).
+    History,
 }
 
 /// One row of a panel. `action` is `None` for read-only rows.
@@ -1043,7 +1214,7 @@ impl PanelState {
     /// The skills footer: keybinds only, never a diagnostic count. The
     /// inspector carries the lint message for the selected skill.
     fn skills_footer() -> String {
-        "← → tab · ↑↓ move · Enter run · Esc close".to_string()
+        "← → tab · ↑↓ move · type filter · Enter run · Esc close".to_string()
     }
 
     /// Whether a skills row matches the live filter: the name or the
@@ -1273,8 +1444,59 @@ const VERB_COMMANDS: &[(&str, &[&str])] = &[
     ("/swarm", &["new", "retry", "tree"]),
     ("/loop", &["status", "pause", "resume", "stop", "off"]),
     ("/oauth", &["status", "logout", "login"]),
-    ("/mcp", &["reload"]),
-    ("/tools", &["reload"]),
+    (
+        "/mcp",
+        &[
+            "list",
+            "status",
+            "health",
+            "reconnect",
+            "tools",
+            "tool",
+            "enable",
+            "disable",
+            "approve",
+            "login",
+            "logout",
+            "auth",
+        ],
+    ),
+    ("/tools", &["list", "disable", "enable"]),
+    (
+        "/memory",
+        &["pending", "diff", "approve", "reject", "approval"],
+    ),
+    ("/reload", &["mcp", "skills"]),
+    ("/browser", &["connect", "disconnect", "status"]),
+    ("/History", &["list", "delete", "edit"]),
+    (
+        "/verbose",
+        &[
+            "off",
+            "new",
+            "all",
+            "verbose",
+            "focus",
+            "details",
+            "density",
+            "messaging",
+            "status",
+        ],
+    ),
+    ("/approvals", &["ask", "smart", "allow"]),
+    (
+        "/cron",
+        &[
+            "list", "add", "create", "edit", "pause", "resume", "run", "remove", "cancel",
+        ],
+    ),
+    (
+        "/kanban",
+        &[
+            "list", "show", "create", "comment", "unblock", "dispatch", "boards",
+        ],
+    ),
+    ("/update", &["--check", "--rollback", "--version"]),
 ];
 
 /// Parse the composer text as an argument-completion context: the command,
@@ -1529,7 +1751,7 @@ const QUEUE_MANAGEMENT_WORDS: &[&str] = &["steer", "followup", "collect", "inter
 /// in the shared queue, including ones another surface queued. `move`
 /// is refused while the gateway is active: prompts the gateway holds
 /// run in order, and reordering under it would break that order.
-fn do_queue(
+pub fn do_queue(
     state: &mut TuiState,
     session: &Arc<Session>,
     tx: &std::sync::mpsc::Sender<TuiEvent>,
@@ -2252,6 +2474,9 @@ pub struct SwarmAgent {
     pub finished_ms: Option<u64>,
     /// the child run this delegation created, when the runtime knew it
     pub child_run_id: Option<String>,
+    /// the task as issued, verbatim from the `AgentSpawned` event.
+    /// empty when the spawn was announced without one.
+    pub brief: String,
 }
 
 impl SwarmAgent {
@@ -2271,6 +2496,7 @@ pub fn swarm_spawn(
     call_id: Option<String>,
     child_run_id: Option<String>,
     agent: &str,
+    task: &str,
 ) {
     let name = agent.trim();
     if name.is_empty() {
@@ -2289,6 +2515,7 @@ pub fn swarm_spawn(
                         spawned_ms,
                         finished_ms: None,
                         child_run_id,
+                        brief: task.to_string(),
                     });
                 }
             }
@@ -2304,6 +2531,7 @@ pub fn swarm_spawn(
                 spawned_ms,
                 finished_ms: None,
                 child_run_id,
+                brief: task.to_string(),
             }],
         },
     });
@@ -2767,6 +2995,14 @@ pub struct TuiState {
     pub cmd_capture: Option<(String, Vec<String>)>,
     /// destructive slash awaiting confirmation. `a` runs, `d`/Esc dismisses.
     pub pending_confirm: Option<ConfirmAction>,
+    /// browser config before `/browser connect` attached a running
+    /// instance, so `disconnect` restores it instead of guessing.
+    /// `None` = never attached this session.
+    pub browser_prev_config: Option<pantheon_runtime::BrowserToolConfig>,
+    /// browser process `/browser connect` launched itself (headless,
+    /// remote debugging on). `disconnect` stops exactly this child;
+    /// a browser that was already running is never killed.
+    pub browser_child: Option<std::process::Child>,
     /// tool calls completed this session; feeds the status bar + activity
     pub tools_used: u32,
     /// frame counter for the working spinner, bumped by `tick()`
@@ -2805,6 +3041,12 @@ pub struct TuiState {
     pub loops: Vec<loop_cmd::SessionLoop>,
     /// monotonic id source for loops
     pub loop_seq: u64,
+    /// `/verbose` display state: how much tool detail shows, focus view,
+    /// details and density. Display-only: nothing here reaches the model.
+    pub verbose: verbose::VerboseState,
+    /// transcript block index where the current turn started, so the
+    /// focus recovery line counts only this turn's hidden tool lines.
+    pub turn_block_start: usize,
     /// loop whose turn is currently running, if any: the TurnComplete arm
     /// uses it for the self-paced reschedule and the `--until` check.
     pub active_loop: Option<u64>,
@@ -2835,6 +3077,9 @@ pub struct TuiState {
     pub shell_count: usize,
     /// agent display name for the status line's agent variant segment
     pub variant: String,
+    /// board `/kanban` is pointed at, session-only: picked with
+    /// `/kanban boards switch` or `--board`, dies with the TUI.
+    pub kanban_board: Option<String>,
     /// reasoning effort (`/reasoning`), e.g. "xhigh". `None` = unknown;
     /// status line renders ` - ` for it, never a guess.
     pub effort: Option<String>,
@@ -2968,6 +3213,8 @@ impl Default for TuiState {
             pending_clarify: None,
             cmd_capture: None,
             pending_confirm: None,
+            browser_prev_config: None,
+            browser_child: None,
             tools_used: 0,
             spinner_tick: 0,
             theme: theme::Theme::pantheon(),
@@ -2983,6 +3230,8 @@ impl Default for TuiState {
             bg_seq: 0,
             loops: Vec::new(),
             loop_seq: 0,
+            verbose: verbose::VerboseState::default(),
+            turn_block_start: 0,
             active_loop: None,
             active_loop_start_block: 0,
             subagents: Vec::new(),
@@ -2992,6 +3241,7 @@ impl Default for TuiState {
             todo_items: Vec::new(),
             shell_count: 0,
             variant: String::new(),
+            kanban_board: None,
             effort: None,
             mcp_servers: Vec::new(),
             plugin_count: 0,
@@ -3161,8 +3411,11 @@ impl TuiState {
             .iter()
             .filter(|s| s.status == activity::SubAgentStatus::Running)
         {
+            // Latest note first; without one, the brief's first line, so
+            // a lane never renders blank while its agent is working.
             let note = activity::latest_note_for(&self.blocks, &sub.name)
                 .and_then(|note| note.lines().next())
+                .or_else(|| sub.brief.lines().next())
                 .unwrap_or("")
                 .trim()
                 .chars()
@@ -3860,6 +4113,8 @@ impl TuiState {
             clarifies: std::collections::HashMap::new(),
             pending_clarify: None,
             cmd_capture: None,
+            browser_prev_config: None,
+            browser_child: None,
             pending_confirm: None,
             tools_used: 0,
             spinner_tick: 0,
@@ -3876,6 +4131,8 @@ impl TuiState {
             bg_seq: 0,
             loops: Vec::new(),
             loop_seq: 0,
+            verbose: verbose::VerboseState::default(),
+            turn_block_start: 0,
             active_loop: None,
             active_loop_start_block: 0,
             subagents: Vec::new(),
@@ -3885,6 +4142,7 @@ impl TuiState {
             todo_items: Vec::new(),
             shell_count: 0,
             variant: String::new(),
+            kanban_board: None,
             effort: None,
             mcp_servers: Vec::new(),
             plugin_count: 0,
@@ -4831,9 +5089,11 @@ impl TuiState {
             // subagent lifecycle on a background tab: recorded against the
             // parent run so the timeline shows it when that tab is visible.
             // the visible-session arm dedupes the same events.
-            RuntimeErrorEvent::AgentSpawned { agent, .. }
-            | RuntimeErrorEvent::AgentMessage { agent, .. } => {
-                activity::record_spawned(&mut self.subagents, run_id, agent);
+            RuntimeErrorEvent::AgentSpawned { agent, task, .. } => {
+                activity::record_spawned(&mut self.subagents, run_id, agent, task);
+            }
+            RuntimeErrorEvent::AgentMessage { agent, .. } => {
+                activity::record_spawned(&mut self.subagents, run_id, agent, "");
             }
             RuntimeErrorEvent::AgentCompleted { agent, .. } => {
                 activity::record_completed(&mut self.subagents, run_id, agent);
@@ -5111,25 +5371,27 @@ impl TuiState {
                 run_id,
                 call_id,
                 child_run_id,
+                task,
                 ..
             } => {
                 // feed the activity timeline (dedupe collapses the engine +
                 // runtime double-announce), then the transcript's Swarm
                 // block: same call id joins one block, so agent rows render
                 // once (see swarm_spawn).
-                activity::record_spawned(&mut self.subagents, run_id, agent);
+                activity::record_spawned(&mut self.subagents, run_id, agent, task);
                 swarm_spawn(
                     &mut self.blocks,
                     call_id.clone(),
                     child_run_id.clone(),
                     agent,
+                    task,
                 );
             }
             // parent engine announces the delegation before the runtime
             // records it; the timeline dedupes against the AgentSpawned
             // that follows.
             RuntimeErrorEvent::AgentMessage { agent, run_id } => {
-                activity::record_spawned(&mut self.subagents, run_id, agent);
+                activity::record_spawned(&mut self.subagents, run_id, agent, "");
             }
             RuntimeErrorEvent::AgentCompleted {
                 agent,
@@ -5472,6 +5734,9 @@ impl TuiState {
         self.turn_out = None;
         self.turn_estimate = 0;
         self.turn_started_at = Some(Instant::now());
+        // The focus recovery line counts only this turn's hidden tool
+        // lines: mark where the turn's blocks start.
+        self.turn_block_start = self.blocks.len();
         true
     }
 
@@ -5641,6 +5906,17 @@ impl TuiState {
         self.active_run = None;
         self.turn_started_at = None;
         self.turns_completed += 1;
+        // Focus view hides tool cards at render time; the turn ends with
+        // a dim line saying how many were hidden and how to get them
+        // back. Counted from this turn's blocks only, and only when
+        // focus is on: an unfocused turn stays quiet.
+        let hidden = self.blocks[self.turn_block_start.min(self.blocks.len())..]
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::ToolCall { .. }))
+            .count();
+        if let Some(line) = self.verbose.recovery_line(hidden) {
+            self.add_status(line);
+        }
         if focused {
             self.attention = false;
             self.attention_note = None;
@@ -6149,7 +6425,13 @@ impl TuiState {
 
     pub fn tick(&mut self) {
         self.elapsed = self.start_time.elapsed();
-        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        // Reduced motion freezes the spinner frame; timers still run.
+        static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*REDUCED
+            .get_or_init(|| std::env::var_os("PANTHEON_REDUCED_MOTION").is_some_and(|v| v != "0"))
+        {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        }
         // Startup warnings: drained here instead of printed, so nothing
         // writes to a terminal the TUI owns, and shown for a few seconds.
         let expired = self
@@ -6896,7 +7178,7 @@ fn tool_panel(session: &Arc<Session>) -> PanelState {
     let (reg, _counts) = session.build_tool_registry();
     let mut names = reg.names();
     names.sort();
-    let rows = names
+    let mut rows: Vec<PanelRow> = names
         .into_iter()
         .map(|name| {
             let origin = if name.starts_with("mcp_") {
@@ -6914,12 +7196,25 @@ fn tool_panel(session: &Arc<Session>) -> PanelState {
             }
         })
         .collect();
+    // Tools disabled for this session are already out of the registry,
+    // so they list separately at the end, marked, instead of vanishing
+    // without a trace.
+    let mut disabled = session.session_disabled_tools();
+    disabled.sort();
+    for name in disabled {
+        rows.push(PanelRow {
+            label: name,
+            detail: "disabled this session".to_string(),
+            note: "/tools enable <name> brings it back".to_string(),
+            action: None,
+        });
+    }
     PanelState {
         kind: PanelKind::Tools,
         title: "Tools".to_string(),
         rows,
         sel: 0,
-        status: "read-only · Esc closes".into(),
+        status: "read-only · /tools disable|enable <name> · Esc closes".into(),
         total: 0,
         tabs: Vec::new(),
         active_tab: 0,
@@ -7294,11 +7589,34 @@ fn render_panel(f: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
     let has_tabs = !panel.tabs.is_empty();
-    let visible = area
+    // The skills inspector (selected skill's description + lint) sits
+    // between the list and the footer; reserve its rows first so it
+    // never pushes the footer off the panel. It was built and unit
+    // tested but never drawn, so descriptions were unreachable.
+    let inspector: Vec<Line> = if panel.kind == PanelKind::Skills {
+        panel
+            .rows
+            .get(panel.sel)
+            .map(|row| {
+                // Cap the inspector so a long lint message cannot
+                // squeeze the list and footer off the panel.
+                let cap = (usize::from(area.height) / 3).clamp(2, 8);
+                skill_inspector_lines(row, area.width.saturating_sub(2) as usize, th)
+                    .into_iter()
+                    .take(cap)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let visible = (area
         .height
         .saturating_sub(4)
-        .saturating_sub(if has_tabs { 1 } else { 0 }) as usize;
-    let start = panel.sel.saturating_sub(visible.saturating_sub(1));
+        .saturating_sub(if has_tabs { 1 } else { 0 }) as usize)
+        .saturating_sub(inspector.len())
+        .max(1);
+    let (start, _) = picker_window(panel.sel, panel.rows.len(), visible);
     let mut body: Vec<Line> = Vec::new();
     if has_tabs {
         // Tab bar, windowed around the active tab at phone widths: the
@@ -7379,6 +7697,7 @@ fn render_panel(f: &mut Frame, area: Rect, state: &TuiState) {
     ));
     body.extend(lines);
     body.extend(empty);
+    body.extend(inspector);
     body.push(footer);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -7611,11 +7930,17 @@ fn render_inline_select(f: &mut Frame, area: Rect, state: &TuiState) {
     };
     f.render_widget(Clear, popup);
     let th = &state.theme;
+    let (win_start, win_end) = picker_window(
+        select.sel,
+        select.options.len(),
+        usize::from(height.saturating_sub(2)),
+    );
     let lines: Vec<Line> = select
         .options
         .iter()
-        .take(usize::from(height.saturating_sub(2)))
         .enumerate()
+        .skip(win_start)
+        .take(win_end - win_start)
         .map(|(i, option)| {
             let marker = if i == select.sel { "›" } else { " " };
             let style = if i == select.sel {
@@ -7697,7 +8022,8 @@ fn render_arg_complete(f: &mut Frame, area: Rect, state: &TuiState) {
         arg_completion_query(&state.input).unwrap_or((mc.command, None, String::new()));
     let hits = mc.filtered(&prefix);
     let rows = hits.len().min(8);
-    let more = hits.len().saturating_sub(rows);
+    let (win_start, win_end) = picker_window(mc.effective_sel(&prefix), hits.len(), rows.max(1));
+    let more = hits.len().saturating_sub(win_end - win_start);
     let body_rows = rows + usize::from(hits.is_empty()) + usize::from(more > 0);
     let inner_w = hits
         .iter()
@@ -7734,7 +8060,12 @@ fn render_arg_complete(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.dim),
         )));
     }
-    for (i, idx) in hits.iter().take(rows).enumerate() {
+    for (i, idx) in hits
+        .iter()
+        .enumerate()
+        .skip(win_start)
+        .take(win_end - win_start)
+    {
         let Some(value) = mc.candidates.get(*idx) else {
             continue;
         };
@@ -7852,6 +8183,21 @@ const PALETTE_MAX_COMMANDS: usize = 6;
 /// A block can be several lines tall, so the window starts as early as the
 /// selection allows and stops at `rows`: the selected command is never drawn
 /// outside the popup.
+/// Window `[start, end)` of at most `visible` one-line rows that always
+/// contains `sel`. Every picker draws through this: drawing from row 0
+/// and letting the paragraph clip meant the selection walked off the
+/// bottom of the popup and kept moving invisibly.
+fn picker_window(sel: usize, len: usize, visible: usize) -> (usize, usize) {
+    if len == 0 || visible == 0 {
+        return (0, 0);
+    }
+    let sel = sel.min(len - 1);
+    let start = sel
+        .saturating_sub(visible - 1)
+        .min(len.saturating_sub(visible));
+    (start, (start + visible).min(len))
+}
+
 fn window_start(sizes: &[usize], sel: usize, rows: usize) -> usize {
     if sizes.is_empty() {
         return 0;
@@ -8176,7 +8522,8 @@ fn render_left(state: &mut TuiState, f: &mut Frame, area: Rect) {
     // The activity strip reserves exactly the rows `state_view` draws, directly
     // above the composer: an approval, a question or a running step is always
     // in view, and generated text can never push it away.
-    let activity_h = state_view::height(state).min(area.height.saturating_sub(base_h + 1));
+    let activity_h =
+        state_view::height(state, area.width).min(area.height.saturating_sub(base_h + 1));
     // The todo dock pins the live list directly above the composer (below
     // the activity strip, so its timer separator sits right over the
     // input box): header, up to three items, overflow, timer. The
@@ -8324,7 +8671,14 @@ fn render_mention_picker(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.failure),
         )));
     }
-    for (i, path) in picker.files.iter().enumerate().take(10) {
+    let (win_start, win_end) = picker_window(picker.sel, picker.files.len(), 10);
+    for (i, path) in picker
+        .files
+        .iter()
+        .enumerate()
+        .skip(win_start)
+        .take(win_end - win_start)
+    {
         let style = if i == picker.sel {
             Style::default()
                 .fg(th.primary)
@@ -8383,13 +8737,18 @@ fn render_history(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.failure),
         )));
     }
+    // Rows and their day headers collect separately so the window can
+    // be cut around the selected line; drawing every run and letting
+    // the card clip hid the selection (and the footer) past one screen.
+    let mut body: Vec<Line> = Vec::new();
+    let mut sel_line = 0usize;
     let mut last_day = String::new();
     for (i, (id, status, ts, title, project, ..)) in runs.iter().enumerate() {
         // Date group header on day change; purely visual, never selected.
         let day = fmt_day(*ts);
         if day != last_day {
             last_day = day.clone();
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 format!("  {day}"),
                 Style::default().fg(th.heading).add_modifier(Modifier::BOLD),
             )));
@@ -8456,8 +8815,15 @@ fn render_history(f: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             Style::default().fg(th.body)
         };
-        lines.push(Line::from(Span::styled(padded, style)));
+        if selected {
+            sel_line = body.len();
+        }
+        body.push(Line::from(Span::styled(padded, style)));
     }
+    // Budget: card height - 2 borders - 3 search header - blank - hint.
+    let budget = usize::from(h).saturating_sub(7).max(1);
+    let (win_start, win_end) = picker_window(sel_line, body.len(), budget);
+    lines.extend(body.into_iter().skip(win_start).take(win_end - win_start));
     lines.push(Line::from(""));
     if renaming.is_some() {
         lines.push(Line::from(Span::styled(
@@ -8585,7 +8951,17 @@ fn render_providers(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.failure),
         )));
     }
-    for (i, row) in rows.iter().enumerate() {
+    let (win_start, win_end) = picker_window(
+        state.providers_sel,
+        rows.len(),
+        usize::from(h).saturating_sub(7).max(1),
+    );
+    for (i, row) in rows
+        .iter()
+        .enumerate()
+        .skip(win_start)
+        .take(win_end - win_start)
+    {
         let selected = i == state.providers_sel;
         let count = if row.model_count == 0 {
             String::new()
@@ -8701,7 +9077,17 @@ fn render_projects(f: &mut Frame, area: Rect, state: &TuiState) {
         "  Projects",
         Style::default().fg(th.dim),
     ))];
-    for (i, row) in rows.iter().enumerate() {
+    let (win_start, win_end) = picker_window(
+        state.projects_sel,
+        rows.len(),
+        usize::from(h).saturating_sub(5).max(1),
+    );
+    for (i, row) in rows
+        .iter()
+        .enumerate()
+        .skip(win_start)
+        .take(win_end - win_start)
+    {
         let selected = i == state.projects_sel;
         let (mark, label) = if row.name.is_empty() {
             ("  ", "+ New project".to_string())
@@ -8796,7 +9182,17 @@ fn render_models(f: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(th.failure),
         )));
     }
-    for (i, row) in rows.iter().enumerate() {
+    let (win_start, win_end) = picker_window(
+        state.models_sel,
+        rows.len(),
+        usize::from(h).saturating_sub(7).max(1),
+    );
+    for (i, row) in rows
+        .iter()
+        .enumerate()
+        .skip(win_start)
+        .take(win_end - win_start)
+    {
         let current = format!("{}/{}", row.provider_id, row.model_id) == state.model;
         let selected = i == state.models_sel;
         // Badge column: the ctx limit, right-aligned like the
@@ -9296,10 +9692,10 @@ fn fmt_age(ms: i64) -> String {
 /// Calendar-day label for session-picker group headers: `Sun Sep 27 2026`.
 /// Local timezone, like the rest of the TUI's timestamps.
 fn fmt_day(ms: i64) -> String {
-    DateTime::from_timestamp(ms / 1000, 0)
-        .map(|dt| {
-            dt.with_timezone(&Local)
-                .format("%a %b %e %Y")
+    jiff::Timestamp::from_second(ms / 1000)
+        .map(|ts| {
+            ts.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%a %b %e %Y")
                 .to_string()
                 .replace("  ", " ")
         })
@@ -9644,8 +10040,11 @@ fn bordered_row(
 /// `L{row}/{n}` marker on multi-line drafts.
 fn composer_prompt_spans(state: &TuiState, th: &theme::Theme, max_w: usize) -> Vec<Span<'static>> {
     if state.input.is_empty() {
+        // Clip with an ellipsis at phone widths instead of running off
+        // the edge mid-word; one cell stays for the cursor marker.
+        let placeholder = clip_to_width(&composer_placeholder(state), max_w.saturating_sub(1));
         let mut spans = vec![Span::styled(
-            composer_placeholder(state),
+            placeholder,
             Style::default().fg(th.dim).add_modifier(Modifier::ITALIC),
         )];
         if state.is_inputting {
@@ -9791,9 +10190,9 @@ fn composer_variant_spans(state: &TuiState, th: &theme::Theme, max_w: usize) -> 
         let keep = max_w.saturating_sub(fixed + 1);
         if keep > 1 {
             let m: String = model_display.chars().take(keep.saturating_sub(1)).collect();
-            format!("{m}...")
+            format!("{m}…")
         } else {
-            "...".to_string()
+            "…".to_string()
         }
     };
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -9832,7 +10231,7 @@ fn composer_provider_spans(
 ) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled("Provider: ", Style::default().fg(th.dim))];
     spans.extend(composer_variant_spans(state, th, max_w.saturating_sub(10)));
-    spans.push(Span::styled(" • ", Style::default().fg(th.dim)));
+    spans.push(Span::styled(" · ", Style::default().fg(th.dim)));
     spans.push(Span::styled(
         if state.plan_mode { "Plan" } else { "Build" },
         Style::default().fg(th.body),
@@ -9935,9 +10334,9 @@ fn composer_live_extras(state: &TuiState, th: &theme::Theme) -> Vec<Span<'static
         if pct >= state.context_warn_pct {
             extras.push(Span::styled(
                 if pct > 100.0 {
-                    format!(" • ctx {pct:.0}% over limit")
+                    format!(" · ctx {pct:.0}% over limit")
                 } else {
-                    format!(" • ctx {pct:.0}%")
+                    format!(" · ctx {pct:.0}%")
                 },
                 Style::default().fg(th.warning),
             ));
@@ -9958,6 +10357,15 @@ fn composer_provider_row(state: &TuiState, th: &theme::Theme, budget: usize) -> 
         format!(" · {perm}"),
         permission_style(state.permission_mode, th),
     ));
+    // Focus view is a display mode, not a permission, but it hides the
+    // same tool cards the operator is used to seeing: the badge says so
+    // on every frame while it is on.
+    if let Some(badge) = state.verbose.focus_badge() {
+        left.push(Span::styled(
+            format!(" · {badge}"),
+            Style::default().fg(th.emphasis),
+        ));
+    }
     left.extend(composer_live_extras(state, th));
     let left_w = Line::from(left.clone()).width();
     let right = "? Commands";
@@ -10026,6 +10434,12 @@ fn composer_footer_spans(
         format!(" · {perm}"),
         permission_style(state.permission_mode, th),
     ));
+    if let Some(badge) = state.verbose.focus_badge() {
+        right.push(Span::styled(
+            format!(" · {badge}"),
+            Style::default().fg(th.emphasis),
+        ));
+    }
     let right_w = Line::from(right.clone()).width();
     // Live token count, on this row only: `N toks`, estimate marked
     // `~` while `turn_estimate` is nonzero, settling to the final
@@ -10084,7 +10498,7 @@ fn composer_footer_spans(
     }
     for seg in statusbar::band_segments(state.cost_cents, last_unverified(state)) {
         left.push(Span::styled(
-            format!(" • {seg}"),
+            format!(" · {seg}"),
             Style::default().fg(th.dim),
         ));
     }
@@ -10510,16 +10924,26 @@ fn render_splash(f: &mut Frame, area: Rect, state: &TuiState) {
     let h = area.height as usize;
 
     if w < 30 || h < 10 {
-        // Tiny terminal: wordmark text only.
-        let mut lines = vec![Line::from(""), Line::from("")];
-        lines.push(centered_line(
+        // Tiny terminal: wordmark text and the composer. The composer
+        // is the point of the splash; dropping it left a screen that
+        // accepted typing it never showed.
+        let lines = vec![centered_line(
             Line::from(Span::styled(
                 "PANTHEON",
                 Style::default().fg(th.heading).add_modifier(Modifier::BOLD),
             )),
             w,
-        ));
-        f.render_widget(Paragraph::new(lines), area);
+        )];
+        f.render_widget(
+            Paragraph::new(lines),
+            Rect::new(area.x, area.y, area.width, 1.min(area.height)),
+        );
+        if area.height >= 3 {
+            let box_h = 4.min(area.height.saturating_sub(2));
+            render_composer_box(f, Rect::new(area.x, area.y + 2, area.width, box_h), state);
+        } else if area.height == 2 {
+            render_composer_box(f, Rect::new(area.x, area.y + 1, area.width, 1), state);
+        }
         return;
     }
 
@@ -10566,8 +10990,19 @@ fn render_splash(f: &mut Frame, area: Rect, state: &TuiState) {
         ));
     }
     head.push(Line::from(""));
-    // Update hint; blank when up to date.
-    if let Some(tag) = &state.update_hint {
+    // No model configured: the splash must say what to do next, not
+    // just show a composer that cannot answer. /model is the picker.
+    if state.model == "no model configured" {
+        head.push(centered_line(
+            Line::from(Span::styled(
+                "No model configured — type /model to pick a provider and model",
+                Style::default()
+                    .fg(th.emphasis)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            w,
+        ));
+    } else if let Some(tag) = &state.update_hint {
         head.push(centered_line(
             Line::from(Span::styled(
                 format!("pantheon update to install {tag}"),
@@ -10957,6 +11392,17 @@ fn render_transcript(f: &mut Frame, area: Rect, state: &mut TuiState) {
     // Every block, oldest first. The viewport pins to the bottom (the live tail)
     // minus how far the user scrolled up, so every turn stays reachable.
     let block_count = state.blocks.len();
+    // `/verbose` hides tool cards at render time, never by dropping them:
+    // the blocks stay in the transcript, so turning detail back on shows
+    // the same run. `new` keeps only the latest card.
+    let tool_total = state
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.kind, BlockKind::ToolCall { .. }))
+        .count();
+    let mut tool_seen = 0usize;
+    let verbose_expanded = state.verbose.tool_expanded();
+    let compact = state.verbose.density == verbose::Density::Compact;
     {
         // Disjoint field borrows: theme (shared) + image state (mut) +
         // blocks (shared) coexist; the mutable borrows below are dead by
@@ -10966,11 +11412,31 @@ fn render_transcript(f: &mut Frame, area: Rect, state: &mut TuiState) {
         let agent_label = agent_label(&state.variant);
         for (i, block) in state.blocks.iter().enumerate() {
             block_starts.push(lines.len());
+            if let BlockKind::ToolCall { .. } = &block.kind {
+                tool_seen += 1;
+                if !state.verbose.tool_visible(tool_seen, tool_total) {
+                    continue;
+                }
+            }
+            // Verbose mode and full details render every tool card
+            // expanded; the stored toggle is left alone, so a card the
+            // operator shut by hand reopens only while the mode says so.
+            let expanded_owned: Option<TranscriptBlock> = match &block.kind {
+                BlockKind::ToolCall { expanded, .. } if verbose_expanded && !*expanded => {
+                    let mut owned = block.clone();
+                    if let BlockKind::ToolCall { expanded, .. } = &mut owned.kind {
+                        *expanded = true;
+                    }
+                    Some(owned)
+                }
+                _ => None,
+            };
+            let target = expanded_owned.as_ref().unwrap_or(block);
             let is_last = i + 1 == block_count;
             let seg_start = lines.len();
             render_block(
                 &mut lines,
-                block,
+                target,
                 is_last,
                 interrupted,
                 &mut BlockRenderCtx {
@@ -11006,8 +11472,11 @@ fn render_transcript(f: &mut Frame, area: Rect, state: &mut TuiState) {
                 }
             }
             // Airy: messages breathe with two blank
-            // lines after them; compact cards keep one.
-            lines.push(Line::from(""));
+            // lines after them; compact cards keep one. Compact density
+            // drops the spacer entirely, so blocks run together.
+            if !compact {
+                lines.push(Line::from(""));
+            }
             if matches!(
                 block.kind,
                 BlockKind::UserMessage(_) | BlockKind::AssistantMessage(_)
@@ -11484,7 +11953,10 @@ fn wrap_announce_text(text: &str, avail: usize) -> Vec<String> {
 /// Clip a line to the width with an ellipsis. Values are cut, never wrapped:
 /// a wrapped value would lose its label column.
 fn clip_to_width(s: &str, max: usize) -> String {
-    if max == 0 || s.chars().count() <= max {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
         return s.to_string();
     }
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
@@ -11652,6 +12124,16 @@ fn render_block(
                         Style::default().fg(if running { th.body } else { th.dim }),
                     ),
                 ]));
+                // The brief as issued, verbatim: the row says who is
+                // running, this says what they were asked to do.
+                if !agent.brief.trim().is_empty() {
+                    for line in agent.brief.lines() {
+                        lines.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(line.to_string(), Style::default().fg(th.dim)),
+                        ]));
+                    }
+                }
             }
         }
         BlockKind::AgentNote { sender, kind, text } => {
@@ -12156,7 +12638,7 @@ fn stream_run() -> Option<String> {
 // Model carries a full ModelEvent inline; boxing it would add indirection
 // on a hot path (every streamed delta) for a marginal layout win.
 #[allow(clippy::large_enum_variant)]
-enum TuiEvent {
+pub enum TuiEvent {
     /// A model streaming event. `run_id` is the stream's owner, tagged by
     /// the worker thread at send time (via `set_stream_run`), so a model
     /// event from a background tab can never land in the visible session's
@@ -12289,6 +12771,7 @@ pub fn run_tui_session_with(
     // the tiers cannot drift apart.
     config::apply_budget_tiers(&session, file_cfg.as_ref());
     config::apply_delegation_section(&session, file_cfg.as_ref());
+    config::apply_profile_registry(&session, file_cfg.as_ref());
 
     // Tacit temporal awareness (`[temporal]` in config.toml). Absent
     // section = the runtime defaults (enabled, 2h gap, system timezone).
@@ -12333,8 +12816,8 @@ pub fn run_tui_session_with(
     // Attach the configured agent profile, if the config declares any. A
     // config with no `[agents]` table is not an error: those runs stay
     // anonymous, exactly as before profiles existed. A *named* agent that
-    // does not resolve is a hard error, because silently running as the
-    // default agent would attribute the conversation to the wrong identity.
+    // does not resolve is a hard error, because silently running as any
+    // other identity would attribute the conversation to the wrong one.
     match file_cfg
         .as_ref()
         .and_then(|c| c.resolve_profile(None).ok().flatten().map(|eff| (c, eff)))
@@ -12441,6 +12924,11 @@ pub fn run_tui_session_with(
     // falls back to the default on missing config or unknown names.
     let saved_theme = theme::load_theme_name(&crate::terminal::data_dir());
     state.set_theme(&saved_theme);
+    // Restore the saved verbose state the same way: unknown spellings
+    // fall back to the defaults, never to a wider view.
+    if let Some(tui) = file_cfg.as_ref().and_then(|c| c.tui.as_ref()) {
+        state.verbose = verbose::VerboseState::from_tui(tui);
+    }
     // The single context-warning threshold, from `[tui]
     // context_warn_pct` (80 by default): the composer row and the
     // sidebar meter both read it off the state.
@@ -12554,7 +13042,7 @@ pub fn run_tui_session_with(
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--temporary");
         // `--profile` is a process-lifetime override. Without this, `/temp`
-        // silently switches to the config-default agent.
+        // silently switches to the config-selected agent.
         if let Some(name) = pantheon_api::config::profile_override() {
             cmd.arg("--profile").arg(name);
         }
@@ -13424,6 +13912,23 @@ fn do_set(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
             budget.max_delegate_depth
         ));
         state.add_status(format!("  max_goal_turns = {}", budget.max_goal_turns));
+        // Delegation budget for this run: what the root run already
+        // spent of its `max_delegations` cap, shared across the whole
+        // descendant tree. Before the first turn no budget row exists
+        // yet, so the cap from `[budget]` is shown with zero spent.
+        match pantheon_runtime::delegate_budget::DelegateBudgetStore::global()
+            .stats(&state.session_id)
+        {
+            Some(stats) => {
+                state.add_status(format!(
+                    "  delegations = {}/{}",
+                    stats.delegations_used, stats.max_delegations
+                ));
+            }
+            None => {
+                state.add_status(format!("  delegations = 0/{}", session.max_delegations()));
+            }
+        }
         state.add_status(format!(
             "  max_tokens = {}",
             budget
@@ -14327,6 +14832,1194 @@ fn do_loop(
             ));
         }
     }
+}
+
+/// `/verbose ...`: the one "how much detail do I see" command.
+/// Display-only: the mode, focus, details and density live in the TUI
+/// state and the render path; nothing here reaches the model. Changes
+/// persist under `[tui]` in config.toml, next to the theme, and a failed
+/// save is reported without undoing the in-session change.
+fn do_verbose(state: &mut TuiState, cmd: &str) {
+    let rest = cmd.strip_prefix("/verbose").map(str::trim).unwrap_or("");
+    let parsed = match verbose::parse_verbose_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    match parsed {
+        verbose::VerboseCommand::Cycle => {
+            state.verbose.cycle();
+            state.add_status(format!("verbose: {}", state.verbose.describe()));
+        }
+        verbose::VerboseCommand::Show => {
+            state.add_status(format!("verbose: {}", state.verbose.describe()));
+        }
+        verbose::VerboseCommand::SetMode(mode) => {
+            // Setting a mode directly also leaves focus: the operator
+            // asked for that detail level, and focus means "show none".
+            state.verbose.focus = false;
+            state.verbose.mode = mode;
+            state.add_status(format!("verbose: {}", state.verbose.describe()));
+        }
+        verbose::VerboseCommand::FocusOn => {
+            state.verbose.focus_on();
+            state.add_status(format!(
+                "focus on: showing only your prompt and the final response ({})",
+                state.verbose.describe()
+            ));
+        }
+        verbose::VerboseCommand::FocusOff => {
+            state.verbose.focus_off();
+            state.add_status(format!("focus off: {}", state.verbose.describe()));
+        }
+        verbose::VerboseCommand::FocusStatus => {
+            state.add_status(format!(
+                "focus {}",
+                if state.verbose.focus { "on" } else { "off" }
+            ));
+        }
+        verbose::VerboseCommand::DetailsShow => {
+            state.add_status(format!("details: {}", state.verbose.details.as_str()));
+        }
+        verbose::VerboseCommand::DetailsSet(d) => {
+            state.verbose.details = d;
+            state.add_status(format!("details: {}", d.as_str()));
+        }
+        verbose::VerboseCommand::DensityShow => {
+            state.add_status(format!("density: {}", state.verbose.density.as_str()));
+        }
+        verbose::VerboseCommand::DensitySet(d) => {
+            state.verbose.density = d;
+            state.add_status(format!("density: {}", d.as_str()));
+        }
+        verbose::VerboseCommand::MessagingShow => {
+            state.add_status(format!(
+                "messaging verbose {} (no messaging surface consumes it yet)",
+                if state.verbose.messaging_verbose {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+        }
+        verbose::VerboseCommand::MessagingSet(on) => {
+            state.verbose.messaging_verbose = on;
+            state.add_status(format!(
+                "messaging verbose {} (no messaging surface consumes it yet)",
+                if on { "on" } else { "off" }
+            ));
+        }
+    }
+    if let Err(e) = verbose::save_verbose(&crate::terminal::data_dir(), &state.verbose) {
+        state.add_status(format!(
+            "verbose: this session uses the new setting, but saving it failed: {}",
+            e.cause
+        ));
+    }
+}
+
+/// `/History ...`: the learning journey timeline over installed skills
+/// and this namespace's agent-layer memories. Bare opens the overlay
+/// panel; `list` prints the same rows; `delete`/`edit` act on the
+/// record where it lives. Messaging platforms do not get this command:
+/// the gateway has no panel or file access to act on.
+fn do_history(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
+    let rest = cmd.strip_prefix("/History").map(str::trim).unwrap_or("");
+    // Bare `/History` opens the overlay; the verbs run in the transcript.
+    if rest.is_empty() {
+        let (entries, _) = history_entries(session);
+        state.panel = Some(history_panel(&entries));
+        return;
+    }
+    let parsed = match history_cmd::parse_history_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    match parsed {
+        history_cmd::HistoryCommand::List => {
+            let (entries, note) = history_entries(session);
+            for line in history_cmd::render_list(&entries) {
+                state.add_status(line);
+            }
+            if let Some(note) = note {
+                state.add_status(note);
+            }
+        }
+        history_cmd::HistoryCommand::Delete(id) => {
+            let (entries, _) = history_entries(session);
+            let entry = match history_cmd::resolve(&entries, id) {
+                Ok(e) => e.clone(),
+                Err(e) => {
+                    state.add_status(e);
+                    return;
+                }
+            };
+            match entry.kind {
+                history_cmd::HistoryKind::Skill => {
+                    if entry.skill_origin == "bundled" {
+                        state.add_status(format!(
+                            "cannot delete bundled skill '{}' - it ships with Pantheon",
+                            entry.name
+                        ));
+                        return;
+                    }
+                    let Some(dir) = entry.skill_dir.clone() else {
+                        state
+                            .add_status(format!("skill '{}' has no directory on disk", entry.name));
+                        return;
+                    };
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => state.add_status(format!(
+                            "deleted skill '{}' ({})",
+                            entry.name,
+                            dir.display()
+                        )),
+                        Err(e) => state.add_status(format!("delete skill '{}': {e}", entry.name)),
+                    }
+                }
+                history_cmd::HistoryKind::Memory => {
+                    let Some(mem) = session.memory.clone() else {
+                        state.add_status("no memory backend - nothing to delete".into());
+                        return;
+                    };
+                    let key = entry.memory_key.clone().unwrap_or_default();
+                    match mem.forget(
+                        pantheon_memory::LayerKind::Agent,
+                        &session.effective_namespace(),
+                        &key,
+                    ) {
+                        Ok(true) => state.add_status(format!("deleted memory '{key}'")),
+                        Ok(false) => state.add_status(format!("memory '{key}' was already gone")),
+                        Err(e) => state.add_status(format!("delete memory '{key}': {e}")),
+                    }
+                }
+            }
+        }
+        history_cmd::HistoryCommand::Edit(id, text) => {
+            let (entries, _) = history_entries(session);
+            let entry = match history_cmd::resolve(&entries, id) {
+                Ok(e) => e.clone(),
+                Err(e) => {
+                    state.add_status(e);
+                    return;
+                }
+            };
+            match entry.kind {
+                history_cmd::HistoryKind::Skill => {
+                    let Some(path) = entry.skill_path.clone() else {
+                        state.add_status(format!("skill '{}' has no file on disk", entry.name));
+                        return;
+                    };
+                    let raw = match std::fs::read_to_string(&path) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            state.add_status(format!("read skill '{}': {e}", entry.name));
+                            return;
+                        }
+                    };
+                    let rewritten = match history_cmd::set_skill_description(&raw, &text) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            state.add_status(format!("edit skill '{}': {e}", entry.name));
+                            return;
+                        }
+                    };
+                    // Atomic write, same as config saves: tmp then rename.
+                    let tmp = path.with_extension("md.tmp");
+                    let saved =
+                        std::fs::write(&tmp, rewritten).and_then(|_| std::fs::rename(&tmp, &path));
+                    match saved {
+                        Ok(()) => {
+                            state.add_status(format!("skill '{}' description updated", entry.name))
+                        }
+                        Err(e) => state.add_status(format!("edit skill '{}': {e}", entry.name)),
+                    }
+                }
+                history_cmd::HistoryKind::Memory => {
+                    let Some(mem) = session.memory.clone() else {
+                        state.add_status("no memory backend - nothing to edit".into());
+                        return;
+                    };
+                    let key = entry.memory_key.clone().unwrap_or_default();
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let proposal = pantheon_memory::Proposal {
+                        layer: pantheon_memory::LayerKind::Agent,
+                        namespace: session.effective_namespace(),
+                        key: key.clone(),
+                        value: text,
+                        provenance: pantheon_memory::Provenance {
+                            source: "tui:/History".to_string(),
+                            origin: "user".to_string(),
+                            trust: pantheon_api::provenance::TrustTier::User,
+                            recorded_at_ms: now_ms,
+                        },
+                    };
+                    match mem.write(&session.policy_snapshot_caps(), proposal, 4096) {
+                        Ok(_) => state.add_status(format!("memory '{key}' updated")),
+                        Err(e) => state.add_status(format!("edit memory '{key}': {e}")),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build the timeline from the live sources: discovered skills plus the
+/// agent-layer memories for this session's namespace. The second value
+/// names a missing memory backend; skills alone still list.
+fn history_entries(session: &Arc<Session>) -> (Vec<history_cmd::HistoryEntry>, Option<String>) {
+    let dd = crate::terminal::data_dir();
+    let skills = pantheon_exec::skills::discover_skills_ext(
+        &dd,
+        &crate::skills::project_root(),
+        &crate::skills::extra_roots(),
+    );
+    let namespace = session.effective_namespace();
+    let (memories, note) = match &session.memory {
+        Some(mem) => match mem.list_agent(&namespace) {
+            Ok(rows) => (rows, None),
+            Err(e) => (Vec::new(), Some(format!("memories could not be read: {e}"))),
+        },
+        None => (
+            Vec::new(),
+            Some("no memory backend configured - showing skills only".to_string()),
+        ),
+    };
+    (history_cmd::build_entries(&skills, &memories), note)
+}
+
+/// The `/History` overlay: one row per timeline entry, read-only.
+/// Delete and edit run from the composer so they stay explicit.
+fn history_panel(entries: &[history_cmd::HistoryEntry]) -> PanelState {
+    let rows = entries
+        .iter()
+        .map(|e| PanelRow {
+            label: format!("[{}] {}", e.id, e.name),
+            detail: e.kind.label().to_string(),
+            note: history_cmd::truncate_detail(&e.detail, 60),
+            action: None,
+        })
+        .collect();
+    PanelState {
+        kind: PanelKind::History,
+        title: "Learning journey".to_string(),
+        rows,
+        sel: 0,
+        status: if entries.is_empty() {
+            "nothing learned yet · Esc closes".to_string()
+        } else {
+            "/History delete <id> · /History edit <id> <text> · Esc closes".to_string()
+        },
+        total: 0,
+        tabs: Vec::new(),
+        active_tab: 0,
+        filter: String::new(),
+    }
+}
+
+/// `/tools ...`: manage this session's tools. Bare opens the panel;
+/// `list` prints the live toolset; `disable`/`enable` change the
+/// session set and reset the session, so the next turn builds its
+/// registry without the disabled tools. `reload` stays as a hidden
+/// compatibility spelling until `/reload` lands.
+fn do_tools(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
+    let rest = cmd.strip_prefix("/tools").map(str::trim).unwrap_or("");
+    if rest.is_empty() {
+        state.panel = Some(tool_panel(session));
+        return;
+    }
+    let parsed = match tools_cmd::parse_tools_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    match parsed {
+        tools_cmd::ToolsCommand::List => {
+            let (reg, _) = session.build_tool_registry();
+            let mut names = reg.names();
+            names.sort();
+            let disabled: std::collections::HashSet<String> =
+                session.session_disabled_tools().into_iter().collect();
+            for line in tools_cmd::render_list(&names, &disabled) {
+                state.add_status(line);
+            }
+        }
+        tools_cmd::ToolsCommand::Disable(names) => {
+            let (reg, _) = session.build_tool_registry();
+            let reg_names = reg.names();
+            let known: std::collections::HashSet<&str> =
+                reg_names.iter().map(String::as_str).collect();
+            let unknown = tools_cmd::unknown_names(&names, &known);
+            if !unknown.is_empty() {
+                state.add_status(format!(
+                    "unknown tool(s): {} (see /tools list)",
+                    unknown.join(", ")
+                ));
+                return;
+            }
+            let added = session.disable_tools(&names);
+            session.reset_code_session();
+            if added.is_empty() {
+                state.add_status(format!(
+                    "{} already disabled for this session",
+                    names.join(", ")
+                ));
+            } else {
+                state.add_status(format!(
+                    "disabled for this session (session reset, next turn uses the new toolset): {}",
+                    added.join(", ")
+                ));
+            }
+        }
+        tools_cmd::ToolsCommand::Enable(names) => {
+            let removed = session.enable_tools(&names);
+            if removed.is_empty() {
+                state.add_status(format!(
+                    "none of {} was disabled for this session",
+                    names.join(", ")
+                ));
+                return;
+            }
+            session.reset_code_session();
+            state.add_status(format!(
+                "re-enabled for this session (session reset, next turn uses the new toolset): {}",
+                removed.join(", ")
+            ));
+        }
+    }
+}
+
+/// Phase 5 dispatch: `/plan`, `/cron`, `/kanban`, `/profile`,
+/// `/sethome`, `/update`.
+/// The profile speaking right now: the TUI variant first, then the
+/// session agent's profile name.
+fn current_profile_name(state: &TuiState, session: &Arc<Session>) -> String {
+    let agent_name = session.agent().map(|a| a.profile().name.clone());
+    kanban_cmd::current_profile_name(&state.variant, agent_name.as_deref())
+}
+
+/// `/plan [task]`: start one planning turn whose only job is the plan
+/// file. An empty task means the agent infers it from the conversation.
+fn do_plan(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    cmd: &str,
+) {
+    let task = cmd.strip_prefix("/plan").map(str::trim).unwrap_or("");
+    let root = crate::skills::project_root();
+    let slug = if task.is_empty() {
+        format!("plan-{}", pantheon_api::logging::now_ms() / 1000)
+    } else {
+        plan_cmd::plan_slug(task)
+    };
+    let path = plan_cmd::unused_plan_path(&root, &slug);
+    let prompt =
+        plan_cmd::build_plan_prompt(if task.is_empty() { None } else { Some(task) }, &path);
+    state.add_user_message(cmd.to_string());
+    if start_turn(state, session, tx, prompt) {
+        state.add_status(format!(
+            "planning turn started: the plan goes to {}",
+            path.display()
+        ));
+    } else {
+        state.add_status("plan queued for after this turn".to_string());
+    }
+}
+
+/// `/cron ...`: manage scheduled jobs in the shared schedule store.
+fn do_cron(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    tx: &std::sync::mpsc::Sender<TuiEvent>,
+    cmd: &str,
+) {
+    let rest = cmd.strip_prefix("/cron").map(str::trim).unwrap_or("");
+    let parsed = match cron_cmd::parse_cron_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    let dd = crate::terminal::data_dir();
+    match parsed {
+        cron_cmd::CronCommand::List => {
+            for line in cron_cmd::render_jobs(&cron_cmd::list_jobs(&dd)) {
+                state.add_status(line);
+            }
+        }
+        cron_cmd::CronCommand::Add {
+            task,
+            kind,
+            agent,
+            deliver,
+        } => {
+            let who = agent.unwrap_or_else(|| current_profile_name(state, session));
+            let kind_text = cron_cmd::format_kind(&kind);
+            match cron_cmd::add_job(&dd, &task, kind, &who, deliver.as_deref()) {
+                Ok(id) => state.add_status(format!("scheduled {id} [{kind_text}]")),
+                Err(e) => state.add_status(format!("cron add: {e}")),
+            }
+        }
+        cron_cmd::CronCommand::Edit {
+            id,
+            task,
+            kind,
+            agent,
+            deliver,
+        } => match cron_cmd::edit_job(
+            &dd,
+            &id,
+            task.as_deref(),
+            kind,
+            agent.as_deref(),
+            deliver.as_deref(),
+        ) {
+            Ok(true) => state.add_status(format!("updated {id}")),
+            Ok(false) => state.add_status(format!("no scheduled job {id}")),
+            Err(e) => state.add_status(format!("cron edit: {e}")),
+        },
+        cron_cmd::CronCommand::Pause(id) => match cron_cmd::set_paused(&dd, &id, true) {
+            Ok(true) => state.add_status(format!("paused {id}")),
+            Ok(false) => state.add_status(format!("no scheduled job {id}")),
+            Err(e) => state.add_status(format!("cron pause: {e}")),
+        },
+        cron_cmd::CronCommand::Resume(id) => match cron_cmd::set_paused(&dd, &id, false) {
+            Ok(true) => state.add_status(format!("resumed {id}")),
+            Ok(false) => state.add_status(format!("no scheduled job {id}")),
+            Err(e) => state.add_status(format!("cron resume: {e}")),
+        },
+        cron_cmd::CronCommand::Run(id) => {
+            let Some(stored) = cron_cmd::find_job(&dd, &id) else {
+                state.add_status(format!("no scheduled job {id}"));
+                return;
+            };
+            if stored.job.paused {
+                state.add_status(format!(
+                    "{id} is paused - resume it first (/cron resume {id})"
+                ));
+                return;
+            }
+            // The run happens here, in this session, so its result lands
+            // in this transcript rather than at the job's deliver target.
+            let task = stored.job.resolve_task(&cron_cmd::template_store(&dd));
+            state.add_user_message(format!("/cron run {id}"));
+            if !start_turn(state, session, tx, task) {
+                state.add_status("run queued for after this turn".to_string());
+                return;
+            }
+            match cron_cmd::record_manual_run(&dd, &id, pantheon_api::logging::now_ms()) {
+                Ok(true) => state.add_status(format!(
+                    "running {id} now (one-shot job removed; result lands here, not at the deliver target)"
+                )),
+                Ok(false) => state.add_status(format!(
+                    "running {id} now (result lands here, not at the deliver target)"
+                )),
+                Err(e) => state.add_status(format!(
+                    "running {id} now, but could not record it: {e}"
+                )),
+            }
+        }
+        cron_cmd::CronCommand::Remove(id) => match cron_cmd::remove_job(&dd, &id) {
+            Ok(true) => state.add_status(format!("removed {id}")),
+            Ok(false) => state.add_status(format!("no scheduled job {id}")),
+            Err(e) => state.add_status(format!("cron remove: {e}")),
+        },
+    }
+}
+
+/// `/kanban ...`: drive the collaboration board in the collaboration
+/// store. The board is the session's `kanban_board` unless `--board`
+/// names one for this action.
+fn do_kanban(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
+    let rest = cmd.strip_prefix("/kanban").map(str::trim).unwrap_or("");
+    let parsed = match kanban_cmd::parse_kanban_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    let store = match collaboration_store() {
+        Ok(s) => s,
+        Err(msg) => {
+            state.add_status(format!("/kanban: {msg}"));
+            return;
+        }
+    };
+    let who = current_profile_name(state, session);
+    match parsed {
+        kanban_cmd::KanbanCommand::List { board } => {
+            let board = board.or_else(|| state.kanban_board.clone());
+            match board {
+                Some(slug) => match store.collaboration(&slug) {
+                    Ok(Some(board)) => match kanban_cmd::board_tasks(&store, &slug) {
+                        Ok(tasks) => {
+                            for line in kanban_cmd::render_board(&board, &tasks) {
+                                state.add_status(line);
+                            }
+                        }
+                        Err(e) => state.add_status(format!("/kanban: {e}")),
+                    },
+                    Ok(None) => {
+                        state.add_status(format!("no board {slug} (see /kanban boards list)"))
+                    }
+                    Err(e) => state.add_status(format!("/kanban: {}", e.cause)),
+                },
+                None => match kanban_cmd::all_board_tasks(&store) {
+                    Ok(grouped) => {
+                        if grouped.is_empty() {
+                            state.add_status(
+                                "no boards yet - create one with: /kanban boards create <slug>"
+                                    .to_string(),
+                            );
+                        } else {
+                            for (board, tasks) in &grouped {
+                                for line in kanban_cmd::render_board(board, tasks) {
+                                    state.add_status(line);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => state.add_status(format!("/kanban: {e}")),
+                },
+            }
+        }
+        kanban_cmd::KanbanCommand::Show(id) => match store.task(&id) {
+            Ok(Some(task)) => match store.messages_for_task(&id) {
+                Ok(messages) => {
+                    for line in kanban_cmd::render_task_detail(&task, &messages) {
+                        state.add_status(line);
+                    }
+                }
+                Err(e) => state.add_status(format!("/kanban: {}", e.cause)),
+            },
+            Ok(None) => state.add_status(format!("no task {id}")),
+            Err(e) => state.add_status(format!("/kanban: {}", e.cause)),
+        },
+        kanban_cmd::KanbanCommand::Create {
+            title,
+            assignee,
+            board,
+        } => {
+            let Some(slug) = board.or_else(|| state.kanban_board.clone()) else {
+                state.add_status(
+                    "pick a board first: /kanban boards switch <slug> or /kanban --board <slug> create \"title\""
+                        .to_string(),
+                );
+                return;
+            };
+            if !matches!(store.collaboration(&slug), Ok(Some(_))) {
+                state.add_status(format!("no board {slug} (see /kanban boards list)"));
+                return;
+            }
+            match kanban_cmd::create_task(&store, &slug, &who, assignee.as_deref(), &title) {
+                Ok(task) => state.add_status(format!(
+                    "created {} on board {slug}: {}",
+                    task.task_id, task.objective
+                )),
+                Err(e) => state.add_status(format!("kanban create: {e}")),
+            }
+        }
+        kanban_cmd::KanbanCommand::Comment { id, text } => match store.task(&id) {
+            Ok(Some(task)) => match kanban_cmd::comment_on_task(&store, &task, &who, &text) {
+                Ok(()) => state.add_status(format!("commented on {id}")),
+                Err(e) => state.add_status(format!("kanban comment: {e}")),
+            },
+            Ok(None) => state.add_status(format!("no task {id}")),
+            Err(e) => state.add_status(format!("/kanban: {}", e.cause)),
+        },
+        kanban_cmd::KanbanCommand::Unblock(id) => match kanban_cmd::unblock_task(&store, &id) {
+            Ok(task) => state.add_status(format!("unblocked {} (running)", task.task_id)),
+            Err(e) => state.add_status(format!("kanban unblock: {e}")),
+        },
+        kanban_cmd::KanbanCommand::Dispatch {
+            id,
+            assignee,
+            board,
+        } => match (id, assignee) {
+            (None, _) => {
+                let board = board.or_else(|| state.kanban_board.clone());
+                match kanban_cmd::pending_unassigned(&store, board.as_deref()) {
+                    Ok(tasks) => {
+                        if tasks.is_empty() {
+                            state.add_status("nothing waiting for dispatch".to_string());
+                        } else {
+                            state.add_status(format!(
+                                "{} task(s) waiting for an assignee:",
+                                tasks.len()
+                            ));
+                            for t in &tasks {
+                                state.add_status(kanban_cmd::render_task_line(t));
+                            }
+                            state.add_status(
+                                "dispatch one with: /kanban dispatch <id> --assignee <profile>"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(e) => state.add_status(format!("/kanban: {e}")),
+                }
+            }
+            (Some(id), Some(agent)) => match kanban_cmd::dispatch_task(&store, &id, &agent) {
+                Ok(task) => state.add_status(format!(
+                    "dispatched {} to {} [{}]",
+                    task.task_id,
+                    agent,
+                    task.status.as_str()
+                )),
+                Err(e) => state.add_status(format!("kanban dispatch: {e}")),
+            },
+            (Some(id), None) => {
+                state.add_status(format!("usage: /kanban dispatch {id} --assignee <profile>"))
+            }
+        },
+        kanban_cmd::KanbanCommand::BoardsList => match kanban_cmd::list_boards(&store) {
+            Ok(boards) => {
+                if boards.is_empty() {
+                    state.add_status(
+                        "no boards yet - create one with: /kanban boards create <slug>".to_string(),
+                    );
+                } else {
+                    state.add_status("boards:".to_string());
+                    for b in &boards {
+                        state.add_status(format!(
+                            "  {}{}: {}",
+                            b.collaboration_id,
+                            if Some(b.collaboration_id.clone()) == state.kanban_board {
+                                " (current)"
+                            } else {
+                                ""
+                            },
+                            b.objective
+                        ));
+                    }
+                }
+            }
+            Err(e) => state.add_status(format!("/kanban: {e}")),
+        },
+        kanban_cmd::KanbanCommand::BoardsCreate { slug, objective } => {
+            match kanban_cmd::create_board(&store, &slug, &who, &objective) {
+                Ok(_) => {
+                    state.kanban_board = Some(slug.clone());
+                    state.add_status(format!("created board {slug} (now current)"));
+                }
+                Err(e) => state.add_status(format!("kanban boards create: {e}")),
+            }
+        }
+        kanban_cmd::KanbanCommand::BoardsSwitch(slug) => match kanban_cmd::list_boards(&store) {
+            Ok(boards) => {
+                if boards.iter().any(|b| b.collaboration_id == slug) {
+                    state.kanban_board = Some(slug.clone());
+                    state.add_status(format!("board: {slug}"));
+                } else {
+                    state.add_status(format!("no board {slug} (see /kanban boards list)"));
+                }
+            }
+            Err(e) => state.add_status(format!("/kanban: {e}")),
+        },
+    }
+}
+
+/// `/profile`: the active profile name and home directory.
+fn do_profile(state: &mut TuiState, session: &Arc<Session>) {
+    match session.agent() {
+        Some(a) => {
+            let p = a.profile();
+            for line in profile_cmd::profile_lines(
+                &p.name,
+                &p.display_name.value,
+                &p.agent_id,
+                p.parent.as_deref(),
+                &crate::terminal::data_dir(),
+                &crate::skills::project_root(),
+            ) {
+                state.add_status(line);
+            }
+        }
+        None => state.add_status("no agent profile attached (config has no [agents] table)".into()),
+    }
+}
+
+/// `/sethome`: not available anywhere yet; say so plainly.
+fn do_sethome(state: &mut TuiState) {
+    for line in sethome_cmd::sethome_lines() {
+        state.add_status(line);
+    }
+}
+
+/// `/update ...`: check live, apply from the shell.
+fn do_update(state: &mut TuiState, cmd: &str) {
+    let rest = cmd.strip_prefix("/update").map(str::trim).unwrap_or("");
+    let parsed = match update_cmd::parse_update_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    let lines = match parsed {
+        update_cmd::UpdateCommand::Check => {
+            let latest = crate::update::check_for_update();
+            update_cmd::check_lines(&update_cmd::current_version(), latest.as_deref())
+        }
+        update_cmd::UpdateCommand::Rollback => update_cmd::rollback_lines(),
+        update_cmd::UpdateCommand::Version(tag) => update_cmd::version_lines(&tag),
+    };
+    for line in lines {
+        state.add_status(line);
+    }
+}
+
+/// `/skills`: bare text still opens the panel (filtered), the verbs run
+/// in the transcript. Installs and toggles reset the session so the
+/// toolset rebuilds with the change.
+fn do_skills(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
+    let rest = cmd.strip_prefix("/skills").map(str::trim).unwrap_or("");
+    let parsed = match skills_cmd::parse_skills_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    if parsed == skills_cmd::SkillsCommand::Panel {
+        // A panel whose rows carry the origin, the description and the
+        // anatomy note. Enter puts `/<name> ` in the composer; the skill
+        // itself runs through the normal dispatch when the operator sends
+        // it.
+        state.panel = Some(skills_panel(&rest.to_lowercase()));
+        return;
+    }
+    let dd = crate::terminal::data_dir();
+    match parsed {
+        skills_cmd::SkillsCommand::Panel => unreachable!(),
+        skills_cmd::SkillsCommand::List(terms) | skills_cmd::SkillsCommand::Search(terms) => {
+            let skills = pantheon_exec::skills::discover_skills_ext(
+                &dd,
+                &crate::skills::project_root(),
+                &crate::skills::extra_roots(),
+            );
+            let disabled: std::collections::HashSet<String> =
+                pantheon_exec::skills::disabled_skill_names(&dd)
+                    .into_iter()
+                    .collect();
+            let found = skills_cmd::filter_skills(&skills, &terms);
+            for line in skills_cmd::render_skill_list(&found, &disabled) {
+                state.add_status(line);
+            }
+        }
+        skills_cmd::SkillsCommand::Info(name) => {
+            let skills = pantheon_exec::skills::discover_skills_ext(
+                &dd,
+                &crate::skills::project_root(),
+                &crate::skills::extra_roots(),
+            );
+            match skills.iter().find(|s| s.meta.name == name) {
+                Some(s) => {
+                    let disabled = pantheon_exec::skills::disabled_skill_names(&dd)
+                        .iter()
+                        .any(|n| n == &name);
+                    for line in skills_cmd::render_skill_info(s, disabled) {
+                        state.add_status(line);
+                    }
+                }
+                None => state.add_status(format!("no skill named '{name}' (see /skills list)")),
+            }
+        }
+        skills_cmd::SkillsCommand::InstallSlug { slug, owner } => {
+            match pantheon_exec::skills::import_skill_from_clawhub(&dd, &slug, owner.as_deref()) {
+                Ok((path, skill)) => {
+                    session.reset_code_session();
+                    state.add_status(format!(
+                        "installed {} -> {} (session reset, next turn uses it)",
+                        skill.meta.name,
+                        path.display()
+                    ));
+                }
+                Err(e) => state.add_status(format!("/skills install: {e}")),
+            }
+        }
+        skills_cmd::SkillsCommand::InstallUrl(url) => {
+            match pantheon_exec::skills::import_skill_from_url(&dd, &url) {
+                Ok((path, skill)) => {
+                    session.reset_code_session();
+                    state.add_status(format!(
+                        "installed {} -> {} (session reset, next turn uses it)",
+                        skill.meta.name,
+                        path.display()
+                    ));
+                }
+                Err(e) => state.add_status(format!("/skills install: {e}")),
+            }
+        }
+        skills_cmd::SkillsCommand::On(name) => toggle_skill(state, session, &dd, &name, true),
+        skills_cmd::SkillsCommand::Off(name) => toggle_skill(state, session, &dd, &name, false),
+        skills_cmd::SkillsCommand::Pending => match approval_cmd::pending_of_kind(&dd, "skill") {
+            Ok(pending) => {
+                for line in approval_cmd::render_pending(&pending, "skill", "skills") {
+                    state.add_status(line);
+                }
+            }
+            Err(e) => state.add_status(format!("/skills pending: {e}")),
+        },
+        skills_cmd::SkillsCommand::Diff(id) => {
+            match approval_cmd::pending_by_id(&dd, "skill", &id) {
+                Ok(p) => {
+                    for line in approval_cmd::render_diff(&p) {
+                        state.add_status(line);
+                    }
+                }
+                Err(e) => state.add_status(format!("/skills diff: {e}")),
+            }
+        }
+        skills_cmd::SkillsCommand::Approve(id) => decide_skill(state, &dd, &id, true),
+        skills_cmd::SkillsCommand::Reject(id) => decide_skill(state, &dd, &id, false),
+        skills_cmd::SkillsCommand::Approval(want) => {
+            let pending = approval_cmd::pending_of_kind(&dd, "skill")
+                .map(|p| p.len())
+                .unwrap_or(0);
+            for line in
+                approval_cmd::approval_lines("skill", pending, want.as_deref().unwrap_or("status"))
+            {
+                state.add_status(line);
+            }
+        }
+    }
+}
+
+/// Enable or disable one skill durably, then reset the session so the
+/// toolset rebuilds without it.
+fn toggle_skill(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    dd: &std::path::Path,
+    name: &str,
+    enable: bool,
+) {
+    let skills = pantheon_exec::skills::discover_skills_ext(
+        dd,
+        &crate::skills::project_root(),
+        &crate::skills::extra_roots(),
+    );
+    if skills.iter().all(|s| s.meta.name != name) {
+        state.add_status(format!("no skill named '{name}' (see /skills list)"));
+        return;
+    }
+    match pantheon_exec::skills::set_skill_disabled(dd, name, !enable) {
+        Ok(()) => {
+            session.reset_code_session();
+            state.add_status(format!(
+                "skill '{name}' {} (session reset, next turn uses the new toolset)",
+                if enable { "enabled" } else { "disabled" }
+            ));
+        }
+        Err(e) => state.add_status(format!("/skills: {e}")),
+    }
+}
+
+/// Apply a human decision on a pending skill proposal, then say what
+/// happened and what picks the skill up.
+fn decide_skill(state: &mut TuiState, dd: &std::path::Path, id: &str, approve: bool) {
+    match approval_cmd::decide_proposal(dd, id, approve) {
+        Ok(true) => {
+            if approve {
+                state.add_status(format!(
+                    "approved {id} - the skill is written; run /reload skills to pick it up"
+                ));
+            } else {
+                state.add_status(format!("rejected {id} - the proposal is dropped"));
+            }
+        }
+        Ok(false) => state.add_status(format!("no pending skill proposal '{id}'")),
+        Err(e) => state.add_status(format!("/skills: {e}")),
+    }
+}
+
+/// `/memory`: review pending memory lessons from the write-approval
+/// gate. Approving writes the lesson at the configured trust tier.
+fn do_memory(state: &mut TuiState, cmd: &str) {
+    let rest = cmd.strip_prefix("/memory").map(str::trim).unwrap_or("");
+    let parsed = match memory_cmd::parse_memory_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    let dd = crate::terminal::data_dir();
+    match parsed {
+        memory_cmd::MemoryCommand::Pending => match approval_cmd::pending_of_kind(&dd, "lesson") {
+            Ok(pending) => {
+                for line in approval_cmd::render_pending(&pending, "lesson", "memory") {
+                    state.add_status(line);
+                }
+            }
+            Err(e) => state.add_status(format!("/memory pending: {e}")),
+        },
+        memory_cmd::MemoryCommand::Diff(id) => {
+            match approval_cmd::pending_by_id(&dd, "lesson", &id) {
+                Ok(p) => {
+                    for line in approval_cmd::render_diff(&p) {
+                        state.add_status(line);
+                    }
+                }
+                Err(e) => state.add_status(format!("/memory diff: {e}")),
+            }
+        }
+        memory_cmd::MemoryCommand::Approve(id) => {
+            match approval_cmd::decide_proposal(&dd, &id, true) {
+                Ok(true) => {
+                    state.add_status(format!("approved {id} - the lesson is written to memory"))
+                }
+                Ok(false) => state.add_status(format!("no pending memory proposal '{id}'")),
+                Err(e) => state.add_status(format!("/memory: {e}")),
+            }
+        }
+        memory_cmd::MemoryCommand::Reject(id) => {
+            match approval_cmd::decide_proposal(&dd, &id, false) {
+                Ok(true) => state.add_status(format!("rejected {id} - the lesson is dropped")),
+                Ok(false) => state.add_status(format!("no pending memory proposal '{id}'")),
+                Err(e) => state.add_status(format!("/memory: {e}")),
+            }
+        }
+        memory_cmd::MemoryCommand::Approval(want) => {
+            let pending = approval_cmd::pending_of_kind(&dd, "lesson")
+                .map(|p| p.len())
+                .unwrap_or(0);
+            for line in
+                approval_cmd::approval_lines("memory", pending, want.as_deref().unwrap_or("status"))
+            {
+                state.add_status(line);
+            }
+        }
+    }
+}
+
+/// `/reload`: refresh the running session without restarting it.
+fn do_reload(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
+    let rest = cmd.strip_prefix("/reload").map(str::trim).unwrap_or("");
+    let parsed = match reload_cmd::parse_reload_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    let dd = crate::terminal::data_dir();
+    match parsed {
+        reload_cmd::ReloadCommand::Env => {
+            for line in reload_cmd::reload_env_lines(&dd) {
+                state.add_status(line);
+            }
+        }
+        reload_cmd::ReloadCommand::Skills => {
+            let (_, before) = session.build_tool_registry();
+            session.reset_code_session();
+            let (_, after) = session.build_tool_registry();
+            let delta = after.skills as i64 - before.skills as i64;
+            let change = if delta == 0 {
+                "no change".to_string()
+            } else if delta > 0 {
+                format!("{delta} new skill tool(s)")
+            } else {
+                format!("{} skill tool(s) removed", -delta)
+            };
+            state.add_status(format!(
+                "re-scanned the skills folders: {} skill tool(s) available ({change}; session reset, next turn uses them)",
+                after.skills
+            ));
+        }
+        reload_cmd::ReloadCommand::Mcp(confirm) => match confirm {
+            reload_cmd::McpConfirm::AskAgain => {
+                match reload_cmd::save_reload_mcp_always(&dd, false) {
+                    Ok(()) => state.add_status(
+                        "/reload mcp will ask first again (the --always preference is cleared)"
+                            .into(),
+                    ),
+                    Err(e) => state.add_status(format!("/reload mcp: {e}")),
+                }
+            }
+            reload_cmd::McpConfirm::Ask if reload_cmd::reload_mcp_always(&dd) => {
+                do_reload_mcp(state, session, &dd);
+            }
+            reload_cmd::McpConfirm::Ask => {
+                for line in reload_cmd::mcp_ask_lines() {
+                    state.add_status(line);
+                }
+            }
+            reload_cmd::McpConfirm::Yes => do_reload_mcp(state, session, &dd),
+            reload_cmd::McpConfirm::Always => match reload_cmd::save_reload_mcp_always(&dd, true) {
+                Ok(()) => {
+                    do_reload_mcp(state, session, &dd);
+                    state.add_status(
+                        "remembered: /reload mcp will not ask again (clear with /reload mcp --ask)"
+                            .into(),
+                    );
+                }
+                Err(e) => state.add_status(format!("/reload mcp: {e}")),
+            },
+        },
+    }
+}
+
+/// The confirmed MCP reload: re-scan, rebuild the registry, report.
+fn do_reload_mcp(state: &mut TuiState, session: &Arc<Session>, dd: &std::path::Path) {
+    for line in crate::mcp::reload_report(session, dd) {
+        state.add_status(line);
+    }
+    session.reset_code_session();
+    state.add_status("session reset, next turn uses the reloaded servers".into());
+}
+
+/// `/browser`: attach the `browser_*` tools to a running Chromium-family
+/// browser, or report the current attachment.
+fn do_browser(state: &mut TuiState, session: &Arc<Session>, cmd: &str) {
+    let rest = cmd.strip_prefix("/browser").map(str::trim).unwrap_or("");
+    let parsed = match browser_cmd::parse_browser_command(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            state.add_status(e);
+            return;
+        }
+    };
+    match parsed {
+        browser_cmd::BrowserCommand::Status => {
+            let attached = session
+                .browser_config
+                .lock()
+                .ok()
+                .and_then(|b| b.remote_cdp_url.clone());
+            match attached {
+                Some(url) => {
+                    state.add_status(format!("browser: attached to {url}"));
+                    state.add_status(
+                        "browser tools drive that instance; /browser disconnect to detach".into(),
+                    );
+                }
+                None => {
+                    let backend = session
+                        .browser_config
+                        .lock()
+                        .map(|b| format!("{:?}", b.backend))
+                        .unwrap_or_default();
+                    state.add_status(format!(
+                        "browser: no instance attached (tools use the {backend} backend and launch their own)"
+                    ));
+                    match browser_cmd::probe_debugger(browser_cmd::DEFAULT_ENDPOINT) {
+                        Ok(info) => state.add_status(format!(
+                            "a debugger is listening at {} ({}): /browser connect to attach",
+                            browser_cmd::DEFAULT_ENDPOINT,
+                            info.browser
+                        )),
+                        Err(_) => state.add_status(format!(
+                            "no debugger at {} - /browser connect launches one",
+                            browser_cmd::DEFAULT_ENDPOINT
+                        )),
+                    }
+                }
+            }
+        }
+        browser_cmd::BrowserCommand::Connect { endpoint } => {
+            let attached = match browser_cmd::probe_debugger(&endpoint) {
+                Ok(info) => Some((info, false)),
+                Err(_) => {
+                    // No debugger: launch one and attach to it.
+                    let port = browser_cmd::endpoint_port(&endpoint);
+                    match browser_cmd::launch_chromium(port) {
+                        Ok((child, bin)) => {
+                            state.add_status(format!(
+                                "launched {} headless with remote debugging on {port}",
+                                bin.display()
+                            ));
+                            match browser_cmd::probe_debugger(&endpoint) {
+                                Ok(info) => {
+                                    state.browser_child = Some(child);
+                                    Some((info, true))
+                                }
+                                Err(e) => {
+                                    state.add_status(format!(
+                                        "launched a browser but it did not answer: {e}"
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            state.add_status(e);
+                            return;
+                        }
+                    }
+                }
+            };
+            let Some((info, _launched)) = attached else {
+                return;
+            };
+            // Keep the pre-attach config so disconnect restores it.
+            if state.browser_prev_config.is_none() {
+                state.browser_prev_config = session.browser_config.lock().ok().map(|b| b.clone());
+            }
+            let mut cfg = session
+                .browser_config
+                .lock()
+                .map(|b| b.clone())
+                .unwrap_or_default();
+            cfg.backend = pantheon_web::browser::registry::BackendKind::ChromiumOxide;
+            cfg.remote_cdp_url = Some(info.ws_url.clone());
+            session.set_browser_config(cfg);
+            session.reset_code_session();
+            state.add_status(format!(
+                "browser: attached to {} ({}) - tools drive it from the next turn",
+                info.browser, info.ws_url
+            ));
+        }
+        browser_cmd::BrowserCommand::Disconnect => {
+            // Take the URL out of the live config first: whatever follows
+            // restores the pre-attach config or leaves the cleared one.
+            let was_attached = session
+                .browser_config
+                .lock()
+                .map(|mut b| b.remote_cdp_url.take().is_some())
+                .unwrap_or(false);
+            if let Some(prev) = state.browser_prev_config.take() {
+                session.set_browser_config(prev);
+            }
+            if let Some(mut child) = state.browser_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                state.add_status("stopped the browser this command launched".into());
+            }
+            session.reset_code_session();
+            if was_attached {
+                state.add_status(
+                    "browser: detached - tools go back to launching their own instance".into(),
+                );
+            } else {
+                state.add_status("browser: nothing attached".into());
+            }
+        }
+    }
+}
+
+/// Persist the dangerous-command approval mode to config.toml, so the
+/// next session starts in the mode the operator set. The session mode
+/// itself is already set by the caller; this is only the durable half.
+fn persist_permission_mode(data_dir: &std::path::Path, mode: PermissionMode) -> Result<(), String> {
+    let mut cfg = crate::config::Config::load_for_save(data_dir).map_err(|e| e.cause.clone())?;
+    cfg.permission_mode = Some(mode.as_str().to_string());
+    cfg.save(data_dir).map_err(|e| e.cause.clone())?;
+    Ok(())
 }
 
 /// Fire any due loops. Called from the main loop after each tick, so a loop
@@ -16511,6 +18204,16 @@ fn tui_loop(
                             KeyCode::Home => panel.sel = 0,
                             KeyCode::End => panel.sel = panel.rows.len().saturating_sub(1),
                             KeyCode::Enter | KeyCode::Char(' ') => activate = true,
+                            // Live filter typing (skills panel only;
+                            // the methods no-op elsewhere, so other
+                            // panels keep swallowing stray keys).
+                            KeyCode::Backspace => panel.pop_skill_filter(),
+                            KeyCode::Char(c)
+                                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+                            {
+                                panel.push_skill_filter(c)
+                            }
                             _ => {}
                         }
                     }
@@ -18005,11 +19708,12 @@ fn apply_model_switch(
             "Set model to {provider_label} · {model} for this session; the default model is unchanged"
         ),
     );
-    // Key warning against the *resolved* key env var, not only a catalog row's
-    // explicit `key_env`: the default `PANTHEON_KEY_<ID>` and custom-provider keys get
-    // the same warning before the first 401. `<data_dir>/.env` counts as set - the
-    // runtime loads it at startup, so a key living only there isn't missing just
-    // because the process env lacks it.
+    // Key warning only when no key resolves anywhere the runtime
+    // looks: process env, `<data_dir>/.env`, the secrets broker, or
+    // the key names config declares (`[model].api_key_env`, the custom
+    // row's `key_env`). Checking env+.env alone warned
+    // "PANTHEON_KEY_CUSTOM is not set" while chat worked off the
+    // broker-stored key (complaint 59).
     let key_env = pantheon_providers::catalog::provider(provider)
         .map(|p| {
             if p.key_env.trim().is_empty() {
@@ -18019,29 +19723,31 @@ fn apply_model_switch(
             }
         })
         .unwrap_or_else(|| crate::config::provider_key_env(provider, None));
-    let in_env = std::env::var(&key_env)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .is_some();
-    let in_dotenv = crate::terminal::data_dir()
-        .join(".env")
-        .exists()
-        .then(|| {
-            std::fs::read_to_string(crate::terminal::data_dir().join(".env")).unwrap_or_default()
-        })
-        .map(|text| {
-            text.lines().any(|line| {
+    let mut candidates = vec![key_env.clone()];
+    if let Ok(cfg) = crate::config::Config::load(&crate::terminal::data_dir()) {
+        if let Some(env) = cfg.model.as_ref().and_then(|m| m.api_key_env.clone()) {
+            candidates.push(env);
+        }
+        if let Some(env) = cfg
+            .custom_providers
+            .get(provider.as_str())
+            .and_then(|row| row.key_env.clone())
+        {
+            candidates.push(env);
+        }
+    }
+    let dotenv =
+        std::fs::read_to_string(crate::terminal::data_dir().join(".env")).unwrap_or_default();
+    let resolves = |name: &str| {
+        std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
+            || matches!(session.secrets.resolve(name), Ok(Some(_)))
+            || dotenv.lines().any(|line| {
                 let line = line.trim().trim_start_matches("export ");
-                match line.split_once('=') {
-                    Some((name, value)) => {
-                        name.trim() == key_env && !value.trim().trim_matches('"').is_empty()
-                    }
-                    None => false,
-                }
+                matches!(line.split_once('='), Some((n, v))
+                    if n.trim() == name && !v.trim().trim_matches('"').is_empty())
             })
-        })
-        .unwrap_or(false);
-    if !in_env && !in_dotenv {
+    };
+    if !candidates.iter().any(|name| resolves(name)) {
         state.add_status(format!(
             "{key_env} is not set; export it before chatting on {provider}/{model}"
         ));
@@ -18864,6 +20570,11 @@ fn handle_slash_inner(
         }
         return;
     }
+    // `/profile`: the active profile name and home directory.
+    if cmd == "/profile" {
+        do_profile(state, session);
+        return;
+    }
     if let Some(rest) = cmd.strip_prefix("/agent new ") {
         crate::swarm_remote::do_agent_new(state, rest.trim());
         return;
@@ -18891,6 +20602,11 @@ fn handle_slash_inner(
         // profile. `/tasks` bare is the same view; `/tasks <agent>` still
         // scopes to one agent's open tasks.
         do_agents(state, session);
+        return;
+    }
+    // `/kanban ...`: the collaboration board, driven from chat.
+    if cmd == "/kanban" || cmd.starts_with("/kanban ") {
+        do_kanban(state, session, cmd);
         return;
     }
     // Profile files are grouped under `/agent`; the old standalone spellings
@@ -18958,6 +20674,25 @@ fn handle_slash_inner(
         do_loop(state, session, tx, cmd);
         return;
     }
+    // `/History` is the learning journey timeline, not the `/sessions`
+    // picker: the lowercase `/history` stays that alias (see
+    // `normalize_command_alias`), the capital H is this command.
+    if cmd == "/History" || cmd.starts_with("/History ") {
+        do_history(state, session, cmd);
+        return;
+    }
+    // `/verbose` is display-only: how much tool detail shows, focus
+    // view, details and density. Nothing here reaches the model.
+    if cmd == "/verbose" || cmd.starts_with("/verbose ") {
+        do_verbose(state, cmd);
+        return;
+    }
+    // `/tools` manages this session's tools: panel, list, disable,
+    // enable. `reload` stays as a hidden compatibility spelling.
+    if cmd == "/tools" || cmd.starts_with("/tools ") {
+        do_tools(state, session, cmd);
+        return;
+    }
     // `/worktree` is CLI only: the TUI no longer manages worktrees in
     // place. Point at the CLI forms instead of running anything here.
     if cmd == "/worktree" || cmd.starts_with("/worktree ") {
@@ -18985,6 +20720,12 @@ fn handle_slash_inner(
         }
         return;
     }
+    // `/sethome`: not available anywhere yet; say so plainly.
+    // Trailing words fall through to the bare-only usage error below.
+    if cmd == "/sethome" {
+        do_sethome(state);
+        return;
+    }
     // Nightly: bare /nightly runs a manual pass; on/off/status manage
     // the loop (persisted to [nightly]). /reflect and /consolidate are
     // kept as aliases for the same unified pass.
@@ -19003,6 +20744,11 @@ fn handle_slash_inner(
     // the cap. Each turn started under a goal consumes one iteration.
     if cmd == "/goal" || cmd.starts_with("/goal ") {
         do_goal(state, session, cmd, tx);
+        return;
+    }
+    // `/plan [task]`: one planning turn, writing to `.pantheon/plans/`.
+    if cmd == "/plan" || cmd.starts_with("/plan ") {
+        do_plan(state, session, tx, cmd);
         return;
     }
     // Token cap: strictly optional, session-scoped. Bare /tokens shows it.
@@ -19808,16 +21554,25 @@ fn handle_slash_inner(
         return;
     }
     if cmd == "/skills" || cmd.starts_with("/skills ") {
-        // `/skills` is a read-only list, so it gets a list: a panel whose
-        // rows carry the origin, the description and the anatomy note.
-        // Enter puts `/<name> ` in the composer; the skill itself runs
-        // through the normal dispatch when the operator sends it.
-        let filter = cmd
-            .strip_prefix("/skills")
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        state.panel = Some(skills_panel(&filter));
+        do_skills(state, session, cmd);
+        return;
+    }
+    // `/memory`: review pending memory writes staged by the
+    // write-approval gate (the nightly pending queue).
+    if cmd == "/memory" || cmd.starts_with("/memory ") {
+        do_memory(state, cmd);
+        return;
+    }
+    // `/reload`: refresh the running session without restarting it:
+    // `.env` keys, MCP servers, or the skills folders.
+    if cmd == "/reload" || cmd.starts_with("/reload ") {
+        do_reload(state, session, cmd);
+        return;
+    }
+    // `/browser`: attach the `browser_*` tools to a running
+    // Chromium-family browser over its DevTools endpoint.
+    if cmd == "/browser" || cmd.starts_with("/browser ") {
+        do_browser(state, session, cmd);
         return;
     }
     if cmd == "/settings" {
@@ -20133,7 +21888,36 @@ fn handle_slash_inner(
         return;
     }
     // --- approvals ------------------------------------------------------
-    if cmd == "/approvals" {
+    // Bare shows the pending list plus the persistent approval mode.
+    // A mode word sets it: the session mode now, and `permission_mode`
+    // in config.toml so the next session starts in the same mode.
+    if cmd == "/approvals" || cmd.starts_with("/approvals ") {
+        let arg = cmd.strip_prefix("/approvals").unwrap_or("").trim();
+        if !arg.is_empty() {
+            match PermissionMode::parse(arg) {
+                Some(mode) => {
+                    state.permission_mode = mode;
+                    session.set_permission_mode(mode);
+                    match persist_permission_mode(&crate::terminal::data_dir(), mode) {
+                        Ok(()) => state.add_status(format!(
+                            "approval mode: {} (saved for new sessions)",
+                            mode.as_str()
+                        )),
+                        Err(e) => state.add_status(format!(
+                            "approval mode: {} for this session; saving it failed: {e}",
+                            mode.as_str()
+                        )),
+                    }
+                }
+                None => state.add_status("usage: /approvals [ask|smart|allow]".into()),
+            }
+            return;
+        }
+        state.add_status(format!(
+            "approval mode: {} ({})",
+            state.permission_mode.as_str(),
+            state.permission_mode.describe()
+        ));
         // A ledger failure must not read as "no pending approvals"
         // (unwrap_or_default): report it rather than claiming the list is empty when it
         // was never read.
@@ -20270,6 +22054,11 @@ fn handle_slash_inner(
         }
         return;
     }
+    // `/cron ...`: manage scheduled jobs in the shared schedule store.
+    if cmd == "/cron" || cmd.starts_with("/cron ") {
+        do_cron(state, session, tx, cmd);
+        return;
+    }
     // --- migrate ----------------------------------------------------------
     if cmd == "/migrate" {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -20302,89 +22091,19 @@ fn handle_slash_inner(
         return;
     }
     // --- mcp -------------------------------------------------------------
-    if cmd == "/mcp" {
-        // Live view from the session's manager: configured servers with
-        // their current status, tool counts, and approval state.
-        let health = session.mcp_manager.health();
-        refresh_mcp_segment(state, session);
-        if health.is_empty() {
-            state.add_status(
-                "no MCP servers configured - add `[mcp.servers.<name>]` to config.toml or run `pantheon migrate apply`".into(),
-            );
-            return;
-        }
-        for h in &health {
-            let status = match h.status {
-                pantheon_mcp::manager::ServerStatus::Ready => {
-                    format!("ready ({} tools)", h.tools)
-                }
-                pantheon_mcp::manager::ServerStatus::Connecting => "connecting".to_string(),
-                pantheon_mcp::manager::ServerStatus::Failed => "failed".to_string(),
-                pantheon_mcp::manager::ServerStatus::Backoff => "backoff".to_string(),
-                pantheon_mcp::manager::ServerStatus::Unapproved => {
-                    "needs `pantheon mcp approve`".to_string()
-                }
-                pantheon_mcp::manager::ServerStatus::Disabled => "disabled".to_string(),
-            };
-            let mut line = format!("  {} [{}] {status}", h.name, h.transport);
-            if let Some(e) = &h.last_error {
-                line.push_str(&format!(": {e}"));
-            }
-            state.add_status(line);
-        }
-        state.add_status(format!("{} server(s)", health.len()));
-        return;
-    }
-    if cmd == "/mcp reload" {
-        // Re-scan the declaration files on disk: picks up servers added
-        // or edited since startup without restarting the TUI. The
-        // manager drops live clients for changed specs and reconnects
-        // lazily on the next registry build.
-        let dd = crate::terminal::data_dir();
-        for line in crate::mcp::reload_report(session, &dd) {
+    // `/mcp` is CLI only: the picker lives at `pantheon mcp`, where it
+    // can connect, reconnect, toggle tools, and drive OAuth without
+    // holding the TUI's turn machinery hostage. The reload surface
+    // moved to `/reload mcp`.
+    if cmd == "/mcp" || cmd.starts_with("/mcp ") {
+        for line in mcp_cmd::cli_only_lines() {
             state.add_status(line);
         }
         return;
     }
-    // --- tools -----------------------------------------------------------
-    if cmd == "/tools" {
-        // Bare `/tools` opens the navigable panel; `/tools reload` rebuilds
-        // the registry and reports the counts.
-        state.panel = Some(tool_panel(session));
-        return;
-    }
-    if cmd == "/tools reload" {
-        // Rebuild through the shared constructor: this is the same
-        // registry the next turn will actually use, so the report can
-        // never describe a different tool set. Skill discovery re-reads
-        // the skill directories, so newly installed skills appear without
-        // a restart. MCP contributes its approved, connected servers'
-        // tools (`mcp_<server>_<tool>`).
-        let (reg, counts) = session.build_tool_registry();
-        debug_assert_eq!(counts.total(), reg.names().len());
-        let pending = session
-            .mcp_manager
-            .health()
-            .iter()
-            .filter(|h| h.status == pantheon_mcp::manager::ServerStatus::Unapproved)
-            .count();
-        let pending_note = if pending > 0 {
-            format!(" ({pending} server(s) need `mcp approve`)")
-        } else {
-            String::new()
-        };
-        state.add_status(format!(
-            "{} tools available ({} built-in, {} skill, {} vault, {} session-search, {} browser, {} web-search, {} MCP{})",
-            counts.total(),
-            counts.builtin,
-            counts.skills,
-            counts.vault,
-            counts.session_search,
-            counts.browser,
-            counts.websearch,
-            counts.mcp,
-            pending_note
-        ));
+    // `/update ...`: check live, apply from the shell.
+    if cmd == "/update" || cmd.starts_with("/update ") {
+        do_update(state, cmd);
         return;
     }
     // --- secrets (secure forms) ---------------------------------------
@@ -20494,13 +22213,11 @@ fn handle_slash_inner(
     {
         let word = cmd.split_whitespace().next().unwrap_or(cmd);
         let usage: Option<String> = match word {
-            "/mcp" => Some("usage: /mcp [reload]".into()),
-            "/tools" => Some("usage: /tools [reload]".into()),
+            "/tools" => Some("usage: /tools [list|disable|enable] [name...]".into()),
             "/approvals" | "/schedule" | "/checkpoints" | "/todos" | "/inbox" | "/voice"
             | "/doctor" | "/stats" | "/settings" | "/gateway" | "/sessions" | "/new"
-            | "/compress" | "/clear" | "/reset" | "/temp" | "/migrate" | "/agents" => {
-                Some(format!("{word} takes no arguments"))
-            }
+            | "/compress" | "/clear" | "/reset" | "/temp" | "/migrate" | "/agents" | "/profile"
+            | "/sethome" => Some(format!("{word} takes no arguments")),
             "/secrets" => Some("usage: /secrets [list|rotate <name>|delete <name>]".into()),
             _ => None,
         };
@@ -21902,6 +23619,7 @@ mod picker_render_tests {
             Some("call-9".to_string()),
             None,
             "researcher",
+            "find the slow files",
         );
         s.input = "Yes, go ahead".to_string();
         let lines = draw_frame(&mut s, width, height);
@@ -22461,6 +24179,7 @@ mod picker_render_tests {
             parent_run_id: "r1".to_string(),
             spawned_ms: 0,
             finished_ms: None,
+            brief: "read the code".to_string(),
         });
         s.subagents.push(activity::SubAgentRecord {
             name: "done-one".to_string(),
@@ -22468,6 +24187,7 @@ mod picker_render_tests {
             parent_run_id: "r1".to_string(),
             spawned_ms: 0,
             finished_ms: Some(1),
+            brief: String::new(),
         });
         let lines = render_to_string(render_input_block, &s);
         let text = lines.join("\n");
@@ -22507,8 +24227,20 @@ mod picker_render_tests {
     #[test]
     fn swarm_block_renders_count_and_agent_rows() {
         let mut blocks = Vec::new();
-        swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "researcher");
-        swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "coder");
+        swarm_spawn(
+            &mut blocks,
+            Some("call-1".to_string()),
+            None,
+            "researcher",
+            "read the files",
+        );
+        swarm_spawn(
+            &mut blocks,
+            Some("call-1".to_string()),
+            None,
+            "coder",
+            "write the patch",
+        );
         assert_eq!(blocks.len(), 1, "same call id must share one block");
         let text = swarm_text(&blocks[0]);
         assert!(text.contains("Swarm · 2 agents"), "got: {text}");
@@ -22530,8 +24262,20 @@ mod picker_render_tests {
     #[test]
     fn swarm_double_announce_does_not_duplicate_rows() {
         let mut blocks = Vec::new();
-        swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "researcher");
-        swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "researcher");
+        swarm_spawn(
+            &mut blocks,
+            Some("call-1".to_string()),
+            None,
+            "researcher",
+            "read the files",
+        );
+        swarm_spawn(
+            &mut blocks,
+            Some("call-1".to_string()),
+            None,
+            "researcher",
+            "read the files",
+        );
         assert_eq!(blocks.len(), 1);
         let text = swarm_text(&blocks[0]);
         assert!(text.contains("Swarm · 1 agent"), "got: {text}");
@@ -22541,10 +24285,22 @@ mod picker_render_tests {
     #[test]
     fn swarm_different_call_ids_and_no_call_id_stay_separate() {
         let mut blocks = Vec::new();
-        swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "researcher");
-        swarm_spawn(&mut blocks, Some("call-2".to_string()), None, "coder");
-        swarm_spawn(&mut blocks, None, None, "explorer");
-        swarm_spawn(&mut blocks, None, None, "explorer");
+        swarm_spawn(
+            &mut blocks,
+            Some("call-1".to_string()),
+            None,
+            "researcher",
+            "read the files",
+        );
+        swarm_spawn(
+            &mut blocks,
+            Some("call-2".to_string()),
+            None,
+            "coder",
+            "write the patch",
+        );
+        swarm_spawn(&mut blocks, None, None, "explorer", "map the repo");
+        swarm_spawn(&mut blocks, None, None, "explorer", "map the repo");
         assert_eq!(blocks.len(), 4, "distinct groups must not merge");
         let all: Vec<String> = blocks.iter().map(swarm_text).collect();
         assert_eq!(
@@ -22557,8 +24313,20 @@ mod picker_render_tests {
     #[test]
     fn swarm_completion_flips_only_its_own_row() {
         let mut blocks = Vec::new();
-        swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "researcher");
-        swarm_spawn(&mut blocks, Some("call-1".to_string()), None, "coder");
+        swarm_spawn(
+            &mut blocks,
+            Some("call-1".to_string()),
+            None,
+            "researcher",
+            "read the files",
+        );
+        swarm_spawn(
+            &mut blocks,
+            Some("call-1".to_string()),
+            None,
+            "coder",
+            "write the patch",
+        );
         swarm_complete(&mut blocks, Some("call-1"), "researcher");
         let text = swarm_text(&blocks[0]);
         assert!(
@@ -24608,7 +26376,14 @@ mod slash_dispatch_tests {
             .start_run("test-session")
             .expect("start run");
         let lines = run(&mut s, &sess, &tx, "/approvals");
-        assert_eq!(lines, vec!["no pending approvals".to_string()]);
+        // Bare /approvals names the persistent mode first, then the list.
+        assert_eq!(
+            lines,
+            vec![
+                "approval mode: ask (ask: park on every approval-gated call)".to_string(),
+                "no pending approvals".to_string(),
+            ]
+        );
         let lines = run(&mut s, &sess, &tx, "/approve 0");
         assert!(
             lines
@@ -24625,12 +26400,372 @@ mod slash_dispatch_tests {
         );
     }
 
+    /// Point `PANTHEON_DATA_DIR` (and, for skill tests,
+    /// `PANTHEON_SKILLS_DIR`) at scratch dirs while `f` runs, then
+    /// restore them. Dispatch handlers that save config (`/approvals`,
+    /// `/verbose`) and discover skills (`/History`) read the live data
+    /// dir otherwise; these tests must never write the operator's real
+    /// config. The window is one closure: parallel tests that only read
+    /// config see defaults, never a half-written file.
+    fn with_scratch_dirs(
+        name: &str,
+        skills: bool,
+        f: impl FnOnce(&std::path::Path, Option<std::path::PathBuf>),
+    ) {
+        let base =
+            std::env::temp_dir().join(format!("pantheon-phase3-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("scratch dir");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let skills_dir = if skills {
+            let d = base.join("skills");
+            std::fs::create_dir_all(&d).expect("skills dir");
+            Some(d)
+        } else {
+            None
+        };
+        let old_data = std::env::var_os("PANTHEON_DATA_DIR");
+        let old_skills = std::env::var_os("PANTHEON_SKILLS_DIR");
+        std::env::set_var("PANTHEON_DATA_DIR", &data_dir);
+        if let Some(d) = &skills_dir {
+            std::env::set_var("PANTHEON_SKILLS_DIR", d);
+        }
+        f(&data_dir, skills_dir);
+        match old_data {
+            Some(v) => std::env::set_var("PANTHEON_DATA_DIR", v),
+            None => std::env::remove_var("PANTHEON_DATA_DIR"),
+        }
+        match old_skills {
+            Some(v) => std::env::set_var("PANTHEON_SKILLS_DIR", v),
+            None => std::env::remove_var("PANTHEON_SKILLS_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn approvals_mode_sets_session_and_persists_to_config() {
+        let (mut s, sess, tx) = fixture("approvals-mode");
+        with_scratch_dirs("approvals", false, |data_dir, _| {
+            let lines = run(&mut s, &sess, &tx, "/approvals smart");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("approval mode: smart (saved for new sessions)")),
+                "{lines:?}"
+            );
+            assert_eq!(s.permission_mode, PermissionMode::Smart);
+            assert_eq!(sess.permission_mode(), PermissionMode::Smart);
+            let cfg = crate::config::Config::load(data_dir).expect("config loads");
+            assert_eq!(cfg.permission_mode.as_deref(), Some("smart"));
+            let lines = run(&mut s, &sess, &tx, "/approvals allow");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("approval mode: allow_all (saved for new sessions)")),
+                "{lines:?}"
+            );
+            let lines = run(&mut s, &sess, &tx, "/approvals bogus");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("usage: /approvals [ask|smart|allow]")),
+                "{lines:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn verbose_cycles_focus_remembers_and_persists() {
+        let (mut s, sess, tx) = fixture("verbose-cycle");
+        with_scratch_dirs("verbose", false, |data_dir, _| {
+            // Bare cycles off -> new -> all -> verbose from the default all.
+            let lines = run(&mut s, &sess, &tx, "/verbose");
+            assert!(
+                lines.iter().any(|l| l.contains("tool progress: verbose")),
+                "{lines:?}"
+            );
+            let lines = run(&mut s, &sess, &tx, "/verbose new");
+            assert!(
+                lines.iter().any(|l| l.contains("tool progress: new")),
+                "{lines:?}"
+            );
+            // Focus snaps to off and remembers new; focus off restores it.
+            let lines = run(&mut s, &sess, &tx, "/verbose focus on");
+            assert!(s.verbose.focus, "focus must be on");
+            assert_eq!(s.verbose.mode, verbose::ToolProgress::Off);
+            assert!(lines.iter().any(|l| l.contains("focus on")), "{lines:?}");
+            assert_eq!(s.verbose.focus_badge(), Some("◉ focus"));
+            let lines = run(&mut s, &sess, &tx, "/verbose focus off");
+            assert!(!s.verbose.focus, "focus must be off");
+            assert_eq!(s.verbose.mode, verbose::ToolProgress::New);
+            assert!(lines.iter().any(|l| l.contains("focus off")), "{lines:?}");
+            let lines = run(&mut s, &sess, &tx, "/verbose density compact");
+            assert!(
+                lines.iter().any(|l| l.contains("density: compact")),
+                "{lines:?}"
+            );
+            let lines = run(&mut s, &sess, &tx, "/verbose bogus");
+            assert!(
+                lines.iter().any(|l| l.contains("usage: /verbose")),
+                "{lines:?}"
+            );
+            // The last setting round-tripped to [tui] in the scratch config.
+            let cfg = crate::config::Config::load(data_dir).expect("config loads");
+            let tui = cfg.tui.expect("[tui] must exist");
+            assert_eq!(tui.tool_progress.as_deref(), Some("new"));
+            assert_eq!(tui.density.as_deref(), Some("compact"));
+            assert_eq!(tui.focus, Some(false));
+        });
+    }
+
+    #[test]
+    fn verbose_focus_turn_ends_with_a_recovery_line() {
+        let (mut s, _sess, _tx) = fixture("verbose-recovery");
+        s.ready = true;
+        s.verbose.focus_on();
+        assert!(s.begin_turn("do the thing".to_string()));
+        s.blocks.push(TranscriptBlock {
+            kind: BlockKind::ToolCall {
+                name: "shell".to_string(),
+                args: "ls".to_string(),
+                ok: Some(true),
+                call_id: "call_1".to_string(),
+                started: None,
+                duration: None,
+                error: None,
+                expanded: false,
+                output: Vec::new(),
+            },
+        });
+        s.blocks.push(TranscriptBlock {
+            kind: BlockKind::ToolCall {
+                name: "read_file".to_string(),
+                args: "x".to_string(),
+                ok: Some(true),
+                call_id: "call_2".to_string(),
+                started: None,
+                duration: None,
+                error: None,
+                expanded: false,
+                output: Vec::new(),
+            },
+        });
+        s.on_turn_complete(true);
+        let last = match s.blocks.last() {
+            Some(TranscriptBlock {
+                kind: BlockKind::Status(text),
+                ..
+            }) => text.clone(),
+            other => panic!("expected a trailing status block, got {other:?}"),
+        };
+        assert_eq!(last, "⋯ 2 tool lines hidden · /verbose focus off to show");
+    }
+
+    #[test]
+    fn tools_list_disable_and_enable_round_trip_through_dispatch() {
+        let (mut s, sess, tx) = fixture("tools-manage");
+        let lines = run(&mut s, &sess, &tx, "/tools list");
+        assert!(lines.iter().any(|l| l.contains("tool(s)")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.trim() == "shell"), "{lines:?}");
+        let lines = run(&mut s, &sess, &tx, "/tools disable shell");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("disabled for this session") && l.contains("shell")),
+            "{lines:?}"
+        );
+        assert_eq!(sess.session_disabled_tools(), vec!["shell".to_string()]);
+        let (reg, _) = sess.build_tool_registry();
+        assert!(
+            !reg.names().iter().any(|n| n == "shell"),
+            "disabled shell must leave the registry"
+        );
+        let lines = run(&mut s, &sess, &tx, "/tools list");
+        assert!(
+            lines.iter().any(|l| l.contains("shell (disabled)")),
+            "{lines:?}"
+        );
+        let lines = run(&mut s, &sess, &tx, "/tools disable nope");
+        assert!(
+            lines.iter().any(|l| l.contains("unknown tool(s): nope")),
+            "{lines:?}"
+        );
+        let lines = run(&mut s, &sess, &tx, "/tools enable shell");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("re-enabled for this session") && l.contains("shell")),
+            "{lines:?}"
+        );
+        assert!(sess.session_disabled_tools().is_empty());
+        let (reg, _) = sess.build_tool_registry();
+        assert!(
+            reg.names().iter().any(|n| n == "shell"),
+            "re-enabled shell must return to the registry"
+        );
+        // Bare /tools opens the panel, with disabled tools listed marked.
+        let _ = run(&mut s, &sess, &tx, "/tools disable shell");
+        handle_slash(&mut s, &sess, "/tools", &tx);
+        let panel = s.panel.as_ref().expect("panel must open");
+        assert_eq!(panel.kind, PanelKind::Tools);
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|r| r.label == "shell" && r.detail == "disabled this session"),
+            "panel must mark the disabled tool: {:?}",
+            panel.rows
+        );
+    }
+
+    /// The id of a timeline row in `/History` output, by kind and name.
+    fn history_id(lines: &[String], kind: &str, name: &str) -> Option<usize> {
+        lines.iter().find_map(|l| {
+            let l = l.trim();
+            let rest = l.strip_prefix('[')?;
+            let (id, tail) = rest.split_once(']')?;
+            let tail = tail.trim();
+            if tail.starts_with(&format!("{kind} {name}")) {
+                id.parse().ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn history_lists_edits_and_deletes_a_skill_and_a_memory() {
+        let (mut s, sess, tx) = fixture("history-manage");
+        with_scratch_dirs("history", true, |_data_dir, skills_dir| {
+            let skills_dir = skills_dir.expect("skills dir");
+            // One user skill under the injected root: edit and delete act
+            // on this file only, never on a real installed skill.
+            let skill_dir = skills_dir.join("phase3-test-skill");
+            std::fs::create_dir_all(&skill_dir).expect("skill dir");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\nname: phase3-test-skill\ndescription: first draft\n---\n\nbody\n",
+            )
+            .expect("SKILL.md");
+            // One memory in the fixture session's own namespace.
+            let namespace = sess.effective_namespace();
+            let mem = sess.memory.clone().expect("memory backend");
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            mem.write(
+                &sess.policy_snapshot_caps(),
+                pantheon_memory::Proposal {
+                    layer: pantheon_memory::LayerKind::Agent,
+                    namespace: namespace.clone(),
+                    key: "phase3-fact".to_string(),
+                    value: "original value".to_string(),
+                    provenance: pantheon_memory::Provenance {
+                        source: "test".to_string(),
+                        origin: "user".to_string(),
+                        trust: pantheon_api::provenance::TrustTier::User,
+                        recorded_at_ms: now_ms,
+                    },
+                },
+                4096,
+            )
+            .expect("memory write");
+            // Bare /History opens the overlay panel.
+            handle_slash(&mut s, &sess, "/History", &tx);
+            let panel = s.panel.take().expect("history panel must open");
+            assert_eq!(panel.kind, PanelKind::History);
+            assert!(
+                panel
+                    .rows
+                    .iter()
+                    .any(|r| r.label.contains("phase3-test-skill")),
+                "panel must list the test skill: {:?}",
+                panel.rows
+            );
+            assert!(
+                panel.rows.iter().any(|r| r.label.contains("phase3-fact")),
+                "panel must list the test memory: {:?}",
+                panel.rows
+            );
+            let lines = run(&mut s, &sess, &tx, "/History list");
+            let skill_id =
+                history_id(&lines, "skill", "phase3-test-skill").expect("skill id in list output");
+            let mem_id =
+                history_id(&lines, "memory", "phase3-fact").expect("memory id in list output");
+            let lines = run(
+                &mut s,
+                &sess,
+                &tx,
+                &format!("/History edit {skill_id} second draft"),
+            );
+            assert!(
+                lines.iter().any(|l| l.contains("description updated")),
+                "{lines:?}"
+            );
+            let raw = std::fs::read_to_string(skill_dir.join("SKILL.md")).expect("SKILL.md");
+            assert!(raw.contains("description: second draft"), "{raw}");
+            let lines = run(
+                &mut s,
+                &sess,
+                &tx,
+                &format!("/History edit {mem_id} rewritten value"),
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("memory 'phase3-fact' updated")),
+                "{lines:?}"
+            );
+            let rows = mem.list_agent(&namespace).expect("list memories");
+            assert!(
+                rows.iter()
+                    .any(|(k, v)| k == "phase3-fact" && v == "rewritten value"),
+                "memory edit must rewrite the value: {rows:?}"
+            );
+            let lines = run(&mut s, &sess, &tx, &format!("/History delete {mem_id}"));
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("deleted memory 'phase3-fact'")),
+                "{lines:?}"
+            );
+            assert!(
+                mem.list_agent(&namespace)
+                    .expect("list memories")
+                    .iter()
+                    .all(|(k, _)| k != "phase3-fact"),
+                "memory delete must remove the row"
+            );
+            let lines = run(&mut s, &sess, &tx, &format!("/History delete {skill_id}"));
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("deleted skill 'phase3-test-skill'")),
+                "{lines:?}"
+            );
+            assert!(
+                !skill_dir.exists(),
+                "skill delete must remove the directory"
+            );
+            let lines = run(&mut s, &sess, &tx, "/History delete 9999");
+            assert!(
+                lines.iter().any(|l| l.contains("no history entry 9999")),
+                "{lines:?}"
+            );
+        });
+    }
+
     #[test]
     fn bare_only_commands_with_args_print_usage() {
         let (mut s, sess, tx) = fixture("bare-only");
         for (cmd, want) in [
-            ("/mcp bogus", "usage: /mcp [reload]"),
-            ("/tools bogus", "usage: /tools [reload]"),
+            ("/mcp bogus", "CLI only"),
+            (
+                "/tools bogus",
+                "usage: /tools [list|disable|enable] [name...]",
+            ),
             ("/sessions extra", "/sessions takes no arguments"),
             ("/clear extra", "/clear takes no arguments"),
             ("/oauth", "usage: /oauth"),
@@ -24677,6 +26812,85 @@ mod slash_dispatch_tests {
             catalog, registered,
             "/help and the command registry must list the same commands"
         );
+    }
+
+    /// Phase 4 dispatch: the new slash surfaces answer through
+    /// `handle_slash` without a model, a panel, or a network call.
+    /// Read-only by design here: `/reload` (bare) would load the real
+    /// `.env` into the test process, and `/skills list` would seed
+    /// bundled skills into the real data dir, so those stay in the
+    /// module tests on scratch dirs.
+    #[test]
+    fn phase_four_commands_answer_without_a_model() {
+        let (mut s, sess, tx) = fixture("phase-four");
+        for (cmd, want) in [
+            ("/mcp", "CLI only"),
+            ("/mcp reload", "CLI only"),
+            ("/memory", "no pending lesson proposals"),
+            ("/skills pending", "no pending skill proposals"),
+            ("/browser status", "no instance attached"),
+            ("/reload mcp", "invalidates the prompt cache"),
+            ("/tools reload", "reload moved to /reload"),
+        ] {
+            let lines = run(&mut s, &sess, &tx, cmd);
+            assert!(
+                lines.iter().any(|l| l.contains(want)),
+                "{cmd}: expected {want:?} in {lines:?}"
+            );
+        }
+        // `/reload skills` re-scans on the scratch session: zero skill
+        // tools there, and the count line says so.
+        let lines = run(&mut s, &sess, &tx, "/reload skills");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("re-scanned the skills folders")),
+            "/reload skills: {lines:?}"
+        );
+    }
+
+    /// Phase 5 dispatch: the new slash surfaces answer without a model,
+    /// a panel, or a network call. Read-only by design here: `/cron
+    /// list` would read the operator's real schedule store, `/kanban`
+    /// verbs would open (and create) the real collaboration database,
+    /// `/plan` starts a turn, and `/update` would hit the network, so
+    /// those stay in the module tests on scratch dirs.
+    #[test]
+    fn phase_five_commands_answer_without_a_model() {
+        let (mut s, sess, tx) = fixture("phase-five");
+        for (cmd, want) in [
+            ("/sethome", "not available yet"),
+            ("/sethome extra", "takes no arguments"),
+            ("/profile", "no agent profile attached"),
+            ("/profile extra", "takes no arguments"),
+            ("/cron bogus", "usage: /cron"),
+            ("/cron pause", "usage: /cron pause <id>"),
+            ("/kanban bogus", "usage: /kanban"),
+            ("/kanban show", "usage: /kanban show <id>"),
+            ("/update --bogus", "usage: /update"),
+            ("/update --version", "--version needs a tag"),
+        ] {
+            let lines = run(&mut s, &sess, &tx, cmd);
+            assert!(
+                lines.iter().any(|l| l.contains(want)),
+                "{cmd}: expected {want:?} in {lines:?}"
+            );
+        }
+        // `/update --rollback` and `--version TAG` point at the CLI
+        // instead of replacing the running binary.
+        for (cmd, want) in [
+            ("/update --rollback", "pantheon update --rollback"),
+            (
+                "/update --version v9.9.9",
+                "pantheon update --version v9.9.9",
+            ),
+        ] {
+            let lines = run(&mut s, &sess, &tx, cmd);
+            assert!(
+                lines.iter().any(|l| l.contains(want)),
+                "{cmd}: expected {want:?} in {lines:?}"
+            );
+        }
     }
 
     /// `/clear-context` used to answer when typed while appearing in neither
@@ -28031,6 +30245,7 @@ mod agent_note_tests {
                         spawned_ms: super::bg::now_ms(),
                         finished_ms: None,
                         child_run_id: None,
+                        brief: "read lib.rs and list the call sites".into(),
                     },
                     SwarmAgent {
                         name: "coder".into(),
@@ -28038,6 +30253,7 @@ mod agent_note_tests {
                         spawned_ms: 0,
                         finished_ms: Some(65_000),
                         child_run_id: Some("child-1".into()),
+                        brief: String::new(),
                     },
                 ],
             },
@@ -28045,6 +30261,10 @@ mod agent_note_tests {
         let text = render_block_text(&block);
         assert!(text.contains("researcher · 0s · running"), "{text}");
         assert!(text.contains("coder · 1m05s · done"), "{text}");
+        assert!(
+            text.contains("read lib.rs and list the call sites"),
+            "swarm row shows the brief verbatim: {text}"
+        );
     }
 
     #[test]
@@ -28060,6 +30280,7 @@ mod agent_note_tests {
                 parent_run_id: "r1".into(),
                 spawned_ms: 0,
                 finished_ms: None,
+                brief: String::new(),
             });
         }
         s.subagents.push(activity::SubAgentRecord {
@@ -28068,6 +30289,7 @@ mod agent_note_tests {
             parent_run_id: "r1".into(),
             spawned_ms: 0,
             finished_ms: Some(1),
+            brief: String::new(),
         });
         s.sync_activity();
         let lines = render_left_text(&mut s);
@@ -28419,6 +30641,79 @@ mod skills_panel_tabs_tests {
     fn short_descriptions_stay_on_one_line_with_no_ellipsis() {
         assert_eq!(skill_desc_lines("a short skill", 20), vec!["a short skill"]);
         assert!(skill_desc_lines("", 20).is_empty());
+    }
+
+    #[test]
+    fn the_inspector_is_drawn_under_the_list() {
+        let mut p = panel();
+        p.rows[0].detail = "[bundled] reviews the diff before shipping".to_string();
+        p.rows[0].note = "Ideal State - section is missing".to_string();
+        p.status = "Esc closes".to_string();
+        let text = render_panel_at(p, 60, 16).join("\n");
+        assert!(
+            text.contains("reviews the diff"),
+            "description drawn:\n{text}"
+        );
+        assert!(text.contains("section is missing"), "lint drawn:\n{text}");
+        assert!(text.contains("Esc closes"), "footer still drawn:\n{text}");
+    }
+
+    #[test]
+    fn picker_window_always_contains_the_selection() {
+        for sel in 0..30 {
+            let (start, end) = picker_window(sel, 30, 8);
+            assert!(start <= sel && sel < end, "sel {sel} in {start}..{end}");
+            assert_eq!(end - start, 8);
+        }
+        assert_eq!(picker_window(0, 3, 8), (0, 3));
+        assert_eq!(picker_window(9, 0, 8), (0, 0));
+    }
+
+    #[test]
+    fn splash_without_a_model_says_what_to_do() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let s = TuiState::new(
+            "test-session".to_string(),
+            "no model configured".to_string(),
+            0,
+        );
+        let backend = TestBackend::new(100, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_splash(f, f.area(), &s)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("/model"), "CTA drawn:\n{text}");
+    }
+
+    #[test]
+    fn tiny_splash_still_draws_the_composer() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut s = TuiState::new("test-session".to_string(), "test-model".to_string(), 0);
+        s.set_composer_text("hello".to_string());
+        let backend = TestBackend::new(24, 8);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_splash(f, f.area(), &s)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("PANTHEON"), "{text}");
+        assert!(
+            text.contains("hello"),
+            "draft visible under 30 cols:\n{text}"
+        );
     }
 
     fn render_panel_at(panel: PanelState, width: u16, height: u16) -> Vec<String> {

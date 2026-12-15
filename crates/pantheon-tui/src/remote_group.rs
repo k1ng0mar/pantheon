@@ -31,6 +31,11 @@ pub mod swarm {
         pub n: usize,
         pub task: String,
         pub roles: Vec<String>,
+        /// True when the caller named profiles (`--roles`, `--profiles`,
+        /// or `--profile`). False means no profiles were given: the
+        /// swarm runs as anonymous subagents and the roles are just
+        /// `agent-1..N` labels, not profile names to resolve.
+        pub roles_given: bool,
         pub delivery: Option<String>,
         /// Give each agent its own git worktree so concurrent-ish edits do
         /// not collide in one checkout. Requires a git repository.
@@ -176,9 +181,14 @@ pub mod swarm {
 
     /// Parse a full argv into a `SpawnSpec`. Pure: returns `Err` messages,
     /// never calls `process::exit` - the CLI maps `Err` to exit 2.
+    ///
+    /// Roles are agent-profile names. With no `--roles` / `--profiles` /
+    /// `--profile` given, the swarm runs as anonymous subagents
+    /// (`roles_given` is false and the roles are just `agent-1..N`
+    /// labels); a role list must name declared profiles, one per agent.
     pub fn parse_swarm_spawn(args: &[String]) -> Result<SpawnSpec, String> {
         let n_str = args.get(2).ok_or_else(|| {
-            "usage: pantheon swarm <N> \"<task>\" [--roles a,b] [--delivery telegram]".to_string()
+            "usage: pantheon swarm <N> \"<task>\" [--profiles a,b] [--profile a] [--delivery telegram]".to_string()
         })?;
         let n: usize = n_str
             .parse()
@@ -192,20 +202,31 @@ pub mod swarm {
 
         let rest = &args[3..];
         let mut task_parts: Vec<String> = Vec::new();
-        let mut role_value: Option<String> = None;
+        // One list, in argv order: `--roles` / `--profiles` extend it with
+        // their comma-separated values, `--profile` pushes one name. A
+        // second accumulator would silently reorder mixed flags.
+        let mut roles: Vec<String> = Vec::new();
+        let mut roles_given = false;
         let mut delivery: Option<String> = None;
         let mut worktree = false;
         let mut keep_worktrees = false;
         let mut i = 0;
         while i < rest.len() {
-            match rest[i].as_str() {
+            // `--flag=value` and `--flag value` are both accepted, so the
+            // CLI matches the TUI parser.
+            let (arg, inline) = match rest[i].split_once('=') {
+                Some((a, v)) if a.starts_with("--") => (a.to_string(), Some(v.to_string())),
+                _ => (rest[i].clone(), None),
+            };
+            match arg.as_str() {
                 "--delivery" => {
-                    i += 1;
-                    match rest.get(i) {
-                        Some(v) if !v.starts_with("--") => {
-                            delivery = Some(v.clone());
-                        }
-                        _ => {
+                    let v = inline.or_else(|| {
+                        i += 1;
+                        rest.get(i).filter(|v| !v.starts_with("--")).cloned()
+                    });
+                    match v {
+                        Some(v) => delivery = Some(v),
+                        None => {
                             return Err(
                                 "error: --delivery needs a target, e.g. --delivery telegram"
                                     .to_string(),
@@ -215,26 +236,54 @@ pub mod swarm {
                 }
                 "--worktree" => worktree = true,
                 "--keep-worktrees" => keep_worktrees = true,
-                // `--roles` takes exactly one comma-separated value, so flags
-                // may come before or after the task:
+                // `--roles` / `--profiles` take exactly one comma-separated
+                // value, so flags may come before or after the task:
                 // `swarm 5 --roles a,b "task"` and `swarm 5 "task" --roles a,b`
                 // both parse. A multi-token form would be ambiguous with the
-                // task, so it is not accepted.
-                "--roles" => {
-                    i += 1;
-                    match rest.get(i) {
-                        Some(v) if !v.starts_with("--") => {
-                            role_value = Some(v.clone());
+                // task, so it is not accepted. `--profile <name>` is the
+                // repeatable single-name form and appends to the same list.
+                "--roles" | "--profiles" => {
+                    roles_given = true;
+                    let v = inline.or_else(|| {
+                        i += 1;
+                        rest.get(i).filter(|v| !v.starts_with("--")).cloned()
+                    });
+                    match v {
+                        Some(v) => {
+                            roles.extend(
+                                v.split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                            );
                         }
-                        _ => {
+                        None => {
+                            return Err(format!(
+                                "error: {arg} needs one comma-separated role list, e.g. {arg} researcher,critic"
+                            ));
+                        }
+                    }
+                }
+                "--profile" => {
+                    roles_given = true;
+                    let v = inline.or_else(|| {
+                        i += 1;
+                        rest.get(i).filter(|v| !v.starts_with("--")).cloned()
+                    });
+                    match v {
+                        Some(v) => roles.push(v),
+                        None => {
                             return Err(
-                                "error: --roles needs one comma-separated role list, e.g. --roles researcher,critic".to_string(),
+                                "error: --profile needs a profile name, e.g. --profile nyx"
+                                    .to_string(),
                             );
                         }
                     }
                 }
                 s if s.starts_with("--") => {
-                    return Err(format!("unknown flag: {s}"));
+                    return Err(format!(
+                        "unknown flag: {s} (profile names are values, not flags: use --profiles nyx,zeus,athena, or repeat --profile <name>)"
+                    ));
                 }
                 _ => {
                     task_parts.push(rest[i].clone());
@@ -254,29 +303,23 @@ pub mod swarm {
             );
         }
 
-        let roles = if role_value.is_none() {
+        let roles = if !roles_given {
             (1..=n).map(|k| format!("agent-{k}")).collect()
         } else {
-            let parsed: Vec<String> = role_value
-                .as_deref()
-                .unwrap_or("")
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parsed.len() != n {
+            if roles.len() != n {
                 return Err(format!(
                     "error: --roles gave {} role(s) but the swarm has {n} agent(s); pass one role per agent",
-                    parsed.len()
+                    roles.len()
                 ));
             }
-            parsed
+            roles
         };
 
         Ok(SpawnSpec {
             n,
             task,
             roles,
+            roles_given,
             delivery,
             worktree,
             keep_worktrees,
@@ -312,15 +355,24 @@ pub mod swarm {
         Ok(out)
     }
 
+    /// One swarm agent's turn: an optional profile (`None` = anonymous
+    /// subagent), the run id, and the task text.
+    type SwarmTurnFn<'a> =
+        dyn Fn(Option<&EffectiveProfile>, &str, &str) -> Result<String, String> + 'a;
+
     /// Run the whole swarm: write the manifest as `"running"`, drive each
     /// agent's turn sequentially via `run_turn(profile, run_id, task)`, then
     /// update the manifest to the aggregate status and return the outcomes.
-    /// Never calls `process::exit`.
+    /// Never calls `process::exit`. A `None` profile runs that agent's
+    /// turn anonymous, as a subagent with no profile attached. Turns run
+    /// once per agent, in agent order: callers that pair turns with
+    /// per-agent state by invocation order (e.g. worktrees) rely on this,
+    /// so do not parallelize the loop without changing those callers.
     pub fn run_swarm_spawn(
         data_dir: &Path,
         spec: &SpawnSpec,
-        profiles: &[EffectiveProfile],
-        run_turn: &dyn Fn(&EffectiveProfile, &str, &str) -> Result<String, String>,
+        profiles: &[Option<EffectiveProfile>],
+        run_turn: &SwarmTurnFn<'_>,
     ) -> Result<Vec<AgentOutcome>, String> {
         if profiles.len() != spec.n {
             return Err(format!(
@@ -360,7 +412,7 @@ pub mod swarm {
 
         let mut outcomes = Vec::with_capacity(spec.n);
         for (agent, profile) in rec.agents.iter().zip(profiles.iter()) {
-            let result = run_turn(profile, &agent.run_id, &spec.task);
+            let result = run_turn(profile.as_ref(), &agent.run_id, &spec.task);
             outcomes.push(AgentOutcome {
                 label: agent.label.clone(),
                 role: agent.role.clone(),
@@ -390,7 +442,7 @@ pub mod swarm {
     pub fn run_code_swarm(
         data_dir: &Path,
         spec: &SpawnSpec,
-        profiles: &[EffectiveProfile],
+        profiles: &[Option<EffectiveProfile>],
     ) -> Result<Vec<AgentOutcome>, String> {
         if !spec.worktree {
             return run_swarm_spawn(data_dir, spec, profiles, &|p, run_id, task| {
@@ -414,10 +466,12 @@ pub mod swarm {
             paths.push(wt.path);
         }
 
+        // Turns run sequentially in agent order, so a plain counter pairs
+        // each turn with the worktree made for its role.
+        let next = std::cell::Cell::new(0usize);
         let result = run_swarm_spawn(data_dir, spec, profiles, &|p, run_id, task| {
-            let idx = p_index(profiles, p)
-                .unwrap_or(0)
-                .min(paths.len().saturating_sub(1));
+            let idx = next.get().min(paths.len().saturating_sub(1));
+            next.set(idx + 1);
             let root = paths.get(idx).map(|p| p.as_path());
             swarm_turn(data_dir, p, run_id, task, root)
         });
@@ -432,12 +486,6 @@ pub mod swarm {
             cleanup_worktrees(&manager, &paths);
         }
         result
-    }
-
-    /// `run_swarm_spawn` zips agents to profiles by index; recover that index
-    /// by identity so each turn gets the worktree made for its role.
-    fn p_index(profiles: &[EffectiveProfile], target: &EffectiveProfile) -> Option<usize> {
-        profiles.iter().position(|p| std::ptr::eq(p, target))
     }
 
     fn cleanup_worktrees(
@@ -523,9 +571,13 @@ pub mod swarm {
     /// requested, otherwise the process cwd. Setting it before the turn
     /// rebinds every confined file tool to that tree: the model cannot reach
     /// a sibling agent's work through `read_file`, `grep`, or `edit_file`.
+    ///
+    /// `profile` is `None` for an anonymous subagent turn: no agent
+    /// profile is attached and no profile is invented. A `Some` profile
+    /// runs the turn under that declared profile.
     fn swarm_turn(
         data_dir: &Path,
-        profile: &EffectiveProfile,
+        profile: Option<&EffectiveProfile>,
         run_id: &str,
         task: &str,
         workspace: Option<&Path>,
@@ -542,25 +594,27 @@ pub mod swarm {
         )
         .map_err(|e| format!("open session: {e}"))?;
         crate::config::apply_session_config(&session, file_cfg.as_ref());
-        // The profile resolved again here: resolve_swarm_profiles already
-        // validated every role, so a config that vanished in between is a
-        // hard error rather than an anonymous turn.
-        let cfg =
-            file_cfg.ok_or_else(|| "no config found to resolve the agent profile".to_string())?;
-        let reg = cfg
-            .profile_registry()
-            .map_err(pantheon_runtime::profile_err)
+        if let Some(profile) = profile {
+            // The profile resolved again here: resolve_swarm_profiles already
+            // validated every role, so a config that vanished in between is a
+            // hard error rather than an anonymous turn.
+            let cfg = file_cfg
+                .ok_or_else(|| "no config found to resolve the agent profile".to_string())?;
+            let reg = cfg
+                .profile_registry()
+                .map_err(pantheon_runtime::profile_err)
+                .map_err(|e| e.to_string())?;
+            let agent = pantheon_runtime::AgentRuntime::new(
+                session.supervisor.clone(),
+                reg,
+                profile.clone(),
+                data_dir,
+            )
             .map_err(|e| e.to_string())?;
-        let agent = pantheon_runtime::AgentRuntime::new(
-            session.supervisor.clone(),
-            reg,
-            profile.clone(),
-            data_dir,
-        )
-        .map_err(|e| e.to_string())?;
-        session
-            .with_agent(agent)
-            .map_err(|e| format!("attach agent: {e}"))?;
+            session
+                .with_agent(agent)
+                .map_err(|e| format!("attach agent: {e}"))?;
+        }
         if let Some(root) = workspace {
             session
                 .set_workspace_root(root)
@@ -573,15 +627,52 @@ pub mod swarm {
         Ok(crate::terminal::outcome_text(&outcome))
     }
 
+    /// Preflight: every agent needs a provider source - its profile's
+    /// pinned provider, the configured default, or a fallback - the
+    /// same emptiness the provider chain refuses on
+    /// (`PROVIDER_NOT_CONFIGURED`), checked before the manifest and
+    /// the first ledger row exist.
+    pub fn swarm_provider_preflight(
+        data_dir: &Path,
+        profiles: &[Option<EffectiveProfile>],
+    ) -> Result<(), String> {
+        let cfg = crate::config::Config::load_or_report(data_dir);
+        let policy = crate::config::build_model_policy(cfg.as_ref(), None, None);
+        let shared = !policy.default.provider.trim().is_empty()
+            || policy
+                .fallbacks
+                .fallbacks
+                .iter()
+                .any(|f| !f.provider.trim().is_empty());
+        if shared {
+            return Ok(());
+        }
+        let unserved = profiles.iter().any(|p| {
+            p.as_ref()
+                .and_then(|profile| profile.provider.value.as_deref())
+                .is_none_or(|provider| provider.trim().is_empty())
+        });
+        if unserved {
+            return Err(
+                "swarm: no provider or model is configured; run `pantheon setup`                  to choose a provider and model before spawning a swarm"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn cmd_swarm(args: &[String], data_dir: &Path) {
         if args.get(2).map(String::as_str) == Some("--help")
             || args.get(2).map(String::as_str) == Some("-h")
         {
             eprintln!(
-                "usage: pantheon swarm <N> \"<task>\" [--roles a,b] [--delivery telegram|discord] [--worktree] [--keep-worktrees]"
+                "usage: pantheon swarm <N> \"<task>\" [--profiles a,b] [--profile a] [--delivery telegram|discord] [--worktree] [--keep-worktrees]"
             );
             eprintln!("       pantheon swarm status [<swarm_id>]");
             eprintln!("       pantheon swarm list");
+            eprintln!("  with no --roles/--profiles/--profile, the N agents run as");
+            eprintln!("  anonymous subagents; with roles, each role must name a");
+            eprintln!("  declared [agents.<name>] profile, one per agent.");
             eprintln!("  --worktree:       give each agent a private git worktree, bound as its workspace");
             eprintln!(
                 "  --keep-worktrees: keep those worktrees after the swarm (default: remove them)"
@@ -590,7 +681,7 @@ pub mod swarm {
         }
         if args.len() < 3 {
             eprintln!(
-                "usage: pantheon swarm <N> \"<task>\" [--roles a,b] [--delivery telegram|discord] [--worktree] [--keep-worktrees]"
+                "usage: pantheon swarm <N> \"<task>\" [--profiles a,b] [--profile a] [--delivery telegram|discord] [--worktree] [--keep-worktrees]"
             );
             eprintln!("       pantheon swarm status [<swarm_id>]");
             eprintln!("       pantheon swarm list");
@@ -622,13 +713,29 @@ pub mod swarm {
                     );
                     std::process::exit(2);
                 }
-                let profiles = match resolve_swarm_profiles(data_dir, &spec.roles) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        std::process::exit(2);
+                // No roles named: anonymous subagents, no profiles to
+                // resolve and no profile invented. Roles named: each one
+                // must be declared, one per agent.
+                let profiles: Vec<Option<EffectiveProfile>> = if spec.roles_given {
+                    match resolve_swarm_profiles(data_dir, &spec.roles) {
+                        Ok(p) => p.into_iter().map(Some).collect(),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(2);
+                        }
                     }
+                } else {
+                    vec![None; spec.n]
                 };
+                // Refuse before any manifest or ledger write when no
+                // agent could run: an unconfigured install used to
+                // spawn N runs that each failed PROVIDER_NOT_CONFIGURED,
+                // fabricating failed history for a swarm that never
+                // executed. The refusal precedes the first write.
+                if let Err(e) = swarm_provider_preflight(data_dir, &profiles) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
                 let outcomes = match run_code_swarm(data_dir, &spec, &profiles) {
                     Ok(o) => o,
                     Err(e) => {
@@ -826,6 +933,116 @@ pub mod swarm {
             let s = parse_swarm_spawn(&args).expect("parses");
             assert!(!s.worktree, "a plain swarm still shares one checkout");
             assert!(!s.keep_worktrees);
+        }
+
+        /// No roles named: the swarm runs as anonymous subagents, so
+        /// parsing must not demand declared profiles. The roles are just
+        /// `agent-1..N` labels until a role flag is given.
+        #[test]
+        fn no_roles_means_anonymous_subagents_not_a_missing_profile() {
+            let s = parse_swarm_spawn(&spawn_argv(&["3", "search for bugs"])).expect("parses");
+            assert!(!s.roles_given);
+            assert_eq!(s.roles, vec!["agent-1", "agent-2", "agent-3"]);
+            assert_eq!(s.task, "search for bugs");
+        }
+
+        #[test]
+        fn profiles_flag_is_an_alias_for_roles_and_profile_repeats() {
+            let s = parse_swarm_spawn(&spawn_argv(&[
+                "3",
+                "search for bugs",
+                "--profiles",
+                "nyx,zeus,athena",
+            ]))
+            .expect("parses");
+            assert!(s.roles_given);
+            assert_eq!(s.roles, vec!["nyx", "zeus", "athena"]);
+            let s = parse_swarm_spawn(&spawn_argv(&[
+                "3",
+                "search for bugs",
+                "--profile",
+                "nyx",
+                "--profile",
+                "zeus",
+                "--profile",
+                "athena",
+            ]))
+            .expect("parses");
+            assert!(s.roles_given);
+            assert_eq!(s.roles, vec!["nyx", "zeus", "athena"]);
+        }
+
+        #[test]
+        fn role_count_mismatch_still_errors() {
+            let err = parse_swarm_spawn(&spawn_argv(&[
+                "3",
+                "search for bugs",
+                "--roles",
+                "nyx,zeus",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("2 role(s) but the swarm has 3"), "{err}");
+        }
+
+        /// `--nyx zeus athena` is not a flag: profile names are values,
+        /// never flag names. The refusal must point at `--profiles`, not
+        /// just name the unknown flag.
+        #[test]
+        fn bare_profile_names_are_not_flags() {
+            let err = parse_swarm_spawn(&spawn_argv(&[
+                "3",
+                "search for bugs",
+                "--nyx",
+                "zeus",
+                "athena",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("unknown flag: --nyx"), "{err}");
+            assert!(err.contains("--profiles nyx,zeus,athena"), "{err}");
+        }
+
+        /// `--flag=value` parses the same as `--flag value`, matching the
+        /// TUI parser.
+        #[test]
+        fn equals_form_parses_like_space_form() {
+            let s = parse_swarm_spawn(&spawn_argv(&["2", "search for bugs", "--roles=nyx,zeus"]))
+                .expect("parses");
+            assert_eq!(s.roles, vec!["nyx", "zeus"]);
+            let s = parse_swarm_spawn(&spawn_argv(&[
+                "2",
+                "search for bugs",
+                "--profile=nyx",
+                "--profile=zeus",
+            ]))
+            .expect("parses");
+            assert_eq!(s.roles, vec!["nyx", "zeus"]);
+        }
+
+        /// Repeated list flags accumulate, and mixed flags keep argv
+        /// order: the roles are positional, one per agent, so reordering
+        /// them would hand the wrong profile to the wrong agent.
+        #[test]
+        fn repeated_roles_accumulate_in_argv_order() {
+            let s = parse_swarm_spawn(&spawn_argv(&[
+                "4",
+                "search for bugs",
+                "--roles",
+                "nyx,zeus",
+                "--roles",
+                "athena,hera",
+            ]))
+            .expect("parses");
+            assert_eq!(s.roles, vec!["nyx", "zeus", "athena", "hera"]);
+            let s = parse_swarm_spawn(&spawn_argv(&[
+                "3",
+                "search for bugs",
+                "--profile",
+                "athena",
+                "--roles",
+                "nyx,zeus",
+            ]))
+            .expect("parses");
+            assert_eq!(s.roles, vec!["athena", "nyx", "zeus"]);
         }
 
         #[test]
@@ -1089,7 +1306,9 @@ pub mod swarm_remote {
             ApiErr::Unreachable(t) => state.add_status(format!(
                 "{what}: {backend} unreachable ({t}) - is `pantheon serve` running?"
             )),
-            ApiErr::Status(404, _) => state.add_status(format!("{what}: not found (404)")),
+            ApiErr::Status(404, _) => state.add_status(format!(
+                "{what}: not found (404) - the server on the [server] address is not a current Pantheon dashboard (stale or wrong server); start `pantheon serve` from this build or fix [server] host/port"
+            )),
             ApiErr::Status(code, body) => {
                 state.add_status(format!("{what}: server error {code}: {body}"));
             }
@@ -1170,11 +1389,30 @@ pub mod swarm_remote {
                         if list.is_empty() {
                             return Err("--profiles needs a comma-separated list".into());
                         }
-                        profiles = Some(list);
+                        profiles.get_or_insert_with(Vec::new).extend(list);
+                    }
+                    // repeatable single-name form: `--profile nyx --profile
+                    // zeus` means the same as `--profiles nyx,zeus`. A
+                    // bare `--nyx` is not a flag: profile names are values,
+                    // never flag names.
+                    "profile" => {
+                        let v = inline
+                            .map(str::to_string)
+                            .or_else(|| toks.next().map(str::to_string))
+                            .ok_or("--profile needs a profile name")?;
+                        let name = v.trim().to_string();
+                        if name.is_empty() || name.starts_with("--") {
+                            return Err("--profile needs a profile name".into());
+                        }
+                        profiles.get_or_insert_with(Vec::new).push(name);
                     }
                     "judge" => judge = true,
                     "no-judge" => judge = false,
-                    _ => return Err(format!("unknown flag --{key} ({USAGE})")),
+                    _ => {
+                        return Err(format!(
+                            "unknown flag --{key} ({USAGE}). To run the swarm as named agent profiles, use --profiles nyx,zeus,athena (or repeat --profile <name>); with no profiles it runs anonymous subagents."
+                        ));
+                    }
                 }
             } else if flags_started {
                 return Err(format!("task text must come before flags ({USAGE})"));
@@ -1187,7 +1425,13 @@ pub mod swarm_remote {
             return Err(USAGE.into());
         }
         if count.is_some() && profiles.is_some() {
-            return Err("pick --count or --profiles, not both".into());
+            let given = profiles.as_ref().map(Vec::len).unwrap_or(0);
+            let want = count.unwrap_or(0);
+            if given as u32 != want {
+                return Err(format!(
+                    "got {given} profile(s) for {want} agents; pass one profile per agent, or drop --count and let the profiles set the size"
+                ));
+            }
         }
         let mode = if profiles.is_some() {
             "profiles"
@@ -1866,6 +2110,83 @@ pub mod swarm_remote {
             assert_eq!(bare_task("swarm_20261205180000abcd status"), None);
             assert_eq!(bare_task("abc-123"), None);
         }
+
+        /// Swarm profile selection: named profiles are values, never flag
+        /// names. `/swarm search for bugs --profiles nyx,zeus,athena`
+        /// runs those profiles; with no profiles the swarm runs as
+        /// anonymous subagents.
+        #[test]
+        fn parse_spawn_profiles_comma_list_and_bare_task() {
+            let args = parse_spawn("search for bugs --profiles nyx,zeus,athena").expect("parses");
+            assert_eq!(args.task, "search for bugs");
+            assert_eq!(args.mode, "profiles");
+            assert_eq!(
+                args.profiles,
+                Some(vec![
+                    "nyx".to_string(),
+                    "zeus".to_string(),
+                    "athena".to_string()
+                ])
+            );
+            let bare = parse_spawn("search for bugs").expect("parses");
+            assert_eq!(bare.mode, "count");
+            assert_eq!(bare.profiles, None);
+            assert_eq!(bare.count, None);
+            let equals = parse_spawn("search for bugs --profiles=nyx,zeus").expect("parses");
+            assert_eq!(equals.mode, "profiles");
+            assert_eq!(
+                equals.profiles,
+                Some(vec!["nyx".to_string(), "zeus".to_string()])
+            );
+        }
+
+        /// A bare leading count with profiles is the CLI form
+        /// `/swarm 3 <task> --profiles a,b,c`: the count must agree with
+        /// the profiles, not fight them. A mismatch names the numbers
+        /// instead of blaming the user for combining flags.
+        #[test]
+        fn bare_count_with_profiles_must_agree() {
+            assert_eq!(
+                bare_task("3 search for bugs --profiles nyx,zeus,athena"),
+                Some("search for bugs --profiles nyx,zeus,athena --count 3".to_string())
+            );
+            let args = parse_spawn("search for bugs --profiles nyx,zeus,athena --count 3")
+                .expect("parses");
+            assert_eq!(args.mode, "profiles");
+            assert_eq!(args.count, Some(3));
+            let err = parse_spawn("search for bugs --profiles nyx,zeus --count 3").unwrap_err();
+            assert!(err.contains("2 profile(s) for 3 agents"), "{err}");
+        }
+
+        #[test]
+        fn parse_spawn_profile_flag_is_repeatable_and_combinable() {
+            let args = parse_spawn("search for bugs --profiles nyx,zeus --profile athena")
+                .expect("parses");
+            assert_eq!(args.mode, "profiles");
+            assert_eq!(
+                args.profiles,
+                Some(vec![
+                    "nyx".to_string(),
+                    "zeus".to_string(),
+                    "athena".to_string()
+                ])
+            );
+            let single =
+                parse_spawn("search for bugs --profile nyx --profile zeus").expect("parses");
+            assert_eq!(
+                single.profiles,
+                Some(vec!["nyx".to_string(), "zeus".to_string()])
+            );
+        }
+
+        #[test]
+        fn parse_spawn_bare_profile_flag_is_not_a_flag() {
+            // `--nyx zeus athena` looks plausible but profile names are
+            // values, not flags: the error must point at --profiles.
+            let err = parse_spawn("search for bugs --nyx zeus athena").unwrap_err();
+            assert!(err.contains("unknown flag --nyx"), "{err}");
+            assert!(err.contains("--profiles nyx,zeus,athena"), "{err}");
+        }
     }
 }
 
@@ -2157,7 +2478,10 @@ pub mod team_remote {
             )),
             ApiErr::Status(404, _) => match id {
                 Some(id) => state.add_status(format!("/team: no team '{id}'")),
-                None => state.add_status("/team: not found".into()),
+                None => state.add_status(
+                    "/team: not found (404) - the server on the [server] address is not a current Pantheon dashboard (stale or wrong server); start `pantheon serve` from this build or fix [server] host/port"
+                        .into(),
+                ),
             },
             ApiErr::Status(code, body) => {
                 state.add_status(format!("/team: dashboard error {code}: {body}"))
@@ -2542,7 +2866,7 @@ pub mod plugin_remote {
                 "{what}: dashboard unreachable ({t}) - is `pantheon serve` running?"
             )),
             ApiErr::Status(404, _) => state.add_status(format!(
-                "{what}: endpoint not found (404) - the dashboard plugin API has not landed yet"
+                "{what}: endpoint not found (404) - the server on the [server] address is not a current Pantheon dashboard (stale or wrong server); start `pantheon serve` from this build or fix [server] host/port"
             )),
             ApiErr::Status(code, body) => {
                 state.add_status(format!("{what}: server error {code}: {body}"));

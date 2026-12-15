@@ -214,9 +214,10 @@ pub enum SubAgentStatus {
     Done,
 }
 
-/// one delegated subagent. the task text is absent: the ledger's
-/// spawn/completion events don't carry it, and inventing step text would be
-/// fabrication
+/// one delegated subagent. the brief is the task as issued, verbatim
+/// from the spawn event; empty when the spawn was announced without
+/// one. lanes fall back to its first line so a working agent never
+/// renders blank.
 #[derive(Debug, Clone)]
 pub struct SubAgentRecord {
     pub name: String,
@@ -224,6 +225,7 @@ pub struct SubAgentRecord {
     pub parent_run_id: String,
     pub spawned_ms: u64,
     pub finished_ms: Option<u64>,
+    pub brief: String,
 }
 
 impl SubAgentRecord {
@@ -240,7 +242,12 @@ pub const MAX_SUBAGENTS: usize = 8;
 /// feed an `AgentSpawned` / `AgentMessage` event. duplicate signals for the
 /// same live delegation (engine and runtime both announce it) collapse into
 /// one record
-pub fn record_spawned(records: &mut Vec<SubAgentRecord>, parent_run_id: &str, agent: &str) {
+pub fn record_spawned(
+    records: &mut Vec<SubAgentRecord>,
+    parent_run_id: &str,
+    agent: &str,
+    task: &str,
+) {
     let name = agent.trim();
     if name.is_empty() {
         return;
@@ -257,6 +264,7 @@ pub fn record_spawned(records: &mut Vec<SubAgentRecord>, parent_run_id: &str, ag
         parent_run_id: parent_run_id.to_string(),
         spawned_ms: bg::now_ms(),
         finished_ms: None,
+        brief: task.to_string(),
     });
     while records.len() > MAX_SUBAGENTS {
         if let Some(i) = records
@@ -729,6 +737,7 @@ mod tests {
             parent_run_id: "test-session".to_string(),
             spawned_ms: 0,
             finished_ms: None,
+            brief: String::new(),
         });
         s.subagents.push(SubAgentRecord {
             name: "done-one".to_string(),
@@ -736,6 +745,7 @@ mod tests {
             parent_run_id: "test-session".to_string(),
             spawned_ms: 0,
             finished_ms: Some(1),
+            brief: String::new(),
         });
         let text = view_text(&s);
         assert!(text.contains("live-one"), "running agent missing: {text}");
@@ -837,6 +847,7 @@ mod tests {
             parent_run_id: "r1".into(),
             spawned_ms: crate::session::bg::now_ms(),
             finished_ms: None,
+            brief: String::new(),
         });
         s.blocks.push(TranscriptBlock {
             kind: BlockKind::AgentNote {

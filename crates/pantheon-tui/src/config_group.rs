@@ -74,6 +74,26 @@ pub mod config {
             })
             .unwrap_or_default();
         session.set_computer_config(computer);
+        // `[browser]` / `[websearch]` / `[mcp]` thread in here too, not
+        // only in the TUI startup path: headless `run`, gateway, scheduled
+        // and dashboard sessions built through this helper silently used
+        // the runtime defaults (gsd browser backend, default search
+        // provider, no MCP servers) whatever config.toml said.
+        session.set_browser_config(
+            cfg.and_then(|c| c.browser.clone())
+                .map(|s| resolve_browser_section(&s))
+                .unwrap_or_default(),
+        );
+        session.set_websearch_config(
+            cfg.and_then(|c| c.websearch.clone())
+                .map(|s| resolve_websearch_section(&s))
+                .unwrap_or_default(),
+        );
+        let declarations = pantheon_migration::read_mcp_declarations(session.supervisor.data_dir());
+        session.set_mcp_config(resolve_mcp_section(
+            cfg.and_then(|c| c.mcp.as_ref()),
+            &declarations,
+        ));
     }
 
     /// Whether a tool group is enabled in a loaded config. Used for
@@ -131,6 +151,22 @@ pub mod config {
         }
     }
 
+    /// `[agents.*]` profile registry: the profiles delegation targets
+    /// resolve through (`AgentRuntime::for_profile`). A config with no
+    /// `[agents]` tables installs nothing, and a broken registry is
+    /// ignored here rather than failing session startup: `doctor`
+    /// reports it, and delegation stays unavailable exactly as before.
+    pub fn apply_profile_registry(
+        session: &pantheon_runtime::session::Session,
+        cfg: Option<&Config>,
+    ) {
+        if let Some(cfg) = cfg {
+            if let Ok(reg) = cfg.profile_registry() {
+                session.set_profile_registry(reg);
+            }
+        }
+    }
+
     /// All three config wirings for a fresh turn-serving session, as one call:
     /// [tools] enablement, [budget] tiers, and the [delegation] section. Every
     /// `Session::new` that serves turns must call this before the first turn;
@@ -144,7 +180,11 @@ pub mod config {
         apply_tool_enablement(session, cfg);
         apply_budget_tiers(session, cfg);
         apply_delegation_section(session, cfg);
+        if let Some(cfg) = cfg {
+            session.set_swarm_section(cfg.swarm_section());
+        }
         apply_depth_directives(session, cfg);
+        apply_profile_registry(session, cfg);
     }
 
     /// `[model] depth_directives` (opt-in, default off). An explicit config
@@ -667,7 +707,27 @@ pub mod config {
             // for one process.
             if let Some(rt) = &cfg.runtime {
                 pantheon_runtime::capacity::configure(rt.max_concurrent_turns as usize);
+                pantheon_runtime::capacity::configure_turn_queue_wait(rt.turn_queue_wait_secs);
             }
+            // `[limits]` caps, installed process-wide for consumers with
+            // no config handle (see `pantheon_api::config::set_limits`).
+            pantheon_api::config::set_limits(cfg.limits.clone());
+            // `[egress]`/`[admin]`, same process-wide install. This runs
+            // before every verb (TUI, serve, gateway, nightly, run), so
+            // no entrypoint can skip the operator's restrictions.
+            pantheon_providers::http::install_policies_from_config(&cfg);
+        } else if data_dir.join("config.toml").exists() {
+            // Config exists but does not parse: its [egress]/[admin]
+            // restrictions are unknown, so fail closed rather than run
+            // unrestricted. Verbs that need config report the parse
+            // error themselves; local repair commands still work.
+            eprintln!(
+                "pantheon: config.toml does not parse; provider egress is blocked until it is fixed"
+            );
+            pantheon_providers::http::set_egress_policy(pantheon_providers::http::EgressPolicy {
+                mode: pantheon_providers::http::EgressMode::Offline,
+                allowlist: Vec::new(),
+            });
         }
     }
 
@@ -1022,8 +1082,9 @@ pub mod config {
             }
             match slot_aux(slot, cfg, default) {
                 Some(pinned) => out.push(pinned),
-                // Embeddings is the documented exception: absent = the local
-                // hashing embedder, never the chat model - no `auto` entry.
+                // Embeddings is the documented exception: absent = no
+                // vector layer (keyword recall only), never the chat
+                // model - no `auto` entry.
                 None if slot.auto => out.push(auto(slot.kind.clone())),
                 None => {}
             }
@@ -1114,6 +1175,7 @@ pub mod config {
                     auth,
                     scopes: e.scopes.clone(),
                     client_id: e.client_id.clone(),
+                    writable: e.writable,
                 });
             }
         } else if !declarations.is_empty() {
@@ -1183,6 +1245,7 @@ pub mod config {
                     auth: pantheon_mcp::McpAuth::None,
                     scopes: Vec::new(),
                     client_id: None,
+                    writable: false,
                 });
             }
         }
@@ -1341,6 +1404,43 @@ pub mod config {
                 session.budget_snapshot().max_turns,
                 3,
                 "the [budget] tier must reach the session before its first turn"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn apply_session_config_stores_the_registry_for_anonymous_delegation() {
+            // The regression this pins: a session with no agent profile
+            // had no `delegate` tool, because the driver could only
+            // resolve target profiles through an attached agent. The
+            // stored registry is the fallback: with it, the turn
+            // registry carries `delegate` even though no profile is
+            // attached and the config declares none.
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-apply-session-config-delegate-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg = Config::default();
+            assert!(cfg.agents.is_empty(), "precondition: no profiles declared");
+            let session = pantheon_runtime::session::Session::new(
+                dir.clone(),
+                pantheon_api::capability::Policy::baseline(),
+                build_model_policy(Some(&cfg), None, None),
+                chat_secrets(None),
+            )
+            .expect("session must open on a scratch dir");
+            assert!(session.agent().is_none(), "precondition: anonymous session");
+            apply_session_config(&session, Some(&cfg));
+            let poison = std::sync::Arc::new(pantheon_runtime::session::LedgerPoison::default());
+            let healthy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let mut reg = pantheon_tools::tools::ToolRegistry::new();
+            let _cleanup = session.register_turn_tools(&mut reg, "run-delegate", &poison, &healthy);
+            assert_eq!(
+                reg.capability_of("delegate"),
+                Some(pantheon_api::capability::Capability::AgentSpawn),
+                "an anonymous session with a stored registry gets the delegate tool in its turn registry"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -6034,13 +6134,15 @@ pub mod gateway {
         Arc::new(move |req: ResumeRequest| {
             let queues = queues.clone();
             let data_dir = data_dir.clone();
-            std::thread::spawn(move || match resume_parked_run(&data_dir, &req.run_id) {
-                Ok(answer) => {
-                    if !answer.is_empty() {
-                        push_to_queue(&queues, &req.gateway, &req.thread_id, answer);
+            std::thread::spawn(move || {
+                match resume_parked_run(&data_dir, &req.gateway, &req.run_id) {
+                    Ok(answer) => {
+                        if !answer.is_empty() {
+                            push_to_queue(&queues, &req.gateway, &req.thread_id, answer);
+                        }
                     }
+                    Err(e) => eprintln!("gateway: resume {} failed: {e}", req.run_id),
                 }
-                Err(e) => eprintln!("gateway: resume {} failed: {e}", req.run_id),
             });
         })
     }
@@ -6049,7 +6151,7 @@ pub mod gateway {
     /// delivery. Same shape as `crate::agui::resume_after_grant`, but it
     /// returns errors instead of exiting the process: the CLI can afford to
     /// die on failure, a long-running gateway cannot.
-    fn resume_parked_run(data_dir: &Path, run_id: &str) -> Result<String, String> {
+    fn resume_parked_run(data_dir: &Path, gateway: &str, run_id: &str) -> Result<String, String> {
         use crate::config;
         use crate::config::build_model_policy;
         let file_cfg = config::Config::load_or_report(data_dir);
@@ -6066,6 +6168,7 @@ pub mod gateway {
             secrets,
         )
         .map_err(|e| e.to_string())?;
+        session.set_origin(&format!("gateway:{gateway}"));
         config::apply_tool_enablement(&session, file_cfg.as_ref());
         config::apply_budget_tiers(&session, file_cfg.as_ref());
         config::apply_delegation_section(&session, file_cfg.as_ref());
@@ -6135,6 +6238,11 @@ pub mod gateway {
         /// runtime, so plugins that log, tag, or metric inbound traffic
         /// actually run. `None` = no hook (tests / manager-less paths).
         hooks: Option<Arc<ExtensionManager>>,
+        /// Per-channel platform + narrowing allowlist, by channel name.
+        /// An id allowlisted for one platform/bot is not allowlisted
+        /// for another (audit C5): namespaced entries match only their
+        /// platform/channel, and a channel's own list only narrows.
+        channel_allow: HashMap<String, (String, Vec<String>)>,
     }
 
     /// Namespace a raw platform thread id under its channel so two bots on
@@ -6160,6 +6268,7 @@ pub mod gateway {
                 resume,
                 agents: HashMap::new(),
                 hooks: None,
+                channel_allow: HashMap::new(),
             }
         }
 
@@ -6173,6 +6282,15 @@ pub mod gateway {
 
         /// Attach the extension manager whose `pre_gateway_dispatch`
         /// hook fires on every inbound event before dispatch.
+        /// Attach per-channel platform + narrowing allowlists.
+        fn with_channel_allow(
+            mut self,
+            channel_allow: HashMap<String, (String, Vec<String>)>,
+        ) -> Self {
+            self.channel_allow = channel_allow;
+            self
+        }
+
         fn with_hooks(mut self, hooks: Arc<ExtensionManager>) -> Self {
             self.hooks = Some(hooks);
             self
@@ -6186,13 +6304,50 @@ pub mod gateway {
         }
     }
 
+    /// One allowlist entry against one sender on one channel:
+    /// `platform:id` matches only that platform; `channel:id` only that
+    /// bot/channel. A bare id is legacy: it matches only where
+    /// `bare_ok` — a per-channel list (already scoped to one bot) or a
+    /// gateway running a single channel. With several bots/platforms
+    /// live, a bare global id would open every one of them, so it
+    /// matches nothing and the operator must namespace it.
+    fn allow_entry_matches(
+        entry: &str,
+        channel: &str,
+        platform: &str,
+        id: &str,
+        bare_ok: bool,
+    ) -> bool {
+        match entry.split_once(':') {
+            Some((ns, rest)) => rest == id && (ns == platform || ns == channel),
+            None => bare_ok && entry == id,
+        }
+    }
+
     impl RuntimeSink {
-        /// Allowlist check. A sender not on the list is refused loudly on
-        /// their channel and nothing reaches the runtime.
-        fn allowed(&self, sender: Option<&str>) -> bool {
+        /// Allowlist check for one channel. A sender not on the list is
+        /// refused loudly on their channel and nothing reaches the
+        /// runtime. The global set and the channel's own list both must
+        /// pass (the channel list narrows, never widens).
+        fn allowed_on(&self, channel: &str, sender: Option<&str>) -> bool {
+            let (platform, channel_list) = match self.channel_allow.get(channel) {
+                Some((platform, list)) => (platform.as_str(), list.as_slice()),
+                None => (channel, &[][..]),
+            };
+            if !channel_list.is_empty() {
+                let Some(id) = sender else { return false };
+                if !channel_list
+                    .iter()
+                    .any(|e| allow_entry_matches(e, channel, platform, id, true))
+                {
+                    return false;
+                }
+            }
             match (&self.allow, sender) {
                 (None, _) => true,
-                (Some(set), Some(id)) => set.contains(id),
+                (Some(set), Some(id)) => set.iter().any(|e| {
+                    allow_entry_matches(e, channel, platform, id, self.channel_allow.len() <= 1)
+                }),
                 // No sender identity and an allowlist is active: refuse.
                 // A bridge that strips identity must be explicitly trusted
                 // by leaving the allowlist unset.
@@ -6247,22 +6402,44 @@ pub mod gateway {
         gateway: &'a str,
     }
 
+    impl SurfaceSink<'_> {
+        /// `pre_gateway_dispatch` fires only for allowlisted senders:
+        /// an unauthenticated stranger's text (or a forged approval
+        /// scope) must not reach plugins before auth decides.
+        fn fire_hook(&self, thread_id: &str, sender: Option<&str>, extra: HashMap<String, String>) {
+            if !self.inner.allowed_on(self.gateway, sender) {
+                return;
+            }
+            if let Some(mgr) = &self.inner.hooks {
+                let _ = mgr.fire(Hook::PreGatewayDispatch, thread_id, self.gateway, extra);
+            }
+        }
+    }
+
     impl pantheon_gateway::EventSink for SurfaceSink<'_> {
         fn on_message(&self, thread_id: &str, sender: Option<&str>, text: &str) {
+            self.on_message_private(thread_id, sender, text, None);
+        }
+        fn on_message_private(
+            &self,
+            thread_id: &str,
+            sender: Option<&str>,
+            text: &str,
+            private: Option<bool>,
+        ) {
             // `pre_gateway_dispatch`: observer-class, fired before the
             // runtime sees the message. Its return is discarded by
             // contract; a broken plugin never blocks the dispatch (the
             // manager's fire path already fails open for observers).
-            if let Some(mgr) = &self.inner.hooks {
-                let mut extra = HashMap::new();
-                extra.insert("thread_id".to_string(), thread_id.to_string());
-                if let Some(sender) = sender {
-                    extra.insert("sender".to_string(), sender.to_string());
-                }
-                extra.insert("text".to_string(), text.to_string());
-                let _ = mgr.fire(Hook::PreGatewayDispatch, thread_id, self.gateway, extra);
+            let mut extra = HashMap::new();
+            extra.insert("thread_id".to_string(), thread_id.to_string());
+            if let Some(sender) = sender {
+                extra.insert("sender".to_string(), sender.to_string());
             }
-            self.inner.on_message(self.gateway, thread_id, sender, text);
+            extra.insert("text".to_string(), text.to_string());
+            self.fire_hook(thread_id, sender, extra);
+            self.inner
+                .on_message(self.gateway, thread_id, sender, text, private);
         }
         fn on_approval(
             &self,
@@ -6272,27 +6449,54 @@ pub mod gateway {
             scope: &str,
             answer: pantheon_gateway::channel::ApprovalAnswer,
         ) {
-            if let Some(mgr) = &self.inner.hooks {
-                let mut extra = HashMap::new();
-                extra.insert("thread_id".to_string(), thread_id.to_string());
-                if let Some(sender) = sender {
-                    extra.insert("sender".to_string(), sender.to_string());
-                }
-                if let Some(run_id) = run_id {
-                    extra.insert("run_id".to_string(), run_id.to_string());
-                }
-                extra.insert("scope".to_string(), scope.to_string());
-                extra.insert("grant".to_string(), answer.grants().to_string());
-                let _ = mgr.fire(Hook::PreGatewayDispatch, thread_id, self.gateway, extra);
+            self.on_approval_private(thread_id, sender, run_id, scope, answer, None);
+        }
+        fn on_approval_private(
+            &self,
+            thread_id: &str,
+            sender: Option<&str>,
+            run_id: Option<&str>,
+            scope: &str,
+            answer: pantheon_gateway::channel::ApprovalAnswer,
+            private: Option<bool>,
+        ) {
+            let mut extra = HashMap::new();
+            extra.insert("thread_id".to_string(), thread_id.to_string());
+            if let Some(sender) = sender {
+                extra.insert("sender".to_string(), sender.to_string());
             }
-            self.inner
-                .on_approval(self.gateway, thread_id, sender, run_id, scope, answer);
+            if let Some(run_id) = run_id {
+                extra.insert("run_id".to_string(), run_id.to_string());
+            }
+            extra.insert("scope".to_string(), scope.to_string());
+            extra.insert("grant".to_string(), answer.grants().to_string());
+            // Group-chat approvals are refused downstream; their scope
+            // (tool + args) does not reach plugins either.
+            if private != Some(false) {
+                self.fire_hook(thread_id, sender, extra);
+            }
+            self.inner.on_approval(
+                self.gateway,
+                thread_id,
+                sender,
+                run_id,
+                scope,
+                answer,
+                private,
+            );
         }
     }
 
     impl RuntimeSink {
-        fn on_message(&self, gateway: &str, thread_id: &str, sender: Option<&str>, text: &str) {
-            if !self.allowed(sender) {
+        fn on_message(
+            &self,
+            gateway: &str,
+            thread_id: &str,
+            sender: Option<&str>,
+            text: &str,
+            private: Option<bool>,
+        ) {
+            if !self.allowed_on(gateway, sender) {
                 self.push_outbound(
                     gateway,
                     thread_id,
@@ -6302,7 +6506,10 @@ pub mod gateway {
             }
             let agent = self.agents.get(gateway).cloned();
             let session = match open_session(&self.data_dir, self.policy_for()) {
-                Ok(s) => s,
+                Ok(s) => {
+                    s.set_origin(&format!("gateway:{gateway}"));
+                    s
+                }
                 Err(e) => {
                     eprintln!("gateway: session open failed: {e}");
                     return;
@@ -6346,10 +6553,24 @@ pub mod gateway {
                             } else {
                                 ""
                             };
-                            format!(
-                                "approval needed: {capability:?}.{advisory} Reply 'grant {run_id} {scope}' to \
-                                 allow it, or 'deny {run_id} {scope}' to refuse it."
-                            )
+                            if private == Some(false) {
+                                // Group chat: the scope is tool + args,
+                                // visible to every member, and any
+                                // allowlisted member could decide it.
+                                // Name the capability only; the decision
+                                // happens in a private chat, the
+                                // dashboard, or the CLI.
+                                format!(
+                                    "approval needed: {capability:?}.{advisory} Approvals are not \
+                                     posted or decided in group chats; grant or deny run {run_id} \
+                                     from a private chat, the dashboard, or `pantheon run --grant`."
+                                )
+                            } else {
+                                format!(
+                                    "approval needed: {capability:?}.{advisory} Reply 'grant {run_id} {scope}' to \
+                                     allow it, or 'deny {run_id} {scope}' to refuse it."
+                                )
+                            }
                         }
                         pantheon_agent::LoopOutcome::Denied { capability } => {
                             format!("denied: {capability:?}")
@@ -6367,16 +6588,29 @@ pub mod gateway {
             }
         }
 
+        // Mirrors EventSink::on_approval_private plus the gateway tag
+        // the shared sink routes on; bundling would invent a type for
+        // one call site.
+        #[allow(clippy::too_many_arguments)]
         fn on_approval(
             &self,
             gateway: &str,
             thread_id: &str,
             sender: Option<&str>,
-            _callback_run_id: Option<&str>,
+            callback_run_id: Option<&str>,
             scope: &str,
             answer: pantheon_gateway::channel::ApprovalAnswer,
+            private: Option<bool>,
         ) {
-            if !self.allowed(sender) {
+            if private == Some(false) {
+                self.push_outbound(
+                    gateway,
+                    thread_id,
+                    "approvals are not decided in group chats; use a private chat, the dashboard, or the CLI".into(),
+                );
+                return;
+            }
+            if !self.allowed_on(gateway, sender) {
                 self.push_outbound(gateway, thread_id, "not authorized".into());
                 return;
             }
@@ -6407,6 +6641,18 @@ pub mod gateway {
                 );
                 return;
             };
+            // A callback naming a run decides that run only: a stale
+            // button must not grant the thread's current run.
+            if let Some(named) = callback_run_id {
+                if named != run_id {
+                    self.push_outbound(
+                        gateway,
+                        thread_id,
+                        "error: that approval belongs to a different run".into(),
+                    );
+                    return;
+                }
+            }
             let grant = answer.grants();
             let result = if grant {
                 sup.grant(&run_id, scope)
@@ -6426,10 +6672,26 @@ pub mod gateway {
                 parts.next();
                 let tool = parts.next().unwrap_or("");
                 let args = parts.next().unwrap_or("");
-                let mut store = pantheon_api::approval::InvocationApprovals::load(&self.data_dir);
-                if let Err(e) = store.grant(tool, args) {
-                    self.push_outbound(gateway, thread_id, format!("error: {e}"));
-                    return;
+                // Bind to the run's recorded workspace, never the
+                // gateway daemon's cwd. Unknown: grant stands once,
+                // no "always" recorded against a guess.
+                match sup.ledger_run_workspace(&run_id).ok().flatten() {
+                    Some(workspace) => {
+                        let mut store =
+                            pantheon_api::approval::InvocationApprovals::load(&self.data_dir);
+                        if let Err(e) = store.grant_in(tool, args, std::path::Path::new(&workspace))
+                        {
+                            self.push_outbound(gateway, thread_id, format!("error: {e}"));
+                            return;
+                        }
+                    }
+                    None => self.push_outbound(
+                        gateway,
+                        thread_id,
+                        "note: this run has no recorded workspace, so the always \
+                         answer was not recorded; the grant applies once"
+                            .into(),
+                    ),
                 }
             }
             self.after_approval(gateway, thread_id, &run_id, scope, grant);
@@ -6515,10 +6777,15 @@ pub mod gateway {
         platform: String,
         /// Bot token (never logged).
         token: String,
-        /// Agent profile serving this channel; `None` = default resolution.
+        /// Agent profile serving this channel; `None` = anonymous, no
+        /// profile attached.
         profile: Option<String>,
         /// Voice replies on this channel.
         voice_replies: bool,
+        /// REST api base override from `[gateway.channels.<name>] api_base`.
+        api_base: Option<String>,
+        /// Per-channel narrowing allowlist (`allow = [...]`).
+        allow: Vec<String>,
     }
 
     /// A `Channel` that answers to a configured name. Two bots on the same
@@ -6563,7 +6830,7 @@ pub mod gateway {
     ///
     /// Legacy mode: no entry declares a platform - today's behavior exactly:
     /// at most one `telegram` and one `discord` channel from the standard
-    /// tokens, served by the default profile.
+    /// tokens, served anonymously, with no profile attached.
     ///
     /// A channel starts only when its token is present AND the allowlist is
     /// non-empty: a token without an allowlist would hand the host to anyone
@@ -6612,6 +6879,8 @@ pub mod gateway {
                         token,
                         profile: ch.profile.clone(),
                         voice_replies: ch.voice_replies,
+                        api_base: ch.api_base.clone(),
+                        allow: ch.allow.clone(),
                     }),
                     _ => eprintln!(
                         "gateway: channel '{name}' skipped ({}).",
@@ -6641,6 +6910,19 @@ pub mod gateway {
                 .map(|c| c.voice_replies)
                 .unwrap_or(false)
         };
+        let api_base = |name: &str| {
+            cfg.as_ref()
+                .and_then(|c| c.gateway.as_ref())
+                .and_then(|g| g.channels.get(name))
+                .and_then(|c| c.api_base.clone())
+        };
+        let channel_allow = |name: &str| {
+            cfg.as_ref()
+                .and_then(|c| c.gateway.as_ref())
+                .and_then(|g| g.channels.get(name))
+                .map(|c| c.allow.clone())
+                .unwrap_or_default()
+        };
         let mut specs = Vec::new();
         if let Some(token) = telegram_token.filter(|_| plan.telegram) {
             specs.push(ChannelSpec {
@@ -6649,6 +6931,8 @@ pub mod gateway {
                 token,
                 profile: None,
                 voice_replies: voice_replies("telegram"),
+                api_base: api_base("telegram"),
+                allow: channel_allow("telegram"),
             });
         }
         if let Some(token) = discord_token.filter(|_| plan.discord) {
@@ -6658,6 +6942,8 @@ pub mod gateway {
                 token,
                 profile: None,
                 voice_replies: voice_replies("discord"),
+                api_base: api_base("discord"),
+                allow: channel_allow("discord"),
             });
         }
         specs
@@ -6714,11 +7000,23 @@ pub mod gateway {
             match spec.platform.as_str() {
                 "telegram" => {
                     let channel = Arc::new(
-                        pantheon_gateway::TelegramChannel::rest(&spec.token).with_voice(voice),
+                        pantheon_gateway::TelegramChannel::rest_with_api_base(
+                            &spec.token,
+                            spec.api_base.as_deref(),
+                        )
+                        .with_voice(voice),
                     );
                     let named = NamedChannel::new(spec.name.clone(), channel.clone() as Arc<_>);
-                    let transport =
-                        Arc::new(pantheon_gateway::TelegramRestTransport::new(&spec.token));
+                    let mut transport = pantheon_gateway::TelegramRestTransport::new(&spec.token);
+                    if let Some(base) = spec
+                        .api_base
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                    {
+                        transport = transport.with_api_base(base);
+                    }
+                    let transport = Arc::new(transport);
                     let daemon =
                         pantheon_gateway::ChannelDaemon::new(cursor).with_heartbeat(heartbeat);
                     daemon.run(
@@ -6734,7 +7032,11 @@ pub mod gateway {
                     // feeds its inbox, the daemon drains it, and replies go out over
                     // Discord REST.
                     let discord = Arc::new(
-                        pantheon_gateway::DiscordChannel::rest(&spec.token).with_voice(voice),
+                        pantheon_gateway::DiscordChannel::rest_with_api_base(
+                            &spec.token,
+                            spec.api_base.as_deref(),
+                        )
+                        .with_voice(voice),
                     );
                     let named = NamedChannel::new(spec.name.clone(), discord.clone() as Arc<_>);
                     let gateway =
@@ -6940,9 +7242,19 @@ pub mod gateway {
             }
             Arc::new(m)
         };
+        let channel_allow: HashMap<String, (String, Vec<String>)> = specs
+            .iter()
+            .map(|spec| {
+                (
+                    spec.name.clone(),
+                    (spec.platform.clone(), spec.allow.clone()),
+                )
+            })
+            .collect();
         let sink = Arc::new(
             RuntimeSink::new(data_dir.clone(), policy, queues.clone(), Some(allow))
                 .with_agents(agents)
+                .with_channel_allow(channel_allow)
                 .with_hooks(hooks),
         );
         let state_dir = data_dir.join("gateway");
@@ -7425,6 +7737,7 @@ pub mod gateway {
                     token_secret: Some("BOT_A_TOKEN".to_string()),
                     profile: Some("support".to_string()),
                     voice_replies: false,
+                    ..Default::default()
                 },
             );
             gw.channels.insert(
@@ -7434,6 +7747,7 @@ pub mod gateway {
                     token_secret: None,
                     profile: Some("coder".to_string()),
                     voice_replies: true,
+                    ..Default::default()
                 },
             );
             cfg.gateway = Some(gw);
@@ -7556,6 +7870,8 @@ pub mod gateway {
                 token: "t".to_string(),
                 profile: None,
                 voice_replies: false,
+                api_base: None,
+                allow: Vec::new(),
             }
         }
 
@@ -7590,7 +7906,7 @@ pub mod gateway {
         #[test]
         fn non_allowlisted_sender_is_refused_before_the_runtime() {
             let (sink, queue, dir) = sink_with_allow(Some(HashSet::from(["123".to_string()])));
-            sink.on_message("telegram", "thread-1", Some("999"), "rm -rf /");
+            sink.on_message("telegram", "thread-1", Some("999"), "rm -rf /", Some(true));
             let sent = queue.lock().unwrap();
             assert_eq!(sent.len(), 1, "exactly one refusal reply");
             assert!(
@@ -7611,7 +7927,7 @@ pub mod gateway {
         #[test]
         fn missing_sender_identity_is_refused_when_allowlist_is_active() {
             let (sink, queue, dir) = sink_with_allow(Some(HashSet::from(["123".to_string()])));
-            sink.on_message("telegram", "thread-1", None, "hello");
+            sink.on_message("telegram", "thread-1", None, "hello", Some(true));
             let sent = queue.lock().unwrap();
             assert_eq!(sent.len(), 1);
             assert!(sent[0].text.contains("not authorized"));
@@ -7633,6 +7949,7 @@ pub mod gateway {
                 None,
                 "shell.exec",
                 pantheon_gateway::channel::ApprovalAnswer::Grant,
+                Some(true),
             );
             let sent = queue.lock().unwrap();
             assert_eq!(sent.len(), 1);
@@ -7645,13 +7962,74 @@ pub mod gateway {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// Audit C5: a namespaced id matches only its platform, and a
+        /// per-channel list narrows the global set without widening it.
+        #[test]
+        fn allowlist_is_namespaced_per_platform_and_channel() {
+            let (sink, _queue, dir) =
+                sink_with_allow(Some(HashSet::from(["telegram:123".to_string()])));
+            let sink = sink.with_channel_allow(HashMap::from([
+                ("telegram".to_string(), ("telegram".to_string(), Vec::new())),
+                ("discord".to_string(), ("discord".to_string(), Vec::new())),
+                (
+                    "family".to_string(),
+                    ("telegram".to_string(), vec!["999".to_string()]),
+                ),
+            ]));
+            assert!(sink.allowed_on("telegram", Some("123")));
+            assert!(
+                !sink.allowed_on("discord", Some("123")),
+                "telegram id must not open discord"
+            );
+            assert!(
+                !sink.allowed_on("family", Some("123")),
+                "channel list narrows: 123 is not on the family bot"
+            );
+            assert!(
+                !sink.allowed_on("family", Some("999")),
+                "channel list never widens past the global set"
+            );
+            // A bare global id opens nothing once several channels are
+            // live; it must be namespaced per platform/bot.
+            let (bare, _q, dir2) = sink_with_allow(Some(HashSet::from(["123".to_string()])));
+            let bare = bare.with_channel_allow(HashMap::from([
+                ("telegram".to_string(), ("telegram".to_string(), Vec::new())),
+                ("discord".to_string(), ("discord".to_string(), Vec::new())),
+            ]));
+            assert!(!bare.allowed_on("telegram", Some("123")));
+            assert!(!bare.allowed_on("discord", Some("123")));
+            let _ = std::fs::remove_dir_all(&dir2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Group chats never decide approvals (audit C5).
+        #[test]
+        fn group_chat_cannot_decide_an_approval() {
+            let (sink, queue, dir) = sink_with_allow(Some(HashSet::from(["123".to_string()])));
+            sink.on_approval(
+                "telegram",
+                "group-1",
+                Some("123"),
+                None,
+                "shell.exec",
+                pantheon_gateway::channel::ApprovalAnswer::Grant,
+                Some(false),
+            );
+            let sent = queue.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].text.contains("group chats"), "{}", sent[0].text);
+            drop(sent);
+            assert!(sink.threads.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// No allowlist (local testing / a trusted single-user install) keeps
         /// the historical behaviour: the check is inert, not a silent deny.
         #[test]
         fn absent_allowlist_allows_any_sender() {
             let (sink, _queue, dir) = sink_with_allow(None);
-            assert!(sink.allowed(Some("999")));
-            assert!(sink.allowed(None));
+            assert!(sink.allowed_on("telegram", Some("999")));
+            assert!(sink.allowed_on("telegram", None));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -7818,6 +8196,7 @@ pub mod mcp {
                             .unwrap_or(pantheon_mcp::McpAuth::None),
                         scopes: e.scopes.clone(),
                         client_id: e.client_id.clone(),
+                        writable: e.writable,
                     },
                     decl_blocker: Some(blocker),
                 });
@@ -7865,6 +8244,7 @@ pub mod mcp {
             auth: pantheon_mcp::McpAuth::None,
             scopes: Vec::new(),
             client_id: None,
+            writable: false,
         }
     }
 
@@ -7908,7 +8288,7 @@ pub mod mcp {
         let verb = args.first().map(|s| s.as_str()).unwrap_or("list");
         // Help is not an unknown verb: `mcp --help` exits 0.
         if matches!(verb, "help" | "--help" | "-h") {
-            println!("usage: pantheon mcp <list|status|health|add|remove|test|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]");
+            println!("usage: pantheon mcp <list|status|health|add|remove|test|reconnect|tools|tool|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]");
             return;
         }
         match verb {
@@ -7918,6 +8298,9 @@ pub mod mcp {
             "add" => add(args),
             "remove" => remove(args),
             "test" => test(args),
+            "reconnect" => reconnect(args),
+            "tools" => tools(args),
+            "tool" => tool_toggle(args),
             "approve" => approve(args),
             "enable" => set_decl_enabled(args, true),
             "disable" => set_decl_enabled(args, false),
@@ -7932,7 +8315,7 @@ pub mod mcp {
             other => {
                 eprintln!("mcp: unknown verb '{other}'");
                 eprintln!(
-                    "  usage: pantheon mcp <list|status|health|add|remove|test|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]"
+                    "  usage: pantheon mcp <list|status|health|add|remove|test|reconnect|tools|tool|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth> [--json]"
                 );
                 std::process::exit(2);
             }
@@ -8685,6 +9068,7 @@ pub mod mcp {
             auth,
             scopes: Vec::new(),
             client_id: None,
+            writable: false,
         })
     }
 
@@ -8864,8 +9248,131 @@ pub mod mcp {
             .and_then(|t| serde_json::from_str(&t).ok())
     }
 
+    /// `reconnect <name>`: force one real connect attempt for a server,
+    /// bypassing the reconnect backoff cooldown. A failed attempt re-arms
+    /// the backoff, exactly like the other connect paths; the approval
+    /// gate still runs, so an unapproved server refuses here too.
+    fn reconnect(args: &[String]) {
+        let name = need_name(args, "reconnect");
+        let dd = data_dir();
+        let m = manager_live(&dd);
+        if m.spec(&name).is_none() {
+            eprintln!("mcp reconnect: no server named '{name}' - `pantheon mcp list`");
+            std::process::exit(1);
+        }
+        match m.retry_now(&name) {
+            Ok(()) => println!("mcp: '{name}' reconnected (ready)"),
+            Err(e) => {
+                eprintln!("mcp reconnect: '{name}' did not reconnect: {e}");
+                std::process::exit(1);
+            }
+        }
+        m.shutdown();
+    }
+
+    /// `tools <server>`: the tools one server advertises, with the
+    /// operator-disabled ones marked. Connects lazily like `test`: a
+    /// server that answers with its tool list is a server that can serve
+    /// a call.
+    fn tools(args: &[String]) {
+        let server = need_name(args, "tools");
+        let dd = data_dir();
+        let m = manager_live(&dd);
+        if m.spec(&server).is_none() {
+            eprintln!("mcp tools: no server named '{server}' - `pantheon mcp list`");
+            std::process::exit(1);
+        }
+        match m.list_tools(&server) {
+            Ok(tools) => {
+                if tools.is_empty() {
+                    println!("'{server}' answered but advertises no tools");
+                    m.shutdown();
+                    return;
+                }
+                let disabled = m.disabled_tools();
+                let off = disabled.get(&server);
+                let rows: Vec<Vec<String>> = tools
+                    .iter()
+                    .map(|t| {
+                        let state = if off.is_some_and(|d| d.contains(&t.name)) {
+                            "off"
+                        } else {
+                            "on"
+                        };
+                        vec![t.name.clone(), state.to_string(), t.description.clone()]
+                    })
+                    .collect();
+                for line in crate::verb_fmt::table(
+                    &["TOOL", "STATE", "DESCRIPTION"],
+                    &rows,
+                    &[],
+                    crate::verb_fmt::width(),
+                ) {
+                    println!("{line}");
+                }
+                println!();
+                println!(
+                    "toggle with: pantheon mcp tool {server} <tool> on|off (no reconnect; a running TUI picks it up on the next turn or /reload mcp)"
+                );
+                m.shutdown();
+            }
+            Err(e) => {
+                eprintln!("mcp tools: '{server}' did not answer: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// `tool <server> <tool> on|off`: turn one server tool off or back
+    /// on in the durable disable store. The toggle is registration-time
+    /// only - the server connection is never touched, so it costs zero
+    /// reconnects. The tool name is checked against the live list when
+    /// the server answers; a down server cannot confirm its tools, so
+    /// the toggle is recorded anyway and named as unconfirmed rather
+    /// than refused.
+    fn tool_toggle(args: &[String]) {
+        let server = args.get(1).cloned().unwrap_or_default();
+        let tool = args.get(2).cloned().unwrap_or_default();
+        let state = args.get(3).cloned().unwrap_or_default();
+        if server.is_empty() || tool.is_empty() || !matches!(state.as_str(), "on" | "off") {
+            eprintln!("usage: pantheon mcp tool <server> <tool> on|off");
+            std::process::exit(2);
+        }
+        let dd = data_dir();
+        let m = manager_live(&dd);
+        if m.spec(&server).is_none() {
+            eprintln!("mcp tool: no server named '{server}' - `pantheon mcp list`");
+            std::process::exit(1);
+        }
+        let disable = state == "off";
+        if disable {
+            match m.list_tools(&server) {
+                Ok(tools) if !tools.iter().any(|t| t.name == tool) => {
+                    eprintln!("mcp tool: '{server}' has no tool named '{tool}'");
+                    std::process::exit(1);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    println!(
+                        "note: '{server}' did not answer, so '{tool}' is unconfirmed - recording the toggle anyway"
+                    );
+                }
+            }
+        }
+        match m.set_tool_disabled(&server, &tool, disable) {
+            Ok(true) => println!(
+                "mcp: '{server}/{tool}' turned {state} (a running TUI picks it up on the next turn or /reload mcp)"
+            ),
+            Ok(false) => println!("mcp: '{server}/{tool}' is already {state}"),
+            Err(e) => {
+                eprintln!("mcp tool: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     /// Re-scan declarations + config, push the resolved specs into the
-    /// session's manager, and report readiness. Called by `/mcp reload` in
+    /// session's manager, and report readiness. Called by `/reload mcp` in
     /// the TUI: the manager drops live clients for changed specs and
     /// reconnects lazily on the next registry build, so a reload can never
     /// drop the session - the worst case is an unchanged report.

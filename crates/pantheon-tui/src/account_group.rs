@@ -95,16 +95,16 @@ pub mod secrets_form {
 
     /// Modal chrome for the secrets overlay. Fixed colours, not theme
     /// fields: `theme.rs` sanctions raw colours for modal widget chrome
-    /// (pickers and overlays), and the spec fixes this palette. Emerald
-    /// is strictly for the active border, the focus marker, and the
+    /// (pickers and overlays), and the spec fixes this palette. Brand
+    /// purple is strictly for the active border, the focus marker, and the
     /// selected scope pill; off-white for user input; muted gray for
     /// labels and descriptions; dim slate for placeholders, footer verbs,
     /// and unselected pills.
     pub const MODAL_BG: Color = Color::Rgb(17, 17, 21);
-    pub const MODAL_ACCENT: Color = Color::Rgb(52, 211, 153);
+    pub const MODAL_ACCENT: Color = Color::Rgb(147, 95, 255);
     pub const MODAL_TEXT: Color = Color::Rgb(244, 244, 245);
     pub const MODAL_MUTED: Color = Color::Rgb(161, 161, 170);
-    pub const MODAL_DIM: Color = Color::Rgb(113, 113, 122);
+    pub const MODAL_DIM: Color = Color::Rgb(148, 148, 158);
     pub const MODAL_RULE: Color = Color::Rgb(63, 63, 70);
     pub const MODAL_FAILURE: Color = Color::Rgb(248, 113, 113);
 
@@ -1123,6 +1123,15 @@ pub mod backup {
                          Destructive: requires --yes, and stop every Pantheon\n\
                          process first (serve, gateway, sessions).\n\
          \n\
+         usage: pantheon backup import <archive.tar.gz> [--name <name>]\n\
+         \n\
+         Install a profile archive (a gzip tarball holding profile.toml\n\
+         at its root) as a new agent profile. The name comes from --name\n\
+         or the archive file name; an existing profile is never\n\
+         overwritten, and 'default' cannot be imported as. Writes the\n\
+         profile into config.toml and a `pantheon-<name>` launcher into\n\
+         <data_dir>/bin.\n\
+         \n\
          Recommended schedule:\n\
            pantheon schedule \"run `pantheon backup` in the shell\" --every 24h --deliver log"
     }
@@ -1261,6 +1270,241 @@ pub mod backup {
         println!("restore complete from {}", src.display());
     }
 
+    /// A profile archive installed by `pantheon backup import`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ImportedProfile {
+        /// The profile name, from `--name` or the archive file name.
+        pub name: String,
+        /// The shell wrapper written for it (`<data_dir>/bin/pantheon-<name>`).
+        pub wrapper: PathBuf,
+        /// The config file the profile was written into.
+        pub config_path: PathBuf,
+    }
+
+    /// Name an archive infers when `--name` is absent: the file stem
+    /// with the `.tar.gz` / `.tgz` suffix stripped.
+    pub fn infer_profile_name(archive: &Path) -> Option<String> {
+        let file = archive.file_name()?.to_string_lossy().into_owned();
+        let stem = file
+            .strip_suffix(".tar.gz")
+            .or_else(|| file.strip_suffix(".tgz"))?;
+        if stem.is_empty() {
+            None
+        } else {
+            Some(stem.to_string())
+        }
+    }
+
+    /// Install a profile archive as a new agent profile.
+    ///
+    /// The archive is a gzip tarball holding `profile.toml` at its root:
+    /// one agent identity (the fields of an `[agents.<name>]` table, or
+    /// the same fields under an `[agent]` table). The name comes from
+    /// `--name` or the archive file name. The import refuses to
+    /// overwrite an existing profile. On success the profile lands in config.toml and
+    /// a shell wrapper `<data_dir>/bin/pantheon-<name>` launches it
+    /// (`pantheon --profile <name>`); the wrapper is only written when
+    /// no file already sits at that path.
+    ///
+    /// Archive members are listed and checked before anything is
+    /// extracted, so a hostile archive cannot carry absolute paths or
+    /// `..` members out of the staging dir.
+    pub fn import_profile_archive(
+        archive: &Path,
+        name_override: Option<&str>,
+        data_dir: &Path,
+    ) -> Result<ImportedProfile, String> {
+        if !archive.is_file() {
+            return Err(format!(
+                "backup import: no such archive {}",
+                archive.display()
+            ));
+        }
+        let name = match name_override {
+            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+            _ => infer_profile_name(archive).ok_or_else(|| {
+                format!(
+                    "backup import: cannot infer a profile name from {} (use --name <name>)",
+                    archive.display()
+                )
+            })?,
+        };
+        // "default" names the anonymous profile; an imported profile
+        // under that name would shadow it everywhere a profile is
+        // resolved by name.
+        if name == "default" {
+            return Err(
+                "backup import: \"default\" is reserved for the anonymous profile;                  import under another name with --name <name>"
+                    .to_string(),
+            );
+        }
+        if !pantheon_api::agent_profile::AgentProfile::is_slug(&name) {
+            return Err(format!(
+                "backup import: {name:?} is not a valid profile name (lowercase letters, digits and hyphens only)"
+            ));
+        }
+        let list = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(archive)
+            .output()
+            .map_err(|e| {
+                format!("backup import: could not run `tar` ({e}); install tar and re-run")
+            })?;
+        if !list.status.success() {
+            return Err(format!(
+                "backup import: `tar` could not list {} (not a gzip tarball?)",
+                archive.display()
+            ));
+        }
+        let mut has_profile = false;
+        for line in String::from_utf8_lossy(&list.stdout).lines() {
+            let entry = line.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if entry.starts_with('/') || entry.starts_with('\\') {
+                return Err(format!("backup import: absolute archive member {entry:?}"));
+            }
+            if entry.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(format!(
+                    "backup import: archive member escapes its directory: {entry:?}"
+                ));
+            }
+            if entry == "profile.toml" || entry == "./profile.toml" {
+                has_profile = true;
+            }
+        }
+        if !has_profile {
+            return Err(format!(
+                "backup import: {} has no profile.toml at its root",
+                archive.display()
+            ));
+        }
+        // Refuse before extracting: an existing profile must never be
+        // half-replaced by an import that later fails.
+        let mut cfg = pantheon_api::config::Config::load_for_save(data_dir)
+            .map_err(|e| format!("backup import: cannot read config: {}", e.cause))?;
+        if cfg.agents.contains_key(&name) {
+            return Err(format!(
+                "backup import: profile {name:?} already exists - refusing to overwrite"
+            ));
+        }
+        let stage = data_dir
+            .join("profiles")
+            .join(format!(".import-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage)
+            .map_err(|e| format!("backup import: cannot create {}: {e}", stage.display()))?;
+        let extracted = (|| -> Result<PathBuf, String> {
+            let status = std::process::Command::new("tar")
+                .arg("-xzf")
+                .arg(archive)
+                .arg("-C")
+                .arg(&stage)
+                .status()
+                .map_err(|e| format!("backup import: could not run `tar` ({e})"))?;
+            if !status.success() {
+                return Err(format!(
+                    "backup import: `tar` could not extract {}",
+                    archive.display()
+                ));
+            }
+            let profile_path = stage.join("profile.toml");
+            if !profile_path.is_file() {
+                return Err(format!(
+                    "backup import: {} has no profile.toml at its root",
+                    archive.display()
+                ));
+            }
+            Ok(profile_path)
+        })();
+        let profile_path = match extracted {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+        };
+        let text = match std::fs::read_to_string(&profile_path) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(format!(
+                    "backup import: cannot read {}: {e}",
+                    profile_path.display()
+                ));
+            }
+        };
+        let profile: pantheon_api::agent_profile::AgentProfile = match toml::from_str(&text)
+            .or_else(|_| {
+                #[derive(serde::Deserialize)]
+                struct Wrapped {
+                    agent: pantheon_api::agent_profile::AgentProfile,
+                }
+                toml::from_str::<Wrapped>(&text).map(|w| w.agent)
+            }) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(format!(
+                    "backup import: profile.toml does not describe an agent profile: {e}"
+                ));
+            }
+        };
+        cfg.agents.insert(name.clone(), profile);
+        if let Err(e) = cfg.profile_registry() {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!(
+                "backup import: profile {name:?} is not usable: {e}"
+            ));
+        }
+        if let Err(e) = cfg.save(data_dir) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!("backup import: cannot save config: {}", e.cause));
+        }
+        let config_path = pantheon_api::config::Config::path(data_dir);
+        // The wrapper is the launchable half: `pantheon-<name>` runs
+        // this profile. Written only when the name is free, so an
+        // import never clobbers a wrapper the operator placed by hand.
+        let bin_dir = data_dir.join("bin");
+        let wrapper = bin_dir.join(format!("pantheon-{name}"));
+        if wrapper.exists() {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!(
+                "backup import: wrapper {} already exists - profile {name:?} was saved, but no wrapper was written",
+                wrapper.display()
+            ));
+        }
+        if let Err(e) = std::fs::create_dir_all(&bin_dir) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!(
+                "backup import: cannot create {}: {e}",
+                bin_dir.display()
+            ));
+        }
+        let script = format!(
+            "#!/bin/sh\n# profile launcher installed by `pantheon backup import`\nexec pantheon --profile {name} \"$@\"\n"
+        );
+        if let Err(e) = std::fs::write(&wrapper, script) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!(
+                "backup import: cannot write {}: {e}",
+                wrapper.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        Ok(ImportedProfile {
+            name,
+            wrapper,
+            config_path,
+        })
+    }
+
     pub fn cmd_backup(args: &[String]) {
         if args.iter().any(|a| a == "--help" || a == "-h") {
             println!("{}", usage());
@@ -1278,6 +1522,44 @@ pub mod backup {
             }
             None
         };
+        // `pantheon backup import <archive.tar.gz> [--name <name>]`: CLI
+        // only, installing a profile archive as a new profile.
+        if args.get(2).map(String::as_str) == Some("import") {
+            let Some(archive) = args.get(3).cloned() else {
+                eprintln!("backup import: an archive path is required");
+                eprintln!("{}", usage());
+                std::process::exit(2);
+            };
+            if archive.starts_with("--") {
+                eprintln!("backup import: an archive path is required (got {archive:?})");
+                eprintln!("{}", usage());
+                std::process::exit(2);
+            }
+            let data_dir = crate::terminal::data_dir();
+            match import_profile_archive(
+                std::path::Path::new(&archive),
+                flag_val("--name").as_deref(),
+                &data_dir,
+            ) {
+                Ok(imported) => {
+                    println!(
+                        "imported profile {:?} into {}",
+                        imported.name,
+                        imported.config_path.display()
+                    );
+                    println!(
+                        "wrapper: {} (run it, or pantheon --profile {})",
+                        imported.wrapper.display(),
+                        imported.name
+                    );
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         let data_dir = crate::terminal::data_dir();
         let root = flag_val("--dir")
             .map(PathBuf::from)
@@ -1339,6 +1621,145 @@ pub mod backup {
             std::process::exit(1);
         }
         println!("backup complete: {}", dest.display());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Build a profile archive in a temp dir: `profile.toml` at the
+        /// root, packed with the system `tar` the import itself uses.
+        fn make_archive(dir: &Path, file_name: &str, profile_toml: &str) -> PathBuf {
+            let src = dir.join("src");
+            std::fs::create_dir_all(&src).expect("src dir");
+            std::fs::write(src.join("profile.toml"), profile_toml).expect("profile.toml");
+            let archive = dir.join(file_name);
+            let status = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .arg("profile.toml")
+                .status()
+                .expect("tar runs");
+            assert!(status.success(), "tar must pack the test archive");
+            archive
+        }
+
+        fn data_dir(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-backup-import-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("data dir");
+            dir
+        }
+
+        #[test]
+        fn infer_profile_name_strips_the_archive_suffix() {
+            assert_eq!(
+                infer_profile_name(Path::new("/tmp/scout.tar.gz")).as_deref(),
+                Some("scout")
+            );
+            assert_eq!(
+                infer_profile_name(Path::new("/tmp/scout.tgz")).as_deref(),
+                Some("scout")
+            );
+            assert_eq!(infer_profile_name(Path::new("/tmp/scout.zip")), None);
+            assert_eq!(infer_profile_name(Path::new("/tmp/.tar.gz")), None);
+        }
+
+        #[test]
+        fn import_installs_profile_and_wrapper() {
+            let tmp = data_dir("ok");
+            let archive = make_archive(
+                &tmp,
+                "scout.tar.gz",
+                "display_name = \"Scout\"\nmodel = \"gpt-4o\"\n",
+            );
+            let imported = import_profile_archive(&archive, None, &tmp).expect("import succeeds");
+            assert_eq!(imported.name, "scout");
+            assert!(imported.wrapper.is_file(), "wrapper must exist");
+            let script = std::fs::read_to_string(&imported.wrapper).expect("wrapper reads");
+            assert!(script.contains("pantheon --profile scout"), "{script}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&imported.wrapper)
+                    .expect("wrapper metadata")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o111, 0o111, "wrapper must be executable");
+            }
+            let cfg = pantheon_api::config::Config::load(&tmp).expect("config loads");
+            assert!(
+                cfg.agents.contains_key("scout"),
+                "profile must be in config"
+            );
+            assert_eq!(cfg.agents["scout"].display_name.as_deref(), Some("Scout"));
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn import_refuses_an_existing_profile_and_default() {
+            let tmp = data_dir("refuse");
+            let archive = make_archive(&tmp, "scout.tar.gz", "display_name = \"Scout\"\n");
+            import_profile_archive(&archive, None, &tmp).expect("first import succeeds");
+            let again = import_profile_archive(&archive, None, &tmp);
+            assert!(again.is_err(), "second import must refuse");
+            assert!(
+                again.unwrap_err().contains("already exists"),
+                "refusal must name the existing profile"
+            );
+            let as_default = import_profile_archive(&archive, Some("default"), &tmp);
+            assert!(as_default.is_err(), "default must refuse");
+            assert!(
+                as_default.unwrap_err().contains("default"),
+                "refusal must name default"
+            );
+            let bad_name = import_profile_archive(&archive, Some("Not A Slug"), &tmp);
+            assert!(bad_name.is_err(), "a non-slug name must refuse");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn import_rejects_archives_without_a_profile() {
+            let tmp = data_dir("noprofile");
+            let src = tmp.join("src");
+            std::fs::create_dir_all(&src).expect("src dir");
+            std::fs::write(src.join("notes.txt"), "not a profile").expect("notes");
+            let archive = tmp.join("empty.tar.gz");
+            let status = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .arg("notes.txt")
+                .status()
+                .expect("tar runs");
+            assert!(status.success());
+            let err = import_profile_archive(&archive, None, &tmp).unwrap_err();
+            assert!(err.contains("profile.toml"), "{err}");
+            assert!(
+                !tmp.join("config.toml").exists(),
+                "a rejected import must not write config"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn import_with_explicit_name_beats_the_file_name() {
+            let tmp = data_dir("named");
+            let archive = make_archive(&tmp, "whatever.tar.gz", "display_name = \"Renamed\"\n");
+            let imported = import_profile_archive(&archive, Some("renamed"), &tmp)
+                .expect("named import succeeds");
+            assert_eq!(imported.name, "renamed");
+            let cfg = pantheon_api::config::Config::load(&tmp).expect("config loads");
+            assert!(cfg.agents.contains_key("renamed"));
+            assert!(!cfg.agents.contains_key("whatever"));
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }
 

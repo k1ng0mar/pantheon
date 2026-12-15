@@ -6,6 +6,7 @@
 //! conversation view, `app` runs the screen stack.
 
 mod account_group;
+mod browser_bridge;
 mod cli_group;
 mod config_group;
 mod heal_group;

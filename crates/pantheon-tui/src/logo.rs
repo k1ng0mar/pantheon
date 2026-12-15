@@ -10,6 +10,8 @@
 //! splash reveals once: top-to-bottom sweep resolved by an 8x8 ordered
 //! dither, a diagonal glint, then a dissolve that holds the finished lockup.
 //! `PANTHEON_LOGO=static` holds the finished lockup, `=block` uses half-block
+//! cells; `PANTHEON_REDUCED_MOTION=1` also holds it still (and freezes the
+//! working spinner), for terminals where motion is unwelcome.
 //! cells for fonts missing braille, `=off` drops the artwork.
 //!
 //! nothing here touches the composer, transcript, or status bar - the lockup
@@ -98,11 +100,16 @@ enum Mode {
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("PANTHEON_LOGO").as_deref() {
-        Ok("block") | Ok("half") => Mode::Block,
-        Ok("off") | Ok("none") => Mode::Off,
-        Ok("static") | Ok("still") => Mode::Static,
-        _ => Mode::Braille,
+    *MODE.get_or_init(|| {
+        if std::env::var_os("PANTHEON_REDUCED_MOTION").is_some_and(|v| v != "0") {
+            return Mode::Static;
+        }
+        match std::env::var("PANTHEON_LOGO").as_deref() {
+            Ok("block") | Ok("half") => Mode::Block,
+            Ok("off") | Ok("none") => Mode::Off,
+            Ok("static") | Ok("still") => Mode::Static,
+            _ => Mode::Braille,
+        }
     })
 }
 

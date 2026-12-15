@@ -69,7 +69,7 @@ impl Theme {
             // brand purple #7223FF for the active tab accent. inactive tabs
             // stay dim; nothing else changes for this
             tab_active: Color::White,
-            tab_idle: Color::Rgb(107, 114, 128),
+            tab_idle: Color::Rgb(125, 133, 148),
             // The active tab reads by surface and weight, not hue: a brand
             // purple label on near-black was the only selection signal and it
             // looked like a hyperlink. This is a raised neutral, distinct
@@ -100,7 +100,7 @@ impl Theme {
             // same brand accent as the pantheon theme; light keeps its own
             // blue (its palette is blue-based)
             tab_active: Color::White,
-            tab_idle: Color::DarkGray,
+            tab_idle: Color::Rgb(139, 147, 161),
             tab_active_bg: Color::Rgb(35, 35, 41),
             heading: Color::Rgb(167, 139, 250),
             code: Color::Rgb(126, 231, 135),
@@ -118,11 +118,11 @@ impl Theme {
             name: "light",
             primary: Color::Blue,
             success: Color::Green,
-            warning: Color::Magenta,
+            warning: Color::Rgb(154, 66, 14),
             failure: Color::Red,
-            dim: Color::DarkGray,
+            dim: Color::Rgb(100, 116, 139),
             tab_active: Color::Blue,
-            tab_idle: Color::Gray,
+            tab_idle: Color::Rgb(75, 85, 99),
             tab_active_bg: Color::Rgb(229, 231, 235),
             heading: Color::Rgb(109, 40, 217),
             code: Color::Rgb(22, 101, 52),
@@ -166,7 +166,7 @@ impl Theme {
             failure: Color::Rgb(0xE0, 0x8E, 0x8E),
             dim: Color::Rgb(0x8E, 0x9A, 0xA8),
             tab_active: Color::White,
-            tab_idle: Color::Rgb(0x6E, 0x7A, 0x88),
+            tab_idle: Color::Rgb(0x7E, 0x8A, 0x98),
             tab_active_bg: Color::Rgb(0x1E, 0x26, 0x30),
             heading: Color::Rgb(0xEF, 0xF4, 0xFA),
             code: Color::Rgb(0xC7, 0xD5, 0xE3),
@@ -187,9 +187,9 @@ impl Theme {
             success: Color::Reset,
             warning: Color::Reset,
             failure: Color::Reset,
-            dim: Color::DarkGray,
+            dim: Color::Reset,
             tab_active: Color::Reset,
-            tab_idle: Color::DarkGray,
+            tab_idle: Color::Reset,
             tab_active_bg: Color::Reset,
             heading: Color::Reset,
             code: Color::Reset,
@@ -312,11 +312,20 @@ mod tests {
         for theme in [
             Theme::pantheon(),
             Theme::dark(),
+            Theme::light(),
             Theme::sepia(),
             Theme::slate(),
         ] {
             let body = contrast(theme.body, theme.bg).expect("rgb body");
             let dim = contrast(theme.dim, theme.bg).expect("rgb dim");
+            // Idle tabs are labels the user reads to navigate, not
+            // decoration: the light theme's old Gray was 1.7:1.
+            let idle = contrast(theme.tab_idle, theme.bg).expect("rgb tab_idle");
+            assert!(
+                idle >= 4.5,
+                "{}: tab_idle contrast {idle:.2} below AA",
+                theme.name
+            );
             assert!(
                 body >= 4.5,
                 "{}: body contrast {body:.2} below AA",

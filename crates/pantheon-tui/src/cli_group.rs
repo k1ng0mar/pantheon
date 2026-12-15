@@ -147,6 +147,10 @@ pub mod cli_surface {
         "worktree",
     ];
 
+    /// Hidden machine bridges: accepted, never advertised, and not
+    /// historic aliases either (`browser invoke --json` for skills).
+    pub const HIDDEN_VERBS: &[&str] = &["browser"];
+
     /// Every accepted top-level verb: public names plus hidden aliases.
     pub const ALL_VERBS: &[&str] = &[
         "agent",
@@ -198,6 +202,8 @@ pub mod cli_surface {
         "worktree",
         "auth",
         "image",
+        // Hidden machine bridge: `browser invoke --json` for skills.
+        "browser",
     ];
 
     /// Result of routing one argv before the legacy dispatcher runs.
@@ -446,7 +452,7 @@ pub mod cli_surface {
     pantheon tools <command> [args]
 
     Commands:
-      mcp <list|add|remove|test|status|health|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth>
+      mcp <list|add|remove|test|reconnect|tools|tool|status|health|approve|enable|disable|resources|templates|read|prompts|prompt|login|logout|auth>
       oauth <login|status|logout> [app]
       skills <list|info|import|update|uninstall|doctor>
       plugins <list|info|install|update|uninstall|approve|revoke|enable|disable>
@@ -473,7 +479,7 @@ pub mod cli_surface {
     Commands:
       schedule <task> --30m | list|pause|resume|cancel|run <id>
       pipeline <sub>                 durable 6-stage workflow with human gates
-      swarm <N> TASK [--roles a,b]   parallel role-based work
+      swarm <N> TASK [--profiles a,b]   parallel work; no profiles means anonymous subagents
       nightly [--dry-run] ...        nightly repair, memory, and task pass
 
     The legacy top-level spellings (schedule, pipeline, swarm, nightly) still work.
@@ -491,6 +497,7 @@ pub mod cli_surface {
 
     Commands:
       backup [--list] [--restore DIR --yes]  atomic SQLite snapshots
+      backup import <archive.tar.gz> [--name <name>]  install a profile archive
       reset [--config|--state|--everything] [--yes]
       update [--check] [--version TAG]       replace this binary
       uninstall [--yes] [--include-secrets]  remove config + data
@@ -526,16 +533,25 @@ pub mod cli_surface {
             assert_eq!(PUBLIC_VERBS.len(), 15);
             let from_help: Vec<&str> = PUBLIC_COMMANDS.iter().map(|(name, _)| *name).collect();
             assert_eq!(from_help.as_slice(), PUBLIC_VERBS);
-            assert_eq!(PUBLIC_VERBS.len() + LEGACY_VERBS.len(), ALL_VERBS.len());
+            assert_eq!(
+                PUBLIC_VERBS.len() + LEGACY_VERBS.len() + HIDDEN_VERBS.len(),
+                ALL_VERBS.len()
+            );
 
             let mut all = HashSet::new();
-            for verb in PUBLIC_VERBS.iter().chain(LEGACY_VERBS.iter()) {
+            for verb in PUBLIC_VERBS
+                .iter()
+                .chain(LEGACY_VERBS.iter())
+                .chain(HIDDEN_VERBS.iter())
+            {
                 assert!(all.insert(*verb), "duplicate verb {verb}");
                 assert!(ALL_VERBS.contains(verb), "missing from ALL_VERBS: {verb}");
             }
             for verb in ALL_VERBS {
                 assert!(
-                    PUBLIC_VERBS.contains(verb) || LEGACY_VERBS.contains(verb),
+                    PUBLIC_VERBS.contains(verb)
+                        || LEGACY_VERBS.contains(verb)
+                        || HIDDEN_VERBS.contains(verb),
                     "unclassified verb: {verb}"
                 );
             }
@@ -778,13 +794,24 @@ pub mod entry {
     impl ModelOverride {
         /// Split a `--model` value of the form `provider/model`, or a bare
         /// model name. The provider part is `None` when there is no slash,
-        /// so a bare name keeps the configured provider.
+        /// so a bare name keeps the configured provider. A slash alone
+        /// does not make a provider: vendor/model ids on a custom
+        /// endpoint (`amazon/ergo-1.0:free`) are model names, and
+        /// splitting them lost the configured provider and its key
+        /// (complaint 60). Only a known catalog/custom provider prefix
+        /// splits.
         pub fn from_model_arg(value: &str) -> Self {
             match value.split_once('/') {
-                Some((p, m)) if !p.trim().is_empty() && !m.trim().is_empty() => Self {
-                    provider: Some(p.trim().to_string()),
-                    model: Some(m.trim().to_string()),
-                },
+                Some((p, m))
+                    if !p.trim().is_empty()
+                        && !m.trim().is_empty()
+                        && pantheon_providers::catalog::provider(p.trim()).is_some() =>
+                {
+                    Self {
+                        provider: Some(p.trim().to_string()),
+                        model: Some(m.trim().to_string()),
+                    }
+                }
                 _ => Self {
                     provider: None,
                     model: Some(value.trim().to_string()),
@@ -1175,6 +1202,14 @@ pub mod entry {
                 ModelOverride {
                     provider: Some("anthropic".into()),
                     model: Some("claude-sonnet-4".into()),
+                }
+            );
+            // Vendor/model on a custom endpoint: not a provider split.
+            assert_eq!(
+                ModelOverride::from_model_arg("amazon/ergo-1.0:free"),
+                ModelOverride {
+                    provider: None,
+                    model: Some("amazon/ergo-1.0:free".into()),
                 }
             );
             assert_eq!(
@@ -1632,7 +1667,9 @@ pub mod commands {
     /// Removed spellings (`/history`, `/quit`, `/collab`, `/agents create`,
     /// and the standalone persona files) stay runnable as silent aliases in
     /// `session.rs`; they are deliberately absent here so they are not
-    /// suggested as built-ins. `/name` is a silent alias of `/title`.
+    /// suggested as built-ins. `/History` (capital H) is a different
+    /// command, the learning journey timeline, and is registered. `/name`
+    /// is a silent alias of `/title`.
     /// `/plugin` is removed, not aliased: `/plugins` installs, updates,
     /// enables, disables and lists. `/worktree` and `/handoff` are CLI
     /// only: the TUI answers them with a pointer and runs nothing, so they
@@ -1797,7 +1834,7 @@ pub mod commands {
             },
             CommandMeta {
                 name: "swarm",
-                desc: "remote swarms: list / new / inspect / retry (/swarm tree = delegation tree)",
+                desc: "remote swarms: list / new / inspect / retry; --profiles a,b runs named profiles, no profiles means anonymous subagents (/swarm tree = delegation tree)",
                 category: "agent",
             },
             CommandMeta {
@@ -1827,7 +1864,7 @@ pub mod commands {
             },
             CommandMeta {
                 name: "approvals",
-                desc: "pending approvals for this run",
+                desc: "pending approvals for this run, or set the approval mode",
                 category: "runtime",
             },
             CommandMeta {
@@ -1848,6 +1885,37 @@ pub mod commands {
             CommandMeta {
                 name: "schedule",
                 desc: "scheduled jobs",
+                category: "runtime",
+            },
+            CommandMeta {
+                name: "cron",
+                desc: "manage scheduled jobs: list, add, edit, pause, resume, run, remove",
+                category: "runtime",
+            },
+            CommandMeta {
+                name: "plan",
+                desc: "write an implementation plan to .pantheon/plans/ (planning only)",
+                category: "session",
+            },
+            CommandMeta {
+                name: "kanban",
+                desc:
+                    "drive the collaboration board: list, show, create, comment, unblock, dispatch",
+                category: "agent",
+            },
+            CommandMeta {
+                name: "profile",
+                desc: "show the active profile and its home directory",
+                category: "agent",
+            },
+            CommandMeta {
+                name: "sethome",
+                desc: "home-channel marking is not available yet",
+                category: "runtime",
+            },
+            CommandMeta {
+                name: "update",
+                desc: "check for a newer Pantheon release",
                 category: "runtime",
             },
             CommandMeta {
@@ -1872,13 +1940,38 @@ pub mod commands {
             },
             CommandMeta {
                 name: "mcp",
-                desc: "MCP server declarations",
+                desc: "MCP servers (CLI only - run `pantheon mcp`)",
+                category: "runtime",
+            },
+            CommandMeta {
+                name: "memory",
+                desc: "memory lessons waiting for approval",
+                category: "runtime",
+            },
+            CommandMeta {
+                name: "reload",
+                desc: "refresh this session: .env, MCP servers, or skills",
+                category: "runtime",
+            },
+            CommandMeta {
+                name: "browser",
+                desc: "attach the browser tools to a running browser",
                 category: "runtime",
             },
             CommandMeta {
                 name: "tools",
-                desc: "rebuild the tool registry in place",
+                desc: "manage this session's tools: list, disable, enable",
                 category: "runtime",
+            },
+            CommandMeta {
+                name: "History",
+                desc: "the learning journey: learned skills and memories",
+                category: "agent",
+            },
+            CommandMeta {
+                name: "verbose",
+                desc: "how much tool detail this session shows",
+                category: "model",
             },
             CommandMeta {
                 name: "migrate",
@@ -1999,7 +2092,12 @@ pub mod commands {
         let p = prefix.trim_start_matches('/').to_lowercase();
         registry()
             .into_iter()
-            .filter(|(name, _)| name.starts_with(&p) && *name != p)
+            // Case-insensitive: `/History` answers a lowercase `his`
+            // prefix, the way the palette does.
+            .filter(|(name, _)| {
+                let lower = name.to_lowercase();
+                lower.starts_with(&p) && lower != p
+            })
             .map(|(_, c)| c.slash())
             .collect()
     }
@@ -2065,6 +2163,7 @@ pub mod prompt {
     /// Draw and run a `TextInput`. `None` means cancelled.
     pub fn pick_text(title: &str, subtitle: &str, placeholder: &str) -> Option<String> {
         let widget = TextInput::new(title)
+            .label(subtitle.to_string())
             .hint("enter confirm  esc back".to_string())
             .placeholder(placeholder.to_string());
         let mut app = TuiApp::new();
@@ -2096,9 +2195,16 @@ pub mod prompt {
     /// The wizard's single-choice screen. `None` means Esc: step back one
     /// screen.
     pub fn pick_with(chrome: Chrome, items: Vec<Item>) -> Option<String> {
-        let widget = Select::new(chrome.part.clone(), items)
+        // Short screens shrink-wrap: two choices stretched over a full
+        // terminal read as a broken page, not a question. Long lists
+        // (providers, models) keep the full screen and its filter.
+        let compact = items.len() <= 6;
+        let mut widget = Select::new(chrome.part.clone(), items)
             .hint("↑↓ move · type to filter · enter select · esc back")
             .chrome(chrome);
+        if compact {
+            widget = widget.compact();
+        }
         let mut app = TuiApp::new();
         app.push(Screen::select("setup", widget));
         if app.run().is_err() {
@@ -3218,7 +3324,13 @@ pub mod acp {
                             shared.text_chunk(&session_id, delta);
                         }
                         Event::AssistantMessage { run_id: r, message } if r == &run_id => {
-                            if !saw_delta.load(Ordering::Relaxed) && !message.content.is_empty() {
+                            // AssistantMessage also carries the user's own
+                            // prompt echo (Role::User); only assistant text
+                            // is an agent chunk, never echo the prompt back.
+                            if message.role == pantheon_api::message::Role::Assistant
+                                && !saw_delta.load(Ordering::Relaxed)
+                                && !message.content.is_empty()
+                            {
                                 shared.text_chunk(&session_id, &message.content);
                             }
                         }
@@ -3705,17 +3817,54 @@ pub mod acp {
             Ok(e) => e,
             Err(_) => return,
         };
+        // A live turn records the prompt twice: the raw `UserMessage`
+        // and its replayable `AssistantMessage` row (Role::User).
+        // Pair them in ledger order so the prompt replays once, as a
+        // user chunk - never echoed back as an agent chunk. Imported
+        // sessions have only the replayable row; that one still
+        // replays, as a user chunk.
+        let mut pending_user: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for entry in entries {
             match entry.event {
-                Event::UserMessage { text, .. } => shared.update(
-                    session_id,
-                    json!({
-                        "sessionUpdate": "user_message_chunk",
-                        "content": {"type": "text", "text": text}
-                    }),
-                ),
+                Event::UserMessage { text, .. } => {
+                    *pending_user.entry(text.clone()).or_default() += 1;
+                    shared.update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "user_message_chunk",
+                            "content": {"type": "text", "text": text}
+                        }),
+                    );
+                }
                 Event::AssistantMessage { message, .. } if !message.content.is_empty() => {
-                    shared.text_chunk(session_id, &message.content)
+                    match message.role {
+                        pantheon_api::message::Role::Assistant => {
+                            shared.text_chunk(session_id, &message.content)
+                        }
+                        pantheon_api::message::Role::User => {
+                            let paired = pending_user.get_mut(&message.content).is_some_and(|n| {
+                                if *n > 0 {
+                                    *n -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if !paired {
+                                shared.update(
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "user_message_chunk",
+                                        "content": {"type": "text", "text": message.content}
+                                    }),
+                                );
+                            }
+                        }
+                        // System/tool rows are not conversation chunks;
+                        // tool results replay via ToolMessage below.
+                        _ => {}
+                    }
                 }
                 Event::ToolStarted {
                     call_id,
@@ -4012,6 +4161,7 @@ pub mod acp {
             auth: McpAuth::None,
             scopes: Vec::new(),
             client_id: None,
+            writable: false,
         })
     }
 

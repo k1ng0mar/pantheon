@@ -4113,6 +4113,13 @@ pub mod setup_providers {
         for field in &meta.extra {
             loop {
                 let value = ask(&field.prompt, &field.default)?;
+                // Empty takes the declared default (the TUI passes it as
+                // placeholder, the CLI as prefill - same contract).
+                let value = if value.trim().is_empty() && !field.default.is_empty() {
+                    field.default.clone()
+                } else {
+                    value
+                };
                 match non_empty(value) {
                     Some(v) => {
                         answer.options.push((field.key.clone(), v));
@@ -4123,6 +4130,19 @@ pub mod setup_providers {
                         println!("pantheon: {} is required", field.key);
                     }
                 }
+            }
+        }
+        // A typed `cmd` (local TTS/STT binary) is checked now, not at
+        // first use: accepting espeak-ng with no binary behind it left
+        // doctor to FAIL later (complaint 55). The choice is recorded
+        // either way; `skipped` marks it unusable until installed.
+        if let Some((_, cmd)) = answer.options.iter().find(|(k, _)| k == "cmd") {
+            let bin = cmd.split_whitespace().next().unwrap_or("");
+            if !bin.is_empty() && !detect_binary(&format!("command -v {bin} || test -x {bin}")) {
+                println!(
+                    "pantheon: {bin} is not on PATH - install it, then rerun `pantheon doctor`"
+                );
+                answer.skipped = true;
             }
         }
         Some(answer)
@@ -4191,7 +4211,19 @@ pub mod setup_providers {
             println!("pantheon: {name} installed and detected");
             return true;
         }
-        println!("pantheon: install finished but {name} is still not detected");
+        // A failed installer is a failure, not "finished but not
+        // detected" (complaint 53: pip's PEP 668 refusal was reported
+        // as a detection problem).
+        if !ok {
+            println!("pantheon: install of {name} FAILED - the installer output above says why");
+            if install_cmd.contains("pip") {
+                println!(
+                    "pantheon: on an externally-managed Python (PEP 668) pip refuses                      system and --user installs; use a venv, pipx, or your package                      manager, then rerun `pantheon doctor`"
+                );
+            }
+        } else {
+            println!("pantheon: install finished but {name} is still not detected");
+        }
         println!("pantheon: {}", local.install_hint);
         false
     }
@@ -4301,8 +4333,8 @@ pub mod setup_providers {
                         ProviderKind::Local {
                             local: LocalMeta {
                                 detect_cmd: "command -v playwright-cli".into(),
-                                install_hint: "install the Playwright CLI (`@playwright/cli`), then rerun `pantheon doctor`".into(),
-                                install_cmd: Some("npm install -g @playwright/cli".into()),
+                                install_hint: "install the pinned Playwright CLI (`@playwright/cli@0.1.25`), then rerun `pantheon doctor`".into(),
+                                install_cmd: Some("npm install -g @playwright/cli@0.1.25".into()),
                             },
                         },
                         Vec::new(),
@@ -4316,7 +4348,7 @@ pub mod setup_providers {
                     BackendKind::Camofox => (
                         ProviderKind::Local {
                             local: LocalMeta {
-                                detect_cmd: "python3 -c \"import camoufox\"".into(),
+                                detect_cmd: "python3 -c \"import camoufox\" && find \"$HOME/.cache/camoufox\" \"$HOME/Library/Caches/camoufox\" -maxdepth 3 -name 'camoufox*' -type f 2>/dev/null | grep -q .".into(),
                                 install_hint: "needs Python 3 with pip (`apt install python3-pip` on Debian/Ubuntu, or `python3 -m ensurepip`), then the package plus its fetched browser (~150MB; headless servers may also need libgtk-3-0 and libasound2)".into(),
                                 install_cmd: Some(
                                     "python3 -m pip install \"camoufox[geoip]\" && python3 -m camoufox fetch".into(),
@@ -4546,7 +4578,7 @@ pub mod setup_providers {
                 recommended: true,
                 kind: ProviderKind::Local {
                     local: LocalMeta {
-                        detect_cmd: "command -v cua-driver".into(),
+                        detect_cmd: "command -v cua-driver || test -x \"$HOME/.local/bin/cua-driver\"".into(),
                         install_hint: "Install with the official installer:\n  /bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\"\nLinux needs X11/XWayland; start the daemon inside your graphical session with `cua-driver serve`."
                             .into(),
                         install_cmd: Some(

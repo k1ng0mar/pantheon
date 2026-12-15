@@ -125,6 +125,11 @@ pub mod setup {
         /// (non-terminal) setup detects everything and records the missing
         /// ids without prompting or installing.
         pub skill_deps_skipped: Vec<String>,
+        /// The TUI wizard already asked every screen. `run_setup` must
+        /// never drop to stdin prompts for a cancelled/skipped screen
+        /// (complaint 52): a missing answer resolves to the recommended
+        /// row silently, exactly as the wizard's Esc contract promises.
+        pub from_wizard: bool,
     }
 
     /// A custom model endpoint collected by the wizard's provider picker:
@@ -180,11 +185,31 @@ pub mod setup {
 
     /// Run the wizard. `stdin` is only touched for missing answers.
     ///
-    /// There is no non-interactive "accept defaults" mode: a provider and
-    /// model are the user's choice, so anything not supplied by a flag is
-    /// prompted for. Scripted setup passes `--provider`/`--model` (and any
-    /// other group it wants configured) and never blocks.
+    /// A provider and model are the user's choice, so with neither flag
+    /// setup prompts. But `--provider` + `--model` together are the
+    /// scripted form: that run is fully non-interactive - the API-key
+    /// env prompt, the provider-group pickers, the skill-deps screen
+    /// and the review confirm all resolve without touching stdin
+    /// (recommended rows, no key env unless `--api-key-env`/`--key`
+    /// named one), so `setup --provider X --model Y` never blocks a
+    /// script or CI job on a prompt nobody can answer.
     pub fn run_setup(data_dir: &Path, answers: SetupAnswers) -> Config {
+        // Both halves named (and non-empty) outside the wizard =
+        // scripted, non-interactive. The wizard has its own Review
+        // screen, so it shares the no-stdin resolution below without
+        // being a scripted run.
+        let scripted = !answers.from_wizard
+            && answers
+                .provider
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            && answers
+                .model
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty());
+        // Wizard and scripted runs share the no-stdin resolution:
+        // missing answers take the recommended row silently.
+        let non_interactive = answers.from_wizard || scripted;
         println!("pantheon setup");
         println!("  data dir: {}", data_dir.display());
         println!();
@@ -192,18 +217,29 @@ pub mod setup {
         // 1. Model + fallback. Pantheon does not pick a provider or model on
         // the user's behalf: with no flag this prompts, and an empty answer
         // leaves the section unset rather than guessing at a local runtime.
-        let provider = answers
-            .provider
-            .clone()
-            .unwrap_or_else(|| prompt("Default provider (catalog id, URL, or 'local')", None));
-        let model = answers
-            .model
-            .clone()
-            .unwrap_or_else(|| prompt("Default model", None));
-        let api_key_env = answers
-            .api_key_env
-            .clone()
-            .unwrap_or_else(|| prompt("Env var holding the API key (empty = none)", Some("")));
+        let provider = answers.provider.clone().unwrap_or_else(|| {
+            if answers.from_wizard {
+                String::new()
+            } else {
+                prompt("Default provider (catalog id, URL, or 'local')", None)
+            }
+        });
+        let model = answers.model.clone().unwrap_or_else(|| {
+            if answers.from_wizard {
+                String::new()
+            } else {
+                prompt("Default model", None)
+            }
+        });
+        let api_key_env = answers.api_key_env.clone().unwrap_or_else(|| {
+            if non_interactive {
+                // Scripted: no key env was named, so none is recorded
+                // (a raw --key still derives its env name below).
+                String::new()
+            } else {
+                prompt("Env var holding the API key (empty = none)", Some(""))
+            }
+        });
         // A raw key needs a name to live under. Derive one from the provider
         // using the same convention `pantheon model` uses, so a scripted setup
         // and a wizard run agree on where the key is read from later.
@@ -258,6 +294,7 @@ pub mod setup {
                 .unwrap_or(true)
         };
         let websearch = resolve_provider(
+            non_interactive,
             "web search",
             setup_providers::websearch_providers(),
             answers.websearch.clone(),
@@ -266,6 +303,7 @@ pub mod setup {
             None,
         );
         let browser = resolve_provider(
+            non_interactive,
             "browser",
             setup_providers::browser_providers(),
             answers.browser.clone(),
@@ -282,6 +320,7 @@ pub mod setup {
                 None
             } else {
                 resolve_provider(
+                    non_interactive,
                     "STT",
                     setup_providers::stt_providers(),
                     answers.stt.clone(),
@@ -294,6 +333,7 @@ pub mod setup {
                 None
             } else {
                 resolve_provider(
+                    non_interactive,
                     "TTS",
                     setup_providers::tts_providers(),
                     answers.tts.clone(),
@@ -323,6 +363,8 @@ pub mod setup {
                 id: existing.name.clone(),
                 ..Default::default()
             })
+        } else if non_interactive {
+            recommended_answer(&setup_providers::memory_providers(data_dir))
         } else {
             default_or_prompt(
                 "memory",
@@ -335,6 +377,7 @@ pub mod setup {
         // resolves to nothing: no section is written and the runtime never
         // spawns the driver.
         let computer = resolve_provider(
+            non_interactive,
             "computer use",
             setup_providers::computer_providers(),
             answers.computer.clone(),
@@ -347,7 +390,9 @@ pub mod setup {
         // On a terminal the user gets the install-or-skip screen; on a pipe
         // setup only detects and records the missing ids, so a scripted setup
         // never installs behind the user's back.
-        let skill_deps_skipped = if std::io::stdin().is_terminal() {
+        let skill_deps_skipped = if answers.from_wizard {
+            answers.skill_deps_skipped.clone()
+        } else if !non_interactive && std::io::stdin().is_terminal() {
             pantheon_doctor::skill_deps::run_skill_deps_screen(
                 &mut |line: &str| println!("pantheon: {line}"),
                 &mut |q: &str, d: bool| Some(confirm(q, d)),
@@ -637,7 +682,7 @@ pub mod setup {
             return cfg;
         }
         let summary = changed.join(", ");
-        if std::io::stdin().is_terminal() {
+        if !non_interactive && std::io::stdin().is_terminal() {
             let apply = crate::prompt::pick_confirm(
                 "Review",
                 &format!("Write these changes: {summary}?"),
@@ -745,6 +790,21 @@ pub mod setup {
     /// row (first row when nothing is marked), with kind defaults under
     /// Prompts for the choice; the recommended row is only the default
     /// answer, never an automatic one.
+    /// The recommended row completed with its own defaults and no
+    /// prompts: ask returns the prefill, confirm declines installs.
+    /// `None` only when the registry is empty or a required field has
+    /// no default (then the section stays unwritten, doctor reports).
+    fn recommended_answer(metas: &[ProviderMeta]) -> Option<ProviderAnswer> {
+        let meta = setup_providers::recommended_provider(metas)
+            .or_else(|| metas.first())?
+            .clone();
+        setup_providers::complete_answer(
+            &meta,
+            &mut |_label, prefill| Some(prefill.to_string()),
+            &mut |_question, _def| Some(false),
+        )
+    }
+
     fn default_or_prompt(
         what: &str,
         metas: Vec<ProviderMeta>,
@@ -824,6 +884,7 @@ pub mod setup {
     /// to nothing (the section is not written); a pre-set answer is
     /// validated; otherwise the user picks interactively.
     fn resolve_provider(
+        non_interactive: bool,
         what: &str,
         metas: Vec<ProviderMeta>,
         pre: Option<ProviderAnswer>,
@@ -836,6 +897,9 @@ pub mod setup {
         }
         match pre {
             Some(a) => Some(validated_answer(what, &metas, a)),
+            // Wizard Esc/cancel and scripted runs: recommended row,
+            // no stdin re-ask.
+            None if non_interactive => recommended_answer(&metas),
             None => default_or_prompt(what, metas, data_dir, hint),
         }
     }
@@ -979,7 +1043,8 @@ pub mod setup {
         eprintln!("  --memory ID            memory backend");
         eprintln!("  --computer ID          computer-use driver");
         eprintln!();
-        eprintln!("Without flags (or for anything without a flag) the wizard prompts");
+        eprintln!("--provider + --model together run fully non-interactively");
+        eprintln!("(recommended backends, no prompts). Without them the wizard prompts");
         eprintln!("interactively. Re-running setup merges: the wizard rewrites the");
         eprintln!("sections it manages and keeps everything else ([budget],");
         eprintln!("[nightly], [agents.*], [custom_providers.*], aux pins, ...).");
@@ -1164,10 +1229,12 @@ pub mod setup {
             skipped_tts: false,
             skill_deps_skipped: Vec::new(),
             mcp_servers: Vec::new(),
+            from_wizard: false,
         };
-        // Prompts for anything without a flag. There is no "accept all
-        // defaults" mode: Pantheon does not choose a provider or model for
-        // the user, so setup always asks.
+        // --provider + --model together are scripted: run_setup then
+        // never prompts. Anything less and the missing answers are
+        // asked for - Pantheon does not choose a provider or model
+        // for the user.
         run_setup(&crate::terminal::data_dir(), answers);
     }
 }
@@ -1330,7 +1397,7 @@ pub mod setup_wizard {
                 .desc("walk every screen again; only what you answer is written"),
             Item::new("Start over", "reset").desc("clear the agent setup and provision again"),
         ];
-        let chrome = chrome.status(
+        let chrome = chrome.question("What do you want to change?").status(
             "safe to rerun: nothing changes unless you pick it, and your data is never touched",
         );
         crate::prompt::pick_with(chrome, items).map(|v| match v.as_str() {
@@ -1454,6 +1521,7 @@ pub mod setup_wizard {
                 // skill-deps screen never runs here.
                 skill_deps_skipped: Vec::new(),
                 mcp_servers: Vec::new(),
+                from_wizard: false,
             },
         );
     }
@@ -1891,6 +1959,7 @@ pub mod setup_wizard {
                 skipped_tts: false,
                 skill_deps_skipped,
                 mcp_servers: Vec::new(),
+                from_wizard: false,
             },
         );
         // The recommended set, actually configured. `commit` already printed
@@ -2117,6 +2186,7 @@ pub mod setup_wizard {
                 skipped_tts: voice.skipped_tts,
                 skill_deps_skipped,
                 mcp_servers,
+                from_wizard: false,
             },
         );
     }
@@ -2137,7 +2207,8 @@ pub mod setup_wizard {
     }
 
     /// Write the answers through the shared setup path.
-    fn commit(data_dir: &Path, answers: SetupAnswers) {
+    fn commit(data_dir: &Path, mut answers: SetupAnswers) {
+        answers.from_wizard = true;
         let skipped: Vec<&str> = answers.skipped_tools.iter().map(|g| g.key()).collect();
         let deps_skipped = answers.skill_deps_skipped.clone();
         let cfg = crate::setup::run_setup(data_dir, answers);
@@ -2184,6 +2255,7 @@ pub mod setup_wizard {
                 .desc("open the app now; nothing is configured, and every tool asks first"),
         ];
         let chrome = Chrome::part("Setup")
+            .question("Set up Pantheon now?")
             .status("Set up later writes no model and leaves every tool group off");
         crate::prompt::pick_with(chrome, items).map(|v| v == "now")
     }
@@ -2201,9 +2273,11 @@ pub mod setup_wizard {
             Item::new("Blank Slate", "blank")
                 .desc("create the runtime without configuring an agent"),
         ];
-        let chrome = Chrome::part("Setup").status(
-            "Recommended asks four questions · Full asks everything · Blank creates the runtime only",
-        );
+        let chrome = Chrome::part("Setup")
+            .question("How much setup do you want?")
+            .status(
+                "Recommended asks four questions · Full asks everything · Blank creates the runtime only",
+            );
         crate::prompt::pick_with(chrome, items).map(|v| match v.as_str() {
             "full" => Mode::Full,
             "blank" => Mode::Blank,
@@ -2378,7 +2452,7 @@ pub mod setup_wizard {
             Some(host) => format!("{host} (enter to keep)"),
             None => "user@host".to_string(),
         };
-        let chrome = Chrome::part("Setup")
+        let chrome = Chrome::part("Sandbox")
             .question("SSH host")
             .subtitle("Where shell commands run. Key-based login only, no password prompt.");
         let typed = crate::prompt::text_with(chrome, &placeholder);
@@ -2526,7 +2600,7 @@ pub mod setup_wizard {
             pantheon_exec::sandbox::bwrap_found(),
             pantheon_exec::sandbox::docker_found(),
         );
-        let chrome = Chrome::part("Setup")
+        let chrome = Chrome::part("Sandbox")
             .question("Select terminal backend")
             .subtitle("Choose where shell and terminal commands execute.");
         crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", initial)
@@ -2546,7 +2620,7 @@ pub mod setup_wizard {
             Item::new("Network", TerminalProfile::Network.as_str())
                 .desc(TerminalProfile::Network.description()),
         ];
-        let chrome = Chrome::part("Setup")
+        let chrome = Chrome::part("Sandbox")
             .question("Choose a sandbox profile")
             .subtitle(probe_line.to_string());
         crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", 1)
@@ -2568,7 +2642,7 @@ pub mod setup_wizard {
                 .desc("commands run without isolation"),
             Item::new(keep_label, "keep").desc(keep_desc.to_string()),
         ];
-        let chrome = Chrome::part("Setup")
+        let chrome = Chrome::part("Sandbox")
             .question("Backend check failed")
             .subtitle(reason_line.to_string());
         crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", 0)
@@ -2613,8 +2687,8 @@ pub mod setup_wizard {
         }
     }
 
-    /// The provider's one-line description, in the owner's words where they
-    /// gave them. The rest are short and factual, from the catalog tag
+    /// The provider's one-line description, in the provider's own words
+    /// where supplied. The rest are short and factual, from the catalog tag
     /// where one exists, never a price claim: the old [paid] / [cheap] /
     /// [free] tags are gone, the description says what the provider is.
     fn provider_blurb(id: &str) -> &'static str {
@@ -2662,7 +2736,7 @@ pub mod setup_wizard {
     }
 
     /// Which group a provider belongs to in the full list. The groups
-    /// are the project's: Direct API providers, Aggregators and gateways, Cloud
+    /// are the curated groups: Direct API providers, Aggregators and gateways, Cloud
     /// and inference infrastructure, Local and self-hosted. No provider
     /// Pantheon supports is in the Subscription and OAuth group: GitHub
     /// Copilot, OpenAI Codex, Qwen Coding Plan, MiniMax Coding Plan and
@@ -3408,6 +3482,7 @@ pub mod setup_wizard {
     /// callers, so this stays local to the wizard.
     fn pick_secret(title: &str, subtitle: &str, placeholder: &str) -> Option<String> {
         let widget = crate::widget::TextInput::new(title)
+            .label(subtitle.to_string())
             .secret()
             .hint("enter confirm  esc back".to_string())
             .placeholder(placeholder.to_string());
@@ -3684,6 +3759,7 @@ pub mod setup_wizard {
             auth: None,
             scopes: Vec::new(),
             client_id: None,
+            writable: false,
         };
         match transport.as_str() {
             "stdio" => {
@@ -3876,6 +3952,7 @@ pub mod setup_wizard {
                 auth: None,
                 scopes: Vec::new(),
                 client_id: None,
+                writable: false,
             }
         }
 
@@ -4070,7 +4147,48 @@ pub mod setup_wizard {
                 skipped_tts: false,
                 skill_deps_skipped: Vec::new(),
                 mcp_servers: Vec::new(),
+                from_wizard: false,
             }
+        }
+
+        #[test]
+        fn wizard_answers_never_drop_to_cli_prompts() {
+            // Complaint 52: cancelled voice screens (answers None) in a
+            // wizard run resolve to the recommended rows silently; this
+            // test would hang on stdin if run_setup re-asked.
+            let dir = test_data_dir("wizard-no-cli");
+            let mut answers = sandbox_answers(Some("direct"), None);
+            answers.tools = Some(vec![pantheon_api::config::ToolGroup::Voice]);
+            answers.from_wizard = true;
+            let cfg = crate::setup::run_setup(&dir, answers);
+            assert!(cfg.stt.is_some(), "recommended STT written");
+            assert!(cfg.tts.is_some(), "recommended TTS written");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn scripted_provider_and_model_never_prompt() {
+            // `setup --provider X --model Y` is the scripted form: no
+            // API-key-env prompt, no provider-group pickers, no review
+            // confirm - missing answers resolve to the recommended
+            // rows and no key env is recorded. With every group on and
+            // every answer missing, any stdin prompt here would hang
+            // a script (the eval suite drives exactly this form).
+            let dir = test_data_dir("scripted-no-prompt");
+            let mut answers = sandbox_answers(None, None);
+            answers.api_key_env = None;
+            answers.tools = None;
+            let cfg = crate::setup::run_setup(&dir, answers);
+            let model = cfg.model.expect("[model] written");
+            assert_eq!(model.provider, "local");
+            assert_eq!(model.model, "default");
+            assert_eq!(model.api_key_env, None, "no key env was named");
+            assert!(cfg.websearch.is_some(), "recommended websearch");
+            assert!(cfg.browser.is_some(), "recommended browser");
+            assert!(cfg.stt.is_some(), "recommended STT");
+            assert!(cfg.tts.is_some(), "recommended TTS");
+            assert!(cfg.computer_use.is_some(), "recommended computer use");
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]

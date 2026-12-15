@@ -16,12 +16,16 @@ pub mod render {
 
     use crate::widget::{Chrome, Confirm, MultiSelect, Row, Select, TextInput};
 
+    /// The session view's primary (theme `pantheon`): the setup wizard is
+    /// the same product as the TUI it opens into, so its accent is the
+    /// brand purple family, not ANSI magenta. #7223FF itself is 3.4:1 on
+    /// black; this lightened step is 5.3:1 and matches the composer.
+    const ACCENT: Color = Color::Rgb(147, 95, 255);
+
     fn frame_box(title: &str) -> Block<'static> {
-        Block::default().title(format!(" {} ", title)).title_style(
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-        )
+        Block::default()
+            .title(format!(" {} ", title))
+            .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
     }
 
     /// The wizard's panel: a bordered frame with the part name in its title.
@@ -30,13 +34,9 @@ pub mod render {
     fn wizard_box(part: &str) -> Block<'static> {
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Magenta))
+            .border_style(Style::default().fg(ACCENT))
             .title(format!(" {part} "))
-            .title_style(
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
     }
 
     /// The answers row under the wizard's title: `openai · gpt-4o · Ask first`.
@@ -52,10 +52,7 @@ pub mod render {
             if !label.is_empty() {
                 spans.push(Span::styled(format!("{label} "), dim));
             }
-            spans.push(Span::styled(
-                value.clone(),
-                Style::default().fg(Color::Magenta),
-            ));
+            spans.push(Span::styled(value.clone(), Style::default().fg(ACCENT)));
         }
         Line::from(spans)
     }
@@ -106,6 +103,20 @@ pub mod render {
         1 + subtitle_lines
     }
 
+    /// Lines the status note needs at `width`: it wraps instead of
+    /// clipping mid-sentence in a shrink-wrapped modal.
+    fn status_lines(status: &str, width: u16) -> u16 {
+        if status.is_empty() {
+            0
+        } else {
+            status
+                .chars()
+                .count()
+                .div_ceil(width.max(1) as usize)
+                .max(1) as u16
+        }
+    }
+
     fn draw_wizard_frame(
         f: &mut ratatui::Frame,
         area: Rect,
@@ -120,7 +131,7 @@ pub mod render {
             Constraint::Length(1),
             Constraint::Length(question_lines),
             Constraint::Min(1),
-            Constraint::Length(if c.status.is_empty() { 0 } else { 1 }),
+            Constraint::Length(status_lines(&c.status, inner.width)),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -151,7 +162,7 @@ pub mod render {
             Constraint::Length(1),
             Constraint::Length(question_lines),
             Constraint::Min(1),
-            Constraint::Length(if c.status.is_empty() { 0 } else { 1 }),
+            Constraint::Length(status_lines(&c.status, inner.width)),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -212,9 +223,7 @@ pub mod render {
         }
         let pad = label_width.saturating_sub(r.label.chars().count());
         let label_style = if r.selected {
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         };
@@ -228,7 +237,7 @@ pub mod render {
         if !r.tag.is_empty() {
             head.push(Span::styled(
                 format!("  [{}]", r.tag),
-                Style::default().fg(Color::Magenta),
+                Style::default().fg(ACCENT),
             ));
         }
         if !r.meta.is_empty() {
@@ -306,14 +315,15 @@ pub mod render {
                 .min(28)
                 .min(body.width.saturating_sub(20).max(8) as usize);
             let lines: Vec<Line> = rows.iter().map(|r| row_line(r, label_width)).collect();
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
         }
         if status.height > 0 {
             f.render_widget(
                 Paragraph::new(Span::styled(
                     note.to_string(),
                     Style::default().fg(Color::DarkGray),
-                )),
+                ))
+                .wrap(Wrap { trim: true }),
                 status,
             );
         }
@@ -393,7 +403,7 @@ pub mod render {
                 let rows = crate::widget::select_rows(s);
                 let rows_height = compact_rows_height(&rows, body_width);
                 let question_lines = question_block_height(chrome, body_width);
-                let status_lines = if chrome.status.is_empty() { 0 } else { 1 };
+                let status_lines = status_lines(&chrome.status, body_width);
                 let content_height = 2 + 1 + question_lines + rows_height + status_lines + 1;
                 f.render_widget(Clear, area);
                 compact_modal_rect(area, content_height)
@@ -446,14 +456,26 @@ pub mod render {
     }
 
     pub fn draw_text(f: &mut ratatui::Frame, area: Rect, t: &mut TextInput) {
-        let mut lines = vec![Line::from(Span::styled(
-            t.display(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ))];
+        // The field label is part of the screen, not metadata: without it
+        // a required field with an empty default rendered blank and the
+        // operator typed blind (complaint 51).
+        let mut lines = Vec::new();
+        if !t.label.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                t.label.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+        }
         if t.is_empty() && !t.placeholder.is_empty() {
             lines.push(Line::from(Span::styled(
                 t.placeholder.clone(),
                 Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                t.display(),
+                Style::default().add_modifier(Modifier::BOLD),
             )));
         }
         let hint = t.hint.clone();
@@ -476,8 +498,10 @@ pub mod render {
                 );
             }
             None => {
+                // Full height minus the footer: a fixed 3-row box left a
+                // 1-row inner rect, clipping the label/placeholder lines.
                 let [main, foot] =
-                    Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).areas(area);
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
                 f.render_widget(Clear, area);
                 f.render_widget(frame_box(&t.title), main);
                 let inner = flat_body(main);
@@ -493,22 +517,29 @@ pub mod render {
     pub fn draw_confirm(f: &mut ratatui::Frame, area: Rect, c: &mut Confirm) {
         let y = if c.default_yes { "yes" } else { "no" };
         let n = if c.default_yes { "no" } else { "yes" };
-        let lines = vec![
+        // The widget's own hint, not a hardcoded one: it names the keys
+        // `handle_key` actually honors (y/n/enter/esc). With wizard chrome
+        // it lives in the footer alone; repeating it in the body showed
+        // the same line twice on one screen.
+        let mut lines = vec![
             Line::from(Span::styled(
                 c.question.clone(),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             Line::from(format!("{y} / {n}")),
-            Line::from(""),
-            // The widget's own hint, not a hardcoded one: it names the keys
-            // `handle_key` actually honors (y/n/enter/esc).
-            Line::from(Span::styled(c.hint(), Style::default().fg(Color::DarkGray))),
         ];
+        if c.chrome.is_none() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                c.hint(),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
         let hint = c.hint();
         match c.chrome.as_ref() {
             Some(chrome) => {
                 let (_, body, status, foot) = draw_wizard_frame(f, area, chrome);
-                f.render_widget(Paragraph::new(lines), body);
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
                 if status.height > 0 {
                     f.render_widget(
                         Paragraph::new(Span::styled(
@@ -529,7 +560,7 @@ pub mod render {
                 f.render_widget(Clear, area);
                 f.render_widget(frame_box(&c.title), main);
                 let inner = flat_body(main);
-                f.render_widget(Paragraph::new(lines), inner);
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
                 f.render_widget(Paragraph::new(Span::raw("")), foot);
             }
         }
@@ -558,6 +589,27 @@ pub mod render {
     #[cfg(test)]
     mod wizard_layout_tests {
         use super::*;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        #[test]
+        fn text_field_label_renders_above_empty_input() {
+            // Complaint 51: required field, empty default, blank screen.
+            let backend = TestBackend::new(60, 12);
+            let mut term = Terminal::new(backend).unwrap();
+            let mut input = TextInput::new("Text to speech")
+                .label("Kokoro command binary")
+                .hint("enter confirm  esc back");
+            term.draw(|f| draw_text(f, f.area(), &mut input)).unwrap();
+            let text: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("Kokoro command binary"), "{text}");
+            assert!(text.contains("enter confirm"), "{text}");
+        }
 
         /// The wizard's row budget must come from the border-inset rectangle,
         /// not the outer area: with a status line the old arithmetic left two
@@ -627,6 +679,34 @@ pub mod render {
             let mut plain_idle = rows[1].clone();
             plain_idle.radio = None;
             assert!(line_text(&row_line(&plain_idle, 10)).starts_with("  Bubblewrap"));
+        }
+
+        /// Unselected rows keep their marker indent on screen: wrap
+        /// trimming used to eat the two spaces, so every label jumped
+        /// two columns left until the cursor landed on it.
+        #[test]
+        fn unselected_rows_keep_their_marker_indent() {
+            let mut state = ListState::new(vec![Item::new("Alpha", "a"), Item::new("Beta", "b")]);
+            state.clamp();
+            let rows = rows_for(&state, None);
+            let backend = TestBackend::new(40, 8);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| draw_list(f, f.area(), None, "Pick", "hint", "", "none", &rows, ""))
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let text: Vec<String> = (0..8)
+                .map(|y| (0..40).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            let alpha = text.iter().find(|l| l.contains("Alpha")).unwrap();
+            let beta = text.iter().find(|l| l.contains("Beta")).unwrap();
+            // Columns, not bytes: the marker is a multi-byte glyph.
+            let col = |line: &str, label: &str| line[..line.find(label).unwrap()].chars().count();
+            assert_eq!(
+                col(alpha, "Alpha"),
+                col(beta, "Beta"),
+                "labels share one column:\n{alpha}\n{beta}"
+            );
         }
 
         /// A disabled row with a tag ("not installed") does not also
@@ -1624,6 +1704,9 @@ pub mod widget {
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct TextInput {
         pub title: String,
+        /// The field's own prompt, drawn above the input. Empty only for
+        /// wizard-chrome screens, whose question block carries it.
+        pub label: String,
         pub hint: String,
         pub placeholder: String,
         /// Shown when the input is empty. Not a value: submitting an untouched
@@ -1653,6 +1736,10 @@ pub mod widget {
             self
         }
 
+        pub fn label(mut self, l: impl Into<String>) -> Self {
+            self.label = l.into();
+            self
+        }
         pub fn placeholder(mut self, p: impl Into<String>) -> Self {
             self.placeholder = p.into();
             self
@@ -6757,12 +6844,17 @@ pub mod skills {
         let dd = data_dir();
         let scan = scan_skills_ext(&dd, &project_root(), &extra_roots());
         let scope = flag_value(args, "--scope");
-        let terms: Vec<String> = args
-            .iter()
-            .skip(2)
-            .filter(|a| !a.starts_with("--"))
-            .map(|a| a.to_lowercase())
-            .collect();
+        // args is the full argv: [pantheon, skills, list, ...terms].
+        // skip(2) made "list" itself a filter term, hiding most skills.
+        let mut terms: Vec<String> = Vec::new();
+        let mut rest = args.iter().skip(3);
+        while let Some(a) = rest.next() {
+            if a == "--scope" {
+                let _ = rest.next();
+            } else if !a.starts_with("--") {
+                terms.push(a.to_lowercase());
+            }
+        }
         let found = filter_by_scope(scan.loaded, |s| s.meta.origin.as_str(), scope.as_deref());
         let found = filter_matches(found, &terms);
         if found.is_empty() {
@@ -6961,7 +7053,7 @@ pub mod skills {
     /// skill, including whether an operator toggle or a scan verdict is
     /// holding it back.
     pub fn cmd_skills_info(args: &[String]) {
-        let Some(name) = args.get(2).filter(|a| !a.starts_with("--")) else {
+        let Some(name) = args.get(3).filter(|a| !a.starts_with("--")) else {
             eprintln!("usage: pantheon skills info <name>");
             std::process::exit(2);
         };
@@ -7036,7 +7128,7 @@ pub mod skills {
     /// imported. Another tool's copy is refused: it would come straight back
     /// on the next discovery pass, and deleting it is that tool's business.
     pub fn cmd_skills_uninstall(args: &[String]) {
-        let Some(name) = args.get(2).filter(|a| !a.starts_with("--")) else {
+        let Some(name) = args.get(3).filter(|a| !a.starts_with("--")) else {
             eprintln!("usage: pantheon skills uninstall <name>");
             std::process::exit(2);
         };
@@ -7054,7 +7146,7 @@ pub mod skills {
     /// this build. A locally edited copy is kept and named, so an edit is never
     /// mistaken for drift and silently overwritten.
     pub fn cmd_skills_update(args: &[String]) {
-        let want = args.get(2).filter(|a| !a.starts_with("--")).cloned();
+        let want = args.get(3).filter(|a| !a.starts_with("--")).cloned();
         let dd = data_dir();
         let outcomes = seed_bundled_skills(&dd);
         if let Some(w) = &want {
@@ -7068,6 +7160,7 @@ pub mod skills {
         let mut created = 0usize;
         let mut refreshed = 0usize;
         let mut kept = 0usize;
+        let mut current = 0usize;
         for (name, outcome) in &outcomes {
             if want.as_ref().is_some_and(|w| w != name) {
                 continue;
@@ -7085,10 +7178,13 @@ pub mod skills {
                     kept += 1;
                     println!("kept      {name} (edited locally)");
                 }
+                SeedOutcome::UpToDate => {
+                    current += 1;
+                }
             }
         }
         println!();
-        println!("{created} installed, {refreshed} updated, {kept} kept");
+        println!("{created} installed, {refreshed} updated, {kept} kept, {current} up to date");
     }
 
     /// Extract a `--flag value` pair from the arg list, returning the value.
