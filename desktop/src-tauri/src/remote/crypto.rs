@@ -13,7 +13,7 @@ const NONCE: usize = 24;
 pub(crate) type Key = [u8; 32];
 
 pub(crate) fn generate() -> StaticSecret {
-    StaticSecret::random_from_rng(OsRng)
+    StaticSecret::random()
 }
 
 pub(crate) fn encode_secret(secret: &StaticSecret) -> String {

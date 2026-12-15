@@ -47,7 +47,7 @@ pub(crate) async fn call_within(
     }
     let forget = || remote(app).lock().pending.remove(&id);
     // `ts` and a fresh `nonce` let the host refuse replays (docs/remote-access.md).
-    let request = json!({"type": "req", "id": id, "method": method, "params": params, "ts": chrono::Utc::now().timestamp_millis(), "nonce": uuid::Uuid::new_v4().simple().to_string()});
+    let request = json!({"type": "req", "id": id, "method": method, "params": params, "ts": jiff::Timestamp::now().as_millisecond(), "nonce": uuid::Uuid::new_v4().simple().to_string()});
     if let Err(error) = socket::send_trusted(app, device_id, &request) {
         forget();
         return Err(error);

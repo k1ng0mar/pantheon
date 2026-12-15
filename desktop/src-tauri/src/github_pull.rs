@@ -315,9 +315,10 @@ fn link_from(value: &serde_json::Value) -> Option<TaskLink> {
 }
 
 fn epoch_ms(timestamp: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
+    timestamp
+        .parse::<jiff::Timestamp>()
         .ok()
-        .map(|time| time.timestamp_millis())
+        .map(|time| time.as_millisecond())
 }
 
 /// Whether a PR mentioned in a turn is the turn's own work rather than a reference.

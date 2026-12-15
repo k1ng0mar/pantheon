@@ -237,7 +237,9 @@ impl Aws {
             &json!({"name": "executeCommand", "arguments": {"command": command}}),
         )
         .map_err(|e| e.to_string())?;
-        let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let amz_date = jiff::Timestamp::now()
+            .strftime("%Y%m%dT%H%M%SZ")
+            .to_string();
         let signed = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("host".to_string(), host.clone()),

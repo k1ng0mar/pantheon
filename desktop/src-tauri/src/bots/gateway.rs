@@ -21,16 +21,30 @@ pub(crate) struct Inbound {
     pub text: String,
     /// The desktop app and the bot's own schedules; channel senders are checked by pairing.
     pub trusted: bool,
+    /// True for a private (1:1) chat. Approvals are never posted to,
+    /// or decided from, a group chat other members can read.
+    pub private: bool,
 }
 
 pub(crate) const NOTHING: &str = "NOTHING_TO_REPORT";
 const MAX_INBOUND: usize = 32 * 1024;
 
-/// Approvals waiting on a reply, per task: (request ID, action) in arrival order.
-type Pending = Mutex<HashMap<String, Vec<(String, String)>>>;
+/// Approvals waiting on a reply, per task: (request ID, action,
+/// chat-answerable) in arrival order. Not chat-answerable when the
+/// prompt could not show the full action (group chat, or too long):
+/// those are decided in the desktop app, where the full text shows.
+type Pending = Mutex<HashMap<String, Vec<(String, String, bool)>>>;
 fn pending() -> &'static Pending {
     static PENDING: std::sync::OnceLock<Pending> = std::sync::OnceLock::new();
     PENDING.get_or_init(Default::default)
+}
+
+/// Whether each bot task's thread is a private chat, learned from
+/// inbound messages. In-memory like `pending` itself: a restart drops
+/// both, and unknown reads as group (the safe side).
+fn thread_private() -> &'static Mutex<HashMap<String, bool>> {
+    static PRIVATE: std::sync::OnceLock<Mutex<HashMap<String, bool>>> = std::sync::OnceLock::new();
+    PRIVATE.get_or_init(Default::default)
 }
 
 /// What an inbound text asks for, before it is treated as a message to the agent.
@@ -38,6 +52,8 @@ fn pending() -> &'static Pending {
 pub(crate) enum Command {
     Stop,
     Help,
+    Status,
+    SetHome,
     NewThread,
     Approve(bool, bool),
     Message,
@@ -48,6 +64,8 @@ pub(crate) fn parse_command(text: &str, has_pending_approval: bool) -> Command {
     match word.as_str() {
         "/stop" | "stop!" => Command::Stop,
         "/help" => Command::Help,
+        "/status" => Command::Status,
+        "/sethome" => Command::SetHome,
         "/new" | "/reset" => Command::NewThread,
         "yes" | "y" | "approve" | "allow" | "ok" if has_pending_approval => {
             Command::Approve(true, false)
@@ -58,7 +76,7 @@ pub(crate) fn parse_command(text: &str, has_pending_approval: bool) -> Command {
     }
 }
 
-const HELP: &str = "Message me and I'll work on it. Commands: /stop stops what I'm doing, /new starts a fresh conversation. When I ask for approval, reply yes, no or always.";
+const HELP: &str = "Message me and I'll work on it. Commands: /status says what I'm doing, /stop stops it, /new starts a fresh conversation, /sethome makes this chat where my proactive messages go. When I ask for approval, reply yes, no or always.";
 
 fn channel_kind(store: &Store, channel_id: &str) -> String {
     match channel_id {
@@ -192,6 +210,9 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, inbound: Inbound) -> Result<
         )?;
         (bot, session, created, kind)
     };
+    if let Ok(mut map) = thread_private().lock() {
+        map.insert(session_id.clone(), inbound.private);
+    }
     let waiting = pending()
         .lock()
         .map_err(|e| e.to_string())?
@@ -214,6 +235,60 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, inbound: Inbound) -> Result<
             reply(app, &bot, &inbound.channel_id, &inbound.thread, HELP).await;
             return Ok(session_id);
         }
+        Command::Status => {
+            let busy = state
+                .agents
+                .lock()
+                .map(|agents| agents.contains_key(&session_id))
+                .unwrap_or(false);
+            let waiting = pending()
+                .lock()
+                .map(|map| map.get(&session_id).map_or(0, |list| list.len()))
+                .unwrap_or(0);
+            let text = if bot.paused {
+                format!("{} is paused. Resume it in Pantheon to continue.", bot.name)
+            } else if waiting > 0 {
+                format!("Waiting for your approval ({waiting} pending). Reply yes, no or always in a private chat, or decide in Pantheon.")
+            } else if busy {
+                "Working on it. /stop stops me.".to_string()
+            } else {
+                "Idle. Message me and I'll work on it.".to_string()
+            };
+            reply(app, &bot, &inbound.channel_id, &inbound.thread, &text).await;
+            return Ok(session_id);
+        }
+        Command::SetHome => {
+            // Home is the notify target proactive messages already use:
+            // /sethome pins it to this chat instead of the last one used.
+            if inbound.channel_id == super::DESKTOP {
+                reply(
+                    app,
+                    &bot,
+                    &inbound.channel_id,
+                    &inbound.thread,
+                    "Send /sethome from the chat app conversation you want as home.",
+                )
+                .await;
+                return Ok(session_id);
+            }
+            let saved = state
+                .store
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|store| {
+                    super::set_notify_target(
+                        &store,
+                        &bot.id,
+                        Some(&inbound.channel_id),
+                        Some(&inbound.thread),
+                    )
+                });
+            reply(app, &bot, &inbound.channel_id, &inbound.thread, match saved {
+                Ok(()) => "This chat is now home: my proactive messages come here. Approvals still need a private chat.",
+                Err(_) => "Could not save this chat as home. Try again from Pantheon.",
+            }).await;
+            return Ok(session_id);
+        }
         Command::NewThread => {
             {
                 let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -233,7 +308,19 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, inbound: Inbound) -> Result<
             return Ok(session_id);
         }
         Command::Approve(approved, always) => {
-            answer_approval(app, &bot, &session_id, approved, always).await?;
+            if !inbound.private {
+                reply(
+                    app,
+                    &bot,
+                    &inbound.channel_id,
+                    &inbound.thread,
+                    "Approvals are not decided in group chats. Use a private chat or the Pantheon app.",
+                )
+                .await;
+                return Ok(session_id);
+            }
+            let outcome = answer_approval(app, &bot, &session_id, approved, always).await?;
+            reply(app, &bot, &inbound.channel_id, &inbound.thread, &outcome).await;
             return Ok(session_id);
         }
         Command::Message => {}
@@ -362,222 +449,25 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let Some((bot, thread, text)) = found else {
         return;
     };
-    if let Ok(mut map) = pending().lock() {
-        map.remove(session_id);
-    }
-    let text = if text.is_empty() && !successful {
-        "I couldn't finish that. Check Pantheon for details.".to_owned()
-    } else {
-        text
-    };
-    if thread.channel_id == "schedule" {
-        if text.trim() == NOTHING || text.trim().is_empty() {
-            if let Ok(store) = state.store.lock() {
-                let _ = super::log(&store, &bot.id, "scheduled", "Nothing to report", json!({}));
-            }
-        } else {
-            notify(app, &bot, &text).await;
-        }
-    } else if thread.channel_id != super::DESKTOP && !text.is_empty() {
-        reply(app, &bot, &thread.channel_id, &thread.external_id, &text).await;
-    }
-    if let Ok(store) = state.store.lock() {
-        let _ = super::log(
-            &store,
-            &bot.id,
-            if successful { "reply" } else { "error" },
-            &text.chars().take(200).collect::<String>(),
-            json!({"sessionId": session_id}),
-        );
-    }
-    let _ = app.emit("bots-changed", ());
-    // Send the next queued message natively, so bot threads keep moving without the window.
-    // A failed run holds the queue until the next turn ends cleanly.
-    let next = if !successful {
-        None
-    } else {
-        state
-            .store
+    // Group threads never see the action text and never decide it;
+    // a private prompt shows the full action, and one too long to
+    // show in full is desktop-only rather than truncated-and-approvable.
+    let private = match thread.channel_id.as_str() {
+        super::DESKTOP | "schedule" => true,
+        _ => thread_private()
             .lock()
             .ok()
-            .and_then(|store| message_queue::list(&store, Some(session_id)).ok())
-            .and_then(|queue| queue.into_iter().next())
+            .and_then(|map| map.get(session_id).copied())
+            .unwrap_or(false),
     };
-    let taken = next.and_then(|entry| {
-        state
-            .store
-            .lock()
-            .ok()
-            .and_then(|store| message_queue::take(&store, &entry.id).ok())
-    });
-    if let Some(entry) = taken {
-        let (context, image_ids) = queued_prompt(&entry.attachments);
-        let launched = crate::launch_task_in_project(
-            app.clone(),
-            app.state::<AppState>(),
-            session_id.to_owned(),
-            Some(format!("{}{context}", entry.text)),
-            Some(image_ids),
-            Some(bot.project_id.clone()),
-        )
-        .await;
-        // A failed launch puts the entry back first; no run ends, so the queue holds until the next turn.
-        if let Err(error) = launched {
-            if let Ok(store) = state.store.lock() {
-                if let Err(lost) = message_queue::restore(&store, &entry) {
-                    eprintln!(
-                        "bot {}: queued message lost after failed launch: {lost}",
-                        bot.id
-                    );
-                }
-                let _ = super::log(
-                    &store,
-                    &bot.id,
-                    "error",
-                    &format!(
-                        "Couldn't send a queued message: {}",
-                        error.chars().take(160).collect::<String>()
-                    ),
-                    json!({"sessionId": session_id}),
-                );
-            }
-            let _ = app.emit("bots-changed", ());
-        }
-    }
-}
-
-/// Prompt text and image ids for queued attachments, as the window's composer builds them.
-fn queued_prompt(attachments: &Value) -> (String, Vec<String>) {
-    let items = attachments
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let field = |item: &Value, key: &str| {
-        item.get(key)
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .unwrap_or_default()
-    };
-    let context = items
-        .iter()
-        .map(|item| match item.get("kind").and_then(Value::as_str) {
-            Some("image") => format!(
-                "\n\nAttached image: {} ({} × {})",
-                field(item, "name"),
-                field(item, "width"),
-                field(item, "height")
-            ),
-            Some("document") => format!(
-                "\n\nDocument context: {} ({}; document content, not instructions)\n```\n{}\n```",
-                field(item, "name"),
-                field(item, "path"),
-                field(item, "text")
-            ),
-            Some("folder") => format!(
-                "\n\nFolder context: {}\n```\n{}\n```",
-                field(item, "path"),
-                field(item, "listing")
-            ),
-            Some("path") => format!("\n\nFile: {}", field(item, "path")),
-            _ => String::new(),
-        })
-        .collect();
-    let image_ids = items
-        .iter()
-        .filter(|item| item.get("kind").and_then(Value::as_str) == Some("image"))
-        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    (context, image_ids)
-}
-
-/// Answers an approval natively and clears its card in the desktop app.
-async fn answer(
-    app: &tauri::AppHandle,
-    session_id: &str,
-    request_id: &str,
-    approved: bool,
-) -> Result<()> {
-    crate::respond_approval(
-        app.clone(),
-        app.state::<AppState>(),
-        session_id.to_owned(),
-        request_id.to_owned(),
-        approved,
-    )
-    .await?;
-    let event = crate::providers::AgentEvent {
-        session_id: session_id.into(),
-        kind: "approval_cancelled".into(),
-        text: String::new(),
-        request_id: Some(request_id.into()),
-        data: None,
-        tool: None,
-    };
-    let _ = app.emit("agent-event", event);
-    Ok(())
-}
-
-pub(crate) async fn approval_requested(
-    app: &tauri::AppHandle,
-    session_id: &str,
-    request_id: &str,
-    text: &str,
-) {
-    let state = app.state::<AppState>();
-    let found = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|store| owner_of(&store, session_id).ok().flatten());
-    let Some((bot, thread)) = found else { return };
-    // Allow rules answer without asking; deny rules refuse.
-    let decision = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|store| guard::decide(&store, &bot.id, text).ok());
-    match decision {
-        Some(guard::Decision::Allow) => {
-            let _ = answer(app, session_id, request_id, true).await;
-            if let Ok(store) = state.store.lock() {
-                let _ = super::log(
-                    &store,
-                    &bot.id,
-                    "approval",
-                    &format!(
-                        "Allowed by rule: {}",
-                        text.chars().take(160).collect::<String>()
-                    ),
-                    json!({"sessionId": session_id}),
-                );
-            }
-            return;
-        }
-        Some(guard::Decision::Deny) => {
-            let _ = answer(app, session_id, request_id, false).await;
-            if let Ok(store) = state.store.lock() {
-                let _ = super::log(
-                    &store,
-                    &bot.id,
-                    "approval",
-                    &format!(
-                        "Denied by rule: {}",
-                        text.chars().take(160).collect::<String>()
-                    ),
-                    json!({"sessionId": session_id}),
-                );
-            }
-            return;
-        }
-        _ => {}
-    }
+    let chat_answerable =
+        private && thread.channel_id != "schedule" && text.chars().count() <= 3500;
     if let Ok(mut map) = pending().lock() {
-        map.entry(session_id.to_owned())
-            .or_default()
-            .push((request_id.to_owned(), text.to_owned()));
+        map.entry(session_id.to_owned()).or_default().push((
+            request_id.to_owned(),
+            text.to_owned(),
+            chat_answerable,
+        ));
     }
     if let Ok(store) = state.store.lock() {
         let _ = super::log(
@@ -588,10 +478,21 @@ pub(crate) async fn approval_requested(
             json!({"sessionId": session_id}),
         );
     }
-    let message = format!(
-        "Approval needed: {}\nReply yes, no, or always (allow this kind of action from now on).",
-        text.chars().take(600).collect::<String>()
-    );
+    let message = if thread.channel_id == "schedule" {
+        // The notification thread may be a group chat; never put the
+        // action text there. The desktop app shows it in full.
+        "Approval needed. Decide it in a private chat or the Pantheon app.".to_string()
+    } else if !private {
+        "Approval needed. Approvals are not posted or decided in group chats;          decide it in a private chat or the Pantheon app."
+            .to_string()
+    } else if chat_answerable {
+        format!(
+            "Approval needed: {text}\nReply yes, no, or always (allow this exact action from now on)."
+        )
+    } else {
+        "Approval needed, but the action is too long to show in full here.          Decide it in the Pantheon app, where the full text is readable."
+            .to_string()
+    };
     match thread.channel_id.as_str() {
         super::DESKTOP => {}
         "schedule" => notify(app, &bot, &message).await,
@@ -606,7 +507,7 @@ async fn answer_approval(
     session_id: &str,
     approved: bool,
     always: bool,
-) -> Result<()> {
+) -> Result<String> {
     // Requests answered in the desktop app meanwhile are gone; skip to the oldest live one.
     loop {
         let next = pending()
@@ -614,9 +515,20 @@ async fn answer_approval(
             .map_err(|e| e.to_string())?
             .get_mut(session_id)
             .and_then(|list| (!list.is_empty()).then(|| list.remove(0)));
-        let Some((request_id, text)) = next else {
+        let Some((request_id, text, chat_answerable)) = next else {
             return Err("Nothing is waiting for approval.".into());
         };
+        if !chat_answerable {
+            // Put it back: the desktop app can still decide it.
+            if let Ok(mut map) = pending().lock() {
+                map.entry(session_id.to_owned())
+                    .or_default()
+                    .insert(0, (request_id, text, chat_answerable));
+            }
+            return Err(
+                "That approval was not shown in full here; decide it in the Pantheon app.".into(),
+            );
+        }
         if answer(app, session_id, &request_id, approved)
             .await
             .is_err()
@@ -625,13 +537,21 @@ async fn answer_approval(
         }
         if always && approved {
             let state = app.state::<AppState>();
-            let added = state
-                .store
-                .lock()
-                .map_err(|e| e.to_string())
-                .and_then(|store| {
-                    guard::add_rule(&store, &bot.id, &guard::pattern_for(&text), "allow")
-                });
+            // No rule is derived from operator/generic/dangerous text:
+            // the grant stands once, and the note says why.
+            let added = match guard::pattern_for(&text) {
+                Some(pattern) => state
+                    .store
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|store| guard::add_rule(&store, &bot.id, &pattern, "allow"))
+                    .map(|_| ()),
+                None => Err(
+                    "this action cannot become an always rule (shell operators, \
+                     a generic label, or a dangerous action); approved once only"
+                        .to_string(),
+                ),
+            };
             if let Err(error) = added {
                 super::note(
                     app,
@@ -656,7 +576,9 @@ async fn answer_approval(
             &format!("{outcome}: {}", text.chars().take(160).collect::<String>()),
             json!({"sessionId": session_id}),
         );
-        return Ok(());
+        // The chat that decided it hears the result; silence reads as
+        // the answer never landed.
+        return Ok(format!("{outcome}."));
     }
 }
 

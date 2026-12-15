@@ -130,7 +130,7 @@ pub(crate) async fn webhook(
             for (from, name, text) in messages(&payload) {
                 let (app, channel_id) = (app.clone(), channel.id.clone());
                 tauri::async_runtime::spawn(async move {
-                    handle_inbound(&app, &channel_id, &from, &name, &from, &text).await
+                    handle_inbound(&app, &channel_id, &from, &name, &from, &text, true).await
                 });
             }
             super::update_status(app, &channel.id, "Receiving messages");

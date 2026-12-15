@@ -300,7 +300,7 @@ pub(crate) fn emit_presence(app: &tauri::AppHandle) {
 pub(crate) fn setup(app: &tauri::AppHandle, dir: &std::path::Path) {
     let settings = config::load(dir);
     // Only a signed-in computer reads the secrets file; an expired token means signed out.
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let token = if settings.account.is_some() {
         secrets::read(dir)
             .token

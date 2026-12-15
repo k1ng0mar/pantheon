@@ -51,6 +51,12 @@ const ALWAYS_ASK: &[&str] = &[
 /// Case-insensitive. Without `*` a pattern matches anywhere in the text; with `*` the
 /// whole text must match, `*` standing for any run of characters (`npm test*`, `*deploy*`).
 pub(crate) fn matches(pattern: &str, text: &str) -> bool {
+    // `exact:` patterns (what "always" records) match the whole action
+    // text and nothing broader: an always answer approves that action,
+    // not every later action containing its first words.
+    if let Some(exact) = pattern.trim().strip_prefix("exact:") {
+        return exact.trim().eq_ignore_ascii_case(text.trim());
+    }
     let pattern = pattern.trim().to_lowercase();
     let text = text.trim().to_lowercase();
     if pattern.is_empty() {
@@ -82,8 +88,49 @@ pub(crate) fn matches(pattern: &str, text: &str) -> bool {
 }
 
 pub(crate) fn dangerous(text: &str) -> bool {
+    // Normalize first: extra spaces and flag reordering (`rm -r -f`,
+    // `rm  -rf`, `curl x|python`) must not slip the list.
     let lower = text.to_lowercase();
-    ALWAYS_ASK.iter().any(|needle| lower.contains(needle))
+    let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if ALWAYS_ASK.iter().any(|needle| collapsed.contains(needle)) {
+        return true;
+    }
+    let tokens: Vec<&str> = collapsed
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |word: &str| tokens.iter().any(|t| *t == word);
+    // rm with recursive and/or force flags in any spelling/order.
+    if has("rm")
+        && tokens.iter().any(|t| {
+            t.starts_with('-') && !t.starts_with("--") && (t.contains('r') || t.contains('f'))
+                || matches!(*t, "--recursive" | "--force")
+        })
+    {
+        return true;
+    }
+    if has("sudo") || has("mkfs") || has("shutdown") || has("reboot") {
+        return true;
+    }
+    // Piping into an interpreter, however spaced.
+    if collapsed.contains('|')
+        && [
+            "sh", "bash", "zsh", "python", "python3", "perl", "ruby", "node",
+        ]
+        .iter()
+        .any(|w| has(w))
+    {
+        return true;
+    }
+    // Force push in any flag spelling.
+    if collapsed.contains("git push")
+        && tokens
+            .iter()
+            .any(|t| matches!(*t, "-f" | "--force" | "--force-with-lease") || t.starts_with('+'))
+    {
+        return true;
+    }
+    false
 }
 
 pub(crate) fn rules(store: &Store, bot_id: &str) -> Result<Vec<Rule>> {
@@ -123,19 +170,39 @@ pub(crate) fn decide(store: &Store, bot_id: &str, text: &str) -> Result<Decision
     Ok(Decision::Ask)
 }
 
-/// A rule pattern for "always allow this kind of action": the action's first words.
-pub(crate) fn pattern_for(text: &str) -> String {
-    let line = text.lines().next().unwrap_or_default().trim();
-    let words: Vec<&str> = line.split_whitespace().take(3).collect();
-    let base = words.join(" ");
-    if line.split_whitespace().count() > 3 {
-        format!("{base}*")
-    } else {
-        base
+/// The rule pattern for an "always" answer: the exact action text,
+/// or `None` when no rule may be derived from it. The approval text is
+/// agent-authored, so a first-words wildcard would let a benign label
+/// auto-approve materially broader later actions (`npm test && <x>`,
+/// anything containing "bash"). Shell operators, dangerous actions,
+/// multi-line text, and generic one-word labels never become rules;
+/// the one-time grant still stands.
+pub(crate) fn pattern_for(text: &str) -> Option<String> {
+    let line = text.trim();
+    if line.is_empty() || line.contains('\n') || line.chars().count() > 200 {
+        return None;
     }
-    .chars()
-    .take(120)
-    .collect()
+    if dangerous(line)
+        || line.contains("&&")
+        || line.contains("||")
+        || line.contains(';')
+        || line.contains('|')
+        || line.contains('`')
+        || line.contains("$(")
+        || line.contains('>')
+        || line.contains('<')
+    {
+        return None;
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    const GENERIC: &[&str] = &[
+        "bash", "sh", "zsh", "shell", "run", "execute", "command", "allow", "approve", "yes", "ok",
+        "do", "make", "open", "use",
+    ];
+    if words.len() < 2 || GENERIC.contains(&words[0].to_lowercase().as_str()) {
+        return None;
+    }
+    Some(format!("exact:{line}"))
 }
 
 pub(crate) fn add_rule(store: &Store, bot_id: &str, pattern: &str, decision: &str) -> Result<Rule> {

@@ -211,14 +211,19 @@ async fn hooks(cwd: &Path) -> Result<Value, String> {
 
 /// `YYYY-MM-DD` for today, in UTC (the ledger records UTC days).
 fn civil_today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()
 }
 
 fn civil_days_before(today: &str, days: i64) -> String {
-    let parsed = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d")
-        .unwrap_or_else(|_| chrono::Utc::now().date_naive());
-    (parsed - chrono::Duration::days(days))
-        .format("%Y-%m-%d")
+    let parsed = jiff::civil::Date::strptime("%Y-%m-%d", today).unwrap_or_else(|_| {
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+    });
+    parsed
+        .checked_sub(jiff::Span::new().days(days))
+        .unwrap_or(parsed)
+        .strftime("%Y-%m-%d")
         .to_string()
 }
 
@@ -230,15 +235,10 @@ mod tests {
     fn the_one_year_window_is_365_days_wide() {
         let today = civil_today();
         let from = civil_days_before(&today, 364);
-        let today = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap();
-        let from = chrono::NaiveDate::parse_from_str(&from, "%Y-%m-%d").unwrap();
-        assert_eq!((today - from).num_days(), 364);
-        assert_eq!(
-            chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                .unwrap()
-                .to_string(),
-            "1970-01-01"
-        );
+        let today = jiff::civil::Date::strptime("%Y-%m-%d", &today).unwrap();
+        let from = jiff::civil::Date::strptime("%Y-%m-%d", &from).unwrap();
+        assert_eq!((today - from).get_days(), 364);
+        assert_eq!(jiff::civil::date(1970, 1, 1).to_string(), "1970-01-01");
     }
 
     #[test]

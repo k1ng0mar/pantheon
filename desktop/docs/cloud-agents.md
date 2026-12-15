@@ -17,14 +17,20 @@ up when it comes back.
 2. Runtime. `cloud_agents::setup::ensure_runtime` uploads the same Linux
    Pantheon binary the desktop runs locally to `.pantheon/bin/pantheon`, after
    ensuring git, curl and tar. A marker in `~/.pantheon/runtime/pantheon`
-   records the installed build. Nothing is fetched from npm or a second release,
+   records the installed build. A cached binary is reused only when its
+   SHA-256 matches the local binary, checked before it is executed; anything
+   else is re-uploaded. Nothing is fetched from npm or a second release,
    and any other agent name is refused.
 3. Credentials. Pantheon signs in on this computer itself, so no login file is
-   copied. A cloud run gets a git identity from local git config and, when `gh`
-   is signed in, a scoped `GH_TOKEN` with a matching credential helper. Secret
-   values are never logged.
+   copied. A cloud run gets a git identity from local git config and no
+   GitHub token: the local `gh` login is a full OAuth token, and anything
+   running on the cloud box could read it out of the environment. Commits
+   come back through the bundle sync and are pushed from this computer.
+   Secret values are never logged.
 4. Checkout. The task gets a local mirror worktree on branch
    `pantheon/cloud-<short>`, including uncommitted work as a first commit.
+   Secret-like paths (`.env*`, `*.pem`, `*.key`, SSH keys, `.aws/`, `.ssh/`
+   and similar) are excluded from that commit and stay on this computer.
    `sync::upload_checkout` sends it as a git bundle to `$HOME/pantheon/<task id>`.
    After each run `sync::pull_changes` brings the machine's commits back and
    fast-forwards the mirror, so the Changes tab, PR flow and Run script work
@@ -88,5 +94,5 @@ entry there is shown in Settings. Secrets use `cloud::set_secret("<id>_key", val
 ## Privacy
 
 Nothing is sent anywhere until the user connects a provider and starts a cloud
-task. A cloud task sends the checkout, the prompt and a scoped GitHub token to
-the chosen provider's machine in the user's own account.
+task. A cloud task sends the checkout and the prompt to the chosen
+provider's machine in the user's own account.

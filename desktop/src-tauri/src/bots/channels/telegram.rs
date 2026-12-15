@@ -87,6 +87,21 @@ pub(crate) async fn run(
     if hook["url"].as_str().is_some_and(|url| !url.is_empty()) {
         call(&token, "deleteWebhook", &json!({})).await?;
     }
+    // Publish the command menu so /help, /status, /new, /stop and
+    // /sethome are discoverable in the client, not tribal knowledge.
+    // A failure here must not block polling.
+    let _ = call(
+        &token,
+        "setMyCommands",
+        &json!({"commands": [
+            {"command": "help", "description": "What I can do and the commands"},
+            {"command": "status", "description": "What I'm doing right now"},
+            {"command": "new", "description": "Start a fresh conversation"},
+            {"command": "stop", "description": "Stop what I'm doing"},
+            {"command": "sethome", "description": "Make this chat home for proactive messages"},
+        ]}),
+    )
+    .await;
     update_status(app, &channel.id, &format!("Connected as @{username}"));
     let mut offset = 0i64;
     loop {
@@ -105,14 +120,17 @@ pub(crate) async fn run(
             let Some(text) = addressed_text(message, &username, bot_user) else {
                 continue;
             };
-            let chat = message["chat"]["id"]
-                .as_i64()
-                .unwrap_or_default()
-                .to_string();
-            let sender = message["from"]["id"]
-                .as_i64()
-                .unwrap_or_default()
-                .to_string();
+            // No chat or sender identity: refuse rather than defaulting
+            // to "0", which would pair/approve as a shared fake sender.
+            let (Some(chat), Some(sender)) = (
+                message["chat"]["id"].as_i64(),
+                message["from"]["id"].as_i64(),
+            ) else {
+                continue;
+            };
+            let chat = chat.to_string();
+            let sender = sender.to_string();
+            let private = message["chat"]["type"].as_str() == Some("private");
             let name = [
                 message["from"]["first_name"].as_str(),
                 message["from"]["last_name"].as_str(),
@@ -137,7 +155,7 @@ pub(crate) async fn run(
             .await;
             let (app, channel_id) = (app.clone(), channel.id.clone());
             tauri::async_runtime::spawn(async move {
-                handle_inbound(&app, &channel_id, &sender, &name, &chat, &text).await
+                handle_inbound(&app, &channel_id, &sender, &name, &chat, &text, private).await
             });
         }
     }

@@ -86,7 +86,7 @@ impl HarnessContext {
         Self {
             instructions,
             git_head,
-            today: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            today: jiff::Zoned::now().strftime("%Y-%m-%d").to_string(),
             ..Self::default()
         }
     }

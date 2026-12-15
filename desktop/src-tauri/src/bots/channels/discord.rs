@@ -35,8 +35,11 @@ async fn rest(
     }
 }
 
-/// What a MESSAGE_CREATE asks for: (sender, name, thread, text), or `None` to ignore it.
-pub(crate) fn inbound(message: &Value, bot_user: &str) -> Option<(String, String, String, String)> {
+/// What a MESSAGE_CREATE asks for: (sender, name, thread, text, private), or `None` to ignore it.
+pub(crate) fn inbound(
+    message: &Value,
+    bot_user: &str,
+) -> Option<(String, String, String, String, bool)> {
     if message["author"]["bot"].as_bool() == Some(true) {
         return None;
     }
@@ -69,6 +72,7 @@ pub(crate) fn inbound(message: &Value, bot_user: &str) -> Option<(String, String
         name,
         message["channel_id"].as_str()?.to_owned(),
         text,
+        direct,
     ))
 }
 
@@ -159,7 +163,8 @@ pub(crate) async fn run(
                     );
                 }
                 Some("MESSAGE_CREATE") => {
-                    let Some((sender, name, thread, text)) = inbound(&payload["d"], &bot_user)
+                    let Some((sender, name, thread, text, private)) =
+                        inbound(&payload["d"], &bot_user)
                     else {
                         continue;
                     };
@@ -172,7 +177,8 @@ pub(crate) async fn run(
                     .await;
                     let (app, channel_id) = (app.clone(), channel.id.clone());
                     tauri::async_runtime::spawn(async move {
-                        handle_inbound(&app, &channel_id, &sender, &name, &thread, &text).await
+                        handle_inbound(&app, &channel_id, &sender, &name, &thread, &text, private)
+                            .await
                     });
                 }
                 _ => {}

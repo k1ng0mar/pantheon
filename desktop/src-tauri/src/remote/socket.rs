@@ -189,7 +189,7 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
         tokio::select! {
             _ = refresh.tick() => {
                 let token = remote(app).lock().token.clone();
-                if let Some(token) = token.filter(|token| config::needs_refresh(token, chrono::Utc::now().timestamp())) {
+                if let Some(token) = token.filter(|token| config::needs_refresh(token, jiff::Timestamp::now().as_second())) {
                     tauri::async_runtime::spawn(refresh_token(app.clone(), token));
                 }
             }
@@ -374,6 +374,12 @@ async fn peer(app: tauri::AppHandle, from: String, mut requests: mpsc::Receiver<
 }
 
 async fn answer(app: &tauri::AppHandle, from: &str, (message, key, trusted): Request) {
+    // Trust is rechecked at dequeue, not only when the frame arrived:
+    // untrusting a device must stop its already-queued requests.
+    let trusted = trusted
+        && peer_key(app, from)
+            .map(|(_, now_trusted)| now_trusted)
+            .unwrap_or(false);
     if let Some(response) = host::handle(app, from, &message, trusted).await {
         // An untrusted caller only ever gets an error back, never task content.
         if let Err(error) = send_sealed(app, from, &key, &response) {

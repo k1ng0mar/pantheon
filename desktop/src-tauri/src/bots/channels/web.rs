@@ -252,6 +252,7 @@ pub(crate) async fn api(
                 sender_name: "You (web)".into(),
                 text,
                 trusted: true,
+                private: true,
             };
             match gateway::deliver(app, inbound).await {
                 Ok(_) => Response::json(200, &json!({"ok": true, "busy": busy(app, &channel)})),
@@ -417,7 +418,7 @@ textarea{flex:1;resize:none;border:0;background:transparent;color:var(--ink);pad
     if (who === "user") body.textContent = text; else body.innerHTML = render(text);
     if (who !== "user" && text.startsWith("Approval needed:")) {
       const actions = document.createElement("div"); actions.className = "actions";
-      for (const [label, reply, cls] of [["Allow once", "yes", "yes"], ["Always allow", "always", ""], ["Deny", "no", ""]]) {
+      for (const [label, reply, cls] of [["Deny", "no", ""], ["Allow once", "yes", "yes"], ["Always allow", "always", ""]]) {
         const b = document.createElement("button"); b.type = "button"; b.textContent = label; if (cls) b.className = cls;
         b.onclick = () => { actions.remove(); post(reply); };
         actions.append(b);
@@ -440,7 +441,7 @@ textarea{flex:1;resize:none;border:0;background:transparent;color:var(--ink);pad
     const box = document.createElement("div"); box.className = "hello";
     box.innerHTML = '<span class="avatar"></span><b></b><span></span><div class="chips"></div>';
     showAvatar(box.querySelector(".avatar")); box.querySelector("b").textContent = "Say hi to " + botName;
-    box.querySelector("span:not(.avatar)").textContent = (role || "Your always-on assistant") + ". Type /stop to stop work, /new to start over.";
+    box.querySelector("span:not(.avatar)").textContent = (role || "Your always-on assistant") + ". Type /status for what I'm doing, /stop to stop work, /new to start over, /help for commands.";
     for (const text of ["What can you do for me?", "Remember that I like short answers", "What are you working on?"]) {
       const b = document.createElement("button"); b.type = "button"; b.textContent = text; b.onclick = () => post(text); box.querySelector(".chips").append(b);
     }

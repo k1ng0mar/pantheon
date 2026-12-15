@@ -1220,6 +1220,7 @@ pub async fn bot_message(app: tauri::AppHandle, bot_id: String, text: String) ->
             sender_name: "You".into(),
             text,
             trusted: true,
+            private: true,
         },
     )
     .await

@@ -12,6 +12,13 @@ use std::{
 const DOWNLOAD_CHUNK: usize = 96 * 1024;
 const UPLOAD_CHUNK: usize = 46 * 1024;
 const STATE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Cap on the decompressed state archive at restore time. The compressed
+/// archive is already capped at [`STATE_LIMIT`], but a crafted archive made
+/// on a machine running untrusted code can expand far past that (gzip bomb)
+/// and fill the recreated machine's disk during extraction. Eight times the
+/// transfer limit leaves honest session state (text logs compress well)
+/// room while bounding the expansion.
+const STATE_DECOMPRESSED_LIMIT: u64 = 8 * STATE_LIMIT;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// What a pull brought back.
@@ -332,17 +339,58 @@ pub(crate) fn restore_harness_state(
     let parent = Path::new(&state)
         .parent()
         .ok_or("Could not find the agent session folder.")?;
+    let name = Path::new(&state)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Could not identify the agent session folder.")?;
     let remote_archive = format!("{home}/.pantheon/restore-{}.tgz", uuid::Uuid::new_v4());
     upload_file(sandbox, native, &remote_archive, &bytes, true)?;
+    // The archive was made on a machine running untrusted repo code, so it
+    // is treated as crafted: a symlink member followed by a file through
+    // it, or a `..` member, would write outside the state folder when tar
+    // extracts. Every member must be a plain file or directory under the
+    // state folder's own name, its decompressed size is capped (the
+    // compressed cap alone does not stop a gzip bomb), and any state folder
+    // already on the machine (possibly a planted symlink) is removed
+    // before extraction.
     let command = format!(
         r#"set -eu
 archive={archive}
-mkdir -p {parent}
-tar -xzf "$archive" -C {parent}
-rm -f "$archive"
+parent={parent}
+state={state}
+name={name}
+list=$(mktemp)
+trap 'rm -f "$archive" "$list"' EXIT
+mkdir -p "$parent"
+if [ -L "$parent" ]; then echo 'Refusing to restore agent state through a symlinked folder.' >&2; exit 1; fi
+tar -tzf "$archive" > "$list"
+while IFS= read -r member; do
+  case "$member" in
+    "$name"|"$name/"|"$name/"*) ;;
+    *) echo "Refusing agent state archive member outside $name: $member" >&2; exit 1 ;;
+  esac
+  case "/$member/" in
+    */../*) echo "Refusing agent state archive member with a parent component: $member" >&2; exit 1 ;;
+  esac
+done < "$list"
+tar -tvzf "$archive" > "$list"
+while IFS= read -r entry; do
+  case "$entry" in
+    -*|d*) ;;
+    *) echo "Refusing agent state archive member that is not a file or folder: $entry" >&2; exit 1 ;;
+  esac
+done < "$list"
+size=$(gzip -dc "$archive" 2>/dev/null | head -c {over} | wc -c | tr -d ' ')
+if [ "$size" -gt {limit} ]; then echo 'Refusing agent state archive that expands past the decompressed size limit.' >&2; exit 1; fi
+rm -rf "$state"
+tar -xzf "$archive" -C "$parent"
 "#,
         archive = crate::cloud::shell_quote(&remote_archive),
         parent = crate::cloud::shell_quote(&parent.to_string_lossy()),
+        state = crate::cloud::shell_quote(&state),
+        name = crate::cloud::shell_quote(name),
+        limit = STATE_DECOMPRESSED_LIMIT,
+        over = STATE_DECOMPRESSED_LIMIT + 1,
     );
     remote_exec(sandbox, native, &command, COMMAND_TIMEOUT).map(|_| ())
 }
@@ -809,5 +857,53 @@ mod tests {
             fs::read_to_string(state.join("session.jsonl")).unwrap(),
             "session state\n"
         );
+    }
+
+    #[test]
+    fn agent_state_restore_refuses_symlink_and_traversal_members() {
+        let temp = TempDir::new("state-attack");
+        let (sandbox, _local, remote) = checkout(&temp.0);
+        let outside = temp.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let store = temp.0.join("store");
+        fs::create_dir_all(&store).unwrap();
+
+        // Crafted archives: a symlink member with a file through it, and a
+        // parent-component member. Both would write outside the state
+        // folder if tar extracted them unchecked.
+        for (label, script) in [
+            (
+                "symlink",
+                "import tarfile, io\n\
+                 t = tarfile.open('pantheon.tgz', 'w:gz')\n\
+                 link = tarfile.TarInfo('logs/link'); link.type = tarfile.SYMTYPE\n\
+                 link.linkname = OUTSIDE; t.addfile(link)\n\
+                 data = b'pwned\\n'\n\
+                 f = tarfile.TarInfo('logs/link/evil.txt'); f.size = len(data)\n\
+                 t.addfile(f, io.BytesIO(data)); t.close()\n",
+            ),
+            (
+                "traversal",
+                "import tarfile, io\n\
+                 t = tarfile.open('pantheon.tgz', 'w:gz')\n\
+                 data = b'pwned\\n'\n\
+                 f = tarfile.TarInfo('logs/../../../../outside/evil.txt'); f.size = len(data)\n\
+                 t.addfile(f, io.BytesIO(data)); t.close()\n",
+            ),
+        ] {
+            let script = script.replace("OUTSIDE", &format!("{:?}", outside.to_string_lossy()));
+            let output = Command::new("python3")
+                .args(["-c", &script])
+                .current_dir(&store)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{label}: {:?}", output.stderr);
+            let result = restore_harness_state(&sandbox, "fake", "pantheon", &remote, &store);
+            assert!(result.is_err(), "{label} archive must be refused");
+            assert!(
+                !outside.join("evil.txt").exists(),
+                "{label} archive wrote outside the state folder"
+            );
+        }
     }
 }

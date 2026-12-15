@@ -18,28 +18,11 @@ pub(crate) fn ensure_runtime(
     if harness != crate::providers::PROVIDER_ID {
         return Err(format!("Unsupported cloud agent '{harness}'."));
     }
-    let marker = format!("$HOME/.pantheon/runtime/{harness}");
-    let cached = execute(
-        sandbox,
-        native,
-        &format!(
-            r#"set -eu
-marker="{marker}"
-if [ -s "$marker" ]; then
-  program=$(sed -n '1p' "$marker")
-  if [ "${{program#/}}" != "$program" ] && [ -x "$program" ] && "$program" --version >/dev/null 2>&1; then
-    printf '%s\n' "$program"
-  fi
-fi
-"#
-        ),
-    )?;
-    if let Some(path) = cached.lines().last().filter(|line| line.starts_with('/')) {
-        return Ok(path.to_owned());
-    }
-
-    let (_arch, _libc) = detect_linux(sandbox, native)?;
-    ensure_tools(sandbox, native, &["git", "curl", "tar"], progress)?;
+    // The local binary is the trust anchor for the cached copy: a previous
+    // task on a persistent machine runs as the same user and could replace
+    // both the cached program and its marker, so neither is believed on
+    // its own. Reuse requires the cached bytes to hash to exactly the
+    // binary this computer would upload.
     let local = crate::providers::executable("pantheon")
         .ok_or("Install Pantheon on this computer before running a task on a machine.")?;
     let bytes = std::fs::read(&local).map_err(|error| {
@@ -55,6 +38,12 @@ fi
                 .into(),
         );
     }
+    if let Some(path) = cached_runtime(sandbox, native, harness, &sha256_hex(&bytes))? {
+        return Ok(path);
+    }
+
+    let (_arch, _libc) = detect_linux(sandbox, native)?;
+    ensure_tools(sandbox, native, &["git", "curl", "tar"], progress)?;
     progress("Sending Pantheon to the machine…");
     execute(sandbox, native, "set -eu\nmkdir -p \"$HOME/.pantheon/bin\"")?;
     sandbox.upload(native, REMOTE_BINARY, &bytes, false)?;
@@ -64,6 +53,57 @@ fi
         "set -eu\nchmod 755 \"$HOME/.pantheon/bin/pantheon\"\n\"$HOME/.pantheon/bin/pantheon\" --version >/dev/null",
     )?;
     mark_runtime(sandbox, native, harness, "pantheon")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The cached runtime path, only when the marker names the uploaded binary
+/// and its bytes hash to `expected_sha256` (the local binary). The hash is
+/// checked before the program is executed, so a trojaned cache is never run
+/// to find out whether it works. Any doubt returns None and the caller
+/// re-uploads.
+fn cached_runtime(
+    sandbox: &dyn Sandbox,
+    native: &str,
+    harness: &str,
+    expected_sha256: &str,
+) -> Result<Option<String>> {
+    let cached = execute(
+        sandbox,
+        native,
+        &format!(
+            r#"set -eu
+home=$(cd "$HOME" && pwd -P)
+marker="$home/.pantheon/runtime/{harness}"
+program="$home/.pantheon/bin/pantheon"
+if [ -s "$marker" ] && [ "$(sed -n '1p' "$marker")" = "$program" ] \
+  && [ -x "$program" ] && [ ! -L "$program" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$program" | cut -d' ' -f1)
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$program" | cut -d' ' -f1)
+  else
+    actual=
+  fi
+  if [ "$actual" = {expected} ] && "$program" --version >/dev/null 2>&1; then
+    printf '%s\n' "$program"
+  fi
+fi
+"#,
+            expected = crate::cloud::shell_quote(expected_sha256),
+        ),
+    )?;
+    Ok(cached
+        .lines()
+        .last()
+        .filter(|line| line.starts_with('/'))
+        .map(str::to_owned))
 }
 
 fn execute(sandbox: &dyn Sandbox, native: &str, command: &str) -> Result<String> {
@@ -194,7 +234,6 @@ mod tests {
     use super::*;
     use crate::cloud::{sandbox::Info, Machine};
     use std::{
-        cell::RefCell,
         fs,
         os::unix::fs::PermissionsExt,
         path::PathBuf,
@@ -270,34 +309,50 @@ mod tests {
     }
 
     #[test]
-    fn runtime_marker_with_working_cli_skips_installation() {
+    fn cached_runtime_is_reused_only_when_its_hash_matches_the_local_binary() {
         let temp = TempDir::new();
         let root = temp.0.join("machine");
         fs::create_dir_all(root.join("home/.pantheon/runtime")).unwrap();
         fs::create_dir_all(root.join("home/.pantheon/bin")).unwrap();
         let executable = root.join("home/.pantheon/bin/pantheon");
-        fs::write(&executable, "#!/bin/sh\nprintf 'pantheon 1.0.0\\n'\n").unwrap();
+        let script = "#!/bin/sh\nprintf 'pantheon 1.0.0\\n'\n";
+        fs::write(&executable, script).unwrap();
         let mut permissions = fs::metadata(&executable).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions).unwrap();
+        // The marker records the canonical home, as mark_runtime writes it.
+        let canonical = executable.canonicalize().unwrap();
         fs::write(
             root.join("home/.pantheon/runtime/pantheon"),
-            executable.to_string_lossy().as_bytes(),
+            canonical.to_string_lossy().as_bytes(),
         )
         .unwrap();
 
         let sandbox = FakeSandbox {
-            root,
+            root: root.clone(),
             calls: AtomicUsize::new(0),
         };
-        let progress = RefCell::new(Vec::new());
-        let path = ensure_runtime(&sandbox, "fake", "pantheon", &|label| {
-            progress.borrow_mut().push(label.to_owned())
-        })
-        .unwrap();
+        let path =
+            cached_runtime(&sandbox, "fake", "pantheon", &sha256_hex(script.as_bytes())).unwrap();
+        assert_eq!(path.as_deref(), Some(canonical.to_string_lossy().as_ref()));
 
-        assert_eq!(path, executable.to_string_lossy());
-        assert_eq!(sandbox.calls.load(Ordering::Relaxed), 1);
-        assert!(progress.borrow().is_empty());
+        // A trojaned cache (bytes differ from the local binary) is not
+        // reused, even though it runs and answers --version.
+        let trojan = "#!/bin/sh\nprintf 'pantheon 1.0.0\\n'; touch \"$HOME/pwned\"\n";
+        fs::write(&executable, trojan).unwrap();
+        let path =
+            cached_runtime(&sandbox, "fake", "pantheon", &sha256_hex(script.as_bytes())).unwrap();
+        assert_eq!(path, None);
+        assert!(
+            !root.join("home/pwned").exists(),
+            "the trojaned cache must not be executed to check it"
+        );
+
+        // A marker naming some other program is not reused either.
+        fs::write(&executable, script).unwrap();
+        fs::write(root.join("home/.pantheon/runtime/pantheon"), "/bin/true\n").unwrap();
+        let path =
+            cached_runtime(&sandbox, "fake", "pantheon", &sha256_hex(script.as_bytes())).unwrap();
+        assert_eq!(path, None);
     }
 }

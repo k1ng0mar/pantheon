@@ -311,7 +311,7 @@ pub(crate) async fn handle(
     let admitted = {
         let state = remote(app);
         let mut inner = state.lock();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let enabled = inner.settings.host_enabled;
         // Trust first: an untrusted caller never fills the nonce set.
         gate(enabled, trusted, &name)

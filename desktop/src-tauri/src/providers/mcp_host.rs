@@ -505,6 +505,17 @@ impl Context {
         if self.mode == "full" && !crate::cloud::deploy::ALWAYS_ASK.contains(&name) {
             return Ok(());
         }
+        // The approval card shows at most TOOL_INPUT_LIMIT of the
+        // arguments while the handler receives them in full: a call
+        // whose arguments cannot be shown whole is refused, never
+        // approved on a truncated preview.
+        let preview = preview_json(args, TOOL_INPUT_LIMIT);
+        if preview.ends_with(PREVIEW_TRUNCATED) {
+            return Err(format!(
+                "This {name} call's arguments are too large to show in full for approval; \
+                 split it into smaller calls."
+            ));
+        }
         let id = format!("mcp-approval:{}", uuid::Uuid::new_v4());
         let (send, receive) = tokio::sync::oneshot::channel();
         {
@@ -524,7 +535,7 @@ impl Context {
         (self.sink)(AgentEvent {
             session_id: self.session_id.clone(),
             kind: "approval".into(),
-            text: format!("Allow {name}?\n{}", preview_json(args, TOOL_INPUT_LIMIT)),
+            text: format!("Allow {name}?\n{preview}"),
             request_id: Some(id),
             data: None,
             tool: None,

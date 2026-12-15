@@ -457,6 +457,7 @@ pub(crate) async fn handle_inbound(
     sender_name: &str,
     thread: &str,
     text: &str,
+    private: bool,
 ) {
     let state = app.state::<AppState>();
     let decision = {
@@ -492,6 +493,7 @@ pub(crate) async fn handle_inbound(
                 sender_name: sender_name.into(),
                 text: text.into(),
                 trusted: false,
+                private,
             };
             if let Err(error) = gateway::deliver(app, inbound).await {
                 let _ = send(

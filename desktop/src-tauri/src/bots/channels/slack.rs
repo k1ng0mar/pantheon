@@ -40,8 +40,8 @@ async fn call(token: &str, method: &str, body: &Value) -> Result<Value> {
     Ok(value)
 }
 
-/// What an Events API event asks for: (sender, thread, text), or `None` to ignore it.
-pub(crate) fn inbound(event: &Value, bot_user: &str) -> Option<(String, String, String)> {
+/// What an Events API event asks for: (sender, thread, text, private), or `None` to ignore it.
+pub(crate) fn inbound(event: &Value, bot_user: &str) -> Option<(String, String, String, bool)> {
     if event["bot_id"].is_string() || event["subtype"].is_string() {
         return None;
     }
@@ -69,7 +69,7 @@ pub(crate) fn inbound(event: &Value, bot_user: &str) -> Option<(String, String, 
             event["thread_ts"].as_str().or(event["ts"].as_str())?
         )
     };
-    Some((user, thread, text))
+    Some((user, thread, text, direct))
 }
 
 pub(crate) async fn run(
@@ -117,14 +117,15 @@ pub(crate) async fn run(
         match envelope["type"].as_str() {
             Some("disconnect") => return Ok(()),
             Some("events_api") => {
-                let Some((user, thread, text)) = inbound(&envelope["payload"]["event"], &bot_user)
+                let Some((user, thread, text, private)) =
+                    inbound(&envelope["payload"]["event"], &bot_user)
                 else {
                     continue;
                 };
                 let name = display_name(&bot_token, &user).await;
                 let (app, channel_id) = (app.clone(), channel.id.clone());
                 tauri::async_runtime::spawn(async move {
-                    handle_inbound(&app, &channel_id, &user, &name, &thread, &text).await
+                    handle_inbound(&app, &channel_id, &user, &name, &thread, &text, private).await
                 });
             }
             _ => {}

@@ -372,13 +372,41 @@ fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.bytes).trim().to_owned())
 }
 
+/// Secret-like paths never enter a cloud snapshot. The snapshot is uploaded
+/// to a third-party machine, and an untracked `.env` or key file sitting in
+/// the checkout is not something the user asked to send there. Excluding by
+/// pathspec also keeps a tracked secret file at its HEAD version instead of
+/// uploading local edits to it.
+const SNAPSHOT_SECRET_EXCLUDES: &[&str] = &[
+    ":(exclude,glob)**/.env",
+    ":(exclude,glob)**/.env.*",
+    ":(exclude,glob)**/*.pem",
+    ":(exclude,glob)**/*.key",
+    ":(exclude,glob)**/*.p12",
+    ":(exclude,glob)**/*.pfx",
+    ":(exclude,glob)**/*.keystore",
+    ":(exclude,glob)**/id_rsa*",
+    ":(exclude,glob)**/id_ed25519*",
+    ":(exclude,glob)**/id_ecdsa*",
+    ":(exclude,glob)**/.netrc",
+    ":(exclude,glob)**/.npmrc",
+    ":(exclude,glob)**/.pypirc",
+    ":(exclude,glob)**/.aws/**",
+    ":(exclude,glob)**/.ssh/**",
+    ":(exclude,glob)**/credentials.json",
+    ":(exclude,glob)**/service-account*.json",
+];
+
 /// A commit holding the checkout's uncommitted (and untracked, not ignored) changes on top
 /// of HEAD, made with a private index so the user's staging stays untouched. None when clean.
+/// Secret-like paths (see SNAPSHOT_SECRET_EXCLUDES) stay behind.
 fn snapshot(root: &Path) -> Result<Option<String>> {
     let index = std::env::temp_dir().join(format!("pantheon-cloud-index-{}", uuid::Uuid::new_v4()));
     let result = (|| {
         git(root, Some(&index), &["read-tree", "HEAD"])?;
-        git(root, Some(&index), &["add", "-A"])?;
+        let mut add = vec!["add", "-A", "--", "."];
+        add.extend_from_slice(SNAPSHOT_SECRET_EXCLUDES);
+        git(root, Some(&index), &add)?;
         let tree = git(root, Some(&index), &["write-tree"])?;
         if tree == git(root, None, &["rev-parse", "HEAD^{tree}"])? {
             return Ok(None);
@@ -691,6 +719,28 @@ mod tests {
             "{}-worktrees",
             root.file_name().unwrap().to_string_lossy()
         )));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_snapshot_leaves_secret_like_files_behind() {
+        let root = repo();
+        std::fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+        std::fs::write(root.join("deploy.pem"), "key\n").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/.env.local"), "TOKEN=secret\n").unwrap();
+        std::fs::write(root.join("sub/id_rsa"), "key\n").unwrap();
+        std::fs::write(root.join("new.txt"), "two\n").unwrap();
+
+        let commit = snapshot(&root).unwrap().expect("snapshot commit");
+        let files = git(&root, None, &["ls-tree", "-r", "--name-only", &commit]);
+        assert!(files.lines().any(|file| file == "new.txt"), "{files}");
+        for secret in [".env", "deploy.pem", "sub/.env.local", "sub/id_rsa"] {
+            assert!(
+                !files.lines().any(|file| file == secret),
+                "{secret} must not enter the cloud snapshot: {files}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
