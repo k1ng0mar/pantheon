@@ -265,6 +265,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/checkpoints", "Show saved checkpoints"),
     ("/restore NAME", "Return to a saved checkpoint"),
     (
+        "/review-files [keep|revert <checkpoint> <path>]",
+        "Review checkpointed file changes, keep or revert one file",
+    ),
+    (
         "/swarm",
         "Show swarms, or start one with /swarm <task> or /swarm new <task>",
     ),
@@ -548,8 +552,8 @@ fn command_group(name: &str) -> &'static str {
         "/help" | "/exit" | "/new" | "/temp" | "/sessions" | "/resume" | "/runs" | "/title"
         | "/fork" | "/todos" | "/goal" | "/btw" | "/bg" | "/clear" | "/reset" | "/compress"
         | "/export" | "/yank" | "/queue" | "/q" | "/steer" | "/undo" | "/rewind" | "/retry"
-        | "/stop" | "/checkpoint" | "/checkpoints" | "/restore" | "/import" | "/project"
-        | "/loop" | "/status" | "/stats" | "/plan" => "Conversation",
+        | "/stop" | "/checkpoint" | "/checkpoints" | "/restore" | "/review-files" | "/import"
+        | "/project" | "/loop" | "/status" | "/stats" | "/plan" => "Conversation",
         "/model" | "/reasoning" | "/tokens" | "/set" | "/theme" | "/verbose" => {
             "Model and reasoning"
         }
@@ -1345,6 +1349,9 @@ pub struct InlineSelect {
     pub title: &'static str,
     pub options: Vec<InlineOption>,
     pub sel: usize,
+    /// Theme name to put back on Esc. The theme picker previews live as
+    /// the highlight moves; Esc restores this, Enter saves the preview.
+    pub restore_theme: Option<String>,
 }
 
 impl InlineSelect {
@@ -1674,12 +1681,83 @@ fn open_model_picker(state: &mut TuiState) {
             provider_label: p.label.clone(),
             model_id: String::new(),
             ctx: None,
+            usage: None,
         })
         .collect();
     state.providers = Some(provider_rows(&rows));
     state.providers_input.clear();
     state.providers_sel = 0;
     state.models_close();
+}
+
+/// `/review-files`: per-file checkpoint review. Bare lists the newest
+/// checkpoints and their files; `keep <checkpoint> <path>` records the
+/// file as reviewed-kept; `revert <checkpoint> <path>` restores that one
+/// file's pre-image through the same divergence guard as a full restore.
+pub fn do_review_files(state: &mut TuiState, cmd: &str) {
+    let data_dir = crate::terminal::data_dir();
+    let writer = match pantheon_exec::safewrite::SafeWriter::new(data_dir.join("safewrite")) {
+        Ok(w) => w,
+        Err(e) => {
+            state.add_status(format!("/review-files: {e}"));
+            return;
+        }
+    };
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts.get(1).copied() {
+        None => match writer.list_checkpoints() {
+            Ok(checkpoints) if checkpoints.is_empty() => {
+                state.add_status("no file checkpoints yet".into());
+            }
+            Ok(checkpoints) => {
+                let mut lines = vec!["file checkpoints, newest last:".to_string()];
+                for cp in checkpoints.iter().rev().take(10) {
+                    lines.push(format!("{} ({} files)", cp.id, cp.files.len()));
+                    for f in &cp.files {
+                        lines.push(format!("  {}", f.path.display()));
+                    }
+                }
+                lines.push("/review-files keep|revert <checkpoint> <path>".into());
+                state.add_status(lines.join("\n"));
+            }
+            Err(e) => state.add_status(format!("/review-files: {e}")),
+        },
+        Some(action @ ("keep" | "revert")) => {
+            let (Some(id), Some(path)) = (parts.get(2), parts.get(3)) else {
+                state.add_status(format!("usage: /review-files {action} <checkpoint> <path>"));
+                return;
+            };
+            if action == "revert" {
+                match writer.restore_checkpoint_file(id, std::path::Path::new(path)) {
+                    Ok(_) => state.add_status(format!("reverted {path} from {id}")),
+                    Err(e) => state.add_status(format!("/review-files revert: {}", e.cause)),
+                }
+            } else {
+                // Same review store the dashboard writes.
+                let store = data_dir.join("checkpoint-review.json");
+                let mut kept: serde_json::Value = std::fs::read_to_string(&store)
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if !kept.is_object() {
+                    kept = serde_json::json!({});
+                }
+                if !kept[*id].is_object() {
+                    kept[*id] = serde_json::json!({});
+                }
+                kept[*id][*path] = serde_json::json!(true);
+                match std::fs::write(&store, kept.to_string()) {
+                    Ok(()) => state.add_status(format!("kept {path} from {id}")),
+                    Err(e) => state.add_status(format!("/review-files keep: {e}")),
+                }
+            }
+        }
+        Some(other) => {
+            state.add_status(format!(
+                "/review-files: unknown action {other:?}; use keep or revert"
+            ));
+        }
+    }
 }
 
 fn theme_options(state: &TuiState) -> Vec<InlineOption> {
@@ -1711,9 +1789,10 @@ pub fn do_theme(state: &mut TuiState, arg: &str, data_dir: &std::path::Path) {
             .unwrap_or(0);
         state.inline_select = Some(InlineSelect {
             kind: InlineSelectKind::Theme,
-            title: "Theme",
+            title: "Theme (previewing, Esc restores)",
             options,
             sel,
+            restore_theme: Some(state.theme.name.to_string()),
         });
         return;
     }
@@ -2875,6 +2954,47 @@ pub struct ModelRow {
     pub provider_label: String,
     pub model_id: String,
     pub ctx: Option<u32>,
+    /// Usage badge from the ledger ("$0.42 · 18k tok"), when this model
+    /// has recorded usage. `None` means never used here, not zero-priced.
+    pub usage: Option<String>,
+}
+
+/// Per-model usage badges folded from the ledger's usage events, keyed by
+/// the model string the events carry. Empty when there is no ledger yet.
+pub fn usage_badges(data_dir: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let mut totals: std::collections::HashMap<String, (u64, f64)> = Default::default();
+    if let Ok(ledger) = pantheon_storage::Ledger::open(&data_dir.join("ledger.db")) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(i64::MAX);
+        for entry in ledger.usage_between(0, now).unwrap_or_default() {
+            if let pantheon_api::events::Event::UsageRecorded {
+                model,
+                total_tokens,
+                cost_usd,
+                ..
+            } = entry.event
+            {
+                let slot = totals.entry(model).or_default();
+                slot.0 += total_tokens;
+                slot.1 += cost_usd.unwrap_or(0.0);
+            }
+        }
+    }
+    totals
+        .into_iter()
+        .map(|(model, (tokens, cost))| {
+            let tok = if tokens >= 1_000_000 {
+                format!("{:.1}M tok", tokens as f64 / 1_000_000.0)
+            } else if tokens >= 1000 {
+                format!("{}k tok", tokens / 1000)
+            } else {
+                format!("{tokens} tok")
+            };
+            (model, format!("${cost:.2} · {tok}"))
+        })
+        .collect()
 }
 
 /// Provider picker row: label, id to drill into its models, and
@@ -9917,6 +10037,10 @@ fn render_models(f: &mut Frame, area: Rect, state: &TuiState) {
             Some(c) if c >= 1000 => format!("{}k ctx", c / 1000),
             Some(c) => format!("{c} ctx"),
             None => "ctx ?".to_string(),
+        };
+        let badge = match &row.usage {
+            Some(usage) => format!("{badge} · {usage}"),
+            None => badge,
         };
         // The model name takes what is left after the badge and the
         // marker, never a fixed 40: at 48 cols a 40-char name plus
@@ -18456,9 +18580,19 @@ fn tui_loop(
                                 match live::find(&data_dir, &p.provider_id) {
                                     Some(live_provider) => match live_provider.models(&data_dir) {
                                         Ok(models) if !models.is_empty() => {
+                                            let badges = usage_badges(&data_dir);
                                             let rows: Vec<ModelRow> = models
                                                 .into_iter()
                                                 .map(|m| ModelRow {
+                                                    usage: badges
+                                                        .get(&m.id)
+                                                        .or_else(|| {
+                                                            badges.get(&format!(
+                                                                "{}/{}",
+                                                                p.provider_id, m.id
+                                                            ))
+                                                        })
+                                                        .cloned(),
                                                     provider_id: p.provider_id.clone(),
                                                     provider_label: p.provider_label.clone(),
                                                     model_id: m.id,
@@ -19115,8 +19249,24 @@ fn tui_loop(
                             _ => {}
                         }
                     }
+                    // Live theme preview: moving the highlight applies the
+                    // theme to the whole screen; nothing is saved yet.
+                    if !close && chosen.is_none() {
+                        if let Some(select) = state.inline_select.as_ref() {
+                            if select.kind == InlineSelectKind::Theme {
+                                if let Some(option) = select.options.get(select.sel) {
+                                    let name = option.value.clone();
+                                    state.set_theme(&name);
+                                }
+                            }
+                        }
+                    }
                     if close {
-                        state.inline_select = None;
+                        if let Some(select) = state.inline_select.take() {
+                            if let Some(restore) = select.restore_theme {
+                                state.set_theme(&restore);
+                            }
+                        }
                     } else if let Some(index) = chosen {
                         let open = state.inline_select.take();
                         if let Some(select) = open.as_ref() {
@@ -22210,6 +22360,7 @@ fn handle_slash_inner(
             title: "Reasoning effort",
             options,
             sel,
+            restore_theme: None,
         });
         return;
     }
@@ -22357,6 +22508,10 @@ fn handle_slash_inner(
     }
     if cmd == "/restore" || cmd.starts_with("/restore ") {
         crate::checkpoint::cmd_restore(state, session, cmd);
+        return;
+    }
+    if cmd == "/review-files" || cmd.starts_with("/review-files ") {
+        do_review_files(state, cmd);
         return;
     }
     // `/collab` was retired in favour of `/swarm`; the deprecation note is
@@ -23824,6 +23979,7 @@ mod picker_tests {
             provider_label: label.to_string(),
             model_id: model_id.to_string(),
             ctx: None,
+            usage: None,
         }
     }
 
@@ -24086,6 +24242,7 @@ mod picker_render_tests {
             provider_label: label.to_string(),
             model_id: model_id.to_string(),
             ctx: None,
+            usage: None,
         }
     }
 
@@ -25709,12 +25866,14 @@ mod picker_render_tests {
                 provider_label: "Pee".into(),
                 model_id: "big-model".into(),
                 ctx: Some(1_000_000),
+                usage: None,
             },
             ModelRow {
                 provider_id: "p".into(),
                 provider_label: "Pee".into(),
                 model_id: "small-model".into(),
                 ctx: Some(128_000),
+                usage: None,
             },
         ]);
         s.model = "p/big-model".to_string();
@@ -25742,6 +25901,7 @@ mod picker_render_tests {
             provider_label: "LLM Router".into(),
             model_id: "a-very-long-model-name-that-exceeds-the-card".into(),
             ctx: Some(256_000),
+            usage: None,
         }]);
         s.model = "llm-router/a-very-long-model-name-that-exceeds-the-card".to_string();
         let lines = render_at_width(render_models, &s, 40, 24);
@@ -27126,6 +27286,7 @@ mod slash_dispatch_tests {
                 hint: String::new(),
             }],
             sel: 0,
+            restore_theme: None,
         };
         let option = select.options[0].clone();
         apply_inline_selection(&mut s, &sess, &select, &option);

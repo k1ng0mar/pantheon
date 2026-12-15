@@ -11332,7 +11332,10 @@ pub mod plugins_verb {
                     .is_some_and(|s| s.starts_with("github:"))
             }) {
                 match pantheon_exec::plugins::update_github(target, data_dir) {
-                    Ok(msg) => println!("{msg}"),
+                    Ok(msg) => {
+                        println!("{msg}");
+                        update_diff(installed, data_dir, target);
+                    }
                     Err(e) => {
                         eprintln!("plugins update: '{target}': {e}");
                         failed += 1;
@@ -11348,7 +11351,10 @@ pub mod plugins_verb {
                 continue;
             }
             match pantheon_exec::plugins::update_catalog(target, data_dir) {
-                Ok(msg) => println!("{msg}"),
+                Ok(msg) => {
+                    println!("{msg}");
+                    update_diff(installed, data_dir, target);
+                }
                 Err(e) => {
                     eprintln!("plugins update: '{target}': {e}");
                     failed += 1;
@@ -11360,6 +11366,191 @@ pub mod plugins_verb {
         }
     }
 
+    /// The install approval card: what was cloned, at what pin, what it
+    /// asks for, and the hash approval would bind to. Shown after every
+    /// one-command install and update, before anything is enabled.
+    fn approval_card(
+        data_dir: &Path,
+        name: &str,
+    ) -> Option<pantheon_exec::plugins::DiscoveredPlugin> {
+        let project_root = std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+        let plugin = pantheon_exec::plugins::discover_plugins(data_dir, &project_root)
+            .into_iter()
+            .find(|p| p.manifest.name == name)?;
+        let m = &plugin.manifest;
+        let hash = pantheon_api::approval::dir_hash(&plugin.root)
+            .unwrap_or_else(|_| "unhashable".to_string());
+        let hooks = ["plugin.yaml", "hooks.yaml", "hooks"]
+            .iter()
+            .filter(|f| plugin.root.join(f).exists())
+            .cloned()
+            .collect::<Vec<_>>();
+        println!();
+        println!("  plugin approval");
+        println!("  name        {}", m.name);
+        println!(
+            "  version     {}",
+            if m.version.is_empty() {
+                "-"
+            } else {
+                &m.version
+            }
+        );
+        println!("  source      {}", m.source.as_deref().unwrap_or("local"));
+        println!("  pinned      {}", m.sha.as_deref().unwrap_or("-"));
+        println!("  runner      {}", m.runner);
+        println!(
+            "  tools       {}",
+            if m.capabilities.is_empty() {
+                "none declared".to_string()
+            } else {
+                m.capabilities
+                    .iter()
+                    .map(|c| format!("{} ({})", c.name, c.capability.token()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        println!(
+            "  hooks       {}",
+            if hooks.is_empty() {
+                "none".to_string()
+            } else {
+                hooks.join(", ")
+            }
+        );
+        println!(
+            "  network     {}",
+            if m.sandbox.network {
+                "requested"
+            } else {
+                "denied"
+            }
+        );
+        println!(
+            "  sandbox     {} · writable {}",
+            m.sandbox.level,
+            m.sandbox.writable_paths.join(", ")
+        );
+        if !m.env_vars.is_empty() {
+            println!(
+                "  env         {}",
+                m.env_vars
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        println!("  hash        {hash}");
+        println!("  state       installed disabled, nothing has run");
+        Some(plugin)
+    }
+
+    /// After an install or update: show the card, then Approve+enable,
+    /// keep it installed disabled, or Cancel (remove it). Non-interactive
+    /// runs keep it disabled unless `--approve` was passed.
+    fn install_decision(data_dir: &Path, name: &str, approve: bool, disabled: bool) {
+        let Some(plugin) = approval_card(data_dir, name) else {
+            return;
+        };
+        let choice = if approve {
+            "a"
+        } else if disabled || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            "d"
+        } else {
+            use std::io::Write as _;
+            println!();
+            println!("  [a] Approve and enable   [d] Install disabled   [c] Cancel");
+            print!("  choice [d]: ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            match line.trim().to_lowercase().as_str() {
+                "a" | "approve" => "a",
+                "c" | "cancel" => "c",
+                _ => "d",
+            }
+        };
+        match choice {
+            "a" => {
+                // Enable first, then approve: approval binds to the hash of
+                // the bytes that will run, manifest flag included.
+                if let Err(e) = pantheon_exec::plugins::set_enabled(&plugin, true) {
+                    eprintln!("plugins install: enable failed: {e}");
+                    std::process::exit(1);
+                }
+                let project_root =
+                    std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+                let fresh = pantheon_exec::plugins::discover_plugins(data_dir, &project_root)
+                    .into_iter()
+                    .find(|p| p.manifest.name == name);
+                match fresh
+                    .as_ref()
+                    .map(pantheon_exec::plugin_approval::record_approval)
+                {
+                    Some(Ok(_)) => println!("approved and enabled '{name}'"),
+                    Some(Err(e)) => {
+                        eprintln!("plugins install: approval failed: {e}");
+                        std::process::exit(1);
+                    }
+                    None => {
+                        eprintln!("plugins install: '{name}' vanished before approval");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "c" => {
+                let project_root =
+                    std::env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+                match pantheon_exec::plugins::uninstall_plugin(name, data_dir, &project_root) {
+                    Ok(_) => println!("cancelled: '{name}' removed, nothing kept"),
+                    Err(e) => {
+                        eprintln!("plugins install: cancel failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ => println!("'{name}' stays installed disabled - `pantheon plugins approve {name}` then `enable` when ready"),
+        }
+    }
+
+    /// What an update changed, shown before the new bytes can be approved:
+    /// pin, hash, tools, network. The update itself lands disabled.
+    fn update_diff(
+        before: Option<&pantheon_exec::plugins::DiscoveredPlugin>,
+        data_dir: &Path,
+        name: &str,
+    ) {
+        let Some(after) = approval_card(data_dir, name) else {
+            return;
+        };
+        if let Some(before) = before {
+            let tools = |p: &pantheon_exec::plugins::DiscoveredPlugin| {
+                p.manifest
+                    .capabilities
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            println!(
+                "  changed     pin {} -> {}",
+                before.manifest.sha.as_deref().unwrap_or("-"),
+                after.manifest.sha.as_deref().unwrap_or("-")
+            );
+            println!(
+                "              tools {} -> {}",
+                tools(before).join(", "),
+                tools(&after).join(", ")
+            );
+            println!(
+                "              network {} -> {}",
+                before.manifest.sandbox.network, after.manifest.sandbox.network
+            );
+            println!("  the new hash is not approved; it stays disabled until you approve it");
+        }
+    }
+
     fn plugins_help() {
         eprintln!(
             "usage: pantheon plugins <list|info|install|update|uninstall|remove|approve|revoke|enable|disable> ..."
@@ -11367,7 +11558,7 @@ pub mod plugins_verb {
         eprintln!("  (no subcommand)      interactive toggle screen (TTY) or list (piped)");
         eprintln!("  list [<term>...]     bundled + third-party plugins, kind/version/status");
         eprintln!("  info <name>          one plugin: source, path, tools, approval");
-        eprintln!("  install <name|owner/repo|url>  install from the catalog by name, or straight from GitHub");
+        eprintln!("  install <name|owner/repo|url> [--approve|--disabled]  clone pinned, show the approval card, then approve+enable, keep disabled, or cancel");
         eprintln!("  update <name>|--all  re-install a catalog or GitHub plugin at its latest pin");
         eprintln!("  uninstall <name>     remove a third-party plugin and its config entry");
         eprintln!("  remove <name>        same as uninstall");
@@ -11442,6 +11633,8 @@ pub mod plugins_verb {
                     std::process::exit(2);
                 }
                 let name = &args[3];
+                let approve = args.iter().any(|a| a == "--approve" || a == "--yes");
+                let disabled = args.iter().any(|a| a == "--disabled");
                 let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let result = match classify_install(name) {
                     InstallKind::Github => pantheon_exec::plugins::install_github(name, &dd),
@@ -11453,6 +11646,14 @@ pub mod plugins_verb {
                     eprintln!("plugins install: {e}");
                     std::process::exit(1);
                 }
+                let installed_name = name
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(name)
+                    .trim_end_matches(".git")
+                    .to_string();
+                install_decision(&dd, &installed_name, approve, disabled);
             }
             Some("info") => match args.get(3).filter(|a| !a.starts_with("--")) {
                 Some(name) => cmd_info(&dd, name),
