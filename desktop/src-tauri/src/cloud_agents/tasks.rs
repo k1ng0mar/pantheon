@@ -733,7 +733,7 @@ mod tests {
         std::fs::write(root.join("new.txt"), "two\n").unwrap();
 
         let commit = snapshot(&root).unwrap().expect("snapshot commit");
-        let files = git(&root, None, &["ls-tree", "-r", "--name-only", &commit]);
+        let files = git(&root, None, &["ls-tree", "-r", "--name-only", &commit]).unwrap();
         assert!(files.lines().any(|file| file == "new.txt"), "{files}");
         for secret in [".env", "deploy.pem", "sub/.env.local", "sub/id_rsa"] {
             assert!(

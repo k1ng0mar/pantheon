@@ -661,6 +661,43 @@ pub(crate) async fn stop_bot(app: &tauri::AppHandle, bot_id: &str) {
     super::note(app, bot_id, "stopped", "Stopped running work", json!({}));
 }
 
+/// Folds queued attachments into prompt context. Images ride by id so the
+/// run can attach the bytes; documents, folders and paths become text the
+/// model can read. Unknown kinds are skipped, never guessed at.
+fn queued_prompt(attachments: &Value) -> (String, Vec<String>) {
+    let mut context = String::new();
+    let mut images = Vec::new();
+    for item in attachments.as_array().into_iter().flatten() {
+        let field = |name: &str| item[name].as_str().unwrap_or_default();
+        match field("kind") {
+            "image" => {
+                if !field("id").is_empty() {
+                    images.push(field("id").to_string());
+                }
+                context.push_str(&format!(
+                    "\n\nAttached image: {} ({} \u{d7} {})",
+                    field("name"),
+                    item["width"].as_u64().unwrap_or_default(),
+                    item["height"].as_u64().unwrap_or_default()
+                ));
+            }
+            "document" => context.push_str(&format!(
+                "\n\nDocument context: {}\n{}",
+                field("name"),
+                field("text")
+            )),
+            "folder" => context.push_str(&format!(
+                "\n\nFolder context: {}\n{}",
+                field("path"),
+                field("listing")
+            )),
+            "path" => context.push_str(&format!("\n\nFile: {}", field("path"))),
+            _ => {}
+        }
+    }
+    (context, images)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
