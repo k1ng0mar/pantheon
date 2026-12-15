@@ -36,6 +36,7 @@ Everyday users, professionals and small teams, developers, and researchers or bu
 | [Terminal](reference/terminal.md) | Every command, flag, and exit code |
 | [Configuration](reference/configuration.md) | The `config.toml` file, settings, secrets |
 | [Troubleshooting](reference/troubleshooting.md) | Error codes, common problems, how to fix them |
+| [Privacy and license](privacy.md) | What stays on your computer, what leaves, and the license |
 
 ## Developer
 

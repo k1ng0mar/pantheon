@@ -36,6 +36,7 @@ PAGES = {
     "reference/troubleshooting.md": "troubleshooting.html",
     "developer/architecture.md": "architecture.html",
     "developer/contributing.md": "contributing.html",
+    "privacy.md": "privacy.html",
 }
 
 MD_TARGET = re.compile(r"\(([^)\s\]]+?\.md)(#[^)]*)?\)")
