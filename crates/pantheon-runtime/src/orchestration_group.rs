@@ -1334,7 +1334,7 @@ pub mod swarm_exec {
     use pantheon_api::capability::VERDICT_TOOL_NAME;
     use pantheon_api::logging::now_ms;
     use serde::Serialize;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1435,11 +1435,12 @@ pub mod swarm_exec {
     pub trait SwarmWorker: Send + Sync {
         /// Spawn the agent's work; returns its run id (`r_...`). The worker
         /// seeds the run's transcript with the task. `profile` is the
-        /// `[agents.<name>]` table the agent represents (`"default"` in count
-        /// mode); workers surface it in titles/logs. (Per-profile subprocess
-        /// execution threads the profile into `pantheon run --agent`, so the
-        /// child session loads that profile's SOUL.md / USER.md / AGENTS.md.
-        /// the profile currently drives naming, avatars, and validation.)
+        /// `[agents.<name>]` table the agent represents (empty in count
+        /// mode, where agents run anonymous); workers surface it in
+        /// titles/logs. (Per-profile subprocess execution threads the
+        /// profile into `pantheon run --agent`, so the child session loads
+        /// that profile's SOUL.md / USER.md / AGENTS.md. the profile
+        /// currently drives naming, avatars, and validation.)
         fn spawn_agent(
             &self,
             swarm_id: &str,
@@ -1485,9 +1486,10 @@ pub mod swarm_exec {
     #[derive(Debug, Clone)]
     struct AgentRecord {
         name: String,
-        /// Profile this agent was launched for (`"default"` in count mode, the
-        /// `[agents.<name>]` table name in profiles mode). Used for display and
-        /// retry; the production worker also threads it into the run title.
+        /// Profile this agent was launched for (empty in count mode, where
+        /// agents run anonymous; the `[agents.<name>]` table name in
+        /// profiles mode). Used for display and retry; the production
+        /// worker also threads it into the run title.
         profile: String,
         run_id: String,
         status: SwarmAgentStatus,
@@ -1841,8 +1843,18 @@ pub mod swarm_exec {
     /// holds one behind an `Arc`.
     pub struct SwarmOrchestrator {
         swarms: Mutex<HashMap<String, SwarmRecord>>,
+        /// Swarm ids with a resume in flight: claimed before spawning
+        /// so two concurrent resumes cannot double-spawn the agents.
+        resuming: Mutex<HashSet<String>>,
         worker: Arc<dyn SwarmWorker>,
         judge: Option<Arc<dyn JudgeTransport>>,
+        /// Declared profile names (`[agents.*]`), when the embedder
+        /// supplies them. A named-but-undeclared profile is a hard
+        /// error at every spawn path (create, staged, resume, retry),
+        /// never a silent subagent fallback: a typo must not quietly
+        /// become an anonymous agent. `None` = embedder did not supply
+        /// a registry (tests); empty profile always means anonymous.
+        declared_profiles: Mutex<Option<HashSet<String>>>,
         /// When set, every create/retry/settle persists a manifest to
         /// `<data_dir>/swarms/` so the CLI `swarm list` / `swarm status` sees
         /// orchestrator swarms alongside CLI swarms. `None` = in-memory only
@@ -1855,10 +1867,49 @@ pub mod swarm_exec {
         pub fn new(worker: Arc<dyn SwarmWorker>, judge: Option<Arc<dyn JudgeTransport>>) -> Self {
             Self {
                 swarms: Mutex::new(HashMap::new()),
+                resuming: Mutex::new(HashSet::new()),
                 worker,
                 judge,
+                declared_profiles: Mutex::new(None),
                 data_dir: None,
             }
+        }
+
+        /// Supply (or refresh) the declared profile registry. Production
+        /// embedders call this from config before create/retry so a
+        /// profile declared after startup is honoured and one removed
+        /// since stops spawning.
+        pub fn set_declared_profiles(&self, names: impl IntoIterator<Item = String>) {
+            *self
+                .declared_profiles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(names.into_iter().collect());
+        }
+
+        /// Hard error on any named profile outside the declared set.
+        fn validate_profiles<'a>(
+            &self,
+            profiles: impl IntoIterator<Item = &'a str>,
+        ) -> Result<(), SwarmError> {
+            let declared = self
+                .declared_profiles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(declared) = declared.as_ref() else {
+                return Ok(());
+            };
+            for profile in profiles {
+                if !profile.is_empty() && !declared.contains(profile) {
+                    return Err(SwarmError::bad_request(
+                        "SWARM_UNKNOWN_PROFILE",
+                        format!(
+                            "unknown profile \"{profile}\": not declared in [agents]; \
+                             a named profile never falls back to a subagent"
+                        ),
+                    ));
+                }
+            }
+            Ok(())
         }
 
         /// Same as [`Self::new`] but persisting every manifest to
@@ -1968,6 +2019,7 @@ pub mod swarm_exec {
                     format!("agents must be 1..=8, got {}", specs.len()),
                 ));
             }
+            self.validate_profiles(specs.iter().map(|s| s.profile.as_str()))?;
             // P1 #8: `judge: true` without a configured `[judge]` transport
             // degrades to judge-free execution instead of failing. Rationale:
             // the TUI's `/team <id> <task>` always sends `judge: true` and
@@ -2021,7 +2073,9 @@ pub mod swarm_exec {
 
         /// Create a swarm: validate, register N agents (`waiting`), spawn
         /// each (`waiting` → `working`). `agents` must be 1..=8. Count mode:
-        /// agents are `subagent-{i}` on the `"default"` profile.
+        /// agents are `subagent-{i}` with no profile (anonymous): the
+        /// profile string is empty, never a made-up profile name, so
+        /// the production worker spawns the child with no `--agent` flag.
         pub fn create(
             &self,
             task: &str,
@@ -2031,7 +2085,7 @@ pub mod swarm_exec {
             let specs = (1..=agents)
                 .map(|i| AgentSpec {
                     name: format!("subagent-{i}"),
-                    profile: "default".to_string(),
+                    profile: String::new(),
                 })
                 .collect();
             self.create_with_specs(task, specs, judge)
@@ -2067,6 +2121,13 @@ pub mod swarm_exec {
                     "plan must name a lead",
                 ));
             }
+            self.validate_profiles(
+                std::iter::once(plan.lead_profile.as_str()).chain(
+                    plan.stages
+                        .iter()
+                        .flat_map(|s| s.members.iter().map(|m| m.profile.as_str())),
+                ),
+            )?;
             if plan.max_review_iterations == 0 {
                 return Err(SwarmError::bad_request(
                     "SWARM_VALIDATION",
@@ -2845,6 +2906,39 @@ pub mod swarm_exec {
         /// Staged swarms are refused - the manifest holds no plan to
         /// rebuild from.
         pub fn resume_interrupted(&self, swarm_id: &str) -> Result<SwarmStatusView, SwarmError> {
+            // Claim before reading/spawning: a concurrent resume of the
+            // same swarm refuses instead of double-spawning its agents.
+            struct Claim<'a>(&'a Mutex<HashSet<String>>, String);
+            impl Drop for Claim<'_> {
+                fn drop(&mut self) {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.1);
+                }
+            }
+            {
+                let mut resuming = self.resuming.lock().unwrap_or_else(|e| e.into_inner());
+                if !resuming.insert(swarm_id.to_string()) {
+                    return Err(SwarmError::bad_request(
+                        "SWARM_RESUME_REFUSED",
+                        format!("swarm {swarm_id} is already being resumed"),
+                    ));
+                }
+            }
+            let _claim = Claim(&self.resuming, swarm_id.to_string());
+            // A live in-memory record means it was already resumed.
+            if self
+                .swarms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(swarm_id)
+            {
+                return Err(SwarmError::bad_request(
+                    "SWARM_RESUME_REFUSED",
+                    format!("swarm {swarm_id} is already live"),
+                ));
+            }
             let Some(data_dir) = self.data_dir.clone() else {
                 return Err(SwarmError::not_found(swarm_id));
             };
@@ -2886,15 +2980,21 @@ pub mod swarm_exec {
             } else {
                 manifest.judge
             };
-            // Profiles come from the agent labels (`{id}:{profile}:{name}`);
-            // a label that does not match its role is a CLI-written manifest,
-            // whose agents run on the default profile.
+            // Profiles come from the agent labels. The runtime writes
+            // `{id}:{profile}:{name}`; the CLI writes `{id}:{role}:{index}`,
+            // where the role is the profile name in profiles mode and the
+            // `agent-N` label in count mode. A CLI label whose middle part
+            // is anything but its own `agent-N` label names a profile.
             let profile_for = |agent: &crate::swarm_persist::SwarmAgentManifest| -> String {
                 let parts: Vec<&str> = agent.label.split(':').collect();
-                if parts.len() == 3 && parts[2] == agent.role {
+                if parts.len() == 3
+                    && (parts[2] == agent.role
+                        || (parts[2].parse::<usize>().is_ok()
+                            && parts[1] != format!("agent-{}", parts[2])))
+                {
                     parts[1].to_string()
                 } else {
-                    "default".to_string()
+                    String::new()
                 }
             };
             let mut record = SwarmRecord {
@@ -2911,7 +3011,7 @@ pub mod swarm_exec {
                             .iter()
                             .find(|a| &a.role == name)
                             .map(profile_for)
-                            .unwrap_or_else(|| "default".to_string());
+                            .unwrap_or_default();
                         AgentSpec {
                             name: name.clone(),
                             profile,
@@ -2990,6 +3090,19 @@ pub mod swarm_exec {
                     }
                 }
             }
+            // A profile removed from config since the swarm started
+            // must not respawn: hard error, manifest stays interrupted.
+            self.validate_profiles(
+                record
+                    .agents
+                    .iter()
+                    .filter(|a| a.status == SwarmAgentStatus::Waiting)
+                    .map(|a| a.profile.as_str()),
+            )?;
+            // Flip the manifest to running before spawning, so a second
+            // process resuming the same swarm reads "running" and
+            // refuses instead of double-spawning.
+            self.persist(&record);
             // Spawn the waiting agents with their resume tasks, not the bare
             // swarm task: `launch_waiting` uses `record.task` as-is.
             let saved_task = std::mem::take(&mut record.task);
@@ -3089,6 +3202,7 @@ pub mod swarm_exec {
                     ));
                 }
                 let feedback = verdict.notes.clone();
+                self.validate_profiles(record.specs.iter().map(|s| s.profile.as_str()))?;
                 record.round += 1;
                 let round = record.round;
                 let base_task = record.task.clone();
@@ -3207,9 +3321,9 @@ pub mod swarm_exec {
     /// Messaging is keyed on the *profile* slug (`AgentRuntime::send` records
     /// `sender = recipient's own effective.name`; `inbox` filters on it), so
     /// an agent can only address a peer whose profile differs from its own.
-    /// Count-mode swarms give every agent the `"default"` profile: they share
-    /// one identity, so cross-messaging is impossible and advertising the
-    /// mailbox would invite self-send failures. This returns the base task
+    /// Count-mode swarms give every agent no profile: they share one
+    /// anonymous identity, so cross-messaging is impossible and advertising
+    /// the mailbox would invite self-send failures. This returns the base task
     /// unchanged unless there are >= 2 distinct profiles among `roster`.
     ///
     /// `me` is this agent's own profile (excluded from the peer list).
@@ -3515,6 +3629,28 @@ pub mod swarm_exec {
                 .create_with_specs("do things", one_spec(), true)
                 .expect("create");
             assert!(created.status.judge, "judge must stay enabled");
+        }
+
+        /// Count mode runs anonymous subagents: no profile is invented
+        /// for them. A made-up profile name here would reach the
+        /// production worker as `--agent <name>` and fail the child
+        /// outright on a machine where that profile was never declared.
+        #[test]
+        fn count_mode_spawns_anonymous_subagents_with_no_profile() {
+            let (orch, worker) = orch_no_judge();
+            let created = orch.create("search for bugs", 3, false).expect("create");
+            assert_eq!(created.status.agents.len(), 3);
+            for spawn in worker.spawns() {
+                assert_eq!(spawn.0, created.id, "spawn belongs to this swarm");
+                assert!(
+                    spawn.2.is_empty(),
+                    "count-mode spawn must carry no profile, got {:?}",
+                    spawn.2
+                );
+            }
+            for agent in &created.status.agents {
+                assert!(agent.profile.is_empty(), "count-mode agent has no profile");
+            }
         }
 
         /// P1 #11 (main): a review-loop retry must not leak the rejected
@@ -3855,6 +3991,151 @@ pub mod swarm_exec {
             // A resumed swarm is live, not incomplete: retry refuses it.
             let err = second.retry(&id).expect_err("live swarm must refuse retry");
             assert_eq!(err.code, "SWARM_RETRY_REFUSED");
+        }
+
+        /// A CLI-written profiles swarm keeps its profiles on resume.
+        /// The CLI labels agents `{id}:{profile}:{index}`, not the
+        /// runtime's `{id}:{profile}:{name}`; the middle part is the
+        /// profile in profiles mode, so a resume that dropped it would
+        /// silently run the agents anonymous.
+        #[test]
+        fn cli_profiles_swarm_keeps_profiles_on_resume() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let worker = Arc::new(ScriptedWorker::new());
+            let manifest = crate::swarm_persist::SwarmManifest {
+                swarm_id: "sw_cli".to_string(),
+                task: "search for bugs".to_string(),
+                roles: vec!["nyx".to_string(), "zeus".to_string()],
+                agents: vec![
+                    crate::swarm_persist::SwarmAgentManifest {
+                        label: "sw_cli:nyx:1".to_string(),
+                        run_id: "r_1".to_string(),
+                        role: "nyx".to_string(),
+                        status: "running".to_string(),
+                    },
+                    crate::swarm_persist::SwarmAgentManifest {
+                        label: "sw_cli:zeus:2".to_string(),
+                        run_id: "r_2".to_string(),
+                        role: "zeus".to_string(),
+                        status: "running".to_string(),
+                    },
+                ],
+                delivery: None,
+                created_ms: 0,
+                status: "interrupted".to_string(),
+                judge: false,
+                staged: false,
+            };
+            crate::swarm_persist::write_manifest(tmp.path(), &manifest).expect("write manifest");
+            let orch = SwarmOrchestrator::with_data_dir(tmp.path().into(), worker.clone(), None);
+            let view = orch.retry("sw_cli").expect("resume");
+            assert_eq!(view.agents.len(), 2);
+            let spawns = worker.spawns();
+            assert_eq!(spawns.len(), 2, "both interrupted agents re-spawn");
+            assert_eq!(spawns[0].2, "nyx", "first agent keeps its profile");
+            assert_eq!(spawns[1].2, "zeus", "second agent keeps its profile");
+        }
+
+        /// The count-mode twin: a CLI manifest with `agent-N` labels
+        /// resumes anonymous, not as a profile literally named `agent-1`.
+        #[test]
+        fn cli_count_swarm_resumes_anonymous() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let worker = Arc::new(ScriptedWorker::new());
+            let manifest = crate::swarm_persist::SwarmManifest {
+                swarm_id: "sw_cli".to_string(),
+                task: "search for bugs".to_string(),
+                roles: vec!["agent-1".to_string(), "agent-2".to_string()],
+                agents: vec![crate::swarm_persist::SwarmAgentManifest {
+                    label: "sw_cli:agent-1:1".to_string(),
+                    run_id: "r_1".to_string(),
+                    role: "agent-1".to_string(),
+                    status: "running".to_string(),
+                }],
+                delivery: None,
+                created_ms: 0,
+                status: "interrupted".to_string(),
+                judge: false,
+                staged: false,
+            };
+            crate::swarm_persist::write_manifest(tmp.path(), &manifest).expect("write manifest");
+            let orch = SwarmOrchestrator::with_data_dir(tmp.path().into(), worker.clone(), None);
+            orch.retry("sw_cli").expect("resume");
+            let spawns = worker.spawns();
+            assert_eq!(spawns.len(), 1);
+            assert!(
+                spawns[0].2.is_empty(),
+                "count-mode resume carries no profile, got {:?}",
+                spawns[0].2
+            );
+        }
+
+        /// Named-but-undeclared is a hard error at the runtime, on
+        /// create and on resume/retry alike; anonymous (empty) and
+        /// declared profiles still spawn.
+        #[test]
+        fn undeclared_named_profile_is_a_hard_error_at_runtime() {
+            let (orch, worker) = orch_no_judge();
+            orch.set_declared_profiles(["declared".to_string()]);
+            let err = orch
+                .create_with_specs(
+                    "task",
+                    vec![AgentSpec {
+                        name: "x".into(),
+                        profile: "typo".into(),
+                    }],
+                    false,
+                )
+                .expect_err("undeclared named profile must refuse, not fall back");
+            assert_eq!(err.code, "SWARM_UNKNOWN_PROFILE");
+            assert!(worker.spawns().is_empty(), "nothing spawned on refusal");
+            orch.create_with_specs(
+                "task",
+                vec![
+                    AgentSpec {
+                        name: "a".into(),
+                        profile: "declared".into(),
+                    },
+                    AgentSpec {
+                        name: "b".into(),
+                        profile: String::new(),
+                    },
+                ],
+                false,
+            )
+            .expect("declared + anonymous spawn");
+            // Resume: manifest naming a profile no longer declared.
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let worker = Arc::new(ScriptedWorker::new());
+            let manifest = crate::swarm_persist::SwarmManifest {
+                swarm_id: "sw_gone".to_string(),
+                task: "task".to_string(),
+                roles: vec!["gone".to_string()],
+                agents: vec![crate::swarm_persist::SwarmAgentManifest {
+                    label: "sw_gone:gone:gone".to_string(),
+                    run_id: "r_1".to_string(),
+                    role: "gone".to_string(),
+                    status: "running".to_string(),
+                }],
+                delivery: None,
+                created_ms: 0,
+                status: "interrupted".to_string(),
+                judge: false,
+                staged: false,
+            };
+            crate::swarm_persist::write_manifest(tmp.path(), &manifest).expect("write manifest");
+            let orch = SwarmOrchestrator::with_data_dir(tmp.path().into(), worker.clone(), None);
+            orch.set_declared_profiles(["declared".to_string()]);
+            let err = orch.retry("sw_gone").expect_err("resume must refuse");
+            assert_eq!(err.code, "SWARM_UNKNOWN_PROFILE");
+            assert!(worker.spawns().is_empty());
+            assert_eq!(
+                crate::swarm_persist::read_manifest(tmp.path(), "sw_gone")
+                    .expect("manifest")
+                    .status,
+                "interrupted",
+                "refused resume leaves the manifest interrupted"
+            );
         }
 
         /// A staged swarm that died mid-run cannot be resumed: the manifest

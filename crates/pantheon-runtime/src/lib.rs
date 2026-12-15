@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 pub use support_group::agent_runtime;
-pub use support_group::agent_runtime::{profile_err, AgentRuntime, DEFAULT_PROFILE};
+pub use support_group::agent_runtime::{profile_err, AgentRuntime};
 pub use support_group::context_files;
 pub use support_group::loop_guard;
 pub use support_group::nightly_tools;
@@ -190,9 +190,10 @@ struct SupervisorInner {
     /// emitted message/tool/title event is chunked and indexed here so
     /// the `session_search` tool can find past work without a model call.
     search: std::sync::Arc<pantheon_storage::search::SessionSearch>,
-    /// Embeddings client for the vector recall layer. `None` until
-    /// `set_embedder` attaches the policy-resolved client (Session::new);
-    /// before that indexing falls back to the local hashing embedder.
+    /// Embeddings client for the opt-in vector recall layer. `None` is
+    /// the default: indexing and search are keyword-only (FTS5/BM25)
+    /// unless an `[embeddings]` auxiliary is pinned and `Session::new`
+    /// attaches its client via `set_embedder`.
     embedder: std::sync::Mutex<Option<std::sync::Arc<pantheon_providers::embeddings::EmbedClient>>>,
     data_dir: PathBuf,
     /// Where tools put their own state (safewrite journals, codegraph cache,
@@ -470,7 +471,12 @@ impl Supervisor {
         if already {
             return;
         }
-        match self.settle_expired_runs() {
+        // A turn child spawned for one admitted run must not park that
+        // run in its own startup sweep (see settle_expired_runs_except).
+        let own_run = std::env::var("PANTHEON_TURN_CHILD_RUN")
+            .ok()
+            .filter(|v| !v.is_empty());
+        match self.ledger().settle_expired_runs_except(own_run.as_deref()) {
             Ok(settled) if !settled.is_empty() => {
                 eprintln!(
                     "startup recovery: parked {} crash-orphaned run(s) awaiting operator input: {}",
@@ -540,8 +546,8 @@ impl Supervisor {
     }
 
     /// Attach the embeddings client resolved from the session's model
-    /// policy. Called by `Session::new`; before that, indexing falls back
-    /// to the local hashing embedder.
+    /// policy. Called by `Session::new` only when an `[embeddings]`
+    /// auxiliary is pinned; without one, indexing stays keyword-only.
     pub fn set_embedder(&self, client: pantheon_providers::embeddings::EmbedClient) {
         if let Ok(mut slot) = self.inner.embedder.lock() {
             *slot = Some(std::sync::Arc::new(client));
@@ -919,10 +925,11 @@ impl Supervisor {
             text: text.clone(),
             ts_ms: ts,
         };
-        // Embed via the attached client (policy-resolved auxiliary), or
-        // the local hashing embedder when none is set. Either way the
-        // vector layer gets real vectors; a failed embed degrades this
-        // chunk to lexical-only - indexing never breaks the run.
+        // Embed only via an attached client (a pinned `[embeddings]`
+        // auxiliary). No client = no vector for this chunk: the FTS5
+        // index is the default recall layer. A failed embed likewise
+        // degrades this chunk to lexical-only - indexing never breaks
+        // the run.
         let attached = self
             .inner
             .embedder
@@ -935,11 +942,7 @@ impl Supervisor {
                 .ok()
                 .and_then(|mut v| v.drain(..).next())
                 .map(|e| e.vec),
-            None => pantheon_providers::embeddings::EmbedClient::local()
-                .embed(std::slice::from_ref(&text))
-                .ok()
-                .and_then(|mut v| v.drain(..).next())
-                .map(|e| e.vec),
+            None => None,
         };
         self.inner
             .search
@@ -1851,6 +1854,19 @@ impl Supervisor {
     pub fn ledger_run_project(&self, run_id: &str) -> Result<Option<String>, PantheonError> {
         self.ledger().run_project(run_id)
     }
+    /// Workspace the run's latest turn executed in. See
+    /// [`Ledger::run_workspace`](pantheon_storage::Ledger::run_workspace).
+    pub fn ledger_run_workspace(&self, run_id: &str) -> Result<Option<String>, PantheonError> {
+        self.ledger().run_workspace(run_id)
+    }
+    /// Record the workspace a turn is executing in.
+    pub fn ledger_set_run_workspace(
+        &self,
+        run_id: &str,
+        workspace: &str,
+    ) -> Result<(), PantheonError> {
+        self.ledger().set_run_workspace(run_id, workspace)
+    }
     /// Assign a run to a named project (`None` unassigns). See
     /// [`Ledger::set_run_project`](pantheon_storage::Ledger::set_run_project).
     pub fn ledger_set_run_project(
@@ -2026,6 +2042,12 @@ impl Supervisor {
                     | Event::RunFailed { .. }
                     | Event::RunCanceled { .. }
                     | Event::UsageRecorded { .. }
+                    // Approval requests/decisions are one-shot authority
+                    // for the source run: copying a grant would let the
+                    // fork execute the approved call without asking.
+                    | Event::ApprovalRequested { .. }
+                    | Event::ApprovalGranted { .. }
+                    | Event::ApprovalDenied { .. }
             ) {
                 continue;
             }
@@ -2431,10 +2453,13 @@ mod fork_tests {
             }
         }
         assert!(
-            entries
-                .iter()
-                .any(|e| matches!(e.event, Event::ApprovalDenied { .. })),
-            "approval-denied event itself is still copied, re-addressed"
+            !entries.iter().any(|e| matches!(
+                e.event,
+                Event::ApprovalDenied { .. }
+                    | Event::ApprovalGranted { .. }
+                    | Event::ApprovalRequested { .. }
+            )),
+            "approval authority is one-shot for the source run and never forks"
         );
         assert_eq!(
             sup.ledger_status(&fork).unwrap().as_deref(),

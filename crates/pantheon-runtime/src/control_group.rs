@@ -699,15 +699,16 @@ pub mod agui_serve {
     /* Live voice mode: WS /agui/voice/live. Client -> server: text {start,end,stop}
        frames and binary 16 kHz mono 16-bit PCM chunks (~100 ms). Server -> client:
        ready, transcript, reply_text, binary PCM reply, audio_end, busy,
-       approval_needed, error, end. Reply audio is buffered and played on audio_end
-       (simpler and more reliable than gapless chunk chaining). No barge-in in v1:
-       the mic is disabled while a turn is in flight. */
+       approval_needed, error, end, interrupted, call_ended. Reply audio is
+       buffered and played on audio_end (simpler and more reliable than gapless
+       chunk chaining). Barge-in: tapping the mic during a reply sends start,
+       the server aborts the turn and answers interrupted. */
     let lv={ws:null,ctx:null,stream:null,analyser:null,proc:null,zero:null,recording:false,busy:false,pending:null,playbackChunks:[],meterTimer:null,closed:false};
     const lvEl=s=>document.querySelector(s);
     function lvMsg(who,text){const t=lvEl('#voice-transcript');const d=document.createElement('div');const w=document.createElement('span');w.className='who';w.textContent=who+': ';d.appendChild(w);d.appendChild(document.createTextNode(text));t.appendChild(d);t.scrollTop=t.scrollHeight}
     function lvStatus(s){lvEl('#voice-status').textContent=s}
     function lvSend(o){if(lv.ws&&lv.ws.readyState===1)lv.ws.send(JSON.stringify(o))}
-    function lvSetBusy(b){lv.busy=b;const m=lvEl('#voice-mic');if(b){m.disabled=true;if(lv.recording===false)lvStatus('Agent is replying...')}else if(!lv.closed){m.disabled=false;if(lv.recording===false)lvStatus('Tap the mic to talk')}}
+    function lvSetBusy(b){lv.busy=b;const m=lvEl('#voice-mic');if(!lv.closed)m.disabled=false;if(lv.recording===false)lvStatus(b?'Agent is replying - tap the mic to interrupt':'Tap the mic to talk')}
     function lvEmitPCM(samples){
       let buf;
       if(lv.pending.length){const m=new Float32Array(lv.pending.length+samples.length);m.set(lv.pending);m.set(samples,lv.pending.length);buf=m}else buf=samples;
@@ -768,6 +769,8 @@ pub mod agui_serve {
         case 'reply_text':if(f.text)lvMsg('Agent',f.text);break;
         case 'audio_end':lvPlayQueued();lvSetBusy(false);break;
         case 'busy':lvSetBusy(true);break;
+        case 'interrupted':lv.playbackChunks=[];lvSetBusy(false);lvStatus('Listening...');break;
+        case 'call_ended':lvStatus('Call ended');break;
         case 'approval_needed':lvMsg('System','Approval needed - answer it in the text chat, then End this call.');m.disabled=true;lvStatus('Paused for approval');break;
         case 'error':lvClose('Error: '+(f.code||'unknown'));break;
         case 'end':lvClose('Session ended by server');break;
@@ -799,7 +802,7 @@ pub mod agui_serve {
       lv.proc.connect(lv.zero);lv.zero.connect(ctx.destination);
       const ratio=ctx.sampleRate/16000;
       lv.proc.onaudioprocess=ev=>{
-        if(lv.recording&&!lv.busy&&!lv.closed){
+        if(lv.recording&&!lv.closed){
           const inb=ev.inputBuffer.getChannelData(0),n=Math.floor(inb.length/ratio);
           const out=new Float32Array(n);
           for(let i=0;i<n;i++){
@@ -816,7 +819,7 @@ pub mod agui_serve {
     lvEl('#live').onclick=()=>lvStart();
     lvEl('#voice-end').onclick=()=>lvClose('');
     lvEl('#voice-mic').onclick=()=>{
-      if(lv.closed||lv.busy||!lv.ws||lv.ws.readyState!==1)return;
+      if(lv.closed||!lv.ws||lv.ws.readyState!==1)return;
       const m=lvEl('#voice-mic');
       if(!lv.recording){
         lv.recording=true;lvSend({type:'start'});
@@ -1341,6 +1344,9 @@ pub mod agui_serve {
             port: cfg.port,
             genui_base: cfg.effective_genui_base(),
             host: cfg.host.clone(),
+            // One thread per live session (not per utterance): the whole
+            // call replays coherently, like one chat conversation.
+            thread_id: format!("voice-live:{}", crate::new_run_id()),
         });
         let live = Arc::clone(&cfg.live_voice);
         let head = head.into_bytes();
@@ -1358,15 +1364,20 @@ pub mod agui_serve {
         port: u16,
         genui_base: String,
         host: String,
+        thread_id: String,
     }
 
     impl live_voice::LiveTurnDriver for LiveVoiceDriver {
-        fn run_turn(&self, transcript: &str) -> live_voice::TurnOutcome {
+        fn run_turn(
+            &self,
+            transcript: &str,
+            abort: &std::sync::atomic::AtomicBool,
+        ) -> live_voice::TurnOutcome {
             use live_voice::TurnOutcome;
             let run_id = crate::new_run_id();
-            // One thread per live session, so the whole conversation replays
-            // coherently; one run per utterance, like tapping send each time.
-            let thread_id = format!("voice-live:{}", crate::new_run_id());
+            // One run per utterance on the session's thread, like tapping
+            // send each time in one conversation.
+            let thread_id = self.thread_id.clone();
             remember_thread(&self.data_dir, &run_id, &thread_id);
             let dispatcher = crate::agui::dispatcher_for_with_hint_and_host(
                 self.data_dir.clone(),
@@ -1393,7 +1404,21 @@ pub mod agui_serve {
             let deadline = std::time::Instant::now() + LIVE_TURN_TIMEOUT;
             let mut ledger_errors = 0u32;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                // Barge-in: cancel the run through the same dispatcher path
+                // the text UI's Cancel button uses, then return; the
+                // gateway discards this outcome.
+                if abort.load(std::sync::atomic::Ordering::SeqCst) {
+                    let line = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "agui.cancel",
+                        "params": {"run_id": run_id},
+                    })
+                    .to_string();
+                    let _ = dispatcher.handle_line(&line);
+                    return TurnOutcome::failed("turn_canceled");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
                 if std::time::Instant::now() >= deadline {
                     return TurnOutcome::failed("turn_timeout");
                 }
@@ -1437,18 +1462,22 @@ pub mod agui_serve {
                     }
                     Some("completed") => {
                         let frames = snapshot_frames(&self.data_dir, &run_id, &thread_id, 0);
-                        let mut text = String::new();
-                        // The final assistant message first; streaming deltas
-                        // only as a fallback. Tool result frames are never
-                        // spoken back.
-                        for name in ["message", "delta"] {
+                        // The final assistant message only: earlier
+                        // `message` frames include the user's own prompt
+                        // echo (AssistantMessage carries Role::User too),
+                        // which must never be spoken back. Streaming deltas
+                        // are the fallback; tool results are never spoken.
+                        let mut text = frames
+                            .iter()
+                            .rev()
+                            .find(|f| f.kind == UiFrameKind::Text && f.name == "message")
+                            .map(|f| f.text.clone())
+                            .unwrap_or_default();
+                        if text.is_empty() {
                             for f in &frames {
-                                if f.kind == UiFrameKind::Text && f.name == name {
+                                if f.kind == UiFrameKind::Text && f.name == "delta" {
                                     text.push_str(&f.text);
                                 }
-                            }
-                            if !text.is_empty() {
-                                break;
                             }
                         }
                         return TurnOutcome::answered(text);
@@ -1618,7 +1647,7 @@ pub mod computer {
 
     /// Locate a binary named `name` on PATH. `None` = not installed.
     fn find_on_path(name: &str) -> Option<PathBuf> {
-        std::env::var_os("PATH").and_then(|paths| {
+        let on_path = std::env::var_os("PATH").and_then(|paths| {
             std::env::split_paths(&paths).find_map(|dir| {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
@@ -1627,6 +1656,15 @@ pub mod computer {
                     None
                 }
             })
+        });
+        // The cua-driver installer drops the binary in ~/.local/bin,
+        // which is not on PATH in every shell (complaint 55): present
+        // there is installed, not missing.
+        on_path.or_else(|| {
+            let candidate = pantheon_exec::sandbox::home_dir()?
+                .join(".local/bin")
+                .join(name);
+            candidate.is_file().then_some(candidate)
         })
     }
 
@@ -1691,6 +1729,7 @@ pub mod computer {
             auth: McpAuth::None,
             scopes: Vec::new(),
             client_id: None,
+            writable: false,
         })
     }
 

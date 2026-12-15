@@ -29,9 +29,6 @@ pub mod agent_runtime {
 
     use crate::Supervisor;
 
-    /// The profile every run falls back to when nothing selects one.
-    pub const DEFAULT_PROFILE: &str = "default";
-
     fn aerr(code: &str, cause: String, remediation: &str) -> PantheonError {
         PantheonError::new(code, Layer::Runtime, false, cause, remediation, "")
     }
@@ -182,7 +179,7 @@ pub mod agent_runtime {
         ///
         /// This is the "resume must not leak session state" guarantee, enforced
         /// at the one place a run acquires identity. A TUI `/agent zeus` that
-        /// then resumes a Nyx run fails here with `AGENT_RUN_CONFLICT` instead
+        /// then resumes another agent's run fails here with `AGENT_RUN_CONFLICT` instead
         /// of quietly replaying another agent's transcript into a new profile.
         pub fn bind_run(&self, run_id: &str) -> Result<(), PantheonError> {
             let existing = self.inner.supervisor.ledger_run_agent(run_id)?;
@@ -1120,14 +1117,21 @@ pub mod skill_exec_tool {
     /// caller that somehow got a resolvable exec past this check would
     /// only need the read tier. Fail toward the capability that matches
     /// the tool's nature.
-    fn extra_capabilities(_skills: &[Skill], args: &str) -> Vec<Capability> {
+    fn extra_capabilities(skills: &[Skill], args: &str) -> Vec<Capability> {
         let mut caps = vec![Capability::ShellExecute];
+        // Declared network (`network: true` in exec frontmatter) asks
+        // for the same capability as a per-call request, so the
+        // approval card shows it either way.
+        let declared_network = parse_skill_exec_args(args)
+            .ok()
+            .and_then(|(skill, name, _)| find_skill_exec(skills, &skill, &name).ok())
+            .is_some_and(|(_, exec)| exec.network);
         // Network is a separate capability on the shell path (`shell.network`), and it stays
         // separate here: `skill_exec` must not inherit `network: true` from the High
         // profile, or any skill executable could egress without the caller asking for
         // network. Ask for the same capability when the call asks for the network,
         // whatever the declaration says.
-        if pantheon_exec::skill_exec::skill_exec_network_requested(args) {
+        if declared_network || pantheon_exec::skill_exec::skill_exec_network_requested(args) {
             caps.push(Capability::Other(
                 pantheon_tools::tools_group::builtins::SHELL_NETWORK_CAP.into(),
             ));
@@ -1840,6 +1844,7 @@ pub mod tool_config {
                 headless: Some(cfg.headless),
                 no_sandbox: cfg.no_sandbox,
                 timeout_secs: timeout,
+                remote_ws_url: cfg.remote_cdp_url.clone(),
             },
             steel: b::SteelConfig {
                 api_key: resolve_secret(cfg.steel_api_key_secret.as_deref()),

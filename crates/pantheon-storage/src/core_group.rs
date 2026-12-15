@@ -285,7 +285,8 @@ pub mod ledger {
       fifo_paused INTEGER NOT NULL DEFAULT 0,
       auto_suspended INTEGER NOT NULL DEFAULT 0,
       recovery_summary TEXT,
-      owner_epoch INTEGER NOT NULL DEFAULT 0
+      owner_epoch INTEGER NOT NULL DEFAULT 0,
+      workspace TEXT
     );
     CREATE TABLE IF NOT EXISTS model_attempts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -484,6 +485,10 @@ pub mod ledger {
         // old epoch can be refused after a takeover. 0 = never leased.
         add("ALTER TABLE runs ADD COLUMN owner_epoch INTEGER NOT NULL DEFAULT 0")?;
         add("ALTER TABLE writer_claims ADD COLUMN owner_epoch INTEGER NOT NULL DEFAULT 0")?;
+        // Workspace the run's latest turn executed in. An "always"
+        // approval granted out-of-band (dashboard/gateway/CLI) binds to
+        // this, never to the deciding process's cwd.
+        add("ALTER TABLE runs ADD COLUMN workspace TEXT")?;
         Ok(())
     }
 
@@ -871,7 +876,7 @@ pub mod ledger {
             // Derived read model: the run's owning agent. Written once and
             // only once - a run that is already bound to a different agent is
             // a hard error, not an overwrite. Identity is immutable for the
-            // life of a run; that is what makes "resume Nyx's session" safe.
+            // life of a run; that is what makes "resume the anonymous session" safe.
             if let Event::AgentBound { agent_id, .. } = event {
                 let current: Option<String> = conn
                     .query_row(
@@ -954,6 +959,28 @@ pub mod ledger {
                 event,
                 Event::ApprovalGranted { .. } | Event::ApprovalDenied { .. }
             ) {
+                // Cancel wins the race, atomically: a decision landing
+                // after the run went terminal/canceled (or cancel intent
+                // was recorded) is refused inside this transaction, so
+                // grant-then-resume can never resurrect a canceled run.
+                let row: Option<(String, i64)> = conn
+                    .query_row(
+                        "SELECT status, cancel_intent FROM runs WHERE run_id = ?1",
+                        params![run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
+                if let Some((status, cancel_intent)) = row {
+                    if matches!(status.as_str(), "completed" | "failed" | "canceled")
+                        || cancel_intent != 0
+                    {
+                        return Err(err(
+                            "LEDGER_APPROVAL_CANCELED",
+                            format!("run {run_id} is {status}; approval decision refused"),
+                        ));
+                    }
+                }
                 let resolved_scope = match event {
                     Event::ApprovalGranted { scope, .. } | Event::ApprovalDenied { scope, .. } => {
                         Some(scope.as_str())
@@ -1787,6 +1814,42 @@ pub mod ledger {
             Ok(())
         }
 
+        /// Workspace the run's latest turn executed in (`None` = run
+        /// predates workspace recording). Out-of-band "always" grants
+        /// bind to this instead of the deciding process's cwd.
+        pub fn run_workspace(&self, run_id: &str) -> Result<Option<String>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.query_row(
+                "SELECT workspace FROM runs WHERE run_id=?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| err("LEDGER_WORKSPACE", e.to_string()))
+            .map(|o| o.flatten())
+        }
+
+        /// Record the workspace a turn is executing in.
+        pub fn set_run_workspace(
+            &self,
+            run_id: &str,
+            workspace: &str,
+        ) -> Result<(), PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.execute(
+                "UPDATE runs SET workspace = ?2 WHERE run_id = ?1",
+                params![run_id, workspace],
+            )
+            .map_err(|e| err("LEDGER_WORKSPACE", e.to_string()))?;
+            Ok(())
+        }
+
         /// Every named project in use, most-recently-active first. Drives
         /// the `/project` list and the sessions picker's project filter.
         /// Archived runs do not keep a project listed: the exclusion lives in
@@ -2333,6 +2396,25 @@ pub mod ledger {
             let tx = conn
                 .transaction()
                 .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            // A live run is not deletable: its turn would keep executing
+            // against a deleted ledger row and orphan its state. Cancel
+            // it first (or let it settle); a stuck run with no live
+            // lease/claim still prunes.
+            let writer_live = tx
+                .query_row(
+                    "SELECT pid FROM writer_claims WHERE run_id = ?1",
+                    params![run_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|e| err("LEDGER_DELETE", e.to_string()))?
+                .is_some_and(crate::pid_is_alive);
+            if writer_live || lease_is_live(&tx, run_id)? {
+                return Err(err(
+                    "LEDGER_RUN_LIVE",
+                    format!("run {run_id} is live; cancel it before deleting"),
+                ));
+            }
             let events = tx
                 .execute("DELETE FROM events WHERE run_id = ?1", params![run_id])
                 .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
@@ -2381,6 +2463,25 @@ pub mod ledger {
                 params![run_id],
             )
             .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            // Dead writer/lease rows go too, or a recreated run id
+            // inherits another run's claim.
+            tx.execute(
+                "DELETE FROM writer_claims WHERE run_id = ?1",
+                params![run_id],
+            )
+            .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            let has_leases: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+                     AND name = 'run_leases'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            if has_leases == 1 {
+                tx.execute("DELETE FROM run_leases WHERE run_id = ?1", params![run_id])
+                    .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            }
             tx.commit()
                 .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
             Ok((events, runs))
@@ -2680,9 +2781,23 @@ pub mod ledger {
         /// run leaves no pending-call residue behind. Returns the parked
         /// run ids, oldest first.
         pub fn settle_expired_runs(&self) -> Result<Vec<String>, PantheonError> {
+            self.settle_expired_runs_except(None)
+        }
+
+        /// [`Self::settle_expired_runs`], sparing one run: the run this
+        /// process was spawned to drive. A dashboard-admitted run is
+        /// `running` with no lease until its turn child acquires one, so
+        /// the child's own startup sweep would park the very run it is
+        /// about to start. The lease acquisition that follows still
+        /// arbitrates ownership; if the child dies first, the next
+        /// process's sweep parks it as usual.
+        pub fn settle_expired_runs_except(
+            &self,
+            except: Option<&str>,
+        ) -> Result<Vec<String>, PantheonError> {
             let mut settled = Vec::new();
             for (run_id, status, _, _, _, _, _) in self.stuck_runs()? {
-                if status != "running" {
+                if status != "running" || except == Some(run_id.as_str()) {
                     continue;
                 }
                 // A run whose holder renewed its lease between the scan and
@@ -3504,6 +3619,46 @@ pub mod ledger {
             assert!(ledger.replay("run-a").unwrap().is_empty());
         }
 
+        /// Cancel wins the grant race atomically, and a live run (writer
+        /// claim held by a live pid) refuses deletion.
+        #[test]
+        fn grant_after_cancel_refused_and_live_run_not_deletable() {
+            let (ledger, _search, _dir) = stores();
+            ledger
+                .append(&Event::RunStarted {
+                    run_id: "run-a".into(),
+                })
+                .unwrap();
+            ledger
+                .append(&Event::ApprovalRequested {
+                    run_id: "run-a".into(),
+                    scope: "c1:shell:{}".into(),
+                })
+                .unwrap();
+            ledger
+                .append(&Event::RunCanceled {
+                    run_id: "run-a".into(),
+                    reason: "operator".into(),
+                })
+                .unwrap();
+            let err = ledger
+                .append(&Event::ApprovalGranted {
+                    run_id: "run-a".into(),
+                    scope: "c1:shell:{}".into(),
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "LEDGER_APPROVAL_CANCELED");
+            assert_eq!(ledger.status("run-a").unwrap().as_deref(), Some("canceled"));
+            // Live writer claim (this process) blocks deletion.
+            ledger
+                .claim_writer("run-a", "tok", std::process::id() as i64, 60_000, 0)
+                .unwrap();
+            let err = ledger.delete_run("run-a").unwrap_err();
+            assert_eq!(err.code, "LEDGER_RUN_LIVE");
+            ledger.release_writer("run-a", "tok").unwrap();
+            assert!(ledger.delete_run("run-a").is_ok());
+        }
+
         /// `delete_run` also removes the run-scoped side tables (`todos`,
         /// `run_process_groups`) in the same transaction, while the
         /// documented leftovers (claims, artifacts - neither carries a run
@@ -3942,6 +4097,18 @@ pub mod ledger {
                 "a parked run must not be failed as repaired: {events:?}"
             );
             std::fs::remove_dir_all(&_dir).ok();
+        }
+
+        /// A turn child's startup sweep spares the admitted run it was
+        /// spawned to drive; other orphans still park.
+        #[test]
+        fn settle_expired_runs_except_spares_own_run() {
+            let l = Ledger::open_in_memory().expect("in-memory ledger");
+            start(&l, "admitted");
+            start(&l, "orphan");
+            let settled = l.settle_expired_runs_except(Some("admitted")).unwrap();
+            assert_eq!(settled, vec!["orphan".to_string()]);
+            assert_eq!(l.status("admitted").unwrap().as_deref(), Some("running"));
         }
 
         /// #8: nothing to settle -> empty vec, no writes.

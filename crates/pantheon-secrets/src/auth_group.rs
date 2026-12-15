@@ -304,8 +304,21 @@ pub mod oauth {
                     ))
                 })?;
                 let client_id = client_id_for(prov)?;
+                let refresh_used = refresh.expose().to_string();
                 token =
                     refresh_access_token_with(&http_agent(), prov, &client_id, refresh.expose())?;
+                // A delete/re-login during the refresh must not be undone
+                // by this save resurrecting the old token set.
+                match self.load(app)? {
+                    Some(current)
+                        if current.refresh_token.as_ref().map(|t| t.expose())
+                            == Some(refresh_used.as_str()) => {}
+                    _ => {
+                        return Err(SecretsError::Invalid(format!(
+                            "{app} token changed during refresh; run `pantheon oauth login {app}`"
+                        )));
+                    }
+                }
                 self.save(app, &token)?;
             }
             self.broker
@@ -343,6 +356,9 @@ pub mod oauth {
     fn http_agent_with(timeout: std::time::Duration) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
+            // No redirects: token POSTs carry refresh tokens/secrets.
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .http_status_as_error(false)
             .tls_config(
                 ureq::tls::TlsConfig::builder()

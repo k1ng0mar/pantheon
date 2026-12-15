@@ -130,8 +130,10 @@ pub enum ScheduleKind {
     OneShot { at_ms: i64 },
 }
 
+/// No agent pin by default: a job with no `--agent` runs anonymous,
+/// exactly like an interactive session with no profile attached.
 fn default_agent() -> String {
-    "nyx".to_string()
+    String::new()
 }
 
 fn default_catch_up() -> bool {

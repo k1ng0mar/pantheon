@@ -19,7 +19,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default ceiling: enough for a TUI turn, a gateway turn and a small swarm on
-/// one host without hammering a single provider account.
+/// one host without hammering a single provider account. The value lives in
+/// the defaults registry (`runtime.max_concurrent_turns`); this const is the
+/// compile-time spelling other crates already import.
 pub const DEFAULT_MAX_CONCURRENT_TURNS: usize = 4;
 
 struct Gate {
@@ -58,6 +60,27 @@ pub fn configure(max_concurrent_turns: usize) {
     };
     gate().limit.store(n, Ordering::Relaxed);
     gate().cv.notify_all();
+}
+
+static TURN_QUEUE_WAIT_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // 0 = registry built-in, read at use
+
+/// Set the queued-turn wait from `[runtime] turn_queue_wait_secs`.
+/// `0` restores the 120s default.
+pub fn configure_turn_queue_wait(secs: u64) {
+    TURN_QUEUE_WAIT_SECS.store(secs, Ordering::Relaxed);
+}
+
+/// How long a queued top-level turn waits for capacity before giving up.
+/// `PANTHEON_TURN_QUEUE_WAIT_SECS` beats the configured value; default 120s.
+pub fn turn_queue_wait_secs() -> u64 {
+    std::env::var("PANTHEON_TURN_QUEUE_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| match TURN_QUEUE_WAIT_SECS.load(Ordering::Relaxed) {
+            0 => pantheon_api::defaults::built_in_u64("runtime.turn_queue_wait_secs"),
+            configured => configured,
+        })
 }
 
 /// Current ceiling, for `/status` and tests.
@@ -175,6 +198,16 @@ mod tests {
         assert!(waiter.load(Ordering::SeqCst));
         assert_eq!(active(), 0);
         configure(0);
+    }
+
+    #[test]
+    fn configured_turn_queue_wait_is_read_back() {
+        let _g = serial();
+        std::env::remove_var("PANTHEON_TURN_QUEUE_WAIT_SECS");
+        configure_turn_queue_wait(30);
+        assert_eq!(turn_queue_wait_secs(), 30);
+        configure_turn_queue_wait(0);
+        assert_eq!(turn_queue_wait_secs(), 120, "0 restores the default");
     }
 
     #[test]
