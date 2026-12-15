@@ -495,6 +495,19 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "runs", id, "project", "") => runs::set_project(app, id, req),
         ("GET", "projects", "", "", "") => runs::projects(app),
         ("POST", "runs", id, "input", "") => runs::answer_input(app, id, req),
+        // Run controls: rewind/reset/checkpoints/goal/background tasks,
+        // plus the chat command catalog the mobile palette reads.
+        ("POST", "runs", id, "rewind", "") => runs::rewind(app, id),
+        ("POST", "runs", id, "reset", "") => runs::reset(app, id),
+        ("GET", "runs", id, "checkpoints", "") => runs::list_checkpoints(app, id),
+        ("POST", "runs", id, "checkpoints", "") => runs::create_checkpoint(app, id, req),
+        ("POST", "runs", id, "restore", "") => runs::restore_checkpoint(app, id, req),
+        ("GET", "runs", id, "goal", "") => runs::get_goal(app, id),
+        ("POST", "runs", id, "goal", "") => runs::set_goal(app, id, req),
+        ("POST", "runs", id, "btw", "") => runs::start_background_task(app, id, req),
+        ("GET", "runs", id, "background-tasks", "") => runs::list_background_tasks(app, id),
+        ("GET", "background-tasks", id, "", "") => runs::get_background_task(app, id),
+        ("GET", "commands", "", "", "") => runs::chat_commands(req),
         ("POST", "runs", id, "ui-action", "") => ui_actions::submit_ui_action(app, id, req),
         // No catch-all here: only the exact run path prunes. Any other
         // DELETE under /api/runs/:id (e.g. a typoed sub-resource) falls
@@ -537,6 +550,8 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         // Approvals
         ("GET", "approvals", "", "", "") => approvals::list(app),
         ("GET", "approvals", "always", "", "") => approvals::list_always(app),
+        ("GET", "approvals", "grants", "", "") => approvals::list_grants(app),
+        ("DELETE", "approvals", "grants", id, "") => approvals::revoke_grant(app, id),
         ("POST", "approvals", "always", "revoke", "") => approvals::revoke_always(app, req),
         ("POST", "approvals", id, "grant", "") => approvals::decide(app, id, true, req),
         ("POST", "approvals", id, "deny", "") => approvals::decide(app, id, false, req),
@@ -1947,6 +1962,371 @@ mod route_tests {
         assert!(b.try_lock().is_err(), "held guard must block");
         drop(held);
         assert!(b.try_lock().is_ok(), "released guard must acquire");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn json_of(resp: &Response) -> serde_json::Value {
+        match resp {
+            Response::Buffered { body, .. } => serde_json::from_slice(body).expect("json body"),
+            _ => panic!("expected a buffered response"),
+        }
+    }
+
+    /// Two finished turns on `run-1`: t1 "first ask", t2 "second ask".
+    fn seed_two_turns(dir: &Path) {
+        let ledger = Ledger::open(&dir.join("ledger.db")).expect("open ledger");
+        for (turn, text) in [("t1", "first ask"), ("t2", "second ask")] {
+            ledger
+                .append(&Event::TurnStarted {
+                    run_id: "run-1".to_string(),
+                    turn_id: turn.to_string(),
+                })
+                .expect("TurnStarted");
+            ledger
+                .append(&Event::UserMessage {
+                    run_id: "run-1".to_string(),
+                    text: text.to_string(),
+                })
+                .expect("UserMessage");
+            ledger
+                .append(&Event::AssistantMessage {
+                    run_id: "run-1".to_string(),
+                    message: Message::assistant("done"),
+                })
+                .expect("AssistantMessage");
+            ledger
+                .append(&Event::TurnCompleted {
+                    run_id: "run-1".to_string(),
+                    turn_id: turn.to_string(),
+                    outcome: "answered".to_string(),
+                })
+                .expect("TurnCompleted");
+        }
+        // Settle the run like a finished session: a run left
+        // "running" with no lease is crash-orphaned, and opening the
+        // supervisor parks it awaiting input.
+        ledger
+            .append(&Event::RunCompleted {
+                run_id: "run-1".to_string(),
+            })
+            .expect("RunCompleted");
+    }
+
+    #[test]
+    fn commands_route_lists_the_chat_surface() {
+        let (app, dir) = test_app();
+        let mut req = plain_req("GET", "/api/commands");
+        req.query.insert("surface".to_string(), "chat".to_string());
+        let resp = dispatch(&app, &req);
+        assert_eq!(status_of(&resp), 200);
+        let v = json_of(&resp);
+        let names: Vec<&str> = v["commands"]
+            .as_array()
+            .expect("commands array")
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        for expected in ["undo", "reset", "checkpoint", "goal", "btw", "bg"] {
+            assert!(names.contains(&expected), "{expected} listed: {names:?}");
+        }
+        // Mobile-only commands are the client's to add, not the server's.
+        assert!(!names.contains(&"cancel"));
+        assert!(!names.contains(&"mode"));
+        let mut req = plain_req("GET", "/api/commands");
+        req.query
+            .insert("surface".to_string(), "terminal".to_string());
+        assert_eq!(status_of(&dispatch(&app, &req)), 400);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grants_route_lists_and_revokes_always_answers() {
+        let (app, dir) = test_app();
+        let mut store = pantheon_api::approval::InvocationApprovals::load(&dir);
+        store
+            .grant_in("shell", "ls -la", &dir)
+            .expect("record always answer");
+        drop(store);
+
+        let resp = dispatch(&app, &plain_req("GET", "/api/approvals/grants"));
+        assert_eq!(status_of(&resp), 200);
+        let v = json_of(&resp);
+        let grants = v["grants"].as_array().expect("grants array");
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0]["tool"], "shell");
+        assert!(grants[0]["args_preview"].is_string());
+        assert!(grants[0]["created_ms"].as_u64().unwrap_or(0) > 0);
+        let id = grants[0]["id"].as_u64().expect("numeric grant id");
+
+        let resp = dispatch(
+            &app,
+            &plain_req("DELETE", &format!("/api/approvals/grants/{id}")),
+        );
+        assert_eq!(status_of(&resp), 200, "revoke succeeds");
+        let resp = dispatch(&app, &plain_req("GET", "/api/approvals/grants"));
+        assert!(json_of(&resp)["grants"].as_array().unwrap().is_empty());
+        // Revoking again is a coded 404, not a stale-backend 404.
+        let resp = dispatch(
+            &app,
+            &plain_req("DELETE", &format!("/api/approvals/grants/{id}")),
+        );
+        assert_eq!(status_of(&resp), 404);
+        assert_eq!(json_of(&resp)["error"]["code"], "NOT_FOUND");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewind_drops_the_last_turn_and_returns_the_draft() {
+        let (app, dir) = test_app();
+        // No turns yet: coded 400, and an unknown run is a coded 404.
+        let resp = dispatch(&app, &plain_req("POST", "/api/runs/run-1/rewind"));
+        assert_eq!(status_of(&resp), 400);
+        assert_eq!(json_of(&resp)["error"]["code"], "NO_TURN");
+        let resp = dispatch(&app, &plain_req("POST", "/api/runs/nope/rewind"));
+        assert_eq!(status_of(&resp), 404);
+        assert_eq!(json_of(&resp)["error"]["code"], "NOT_FOUND");
+
+        seed_two_turns(&dir);
+        let resp = dispatch(&app, &plain_req("POST", "/api/runs/run-1/rewind"));
+        assert_eq!(status_of(&resp), 200);
+        let v = json_of(&resp);
+        assert_eq!(v["rewound_turn_id"], "t2");
+        assert_eq!(v["draft"], "second ask");
+        // The effective history lost t2; the next rewind takes t1.
+        let resp = dispatch(&app, &plain_req("POST", "/api/runs/run-1/rewind"));
+        assert_eq!(json_of(&resp)["draft"], "first ask");
+        let resp = dispatch(&app, &plain_req("POST", "/api/runs/run-1/rewind"));
+        assert_eq!(status_of(&resp), 400);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_clears_the_queue_and_keeps_the_run() {
+        let (app, dir) = test_app();
+        seed_queue(&dir, 2);
+        let resp = dispatch(&app, &plain_req("POST", "/api/runs/run-1/reset"));
+        assert_eq!(status_of(&resp), 200);
+        assert_eq!(json_of(&resp)["canceled"], false);
+        assert!(queue_of(&dir).is_empty(), "queue cleared");
+        assert!(run_exists(&dir, "run-1"), "run kept");
+        let resp = dispatch(&app, &plain_req("POST", "/api/runs/nope/reset"));
+        assert_eq!(status_of(&resp), 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_create_list_restore_round_trip() {
+        let (app, dir) = test_app();
+        seed_two_turns(&dir);
+        // Checkpoint at t2, then a third turn to restore away from.
+        let resp = dispatch(
+            &app,
+            &json_req(
+                "POST",
+                "/api/runs/run-1/checkpoints",
+                r#"{"name":"before-risk"}"#,
+            ),
+        );
+        assert_eq!(status_of(&resp), 200);
+        let v = json_of(&resp);
+        assert_eq!(v["name"], "before-risk");
+        assert_eq!(v["turn_no"], 2);
+        // Duplicate and spaced names are refused.
+        let resp = dispatch(
+            &app,
+            &json_req(
+                "POST",
+                "/api/runs/run-1/checkpoints",
+                r#"{"name":"before-risk"}"#,
+            ),
+        );
+        assert_eq!(status_of(&resp), 409);
+        assert_eq!(json_of(&resp)["error"]["code"], "CHECKPOINT_EXISTS");
+        let resp = dispatch(
+            &app,
+            &json_req(
+                "POST",
+                "/api/runs/run-1/checkpoints",
+                r#"{"name":"two words"}"#,
+            ),
+        );
+        assert_eq!(status_of(&resp), 400);
+        // Already at the checkpoint: nothing to rewind.
+        let resp = dispatch(
+            &app,
+            &json_req(
+                "POST",
+                "/api/runs/run-1/restore",
+                r#"{"name":"before-risk"}"#,
+            ),
+        );
+        assert_eq!(status_of(&resp), 409);
+
+        let ledger = Ledger::open(&dir.join("ledger.db")).expect("open ledger");
+        ledger
+            .append(&Event::TurnStarted {
+                run_id: "run-1".to_string(),
+                turn_id: "t3".to_string(),
+            })
+            .expect("TurnStarted t3");
+        ledger
+            .append(&Event::UserMessage {
+                run_id: "run-1".to_string(),
+                text: "third ask".to_string(),
+            })
+            .expect("UserMessage t3");
+        drop(ledger);
+
+        let resp = dispatch(&app, &plain_req("GET", "/api/runs/run-1/checkpoints"));
+        let v = json_of(&resp);
+        assert_eq!(v["checkpoints"][0]["name"], "before-risk");
+        assert_eq!(v["checkpoints"][0]["turn_no"], 2);
+        assert_eq!(v["checkpoints"][0]["restorable"], true);
+
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/restore", r#"{"name":"missing"}"#),
+        );
+        assert_eq!(status_of(&resp), 404);
+        assert_eq!(json_of(&resp)["error"]["code"], "CHECKPOINT_NOT_FOUND");
+
+        let resp = dispatch(
+            &app,
+            &json_req(
+                "POST",
+                "/api/runs/run-1/restore",
+                r#"{"name":"before-risk"}"#,
+            ),
+        );
+        assert_eq!(status_of(&resp), 200);
+        assert_eq!(json_of(&resp)["rewound_to_turn"], 2);
+        // t3 is out of the effective history now.
+        let ledger = Ledger::open(&dir.join("ledger.db")).expect("open ledger");
+        let turns = ledger
+            .replay("run-1")
+            .expect("replay")
+            .iter()
+            .filter(|e| matches!(e.event, Event::TurnStarted { .. }))
+            .count();
+        assert_eq!(turns, 2);
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_set_retune_clear_and_exhaustion() {
+        let (app, dir) = test_app();
+        seed_two_turns(&dir);
+        let resp = dispatch(&app, &plain_req("GET", "/api/runs/run-1/goal"));
+        assert_eq!(status_of(&resp), 200);
+        assert!(json_of(&resp)["goal"].is_null());
+        // Retuning with no goal is a coded 404.
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/goal", r#"{"max_iterations":3}"#),
+        );
+        assert_eq!(status_of(&resp), 404);
+        assert_eq!(json_of(&resp)["error"]["code"], "NO_GOAL");
+
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/goal", r#"{"text":"ship it"}"#),
+        );
+        assert_eq!(status_of(&resp), 200);
+        let v = json_of(&resp);
+        assert_eq!(v["goal"]["text"], "ship it");
+        assert_eq!(v["goal"]["iterations_used"], 0);
+        assert_eq!(v["goal"]["max_iterations"], 50);
+
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/goal", r#"{"max_iterations":1}"#),
+        );
+        assert_eq!(json_of(&resp)["goal"]["max_iterations"], 1);
+
+        // One turn spends the only iteration; the next is refused
+        // with GOAL_EXHAUSTED before anything spawns.
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/message", r#"{"message":"go"}"#),
+        );
+        assert_eq!(status_of(&resp), 202, "first turn admitted");
+        let resp = dispatch(&app, &plain_req("GET", "/api/runs/run-1/goal"));
+        assert_eq!(json_of(&resp)["goal"]["iterations_used"], 1);
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/message", r#"{"message":"again"}"#),
+        );
+        assert_eq!(status_of(&resp), 409);
+        assert_eq!(json_of(&resp)["error"]["code"], "GOAL_EXHAUSTED");
+
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/goal", r#"{"clear":true}"#),
+        );
+        assert_eq!(status_of(&resp), 200);
+        assert!(json_of(&resp)["goal"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_task_start_list_and_detail() {
+        let (app, dir) = test_app();
+        seed_two_turns(&dir);
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/run-1/btw", r#"{"prompt":"  "}"#),
+        );
+        assert_eq!(status_of(&resp), 400, "empty prompt refused");
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/runs/nope/btw", r#"{"prompt":"check"}"#),
+        );
+        assert_eq!(status_of(&resp), 404);
+
+        let resp = dispatch(
+            &app,
+            &json_req(
+                "POST",
+                "/api/runs/run-1/btw",
+                r#"{"prompt":"check the deploy"}"#,
+            ),
+        );
+        assert_eq!(status_of(&resp), 202);
+        let v = json_of(&resp);
+        let task = &v["task"];
+        assert_eq!(task["id"], "bg-1");
+        assert_eq!(task["label"], "check the deploy");
+        assert!(task["output"].is_null(), "no output while running");
+        let child = task["run_id"].as_str().expect("child run id").to_string();
+        assert_ne!(child, "run-1", "the task drives its own run");
+
+        let resp = dispatch(&app, &plain_req("GET", "/api/runs/run-1/background-tasks"));
+        let v = json_of(&resp);
+        assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(v["tasks"][0]["id"], "bg-1");
+
+        // Settle the child run; detail now reports done with output.
+        let ledger = Ledger::open(&dir.join("ledger.db")).expect("open ledger");
+        ledger
+            .append(&Event::AssistantMessage {
+                run_id: child.clone(),
+                message: Message::assistant("deploy is green"),
+            })
+            .expect("child answer");
+        ledger
+            .append(&Event::RunCompleted { run_id: child })
+            .expect("child completed");
+        drop(ledger);
+        let resp = dispatch(&app, &plain_req("GET", "/api/background-tasks/bg-1"));
+        assert_eq!(status_of(&resp), 200);
+        let v = json_of(&resp);
+        assert_eq!(v["status"], "done");
+        assert_eq!(v["output"], "deploy is green");
+        assert!(v["elapsed_s"].is_number());
+
+        let resp = dispatch(&app, &plain_req("GET", "/api/background-tasks/bg-99"));
+        assert_eq!(status_of(&resp), 404);
+        assert_eq!(json_of(&resp)["error"]["code"], "NOT_FOUND");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

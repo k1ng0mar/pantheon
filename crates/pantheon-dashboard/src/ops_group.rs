@@ -67,6 +67,11 @@ pub mod approvals {
                     "call_id": call_id,
                     "tool": tool,
                     "args": redact(args),
+                    // Only the tiers this surface can actually record:
+                    // `session` lives in the driving session's memory,
+                    // which a dashboard process cannot reach, so offering
+                    // it here would silently degrade to `once`.
+                    "available_tiers": ["once", "always"],
                 }));
             }
         }
@@ -115,10 +120,13 @@ pub mod approvals {
         // How far this answer reaches. The body is optional: an older client
         // that sends nothing gets `once`, exactly the previous behavior.
         use pantheon_api::approval::{InvocationApprovals, InvocationChoice};
+        // `choice` is the web dashboard's spelling, `mode` the mobile
+        // app's; both name the same tier.
         let choice = serde_json::from_slice::<serde_json::Value>(&req.body)
             .ok()
             .and_then(|v| {
                 v.get("choice")
+                    .or_else(|| v.get("mode"))
                     .and_then(|c| c.as_str())
                     .and_then(InvocationChoice::parse)
             })
@@ -269,6 +277,64 @@ pub mod approvals {
         else {
             return err_json(404, "NOT_FOUND", "no such always entry");
         };
+        match store.revoke_in(&entry.tool, &entry.args, &entry.workspace) {
+            Ok(_) => json_ok(serde_json::json!({ "ok": true })),
+            Err(e) => err_json(500, "APPROVAL", &format!("revoke: {e}")),
+        }
+    }
+
+    /// Numeric id for one stored "always" entry, for clients that key
+    /// grants by integer. Derived from the same hash as `always_id`
+    /// (48 bits, exact in a JSON number), so it is stable across
+    /// requests and list orderings, unlike a row index.
+    fn grant_id(tool: &str, args: &str, workspace: &str) -> u64 {
+        u64::from_str_radix(&always_id(tool, args, workspace)[..12], 16).unwrap_or(0)
+    }
+
+    /// `GET /api/approvals/grants`: the same stored "always" answers as
+    /// `list_always`, in the mobile shape - integer id, redacted
+    /// `args_preview`, `created_ms`. Args never leave unredacted.
+    pub fn list_grants(app: &App) -> Response {
+        let store = pantheon_api::approval::InvocationApprovals::load(&app.data_dir);
+        let out: Vec<_> = store
+            .keys()
+            .iter()
+            .map(|k| {
+                serde_json::json!({
+                    "id": grant_id(&k.tool, &k.args, &k.workspace),
+                    "tool": k.tool,
+                    "args_preview": redact(&k.args),
+                    "workspace": k.workspace,
+                    "created_ms": k.granted_at_ms,
+                })
+            })
+            .collect();
+        json_ok(serde_json::json!({ "grants": out }))
+    }
+
+    /// `DELETE /api/approvals/grants/:id`: forget one stored "always"
+    /// answer by its numeric id. Same store and revocation as
+    /// `revoke_always`; the next identical call parks again.
+    pub fn revoke_grant(app: &App, id: &str) -> Response {
+        let Ok(id) = id.parse::<u64>() else {
+            return err_json(404, "NOT_FOUND", "no such grant");
+        };
+        let mut store = pantheon_api::approval::InvocationApprovals::load(&app.data_dir);
+        let mut matches = store
+            .keys()
+            .iter()
+            .filter(|k| grant_id(&k.tool, &k.args, &k.workspace) == id);
+        let Some(entry) = matches.next().cloned() else {
+            return err_json(404, "NOT_FOUND", "no such grant");
+        };
+        if matches.next().is_some() {
+            // A 48-bit hash collision must not revoke the wrong grant.
+            return err_json(
+                409,
+                "GRANT_AMBIGUOUS",
+                "that grant id matches more than one entry; revoke it from the dashboard",
+            );
+        }
         match store.revoke_in(&entry.tool, &entry.args, &entry.workspace) {
             Ok(_) => json_ok(serde_json::json!({ "ok": true })),
             Err(e) => err_json(500, "APPROVAL", &format!("revoke: {e}")),
@@ -1322,6 +1388,13 @@ pub mod runs {
                 &format!("run {run_id} already has a turn running; wait for it to finish"),
             );
         }
+        // A turn starting under an active goal spends one of its
+        // iterations; an exhausted goal refuses the turn outright.
+        // Queued/steered messages above spend nothing yet - no turn
+        // has started for them.
+        if let Some(r) = spend_goal_iteration(app, run_id) {
+            return r;
+        }
         // Idle: drain the queue head into this turn. A message queued (or
         // steered) while the run was busy was already accepted with 202 - it
         // must ride the next turn as the earliest input, not vanish.
@@ -1469,6 +1542,9 @@ pub mod runs {
         let mode = ledger
             .run_mode(run_id)
             .unwrap_or_else(|_| DEFAULT_RUN_MODE.to_string());
+        if let Some(r) = spend_goal_iteration(app, run_id) {
+            return r;
+        }
         // The retried input is idempotent text: a failed spawn just 500s and
         // nothing is drained or lost. Still hold the guard across spawn so a
         // racing `send_message` sees the new lease, not a phantom idle.
@@ -1553,6 +1629,11 @@ pub mod runs {
         if sup.has_active_lease(run_id).unwrap_or(false) {
             return conflict("TURN_IN_FLIGHT", "run already has a turn running");
         }
+        // Refuse before the rewind marker: an exhausted goal must not
+        // drop the turn it then refuses to replace.
+        if let Some(r) = spend_goal_iteration(app, run_id) {
+            return r;
+        }
         if let Err(e) = ledger.append(&Event::TurnRewound {
             run_id: run_id.to_string(),
             turn_id: turn_id.to_string(),
@@ -1629,6 +1710,9 @@ pub mod runs {
         };
         if sup.has_active_lease(run_id).unwrap_or(false) {
             return conflict("TURN_IN_FLIGHT", "run already has a turn running");
+        }
+        if let Some(r) = spend_goal_iteration(app, run_id) {
+            return r;
         }
         match spawn_turn_child_with_stdin(
             &[
@@ -2384,6 +2468,734 @@ pub mod runs {
             })
             .collect();
         json_ok(serde_json::json!({"projects": out}))
+    }
+
+    // ------------------------------------------------------------------
+    // Run controls: rewind, reset, checkpoints, goal, background tasks.
+    // The ledger markers and stores are the same ones the terminal
+    // uses (`TurnRewound`, `CheckpointCreated`, the run-goal and
+    // background-task tables), so a control pressed on one surface is
+    // visible on the others.
+    // ------------------------------------------------------------------
+
+    /// Effective-history entries for a known run, or the shared
+    /// 404/500 response. `replay` already applies rewind markers.
+    fn replay_entries(
+        app: &App,
+        run_id: &str,
+    ) -> Result<Vec<pantheon_storage::LedgerEntry>, Response> {
+        let ledger = ledger(app)?;
+        match ledger.replay(run_id) {
+            Ok(e) if !e.is_empty() => Ok(e),
+            Ok(_) => Err(err_json(404, "NOT_FOUND", "unknown run")),
+            Err(e) => Err(err_json(500, "LEDGER", &format!("replay: {e}"))),
+        }
+    }
+
+    /// 409 while a turn is running or parked: rewind, checkpoint and
+    /// restore all rewrite what the next turn sees, so they wait for
+    /// the current one the same way the terminal does.
+    fn refuse_while_busy(app: &App, run_id: &str) -> Option<Response> {
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return Some(r),
+        };
+        if matches!(
+            ledger.status(run_id).unwrap_or(None).as_deref(),
+            Some("awaiting_approval") | Some("awaiting_input")
+        ) {
+            return Some(conflict(
+                "TURN_IN_FLIGHT",
+                "run is parked waiting on a decision; resolve it first",
+            ));
+        }
+        let sup = match Supervisor::open(app.data_dir.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(err_json(500, "RUNTIME", &format!("open runtime: {e}")));
+            }
+        };
+        if sup.has_active_lease(run_id).unwrap_or(false) {
+            return Some(conflict(
+                "TURN_IN_FLIGHT",
+                &format!("run {run_id} already has a turn running; wait for it to finish"),
+            ));
+        }
+        None
+    }
+
+    /// Turn ids of the effective history, in order (1-based by position).
+    fn effective_turn_ids(entries: &[pantheon_storage::LedgerEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `POST /api/runs/:id/rewind`: drop the last turn from the
+    /// effective history with a `TurnRewound` marker (the ledger keeps
+    /// it), and hand the dropped user message back as the draft.
+    pub fn rewind(app: &App, run_id: &str) -> Response {
+        let entries = match replay_entries(app, run_id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        if let Some(r) = refuse_while_busy(app, run_id) {
+            return r;
+        }
+        let Some(turn_id) = effective_turn_ids(&entries).last().cloned() else {
+            return err_json(400, "NO_TURN", "no finished turn to rewind");
+        };
+        // The draft is the user message that opened that turn: the
+        // first `UserMessage` after its `TurnStarted`.
+        let draft = entries
+            .iter()
+            .skip_while(
+                |e| !matches!(&e.event, Event::TurnStarted { turn_id: t, .. } if t == &turn_id),
+            )
+            .find_map(|e| match &e.event {
+                Event::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        if let Err(e) = ledger.append(&Event::TurnRewound {
+            run_id: run_id.to_string(),
+            turn_id: turn_id.clone(),
+        }) {
+            return err_json(500, "LEDGER", &format!("rewind: {e}"));
+        }
+        json_ok(serde_json::json!({
+            "ok": true,
+            "rewound_turn_id": turn_id,
+            "draft": draft,
+        }))
+    }
+
+    /// `POST /api/runs/:id/reset`: cancel the running turn if there is
+    /// one and drop the queued follow-ups. Session, title and ledger
+    /// history are kept, matching the terminal's `/reset`; the client
+    /// clears its own transcript view. An idle or finished run resets
+    /// fine with `canceled: false` - there is nothing to refuse.
+    pub fn reset(app: &App, run_id: &str) -> Response {
+        if let Err(r) = known_run(app, run_id) {
+            return r;
+        }
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        if let Err(e) = ledger.set_queued_message(run_id, None) {
+            return err_json(500, "LEDGER", &format!("clear queue: {e}"));
+        }
+        let sup = match Supervisor::open(app.data_dir.clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(500, "RUNTIME", &format!("open runtime: {e}")),
+        };
+        let mut canceled = false;
+        if sup.has_active_lease(run_id).unwrap_or(false) {
+            match sup.cancel_run_intent(run_id, "reset from dashboard") {
+                Ok(()) => canceled = true,
+                // The turn settled between the lease check and the
+                // cancel: the reset still did its work.
+                Err(e) if e.code == "RT_TERMINAL" => {}
+                Err(e) => return err_json(500, "RUNTIME", &format!("cancel: {e}")),
+            }
+        }
+        json_ok(serde_json::json!({ "ok": true, "canceled": canceled }))
+    }
+
+    /// One checkpoint as listed: name, 1-based turn in the effective
+    /// history, and whether that turn is still there to restore to.
+    fn checkpoints_of(entries: &[pantheon_storage::LedgerEntry]) -> Vec<(String, String, usize)> {
+        let turns = effective_turn_ids(entries);
+        entries
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::CheckpointCreated { name, turn_id, .. } => {
+                    let turn_no = turns
+                        .iter()
+                        .position(|t| t == turn_id)
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    Some((name.clone(), turn_id.clone(), turn_no))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `GET /api/runs/:id/checkpoints`
+    pub fn list_checkpoints(app: &App, run_id: &str) -> Response {
+        let entries = match replay_entries(app, run_id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        let out: Vec<_> = checkpoints_of(&entries)
+            .into_iter()
+            .map(|(name, _, turn_no)| {
+                serde_json::json!({
+                    "name": name,
+                    "turn_no": turn_no,
+                    "restorable": turn_no > 0,
+                })
+            })
+            .collect();
+        json_ok(serde_json::json!({ "checkpoints": out }))
+    }
+
+    /// `POST /api/runs/:id/checkpoints` `{name?}`: snapshot the latest
+    /// turn under a durable name (`cp-N` when unnamed).
+    pub fn create_checkpoint(app: &App, run_id: &str, req: &Request) -> Response {
+        let body = match body_json(req) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let entries = match replay_entries(app, run_id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        if let Some(r) = refuse_while_busy(app, run_id) {
+            return r;
+        }
+        let turns = effective_turn_ids(&entries);
+        let Some(turn_id) = turns.last().cloned() else {
+            return err_json(400, "NO_TURN", "no turn yet to checkpoint");
+        };
+        let existing = checkpoints_of(&entries);
+        let name = match body.get("name") {
+            None | Some(serde_json::Value::Null) => {
+                let mut n = existing.len() + 1;
+                loop {
+                    let candidate = format!("cp-{n}");
+                    if !existing.iter().any(|(name, _, _)| name == &candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            }
+            Some(v) => {
+                let Some(name) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return bad_json("field \"name\" must be a non-empty string");
+                };
+                if name.contains(char::is_whitespace) {
+                    return bad_json("checkpoint names cannot contain spaces");
+                }
+                name.to_string()
+            }
+        };
+        if existing.iter().any(|(n, _, _)| n == &name) {
+            return conflict(
+                "CHECKPOINT_EXISTS",
+                &format!("checkpoint '{name}' already exists"),
+            );
+        }
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        if let Err(e) = ledger.append(&Event::CheckpointCreated {
+            run_id: run_id.to_string(),
+            turn_id,
+            name: name.clone(),
+        }) {
+            return err_json(500, "LEDGER", &format!("checkpoint: {e}"));
+        }
+        json_ok(serde_json::json!({
+            "ok": true,
+            "name": name,
+            "turn_no": turns.len(),
+        }))
+    }
+
+    /// `POST /api/runs/:id/restore` `{name}`: rewind to a checkpoint
+    /// by marking the first turn after it rewound, so the checkpoint
+    /// turn itself stays in the effective history.
+    pub fn restore_checkpoint(app: &App, run_id: &str, req: &Request) -> Response {
+        let body = match body_json(req) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let name = body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() {
+            return bad_json("field \"name\" is required");
+        }
+        let entries = match replay_entries(app, run_id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        if let Some(r) = refuse_while_busy(app, run_id) {
+            return r;
+        }
+        let turns = effective_turn_ids(&entries);
+        let Some((_, turn_id, turn_no)) = checkpoints_of(&entries)
+            .into_iter()
+            .find(|(n, _, _)| n == name)
+        else {
+            return err_json(
+                404,
+                "CHECKPOINT_NOT_FOUND",
+                &format!("no checkpoint named '{name}'"),
+            );
+        };
+        let Some(idx) = turns.iter().position(|t| t == &turn_id) else {
+            return err_json(
+                404,
+                "CHECKPOINT_NOT_FOUND",
+                &format!("checkpoint '{name}' was rewound over and cannot be restored"),
+            );
+        };
+        let Some(target) = turns.get(idx + 1) else {
+            return conflict(
+                "CHECKPOINT_CURRENT",
+                &format!("already at checkpoint '{name}'; nothing to rewind"),
+            );
+        };
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        if let Err(e) = ledger.append(&Event::TurnRewound {
+            run_id: run_id.to_string(),
+            turn_id: target.clone(),
+        }) {
+            return err_json(500, "LEDGER", &format!("restore: {e}"));
+        }
+        json_ok(serde_json::json!({
+            "ok": true,
+            "name": name,
+            "rewound_to_turn": turn_no,
+        }))
+    }
+
+    fn goal_json(goal: &pantheon_storage::RunGoal) -> serde_json::Value {
+        serde_json::json!({
+            "text": goal.text,
+            "iterations_used": goal.iterations_used,
+            "max_iterations": goal.max_iterations,
+        })
+    }
+
+    /// Spend one goal iteration for a turn about to start, or the 409
+    /// that refuses it. No goal set spends nothing and refuses
+    /// nothing. Callers hold the run's send guard where they have one.
+    fn spend_goal_iteration(app: &App, run_id: &str) -> Option<Response> {
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return Some(r),
+        };
+        match ledger.consume_run_goal_iteration(run_id) {
+            Ok(Some(false)) => {
+                let detail = ledger
+                    .run_goal(run_id)
+                    .ok()
+                    .flatten()
+                    .map(|g| format!(" ({}/{})", g.iterations_used, g.max_iterations))
+                    .unwrap_or_default();
+                Some(conflict(
+                    "GOAL_EXHAUSTED",
+                    &format!(
+                        "goal iteration budget exhausted{detail}; raise it with /goal iterations N or clear it with /goal clear"
+                    ),
+                ))
+            }
+            Ok(_) => None,
+            Err(e) => Some(err_json(500, "LEDGER", &format!("goal: {e}"))),
+        }
+    }
+
+    /// `GET /api/runs/:id/goal`
+    pub fn get_goal(app: &App, run_id: &str) -> Response {
+        if let Err(r) = known_run(app, run_id) {
+            return r;
+        }
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        match ledger.run_goal(run_id) {
+            Ok(goal) => json_ok(serde_json::json!({
+                "goal": goal.as_ref().map(goal_json),
+            })),
+            Err(e) => err_json(500, "LEDGER", &format!("goal: {e}")),
+        }
+    }
+
+    /// `POST /api/runs/:id/goal`: `{text}` sets (iteration count
+    /// reset, cap from `[budget].max_goal_turns`), `{clear: true}`
+    /// clears, `{max_iterations: n}` retunes the cap.
+    pub fn set_goal(app: &App, run_id: &str, req: &Request) -> Response {
+        let body = match body_json(req) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        if let Err(r) = known_run(app, run_id) {
+            return r;
+        }
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        if body.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+            return match ledger.clear_run_goal(run_id) {
+                Ok(_) => json_ok(serde_json::json!({ "ok": true, "goal": null })),
+                Err(e) => err_json(500, "LEDGER", &format!("goal: {e}")),
+            };
+        }
+        if let Some(v) = body.get("max_iterations") {
+            let Some(n) = v.as_u64().filter(|n| *n >= 1 && *n <= u32::MAX as u64) else {
+                return bad_json("field \"max_iterations\" must be a positive integer");
+            };
+            return match ledger.set_run_goal_max(run_id, n as u32) {
+                Ok(Some(goal)) => {
+                    json_ok(serde_json::json!({ "ok": true, "goal": goal_json(&goal) }))
+                }
+                Ok(None) => err_json(404, "NO_GOAL", "no goal set on this run"),
+                Err(e) => err_json(500, "LEDGER", &format!("goal: {e}")),
+            };
+        }
+        let text = body
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if text.is_empty() {
+            return bad_json("field \"text\" is required to set a goal");
+        }
+        let max_iterations = crate::session_factory::load_config(&app.data_dir)
+            .ok()
+            .flatten()
+            .map(|c| c.goal_iterations())
+            .unwrap_or(50);
+        match ledger.set_run_goal(run_id, text, max_iterations) {
+            Ok(goal) => json_ok(serde_json::json!({ "ok": true, "goal": goal_json(&goal) })),
+            Err(e) => err_json(500, "LEDGER", &format!("goal: {e}")),
+        }
+    }
+
+    /// Short, secret-free task label: first line, redacted, capped -
+    /// the terminal's `/btw` label rule.
+    fn task_label(prompt: &str) -> String {
+        let first = prompt.lines().next().unwrap_or("").trim();
+        let redacted = redact(first);
+        let mut label: String = redacted.chars().take(61).collect();
+        if redacted.chars().count() > 64 {
+            label.push_str("...");
+        }
+        if label.is_empty() {
+            label.push_str("(empty prompt)");
+        }
+        label
+    }
+
+    /// One background task as clients see it. Status, output and
+    /// elapsed are derived from the child run's ledger rows at read
+    /// time, so they cannot drift from the run itself. `output` is
+    /// null until the child settles.
+    fn background_task_json(
+        app: &App,
+        task: &pantheon_storage::BackgroundTask,
+    ) -> serde_json::Value {
+        let (status, output, elapsed_s) = match ledger(app) {
+            Ok(ledger) => {
+                let run_status = ledger
+                    .status(&task.run_id)
+                    .unwrap_or(None)
+                    .unwrap_or_else(|| "running".to_string());
+                let entries = ledger.replay(&task.run_id).unwrap_or_default();
+                let terminal = matches!(run_status.as_str(), "completed" | "failed" | "canceled");
+                let ended_ms = entries.iter().rev().find_map(|e| match &e.event {
+                    Event::RunCompleted { .. }
+                    | Event::RunFailed { .. }
+                    | Event::RunCanceled { .. } => Some(e.ts_ms),
+                    _ => None,
+                });
+                let output = if terminal {
+                    let answer = entries.iter().rev().find_map(|e| match &e.event {
+                        Event::AssistantMessage { message, .. }
+                            if !message.content.trim().is_empty() =>
+                        {
+                            Some(message.content.clone())
+                        }
+                        _ => None,
+                    });
+                    Some(answer.unwrap_or_else(|| {
+                        match run_status.as_str() {
+                            "failed" => entries
+                                .iter()
+                                .rev()
+                                .find_map(|e| match &e.event {
+                                    Event::RunFailed { code, .. } => {
+                                        Some(format!("background task failed: {code}"))
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| "background task failed".to_string()),
+                            "canceled" => "background task canceled".to_string(),
+                            _ => String::new(),
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let status = match run_status.as_str() {
+                    "completed" => "done".to_string(),
+                    "failed" | "canceled" => "failed".to_string(),
+                    other => other.to_string(),
+                };
+                let elapsed_s = ended_ms
+                    .unwrap_or_else(now_ms)
+                    .saturating_sub(task.started_ms)
+                    / 1000;
+                (status, output, elapsed_s)
+            }
+            Err(_) => ("running".to_string(), None, 0),
+        };
+        serde_json::json!({
+            "id": format!("bg-{}", task.id),
+            "status": status,
+            "label": task.label,
+            "run_id": task.run_id,
+            "parent_run_id": task.parent_run_id,
+            "elapsed_s": elapsed_s,
+            "output": output,
+        })
+    }
+
+    /// `POST /api/runs/:id/btw` `{prompt}`: start a background task -
+    /// its own run and turn child, beside whatever the parent run is
+    /// doing. The parent's turn, queue and transcript are untouched.
+    pub fn start_background_task(app: &App, run_id: &str, req: &Request) -> Response {
+        let body = match body_json(req) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let prompt = body
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if prompt.is_empty() {
+            return bad_json("field \"prompt\" is required");
+        }
+        if let Some(r) = reject_overlong_queue(prompt) {
+            return r;
+        }
+        if let Err(r) = known_run(app, run_id) {
+            return r;
+        }
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        // The terminal caps live background tasks at four; the same
+        // cap here, counted from the child runs' real statuses.
+        let active = ledger
+            .background_tasks(run_id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    ledger.status(&t.run_id).unwrap_or(None).as_deref(),
+                    Some("completed") | Some("failed") | Some("canceled")
+                )
+            })
+            .count();
+        if active >= 4 {
+            return conflict(
+                "BG_CAP",
+                "background task cap reached (4 active); wait for one to finish",
+            );
+        }
+        let child_id = new_run_id();
+        {
+            let sup = match Supervisor::open(app.data_dir.clone()) {
+                Ok(s) => s,
+                Err(e) => return err_json(500, "RUNTIME", &format!("open runtime: {e}")),
+            };
+            if let Err(e) = sup.start_run(&child_id) {
+                return err_json(500, "RUNTIME", &format!("start run: {e}"));
+            }
+            // Provenance, mirroring the terminal: the child ledger
+            // records which run spawned it.
+            if let Err(e) = sup.emit(Event::RunProgress {
+                run_id: child_id.clone(),
+                detail: format!("spawned via /btw from {run_id}"),
+            }) {
+                return err_json(500, "RUNTIME", &format!("record provenance: {e}"));
+            }
+        }
+        let task = match ledger.create_background_task(run_id, &child_id, &task_label(prompt)) {
+            Ok(t) => t,
+            Err(e) => return err_json(500, "LEDGER", &format!("background task: {e}")),
+        };
+        let mode = ledger
+            .run_mode(run_id)
+            .unwrap_or_else(|_| DEFAULT_RUN_MODE.to_string());
+        match spawn_turn_child_with_stdin(
+            &[
+                "run",
+                "--taskID",
+                child_id.as_str(),
+                "--say",
+                "-",
+                "--deliver",
+                "session",
+                "--mode",
+                mode.as_str(),
+            ],
+            prompt.as_bytes(),
+        ) {
+            Ok(pid) => app.register_turn_child(&child_id, pid),
+            Err(e) => {
+                // The task row exists; settle the child run so the
+                // task reads failed instead of running forever.
+                let _ = ledger.append(&Event::RunFailed {
+                    run_id: child_id.clone(),
+                    code: "SPAWN".to_string(),
+                });
+                return err_json(
+                    500,
+                    "SPAWN",
+                    &format!("failed to start background task: {e}"),
+                );
+            }
+        }
+        Response::accepted_json(
+            serde_json::json!({ "ok": true, "task": background_task_json(app, &task) }).to_string(),
+        )
+    }
+
+    /// `GET /api/runs/:id/background-tasks`
+    pub fn list_background_tasks(app: &App, run_id: &str) -> Response {
+        if let Err(r) = known_run(app, run_id) {
+            return r;
+        }
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        match ledger.background_tasks(run_id) {
+            Ok(tasks) => {
+                let out: Vec<_> = tasks.iter().map(|t| background_task_json(app, t)).collect();
+                json_ok(serde_json::json!({ "tasks": out }))
+            }
+            Err(e) => err_json(500, "LEDGER", &format!("background tasks: {e}")),
+        }
+    }
+
+    /// `GET /api/background-tasks/:id` (`bg-N` or bare `N`)
+    pub fn get_background_task(app: &App, id: &str) -> Response {
+        let numeric = id.strip_prefix("bg-").unwrap_or(id);
+        let Ok(numeric) = numeric.parse::<i64>() else {
+            return err_json(404, "NOT_FOUND", "no such background task");
+        };
+        let ledger = match ledger(app) {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        match ledger.background_task(numeric) {
+            Ok(Some(task)) => json_ok(background_task_json(app, &task)),
+            Ok(None) => err_json(404, "NOT_FOUND", "no such background task"),
+            Err(e) => err_json(500, "LEDGER", &format!("background task: {e}")),
+        }
+    }
+
+    /// `GET /api/commands?surface=chat`: the slash commands the chat
+    /// surface can actually dispatch. Deliberately not the terminal's
+    /// whole catalog - advertising a command the client would answer
+    /// "unknown" to is worse than not listing it. The mobile-only
+    /// commands (`cancel`, `mode`) are the client's to add.
+    pub fn chat_commands(req: &Request) -> Response {
+        match req.query.get("surface").map(String::as_str) {
+            None | Some("chat") => {}
+            Some(other) => {
+                return bad_json(&format!("unknown command surface \"{other}\""));
+            }
+        }
+        const COMMANDS: &[(&str, &str, &str)] = &[
+            ("new", "start a new chat", "session"),
+            ("title", "rename this session: /title <text>", "session"),
+            ("model", "switch the default model", "model"),
+            (
+                "reasoning",
+                "reasoning effort: off|minimal|low|medium|high|xhigh|max",
+                "model",
+            ),
+            ("todos", "session todo list", "session"),
+            ("compress", "compress context now", "session"),
+            ("export", "copy transcript as markdown", "session"),
+            ("fork", "fork session at a turn: /fork [turn]", "session"),
+            ("clear", "clear the queued message", "session"),
+            ("help", "list slash commands", "session"),
+            ("approvals", "open pending approvals", "runtime"),
+            (
+                "approve",
+                "approve a pending approval: /approve <n>",
+                "runtime",
+            ),
+            ("deny", "deny a pending approval: /deny <n>", "runtime"),
+            (
+                "steer",
+                "redirect the running turn: /steer <text>",
+                "session",
+            ),
+            ("remember", "store a memory: /remember <text>", "agent"),
+            (
+                "learn",
+                "save a lesson for future sessions: /learn <text>",
+                "agent",
+            ),
+            ("team", "use an agent team: /team <id> [task]", "agent"),
+            ("swarm", "launch a swarm: /swarm <task>", "agent"),
+            (
+                "yank",
+                "copy last answer (or its Nth code block): /yank [n]",
+                "session",
+            ),
+            ("history", "recent sessions", "session"),
+            ("runs", "recent sessions", "session"),
+            ("stats", "usage stats", "runtime"),
+            ("sessions", "session list", "session"),
+            ("resume", "resume a session: /resume <id>", "session"),
+            ("undo", "drop the last turn: /undo", "session"),
+            ("reset", "reset the session transcript: /reset", "session"),
+            (
+                "checkpoint",
+                "save a checkpoint: /checkpoint [name]",
+                "session",
+            ),
+            ("checkpoints", "list saved checkpoints", "session"),
+            (
+                "restore",
+                "restore a checkpoint: /restore <name>",
+                "session",
+            ),
+            (
+                "goal",
+                "run goal: /goal [text] | /goal clear | /goal iterations <n>",
+                "session",
+            ),
+            ("btw", "start a background task: /btw <prompt>", "session"),
+            ("bg", "background tasks: /bg [id]", "session"),
+        ];
+        let out: Vec<_> = COMMANDS
+            .iter()
+            .map(|(name, desc, category)| {
+                serde_json::json!({ "name": name, "desc": desc, "category": category })
+            })
+            .collect();
+        json_ok(serde_json::json!({ "commands": out }))
     }
 
     /// `POST /api/runs/:id/input`: answer an `ask_user` question. Body:

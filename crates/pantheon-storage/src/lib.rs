@@ -120,8 +120,7 @@ pub use ideas::{
 };
 pub use leases::{LostLeaseError, RunLease, RunLeaseStore};
 pub use ledger::{
-    Artifact, BackgroundTask, Ledger, LedgerEntry, RunGoal, RunListing, RunMetrics,
-    HOME_SESSION_ID,
+    Artifact, BackgroundTask, Ledger, LedgerEntry, RunGoal, RunListing, RunMetrics, HOME_SESSION_ID,
 };
 pub use misc_group::audit;
 pub use misc_group::backup;
