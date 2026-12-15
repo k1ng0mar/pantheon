@@ -9,7 +9,7 @@ pub mod checks {
     //! provider reachability probe.
 
     use crate::finding::{Finding, Severity, Subsystem};
-    use crate::probe::{detect_binary, run_capture, tcp_probe, userns_refused, DETECT_TIMEOUT};
+    use crate::probe::{detect_binary, run_capture, tcp_probe, DETECT_TIMEOUT};
     use crate::registry::{CheckDef, DoctorCtx};
     use pantheon_api::config::Config;
     use std::path::{Path, PathBuf};
@@ -35,6 +35,12 @@ pub mod checks {
                 subsystem: Subsystem::Config,
                 title: "deprecated sections",
                 run: check_deprecated_sections,
+            },
+            CheckDef {
+                id: "config.defaults",
+                subsystem: Subsystem::Config,
+                title: "registered defaults and their sources",
+                run: check_config_defaults,
             },
             CheckDef {
                 id: "config.agents",
@@ -227,6 +233,34 @@ pub mod checks {
             .with_details(format!("path: {}\nerror: {}", path.display(), e.cause))]
             }
         }
+    }
+
+    /// Every registered default with its effective value and source
+    /// (cli > env > config > built-in; doctor itself passes no CLI
+    /// values, so `cli` never appears here - `pantheon serve --port`
+    /// is resolved at serve time). One finding, one line per default
+    /// in the details, so `--verbose`/`--json` show the full table.
+    fn check_config_defaults(ctx: &DoctorCtx) -> Vec<Finding> {
+        let text = std::fs::read_to_string(Config::path(&ctx.data_dir)).ok();
+        let resolved = pantheon_api::defaults::resolve_all(
+            text.as_deref(),
+            &|name| std::env::var(name).ok(),
+            &std::collections::HashMap::new(),
+        );
+        let overridden = resolved
+            .iter()
+            .filter(|r| r.source != pantheon_api::defaults::Source::BuiltIn)
+            .count();
+        let lines: Vec<String> = resolved.iter().map(|r| r.line()).collect();
+        vec![Finding::passed(
+            "config.defaults",
+            Subsystem::Config,
+            format!(
+                "{} registered defaults, {overridden} overridden (cli > env > config > built-in)",
+                resolved.len()
+            ),
+        )
+        .with_details(lines.join("\n"))]
     }
 
     fn check_config_schema(ctx: &DoctorCtx) -> Vec<Finding> {
@@ -1017,11 +1051,26 @@ pub mod checks {
                 )];
             }
         };
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            // `bundled/` is a container of plugins, not a plugin:
+            // verifying it reported NO_MANIFEST for plugin "bundled"
+            // (complaint 58). Its children are the plugins. Hidden
+            // dirs are not plugins either.
+            match path.file_name().and_then(|n| n.to_str()) {
+                Some("bundled") => {
+                    if let Ok(children) = std::fs::read_dir(&path) {
+                        dirs.extend(children.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+                    }
+                }
+                Some(name) if name.starts_with('.') => {}
+                _ => dirs.push(path),
+            }
+        }
         dirs.sort();
         if dirs.is_empty() {
             return vec![Finding::passed(
@@ -1565,47 +1614,26 @@ pub mod checks {
                 std::env::consts::OS
             ))];
         }
-        // The shell tool's default SandboxLevel::High runs through a
-        // Container boundary (bwrap). Without bwrap the runner fails closed
-        // (SANDBOX_UNAVAILABLE), so a missing binary is a warning with the
-        // fix, never silent.
-        if !detect_binary("command -v bwrap", DETECT_TIMEOUT) {
-            return vec![Finding::failed(
+        // Same probe the wizard runs, mirroring the real Container
+        // boundary (proc/dev mounts, pid namespace): doctor's old
+        // presence+userns check passed while Execute failed mounting
+        // proc (complaint 57).
+        let probe = pantheon_exec::sandbox::probe_bubblewrap();
+        if probe.userns_allowed == Some(true) {
+            return vec![Finding::passed(
                 "security.exec_sandbox",
                 Subsystem::Security,
-                Severity::Warning,
-                "bwrap not found on PATH - the shell tool's High sandbox fails closed without it",
-                "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of contained",
-                "install bubblewrap (e.g. `apt install bubblewrap`), or set PANTHEON_SANDBOX_FALLBACK=allow to opt into the direct-spawn fallback",
+                "bwrap test sandbox started (proc/dev mounts and namespaces permitted)",
             )
-            .with_details(configured.clone())];
+            .with_details(configured)];
         }
-        // Present is not usable: the High profile requires a user namespace,
-        // and Ubuntu's AppArmor refuses unprivileged ones by default, so
-        // bwrap installs but every High-sandbox call still fails closed.
-        if let Some((true, stderr)) = run_capture(
-            "bwrap --unshare-user --cap-drop ALL --ro-bind / / -- /bin/true",
-            DETECT_TIMEOUT,
-        ) {
-            if userns_refused(&stderr) {
-                return vec![Finding::failed(
-                    "security.exec_sandbox",
-                    Subsystem::Security,
-                    Severity::Warning,
-                    "bwrap is present but the kernel refuses the user namespace it needs",
-                    "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of contained",
-                    "Ubuntu blocks unprivileged user namespaces with \
-                     kernel.apparmor_restrict_unprivileged_userns=1; allow it (sudo sysctl \
-                     kernel.apparmor_restrict_unprivileged_userns=0, or an AppArmor profile), \
-                     or set PANTHEON_SANDBOX_FALLBACK=allow to opt into the direct-spawn fallback",
-                )
-                .with_details(configured.clone())];
-            }
-        }
-        vec![Finding::passed(
+        vec![Finding::failed(
             "security.exec_sandbox",
             Subsystem::Security,
-            "bwrap present and the user namespace it needs is permitted",
+            Severity::Warning,
+            probe.reason.clone(),
+            "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of contained",
+            "fix the sandbox backend above, or set PANTHEON_SANDBOX_FALLBACK=allow to opt into the direct-spawn fallback",
         )
         .with_details(configured)]
     }
@@ -2189,12 +2217,42 @@ pub mod checks {
                     def.id
                 );
             }
-            assert_eq!(seen.len(), 26);
+            assert_eq!(seen.len(), 27);
         }
 
         // -- check verdicts -------------------------------------------------
         // Each test pins the happy/failure distinction that the reported finding
         // depends on.
+
+        #[test]
+        fn config_defaults_reports_value_and_source_per_registered_default() {
+            let dir = temp_dir("defaults");
+            std::fs::write(
+                Config::path(&dir),
+                "[server]\nport = 9000\n[limits]\nimages_per_message = 3\n",
+            )
+            .expect("seed config");
+            let f = check_config_defaults(&ctx_in(&dir));
+            assert_eq!(f.len(), 1);
+            assert!(matches!(f[0].status, CheckStatus::Passed), "{:?}", f[0]);
+            let details = f[0].details.clone().unwrap_or_default();
+            assert!(details.contains("server.port = 9000 (config)"), "{details}");
+            assert!(
+                details.contains("limits.images_per_message = 3 (config)"),
+                "{details}"
+            );
+            // Absent key in a present section still reports built-in.
+            assert!(
+                details.contains("limits.video_frames = 16 (built-in)"),
+                "{details}"
+            );
+            assert_eq!(
+                details.lines().count(),
+                pantheon_api::defaults::REGISTRY.len(),
+                "one line per registered default"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         #[test]
         fn nightly_state_is_skipped_when_config_does_not_parse() {
@@ -2470,10 +2528,25 @@ pub mod checks {
             assert_eq!(f.len(), 1);
             assert!(matches!(f[0].status, CheckStatus::Failed), "{:?}", f[0]);
             assert!(
-                f[0].summary.contains("no SSH host configured"),
+                f[0].summary.contains("no valid SSH host configured"),
                 "{}",
                 f[0].summary
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn bundled_container_is_not_a_plugin() {
+            // Complaint 58: extensions/bundled/ holds plugins; it is
+            // not itself one and must not report NO_MANIFEST.
+            let dir = temp_dir("bundled-container");
+            let ext = dir.join("extensions");
+            std::fs::create_dir_all(ext.join("bundled")).unwrap();
+            let ctx = DoctorCtx::new(dir.clone(), ext);
+            let f = check_plugins(&ctx);
+            assert_eq!(f.len(), 1, "{f:?}");
+            assert!(matches!(f[0].status, CheckStatus::Passed), "{f:?}");
+            assert!(f[0].summary.contains("no plugins"), "{}", f[0].summary);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -3576,6 +3649,27 @@ pub mod registry {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    /// RFC3339 in UTC with a `+00:00` offset and fractional seconds in
+    /// millisecond/microsecond/nanosecond groups: the shape this output has
+    /// always had. (jiff's `Timestamp` display uses `Z` and trims trailing
+    /// fractional zeros, which would change the wire shape.)
+    fn rfc3339_utc(ts: jiff::Timestamp) -> String {
+        let base = ts.strftime("%Y-%m-%dT%H:%M:%S");
+        let mut nanos = ts.subsec_nanosecond();
+        if nanos < 0 {
+            nanos += 1_000_000_000;
+        }
+        if nanos == 0 {
+            format!("{base}+00:00")
+        } else if nanos % 1_000_000 == 0 {
+            format!("{base}.{:03}+00:00", nanos / 1_000_000)
+        } else if nanos % 1_000 == 0 {
+            format!("{base}.{:06}+00:00", nanos / 1_000)
+        } else {
+            format!("{base}.{nanos:09}+00:00")
+        }
+    }
+
     /// Progress sink type: e.g. `|s| eprintln!("doctor: {s}")`.
     pub type ProgressSink = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -3688,7 +3782,7 @@ pub mod registry {
             let overall = aggregate(&findings);
             DiagnosticReport {
                 schema: "pantheon.doctor/v1".to_string(),
-                generated_at: chrono::Utc::now().to_rfc3339(),
+                generated_at: rfc3339_utc(jiff::Timestamp::now()),
                 summary: summarize(&findings),
                 overall,
                 findings,
@@ -3781,6 +3875,28 @@ pub mod registry {
                 std::path::PathBuf::from("/tmp/doctor-test"),
                 std::path::PathBuf::from("/tmp/doctor-test/ext"),
             )
+        }
+
+        #[test]
+        fn rfc3339_utc_keeps_the_plus_offset_shape() {
+            // Whole seconds: no fraction. Millis: 3 digits, trailing zero
+            // kept. Pre-epoch: fraction counts up from the floor second.
+            assert_eq!(
+                rfc3339_utc(jiff::Timestamp::from_second(0).unwrap()),
+                "1970-01-01T00:00:00+00:00"
+            );
+            assert_eq!(
+                rfc3339_utc(jiff::Timestamp::from_millisecond(1_700_000_000_120).unwrap()),
+                "2023-11-14T22:13:20.120+00:00"
+            );
+            assert_eq!(
+                rfc3339_utc(jiff::Timestamp::from_millisecond(-1).unwrap()),
+                "1969-12-31T23:59:59.999+00:00"
+            );
+            assert_eq!(
+                rfc3339_utc(jiff::Timestamp::new(0, 123_456_000).unwrap()),
+                "1970-01-01T00:00:00.123456+00:00"
+            );
         }
 
         #[test]
