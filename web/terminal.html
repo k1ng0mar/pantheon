@@ -205,6 +205,11 @@ pantheon run --taskID &lt;id&gt; --resume                         # continue a r
 pantheon run --taskID &lt;id&gt; --grant &lt;scope&gt; [--grant-choice once|always] [--no-resume]
 pantheon run --taskID &lt;id&gt; --deny  &lt;scope&gt; [--no-resume]
 pantheon run --taskID &lt;id&gt; --say &quot;text&quot; [--synthetic|--tool NAME|--fail CODE]
+pantheon exec &quot;text&quot; [--json|--plain|--text] [--agent PROFILE] [--model P/M]
+pantheon exec - &lt; prompt.txt        # one headless prompt, JSON out by default
+pantheon link &lt;session-id&gt;          # print pantheon://session/&lt;id&gt;
+pantheon open pantheon://session/&lt;id&gt; [message]
+pantheon token create [name] | list | revoke &lt;id|name&gt;
 </code></pre>
 <p class="my-3 leading-relaxed"><code>--grant-choice</code> says how far an out-of-band grant reaches. <code>once</code> (the</p>
 <p class="my-3 leading-relaxed">default) pins it to that one call. <code>always</code> also remembers the tool and its exact</p>
@@ -215,6 +220,12 @@ pantheon run --taskID &lt;id&gt; --say &quot;text&quot; [--synthetic|--tool NAME
 <p class="my-3 leading-relaxed">instead. Output shapes: <code>text</code> (answer then run id, default), <code>plain</code> (answer</p>
 <p class="my-3 leading-relaxed">only, for pipes), <code>json</code> (<code>run_id</code>, <code>status</code>, <code>answer</code>). Errors go to stderr in</p>
 <p class="my-3 leading-relaxed">every shape; in <code>json</code> they are a structured object with the status <code>failed</code>.</p>
+<p class="my-3 leading-relaxed"><code>exec</code> is the one-prompt spelling of <code>run --say</code>: JSON</p>
+<p class="my-3 leading-relaxed">(<code>run_id</code>, <code>status</code>, <code>answer</code>) on stdout by default, exit 0 when the turn</p>
+<p class="my-3 leading-relaxed">completed, 1 when it failed, 2 on bad usage. <code>token create</code> mints a named</p>
+<p class="my-3 leading-relaxed">access token for a phone or another client; only its hash is stored, the</p>
+<p class="my-3 leading-relaxed">token prints once, and <code>token revoke</code> takes effect without restarting</p>
+<p class="my-3 leading-relaxed"><code>serve</code>.</p>
 <p class="my-3 leading-relaxed"><code>--synthetic</code> writes ledger events without calling a model. It is the</p>
 <p class="my-3 leading-relaxed">deterministic path the eval harness and recovery tests use, not a way to get</p>
 <p class="my-3 leading-relaxed">an answer. <code>--tool</code> and <code>--fail</code> select it too, since neither has meaning</p>
@@ -259,7 +270,7 @@ pantheon skills import &lt;name&gt;          # from this machine, a URL, a repo,
 pantheon skills update [&lt;name&gt;]        # bundled copies to this build; local edits kept
 pantheon skills uninstall &lt;name&gt;       # only a skill this install imported
 pantheon plugins list [&lt;term&gt;...]|info &lt;name&gt;
-pantheon plugins install &lt;name&gt;        # catalog plugin, at its pinned sha
+pantheon plugins install &lt;name&gt; [--approve|--disabled]  # clone pinned, approval card, then approve+enable, keep disabled, or cancel
 pantheon plugins update &lt;name&gt;|--all   # re-install at the sha the catalog pins today
 pantheon plugins uninstall &lt;name&gt;      # directory + [plugins.&lt;name&gt;] entry
 pantheon plugins approve &lt;name&gt;|revoke &lt;name&gt;|enable|disable &lt;name&gt;
