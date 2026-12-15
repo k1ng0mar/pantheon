@@ -353,6 +353,69 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
+/// Approval text for one ACP `toolCall`: title plus the full arguments,
+/// never the title alone. `rawInput` is the argument set; `content`
+/// stands in when there is no `rawInput`, and a diff in `content` is
+/// shown alongside it. Locations are always listed. Returns `None`
+/// when the whole call cannot be shown within the approval text limit
+/// (the event text cap) or part of it would be omitted: like the MCP
+/// host path, such a call is refused instead of approved on a preview.
+fn approval_text(tool_call: &Value) -> Option<String> {
+    const LIMIT: usize = 4000;
+    let title = field(tool_call, "title");
+    let mut text = if title.is_empty() {
+        "Allow this agent action?".to_string()
+    } else {
+        title.to_string()
+    };
+    if let Some(locations) = tool_call["locations"].as_array() {
+        for location in locations {
+            let path = field(location, "path");
+            if path.is_empty() {
+                return None;
+            }
+            text.push_str("\n");
+            text.push_str(path);
+            if let Some(line) = location["line"].as_u64() {
+                text.push_str(&format!(":{line}"));
+            }
+        }
+    }
+    let raw = tool_call.get("rawInput").filter(|value| !value.is_null());
+    if let Some(raw) = raw {
+        let preview = preview_json(raw, LIMIT);
+        if preview.ends_with(PREVIEW_TRUNCATED) {
+            return None;
+        }
+        if !preview.is_empty() {
+            text.push_str("\n");
+            text.push_str(&preview);
+        }
+    }
+    let content = &tool_call["content"];
+    let has_diff = content
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| field(item, "type") == "diff"));
+    if !content.is_null() && (raw.is_none() || has_diff) {
+        let preview = content_preview(content, LIMIT);
+        if preview.ends_with(PREVIEW_TRUNCATED)
+            || preview.contains("[Non-text content omitted]")
+            || preview.contains("[Binary resource omitted]")
+            || preview.contains("[Nested content omitted]")
+        {
+            return None;
+        }
+        if !preview.trim().is_empty() {
+            text.push_str("\n");
+            text.push_str(&preview);
+        }
+    }
+    if text.chars().count() > LIMIT {
+        return None;
+    }
+    Some(text)
+}
+
 fn content_preview(value: &Value, limit: usize) -> String {
     fn content(value: &Value, preview: &mut Preview, depth: usize) {
         if preview.truncated {
@@ -1193,7 +1256,13 @@ impl Protocol {
                     step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
                     return Ok(step);
                 }
-                let label=string(&params["toolCall"],"title");self.approval(value,if label.is_empty(){"Allow this agent action?".into()}else{label},&mut step)?;
+                match approval_text(&params["toolCall"]) {
+                    Some(text) => self.approval(value, text, &mut step)?,
+                    None => {
+                        step.events.push(self.event("status","This action's arguments are too large to show in full for approval, so it was refused. Split it into smaller calls.",None));
+                        step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
+                    }
+                }
             },
             _ if value.get("id").is_some() && !method.is_empty()=>step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"error":{"code":-32601,"message":"Client capability not supported"}})),
             _=>{},

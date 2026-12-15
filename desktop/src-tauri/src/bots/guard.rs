@@ -150,8 +150,19 @@ pub(crate) fn rules(store: &Store, bot_id: &str) -> Result<Vec<Rule>> {
         .map_err(|e| e.to_string())
 }
 
+/// "Always allow" rules expire after 90 days: consent given once must
+/// not silently cover the same text forever. Deny rules never expire -
+/// lapsing a refusal would weaken the guard. An expired allow falls
+/// back to Ask, where the operator can grant it again.
+const ALLOW_RULE_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+fn allow_rule_live(rule: &Rule, now: i64) -> bool {
+    rule.decision == "allow" && now.saturating_sub(rule.created_at) <= ALLOW_RULE_TTL_MS
+}
+
 pub(crate) fn decide(store: &Store, bot_id: &str, text: &str) -> Result<Decision> {
     let rules = rules(store, bot_id)?;
+    let now = crate::storage::now();
     if rules
         .iter()
         .any(|rule| rule.decision == "deny" && matches(&rule.pattern, text))
@@ -163,7 +174,7 @@ pub(crate) fn decide(store: &Store, bot_id: &str, text: &str) -> Result<Decision
     }
     if rules
         .iter()
-        .any(|rule| rule.decision == "allow" && matches(&rule.pattern, text))
+        .any(|rule| allow_rule_live(rule, now) && matches(&rule.pattern, text))
     {
         return Ok(Decision::Allow);
     }

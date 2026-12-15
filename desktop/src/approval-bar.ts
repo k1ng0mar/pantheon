@@ -3,9 +3,10 @@ import { escape, icon } from './dom';
 
 /* Pending approvals sit in one slim bar directly above the prompt: a single request is one
  * line with Deny and Approve; several are grouped into one line that expands to a line each.
- * Approve-all exists only while expanded: approving bytes nobody has seen is the fatigue
- * attack this bar must not offer (audit C6). Deny-all stays collapsed; refusing unseen
- * work is safe. */
+ * Approve-all exists only while expanded and every row's full text is readable (not
+ * truncated, or its details open), matching the single-row Approve gate: approving bytes
+ * nobody has seen is the fatigue attack this bar must not offer (audit C6). Deny-all stays
+ * collapsed; refusing unseen work is safe. */
 
 export type PendingApproval = { id: string; text: string };
 
@@ -22,6 +23,10 @@ function actions(id: string, busy: boolean, approveVisible = true): string {
   // truncated, or details open): approving unseen bytes is the
   // fatigue attack. Deny is always available.
   return `<span class="approval-actions"><button type="button" class="approval-deny" data-action="approval-deny" data-request="${escape(id)}" ${disabled}>Deny</button>${approveVisible ? `<button type="button" class="approval-allow" data-action="approval-allow" data-request="${escape(id)}" ${disabled}>Approve</button>` : ''}</span>`;
+}
+
+function needsDetails(approval: PendingApproval): boolean {
+  return approval.text.trim() !== approvalSummary(approval.text);
 }
 
 function row(approval: PendingApproval, busy: boolean, open: boolean): string {
@@ -42,9 +47,11 @@ export function approvalBarHtml(approvals: PendingApproval[], options: { busy: (
     return `<section class="approval-bar" aria-label="Approval needed"><ul class="approval-list">${row(only, options.busy(only.id), options.details.has(only.id))}</ul></section>`;
   }
   const busy = approvals.some(approval => options.busy(approval.id));
+  const approveAllVisible = options.expanded
+    && approvals.every(approval => !needsDetails(approval) || options.details.has(approval.id));
   return `<section class="approval-bar is-group${options.expanded ? ' is-expanded' : ''}" aria-label="${approvals.length} approvals needed">
     <div class="approval-line approval-group">${icon('lock', 'approval-mark')}<button type="button" class="approval-summary" data-action="approval-group" aria-expanded="${options.expanded}"><strong>${approvals.length} approvals needed</strong><span>${escape(approvalSummary(approvals[0].text))}${approvals.length > 1 ? ` and ${approvals.length - 1} more` : ''}</span>${icon('chevron', 'approval-chevron')}</button>
-      <span class="approval-actions"><button type="button" class="approval-deny" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>Deny all</button>${options.expanded ? `<button type="button" class="approval-allow" data-action="approval-allow-all" ${busy ? 'disabled' : ''}>Approve all</button>` : ''}</span></div>
+      <span class="approval-actions"><button type="button" class="approval-deny" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>Deny all</button>${approveAllVisible ? `<button type="button" class="approval-allow" data-action="approval-allow-all" ${busy ? 'disabled' : ''}>Approve all</button>` : ''}</span></div>
     ${options.expanded ? `<ul class="approval-list">${approvals.map(approval => row(approval, options.busy(approval.id), options.details.has(approval.id))).join('')}</ul>` : ''}
   </section>`;
 }
