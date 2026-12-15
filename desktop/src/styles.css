@@ -5,7 +5,7 @@
 /* Code and diffs keep literal glyphs: Cascadia's programming ligatures stay
    opt-in rather than the default anywhere monospaced. */
 code,pre{font-variant-ligatures:none}
-:root{--titlebar-height:calc(55px / var(--page-zoom,1));--traffic-light-gutter:calc(104px / var(--page-zoom,1));font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;color:var(--text);background:var(--bg);font-synthesis:none;font-size:14px;line-height:1.5;font-weight:400;--bg:#ffffff;--sidebar:#f5f5f3;--panel:#fbfbfa;--raised:#f1f1ef;--border:#e3e3df;--muted:#656560;--faint:#71716c;--text:#242423;--accent:#7223ff;--accent-dim:#ede6ff;--accent-rgb:114 35 255;--accent-deep-rgb:75 0 205;--on-accent:#ffffff;--accent-hover:#5f1dff;--accent-tint:#f7f3ff;--accent-tint-strong:#f7f3ff;--mono:"Cascadia Code",ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light;font-optical-sizing:auto;--accent-ink:#4b00cd;--focus:#4b00cd;--success:#237345;--danger:#b03535;}
+:root{--titlebar-height:calc(55px / var(--page-zoom,1));--traffic-light-gutter:calc(104px / var(--page-zoom,1));font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;color:var(--text);background:var(--bg);font-synthesis:none;font-size:14px;line-height:1.5;font-weight:400;--bg:#ffffff;--sidebar:#f5f5f3;--panel:#fbfbfa;--raised:#f1f1ef;--border:#e3e3df;--muted:#656560;--faint:#6b6b66;--text:#242423;--accent:#7223ff;--accent-dim:#ede6ff;--accent-rgb:114 35 255;--accent-deep-rgb:75 0 205;--on-accent:#ffffff;--accent-hover:#5f1dff;--accent-tint:#f7f3ff;--accent-tint-strong:#f7f3ff;--mono:"Cascadia Code",ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light;font-optical-sizing:auto;--accent-ink:#4b00cd;--focus:#4b00cd;--success:#237345;--danger:#b03535;}
 *{box-sizing:border-box}
 html,body,#app{margin:0;width:100%;height:100%;overflow:hidden}
 button,input,select,textarea{font:inherit;color:inherit}
@@ -13,7 +13,7 @@ button{cursor:pointer;background:none;border:0;padding:0;display:inline-flex;ali
 button:disabled{opacity:.45;cursor:not-allowed}
 button:not(:disabled):hover{color:var(--text)}
 a{color:var(--accent-ink);text-decoration-thickness:1px;text-underline-offset:3px}
-button:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+button:focus-visible,a:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
 input,select,textarea{background:transparent;border:1px solid var(--border);border-radius:4px;outline:none}
 input:focus,select:focus,textarea:focus{border-color:var(--focus);box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .18)}
 input,select{width:100%;padding:10px 12px}
@@ -356,6 +356,7 @@ mark{background:color-mix(in srgb,var(--accent) 45%,transparent);color:inherit;b
 .code-line.hunk{color:#396589;background:#eef4fa}
 .welcome{height:100%;min-height:260px;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:35px 22px 60px;text-align:center;gap:20px}
 .welcome h1{font-size:1.6rem;line-height:1.25;letter-spacing:-.025em;font-weight:600;color:var(--text);margin:0}
+.welcome-checklist{list-style:none;margin:0;padding:0;text-align:left;display:grid;gap:8px;color:var(--muted);font-size:.9rem}.welcome-checklist li{display:flex;gap:10px;align-items:center}.welcome-checklist li.done{color:var(--text)}.welcome-checklist li.done span{color:var(--accent-ink)}
 .welcome p{font-size:0.857143rem;line-height:1.9;color:var(--muted);margin:0 0 25px}
 .primary-button,.secondary-button{padding:9px 14px;border-radius:4px;gap:7px;font-size:.84rem;min-height:36px}
 .primary-button{background:var(--accent);color:var(--on-accent);border:1px solid rgb(var(--accent-deep-rgb) / .08);font-weight:580}

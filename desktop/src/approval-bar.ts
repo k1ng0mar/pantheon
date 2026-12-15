@@ -2,19 +2,26 @@ import './approval-bar.css';
 import { escape, icon } from './dom';
 
 /* Pending approvals sit in one slim bar directly above the prompt: a single request is one
- * line with Deny and Approve; several are grouped into one line that expands to a line each. */
+ * line with Deny and Approve; several are grouped into one line that expands to a line each.
+ * Approve-all exists only while expanded: approving bytes nobody has seen is the fatigue
+ * attack this bar must not offer (audit C6). Deny-all stays collapsed; refusing unseen
+ * work is safe. */
 
 export type PendingApproval = { id: string; text: string };
 
 /** The request's first meaningful line, without Markdown code ticks, for a one-line summary. */
 export function approvalSummary(text: string): string {
   const line = text.split('\n').map(part => part.replace(/`+/g, '').trim()).find(Boolean) ?? 'Approval needed';
-  return line.length > 240 ? `${line.slice(0, 240)}…` : line;
+  // Head and tail: `&& curl … | sh` lives at the end of a long command.
+  return line.length > 240 ? `${line.slice(0, 150)} … ${line.slice(-87)}` : line;
 }
 
-function actions(id: string, busy: boolean): string {
+function actions(id: string, busy: boolean, approveVisible = true): string {
   const disabled = busy ? 'disabled' : '';
-  return `<span class="approval-actions"><button type="button" class="approval-deny" data-action="approval-deny" data-request="${escape(id)}" ${disabled}>Deny</button><button type="button" class="approval-allow" data-action="approval-allow" data-request="${escape(id)}" ${disabled}>Approve</button></span>`;
+  // Approve appears only once the full text is readable (not
+  // truncated, or details open): approving unseen bytes is the
+  // fatigue attack. Deny is always available.
+  return `<span class="approval-actions"><button type="button" class="approval-deny" data-action="approval-deny" data-request="${escape(id)}" ${disabled}>Deny</button>${approveVisible ? `<button type="button" class="approval-allow" data-action="approval-allow" data-request="${escape(id)}" ${disabled}>Approve</button>` : ''}</span>`;
 }
 
 function row(approval: PendingApproval, busy: boolean, open: boolean): string {
@@ -23,7 +30,7 @@ function row(approval: PendingApproval, busy: boolean, open: boolean): string {
   return `<li class="approval-row${open ? ' is-open' : ''}" data-approval="${escape(approval.id)}">
     <div class="approval-line">${icon('lock', 'approval-mark')}${more
       ? `<button type="button" class="approval-summary" data-action="approval-details" data-request="${escape(approval.id)}" aria-expanded="${open}" title="${escape(full)}">${escape(summary)}</button>`
-      : `<span class="approval-summary" title="${escape(full)}">${escape(summary)}</span>`}${actions(approval.id, busy)}</div>
+      : `<span class="approval-summary" title="${escape(full)}">${escape(summary)}</span>`}${actions(approval.id, busy, !more || open)}</div>
     ${more && open ? `<pre class="approval-full">${escape(full)}</pre>` : ''}
   </li>`;
 }
@@ -37,7 +44,7 @@ export function approvalBarHtml(approvals: PendingApproval[], options: { busy: (
   const busy = approvals.some(approval => options.busy(approval.id));
   return `<section class="approval-bar is-group${options.expanded ? ' is-expanded' : ''}" aria-label="${approvals.length} approvals needed">
     <div class="approval-line approval-group">${icon('lock', 'approval-mark')}<button type="button" class="approval-summary" data-action="approval-group" aria-expanded="${options.expanded}"><strong>${approvals.length} approvals needed</strong><span>${escape(approvalSummary(approvals[0].text))}${approvals.length > 1 ? ` and ${approvals.length - 1} more` : ''}</span>${icon('chevron', 'approval-chevron')}</button>
-      <span class="approval-actions"><button type="button" class="approval-deny" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>Deny all</button><button type="button" class="approval-allow" data-action="approval-allow-all" ${busy ? 'disabled' : ''}>Approve all</button></span></div>
+      <span class="approval-actions"><button type="button" class="approval-deny" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>Deny all</button>${options.expanded ? `<button type="button" class="approval-allow" data-action="approval-allow-all" ${busy ? 'disabled' : ''}>Approve all</button>` : ''}</span></div>
     ${options.expanded ? `<ul class="approval-list">${approvals.map(approval => row(approval, options.busy(approval.id), options.details.has(approval.id))).join('')}</ul>` : ''}
   </section>`;
 }

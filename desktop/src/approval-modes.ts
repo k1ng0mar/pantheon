@@ -12,15 +12,15 @@ export interface ApprovalMode { id: Mode; label: string; description: string; ic
  * policy, and it still asks you when a tool needs permission.
  */
 const MODES: ApprovalMode[] = [
-  { id: 'ask', label: 'Standard', icon: 'check', description: 'Work in this project. Pantheon asks you before it runs a tool its policy requires approval for.' },
+  { id: 'ask', label: 'Ask first', icon: 'check', description: 'Work in this project. Pantheon asks you before it runs a tool its policy requires approval for.' },
   { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only: Pantheon investigates and proposes a plan; edits and commands are declined.' },
   { id: 'full', label: 'Full access', icon: 'unlock', description: 'This app approves every permission Pantheon asks for, including outside this project. Pantheon’s own policy can still refuse an action.' },
 ];
 
 /** Modes an older build could save that this build cannot run. */
 const RETIRED: Record<string, { label: string; description: string }> = {
-  auto: { label: 'Accept edits', description: 'Pantheon has no edit-approval mode. Choose Standard, Plan or Full access.' },
-  review: { label: 'Approve for me', description: 'Pantheon has no agent-reviewed approvals. Choose Standard, Plan or Full access.' },
+  auto: { label: 'Accept edits', description: 'Pantheon has no edit-approval mode. Choose Ask first, Plan or Full access.' },
+  review: { label: 'Approve for me', description: 'Pantheon has no agent-reviewed approvals. Choose Ask first, Plan or Full access.' },
 };
 
 /** Labels describe the agent's own policy, not a simulated approval layer. */

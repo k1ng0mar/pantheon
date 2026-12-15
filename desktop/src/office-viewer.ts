@@ -29,7 +29,7 @@ export async function renderOffice(host: HTMLElement, kind: OfficeKind, bytes: A
   if (kind !== 'pdf') checkUnzippedSize(bytes);
   if (kind === 'pdf') return renderPdf(viewer, bytes);
   if (kind === 'docx') return renderDocx(viewer, bytes);
-  return renderSheet(viewer, bytes);
+  return renderSheet(viewer, bytes, path);
 }
 
 async function renderPdf(viewer: HTMLElement, bytes: ArrayBuffer): Promise<() => void> {
@@ -93,22 +93,44 @@ async function renderDocx(viewer: HTMLElement, bytes: ArrayBuffer): Promise<() =
   return () => {};
 }
 
-async function renderSheet(viewer: HTMLElement, bytes: ArrayBuffer): Promise<() => void> {
-  const { read, utils } = await import('xlsx');
-  const book = read(new Uint8Array(bytes), { type: 'array', dense: true, cellDates: true, sheetRows: SHEET_ROWS + 1 });
+/** Typed cell values to display text; the reader gives no number formats, so dates are ISO and numbers plain. */
+const cellText = (value: string | number | boolean | Date | null | undefined): string => {
+  if (value == null) return '';
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '';
+    const [day, time] = value.toISOString().split('T'), clock = time.slice(0, 8).replace(/:00$/, '');
+    return clock === '00:00' ? day : `${day} ${clock}`;
+  }
+  return String(value);
+};
+const columnName = (index: number): string => {
+  let name = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + (n - 1) % 26) + name;
+  return name;
+};
+
+async function renderSheet(viewer: HTMLElement, bytes: ArrayBuffer, path: string): Promise<() => void> {
+  // Only the Office Open XML formats are read (.xlsm macros are ignored, never run);
+  // legacy .xls and OpenDocument .ods get a plain refusal instead of a parser error.
+  const extension = path.split('.').pop()?.toLowerCase();
+  if (extension === 'xls' || extension === 'ods') throw new Error(`.${extension} spreadsheets cannot be shown here. Save the file as .xlsx to preview it.`);
+  // Single-thread entry: the app CSP allows no blob: worker for the default one.
+  // The reader parses the whole workbook; the caps below bound what is drawn, and
+  // checkUnzippedSize has already bounded the unpacked size before this runs.
+  const { default: readExcelFile } = await import('read-excel-file/universal-single-thread');
+  const sheets = await readExcelFile(bytes, { trim: false });
   viewer.dataset.kind = 'sheet';
   const show = (index: number) => {
-    const name = book.SheetNames[index], sheet = book.Sheets[name];
-    const rows = utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false, defval: '', blankrows: true });
-    const range = sheet['!ref'] ? utils.decode_range(sheet['!ref']) : { s: { c: 0, r: 0 }, e: { c: 0, r: 0 } };
-    const columns = Math.min(range.e.c - range.s.c + 1, SHEET_COLUMNS);
+    const { sheet: name, data: rows } = sheets[index];
+    let widest = 0;
+    for (const row of rows) { if (row.length > widest) widest = row.length; if (widest > SHEET_COLUMNS) break; }
+    const columns = Math.max(1, Math.min(widest, SHEET_COLUMNS));
     const shown = rows.slice(0, SHEET_ROWS);
-    const head = `<tr><th></th>${Array.from({ length: columns }, (_, c) => `<th>${utils.encode_col(range.s.c + c)}</th>`).join('')}</tr>`;
-    const body = shown.map((row, r) => `<tr><th>${range.s.r + r + 1}</th>${Array.from({ length: columns }, (_, c) => `<td>${escape(row[c] ?? '')}</td>`).join('')}</tr>`).join('');
-    const tabs = book.SheetNames.map((sheetName, i) => `<button type="button" data-sheet="${i}" aria-pressed="${i === index}">${escape(sheetName)}</button>`).join('');
-    // sheetRows trims !ref while parsing; !fullref keeps the real size.
-    const full = utils.decode_range(String(sheet['!fullref'] ?? sheet['!ref'] ?? 'A1'));
-    const more = full.e.r - full.s.r + 1 > SHEET_ROWS || full.e.c - full.s.c + 1 > SHEET_COLUMNS ? `<span>Showing the first ${SHEET_ROWS.toLocaleString()} rows and ${SHEET_COLUMNS} columns.</span>` : '';
+    const head = `<tr><th></th>${Array.from({ length: columns }, (_, c) => `<th>${columnName(c)}</th>`).join('')}</tr>`;
+    const body = shown.map((row, r) => `<tr><th>${r + 1}</th>${Array.from({ length: columns }, (_, c) => `<td>${escape(cellText(row[c]))}</td>`).join('')}</tr>`).join('');
+    const tabs = sheets.map(({ sheet: sheetName }, i) => `<button type="button" data-sheet="${i}" aria-pressed="${i === index}">${escape(sheetName)}</button>`).join('');
+    const more = rows.length > SHEET_ROWS || widest > SHEET_COLUMNS ? `<span>Showing the first ${SHEET_ROWS.toLocaleString()} rows and ${SHEET_COLUMNS} columns.</span>` : '';
     viewer.innerHTML = `<div class="office-bar sheet-tabs" role="group" aria-label="Sheets">${tabs}${more}</div><div class="sheet-scroll"><table class="sheet-grid" aria-label="${escape(name)}"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
   };
   viewer.addEventListener('click', event => {

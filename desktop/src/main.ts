@@ -778,7 +778,17 @@ function renderContextUsage(): void {
   indicator.parentElement!.classList.toggle('is-empty', !context && !s.archived);
 }
 function formatTime(timestamp: number): string { return new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
-function notify(text: string): void { const toast = $('#toast'); toast.textContent = text; showToast(toast); window.setTimeout(() => { if (toast.textContent === text) void hideToast(toast); }, 4500); }
+let notifyTimer = 0;
+function notify(text: string, persistent = false): void {
+  const toast = $('#toast');
+  window.clearTimeout(notifyTimer);
+  // A missing agent binary is not a transient notice: it stays until
+  // dismissed, or the user is left with a dead New task button and no why.
+  toast.innerHTML = `<span>${escape(text)}</span>` + (persistent ? `<button type="button" class="toast-dismiss" aria-label="Dismiss">${icon('close')}</button>` : '');
+  toast.querySelector('.toast-dismiss')?.addEventListener('click', () => void hideToast(toast));
+  showToast(toast);
+  if (!persistent) notifyTimer = window.setTimeout(() => void hideToast(toast), 4500);
+}
 function errorText(error: unknown): string {
   if (typeof error === 'string') return error;
   if (error instanceof Error) return error.message;
@@ -1122,7 +1132,12 @@ function renderTranscript(preservePosition = false): void {
   const toolViews = captureTools(transcript), groupViews = captureToolGroups(transcript), turnViews = captureTurns(transcript), changeViews = captureChangeCards(transcript), scrollTop = transcript.scrollTop;
   const readingTool = readingTranscriptTool();
   const s = session();
-  if (!s) { transcript.innerHTML = `<div class="welcome"><span class="welcome-mark" aria-hidden="true">${icon('temple')}</span><h1>${project() ? 'No task selected' : 'Choose a project'}</h1><button class="primary-button" data-action="${project() ? 'new-task' : 'add-project'}">${icon('plus')}${project() ? 'Start a task' : 'Open a project'}</button></div>`; return; }
+  if (!s) {
+    const agentReady = state.providers.some(p => p.installed);
+    const step = (done: boolean, label: string) => `<li class="${done ? 'done' : ''}"><span aria-hidden="true">${done ? '✓' : '○'}</span>${label}</li>`;
+    transcript.innerHTML = `<div class="welcome"><span class="welcome-mark" aria-hidden="true">${icon('temple')}</span><h1>${project() ? 'No task selected' : 'Choose a project'}</h1><ol class="welcome-checklist" aria-label="Getting started">${step(agentReady, agentReady ? 'Agent installed' : 'Install an agent (Settings)')}${step(Boolean(project()), project() ? 'Project open' : 'Open a project')}${step(false, 'Start a task — it asks first before sensitive actions')}</ol><button class="primary-button" data-action="${project() ? 'new-task' : 'add-project'}">${icon('plus')}${project() ? 'Start a task' : 'Open a project'}</button></div>`;
+    return;
+  }
   if ((state.messagesLoading || state.messagesError) && !state.streams.has(s.id) && !finishingStreams.has(s.id)) { transcript.innerHTML = `<p class="history-notice" role="status">${state.messagesError ? 'Unable to load this task. Select it again to retry.' : 'Loading conversation…'}</p>`; return; }
   if (state.view === 'board' && newTaskView()) {
     transcript.innerHTML = '<p class="pending-comments">Start this task when you’re ready. Agent updates and your replies will appear here.</p><div id="stream-region"></div>';
@@ -1743,7 +1758,7 @@ async function saveBoardTaskForm(form: HTMLFormElement, data: FormData): Promise
   else {
     const harness = state.providers.find(p => p.id === state.defaultProvider && p.installed) ?? state.providers.find(p => p.installed) ?? state.providers[0];
     if (!harness) throw new Error('Open Settings to check your installed agents.');
-    saved = await call<Session>('create_board_task', { projectId: form.dataset.projectId, provider: harness.id, model: rememberedModel(harness.id), mode: 'full', title, description });
+    saved = await call<Session>('create_board_task', { projectId: form.dataset.projectId, provider: harness.id, model: rememberedModel(harness.id), mode: 'ask', title, description });
   }
   const index = state.sessions.findIndex(s => s.id === saved.id);
   if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved;
@@ -3041,7 +3056,12 @@ function modal(title: string, body: string, cls = ''): HTMLDialogElement {
     label.replaceWith(row); row.append(label); row.insertAdjacentHTML('beforeend', infoMark(hint));
   }
   if (!dialog.open) dialog.showModal();
-  dialog.querySelector<HTMLElement>('input, select, textarea')?.focus();
+  // Focus-steal guard: a dialog that opens while a draft is being typed
+  // must not move the caret into its first field, where the next
+  // keystrokes would land. Focus the dialog itself; Tab reaches fields.
+  const typing = previousFocus instanceof HTMLTextAreaElement || previousFocus instanceof HTMLInputElement;
+  if (typing && (previousFocus as HTMLTextAreaElement | HTMLInputElement).value) { dialog.tabIndex = -1; dialog.focus(); }
+  else dialog.querySelector<HTMLElement>('input, select, textarea')?.focus();
   return dialog;
 }
 const LONG_DESCRIPTION = 90;
@@ -3231,7 +3251,7 @@ async function createTask(projectId = state.projectId): Promise<void> {
   creatingTask = true;
   let created: Session;
   try {
-    created = await call<Session>('create_session', { projectId: active.id, provider: harness.id, model: rememberedModel(harness.id), mode: 'full', draft: true });
+    created = await call<Session>('create_session', { projectId: active.id, provider: harness.id, model: rememberedModel(harness.id), mode: 'ask', draft: true });
   } finally { creatingTask = false; }
   state.sessions.unshift(created);
   if (generation !== state.generation) { renderNavigation(); return; }
@@ -3249,7 +3269,7 @@ async function createChat(): Promise<void> {
   creatingTask = true;
   let created: Session;
   try {
-    created = await call<Session>('chat_create', { provider: harness.id, model: rememberedModel(harness.id), mode: 'full' });
+    created = await call<Session>('chat_create', { provider: harness.id, model: rememberedModel(harness.id), mode: 'ask' });
     state.projects = await call<Project[]>('list_projects');
   } finally { creatingTask = false; }
   state.sessions.unshift(created);
@@ -4133,7 +4153,7 @@ function outsideDialog(event: MouseEvent): boolean {
 }
 document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('pointerdown', event => { dialogBackdropPressed = outsideDialog(event); });
 document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('click', event => { if (dialogBackdropPressed && outsideDialog(event)) closeModal(); dialogBackdropPressed = false; });
-document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('close', disposeSettingsViews);
+document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('close', () => { disposeSettingsViews(); previousFocus?.focus(); });
 document.querySelector<HTMLDialogElement>('#dialog')!.addEventListener('cancel', () => { closeMenus(); openingProjectForTask = undefined; });
 window.matchMedia('(max-width: 920px)').addEventListener('change', event => { if (event.matches) { state.inspector = false; renderInspector(); } });
 document.addEventListener('paste', event => { if ((event.target as HTMLElement | null)?.id === 'prompt' && !document.querySelector<HTMLDialogElement>('#dialog')!.open) attachments.handlePaste(event); });
@@ -4222,7 +4242,7 @@ async function boot(): Promise<void> {
   run(fileIconsReady.then(refreshFileIcons));
   window.addEventListener('pantheon-theme-change', refreshFileIcons);
   if (state.view !== 'conversation' && state.generation === bootGeneration) { state.boardPanel = false; renderInspector(); renderBoardView(); }
-  if (!preview && !state.providers.some(p => p.installed)) notify('Open Settings to check your installed agent CLIs.');
+  if (!preview && !state.providers.some(p => p.installed)) notify('No agent is installed yet. Open Settings to check your installed agent CLIs.', true);
 }
 // Pantheon's own updates: checked on GitHub Releases, installed when no agent is working.
 const updates = startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify });

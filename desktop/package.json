@@ -45,8 +45,8 @@
     "marked": "^17.0.0",
     "material-icon-theme": "5.39.0",
     "pdfjs-dist": "^6.4.299",
-    "three": "^0.186.1",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    "read-excel-file": "^9.3.28",
+    "three": "^0.186.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.0",

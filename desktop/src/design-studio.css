@@ -86,7 +86,7 @@
 .ds-sheet iframe { display: block; width: 100%; border: 0; background: #fff; height: 520px; }
 .ds-pick {
   position: absolute;
-  border: 1px solid var(--accent, #ffc400);
+  border: 1px solid var(--accent, #7223ff);
   box-shadow: 0 0 0 9999px rgb(0 0 0 / 6%) inset;
   pointer-events: none;
 }
@@ -172,7 +172,7 @@
 .ds-versions li span { font-variant-numeric: tabular-nums; color: var(--muted, #a49b8c); min-width: 24px; }
 .ds-versions li small { flex: 1 1 auto; }
 
-.ds-link { border: 0; background: transparent; color: var(--accent, #ffc400); font: inherit; font-size: 12px; cursor: pointer; padding: 0 2px; }
+.ds-link { border: 0; background: transparent; color: var(--accent, #7223ff); font: inherit; font-size: 12px; cursor: pointer; padding: 0 2px; }
 .ds-document {
   width: 100%;
   min-height: 260px;

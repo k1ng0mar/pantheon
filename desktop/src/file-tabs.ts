@@ -10,7 +10,8 @@ import type { OfficeKind } from './office-viewer';
 type Context = { projectId: string; sessionId?: string };
 /** `source` shows a viewer-handled file (e.g. an SVG) as text. */
 type Tab = { path: string; context: Context; content?: string | ArrayBuffer; reads?: number; source?: boolean };
-/** PDF, Word, spreadsheet and image files arrive as bytes and draw in their own lazily loaded viewer. */
+/** PDF, Word, spreadsheet and image files arrive as bytes and draw in their own lazily loaded viewer.
+ * .xls/.ods route to the sheet viewer too, so they get its plain unsupported-format message. */
 const officeKind = (path: string): OfficeKind | undefined =>
   /\.pdf$/i.test(path) ? 'pdf' : /\.docx$/i.test(path) ? 'docx' : /\.(?:xlsx|xlsm|xls|ods)$/i.test(path) ? 'sheet' : /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i.test(path) ? 'image' : undefined;
 const sameContent = (a: Tab['content'], b: Tab['content']): boolean => {

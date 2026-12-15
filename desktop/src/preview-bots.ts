@@ -13,7 +13,7 @@ let activityId = 1;
 /** Ordinary tasks started with a bot, and those that have had its brief. */
 const taskBots = new Map<string, string>(), taskBriefed = new Set<string>();
 const MINUTE = 60_000;
-const MODES = ['ask', 'auto', 'plan', 'full'];
+const MODES = ['ask', 'plan', 'full'];
 
 function store(id: string): Store { const found = bots.get(id); if (!found) throw new Error('This bot no longer exists.'); return found; }
 function log(entry: Store, kind: string, summary: string): void { entry.activity.unshift({ id: activityId++, kind, summary, detail: {}, at: Date.now() }); }

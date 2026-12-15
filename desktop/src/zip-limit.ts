@@ -4,7 +4,7 @@ const UNZIPPED_BYTES = 512 * 1024 * 1024;
 /**
  * Word and modern spreadsheet files are zip archives; a tiny one can claim gigabytes once unpacked.
  * The central directory lists every entry's unpacked size, so the total is checked before parsing.
- * Files that are not zips (.xls) pass through to their own parser.
+ * Files that are not zips pass through; their viewer refuses them by extension.
  */
 export function checkUnzippedSize(bytes: ArrayBuffer): void {
   const view = new DataView(bytes);
