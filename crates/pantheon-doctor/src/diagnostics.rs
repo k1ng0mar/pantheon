@@ -1193,6 +1193,9 @@ pub mod checks {
         );
         }
         match dep.install_cmd {
+            Some(cmd) if cmd.contains("pip") => format!(
+                "run: {cmd} (or rerun `pantheon setup`); if pip refuses with PEP 668, use a venv or pipx instead"
+            ),
             Some(cmd) => format!("run: {cmd} (or rerun `pantheon setup`)"),
             None => format!("{} (then rerun `pantheon setup`)", dep.install_hint),
         }
@@ -4313,7 +4316,7 @@ pub mod skill_deps {
                 name: "debugpy",
                 detect_cmd: "python3 -m debugpy --version",
                 install_cmd: Some("python3 -m pip install --user debugpy"),
-                install_hint: "Install with `python3 -m pip install --user debugpy`.",
+                install_hint: "Install debugpy in a venv or with pipx; on an externally-managed Python (PEP 668) pip refuses system and --user installs.",
                 needed_by: "python-debug",
                 needs_pip: true,
             },
@@ -4398,6 +4401,9 @@ pub mod skill_deps {
                         let ok = install(cmd);
                         if !ok {
                             say(&format!("install failed - {}", dep.install_hint));
+                            if cmd.contains("pip") {
+                                say("on an externally-managed Python (PEP 668) pip refuses system and --user installs; use a venv, pipx, or your package manager");
+                            }
                         }
                         ok
                     }

@@ -4019,15 +4019,17 @@ pub mod setup_providers {
         tts_pick: &ProviderPick,
     ) -> VoicePicks {
         let stt = match stt_pick {
-            ProviderPick::Chosen(a) => Some(a.clone()),
+            ProviderPick::Chosen(a) if !a.skipped => Some(a.clone()),
             _ => None,
         };
         let tts = match tts_pick {
-            ProviderPick::Chosen(a) => Some(a.clone()),
+            ProviderPick::Chosen(a) if !a.skipped => Some(a.clone()),
             _ => None,
         };
-        let skipped_stt = matches!(stt_pick, ProviderPick::Skipped);
-        let skipped_tts = matches!(tts_pick, ProviderPick::Skipped);
+        let skipped_stt = matches!(stt_pick, ProviderPick::Skipped)
+            || matches!(stt_pick, ProviderPick::Chosen(a) if a.skipped);
+        let skipped_tts = matches!(tts_pick, ProviderPick::Skipped)
+            || matches!(tts_pick, ProviderPick::Chosen(a) if a.skipped);
         if skipped_stt && skipped_tts {
             tools.retain(|g| *g != ToolGroup::Voice);
             if !skipped.contains(&ToolGroup::Voice) {

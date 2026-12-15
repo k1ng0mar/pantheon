@@ -29,7 +29,9 @@ pub mod setup {
     use std::io::IsTerminal;
     use std::path::Path;
 
-    fn prompt(line: &str, default: Option<&str>) -> String {
+    /// `None` on EOF: a closed stdin must end the prompt, not spin a
+    /// required-field loop forever on empty answers (complaint 52).
+    fn prompt_opt(line: &str, default: Option<&str>) -> Option<String> {
         match default {
             Some(d) => print!("{line} [{d}]: "),
             None => print!("{line}: "),
@@ -37,13 +39,20 @@ pub mod setup {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         let mut buf = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut buf);
+        match std::io::stdin().lock().read_line(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
         let answer = buf.trim();
-        if answer.is_empty() {
+        Some(if answer.is_empty() {
             default.unwrap_or("").to_string()
         } else {
             answer.to_string()
-        }
+        })
+    }
+
+    fn prompt(line: &str, default: Option<&str>) -> String {
+        prompt_opt(line, default).unwrap_or_else(|| default.unwrap_or("").to_string())
     }
 
     fn confirm(question: &str, default_yes: bool) -> bool {
@@ -826,12 +835,12 @@ pub mod setup {
             println!("  {:<12} {}", p.id, p.name);
         }
         loop {
-            let choice = prompt(&format!("{what} provider"), Some(&meta.id));
+            let choice = prompt_opt(&format!("{what} provider"), Some(&meta.id))?;
             if let Some(m) = setup_providers::find_provider(&metas, &choice) {
                 let m = m.clone();
                 let answer = setup_providers::complete_answer(
                     &m,
-                    &mut |label, prefill| Some(prompt(label, Some(prefill))),
+                    &mut |label, prefill| prompt_opt(label, Some(prefill)),
                     &mut |question, def| Some(confirm(question, def)),
                 )?;
                 // Pick → paste → next group, the same contract the wizard
@@ -899,13 +908,17 @@ pub mod setup {
         if !group_on {
             return None;
         }
-        match pre {
+        let resolved = match pre {
             Some(a) => Some(validated_answer(what, &metas, a)),
             // Wizard Esc/cancel and scripted runs: recommended row,
             // no stdin re-ask.
             None if non_interactive => recommended_answer(&metas),
             None => default_or_prompt(what, metas, data_dir, hint),
-        }
+        };
+        // A local backend whose binary is missing and install was
+        // skipped/failed must not be written as if it works
+        // (complaints 54/55): no section, doctor stays honest.
+        resolved.filter(|a| !a.skipped)
     }
 
     /// `[browser]`: the key env and URL route to backend-specific fields;
@@ -4189,7 +4202,13 @@ pub mod setup_wizard {
             answers.from_wizard = true;
             let cfg = crate::setup::run_setup(&dir, answers);
             assert!(cfg.stt.is_some(), "recommended STT written");
-            assert!(cfg.tts.is_some(), "recommended TTS written");
+            // A recommended local TTS whose binary is missing is not
+            // written as if it works (complaints 54/55).
+            assert_eq!(
+                cfg.tts.is_some(),
+                crate::setup_providers::detect_binary("command -v piper"),
+                "TTS written only when piper is present"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -4211,9 +4230,17 @@ pub mod setup_wizard {
             assert_eq!(model.model, "default");
             assert_eq!(model.api_key_env, None, "no key env was named");
             assert!(cfg.websearch.is_some(), "recommended websearch");
-            assert!(cfg.browser.is_some(), "recommended browser");
+            assert_eq!(
+                cfg.browser.is_some(),
+                crate::setup_providers::detect_binary("command -v gsd-browser"),
+                "browser written only when its binary is present"
+            );
             assert!(cfg.stt.is_some(), "recommended STT");
-            assert!(cfg.tts.is_some(), "recommended TTS");
+            assert_eq!(
+                cfg.tts.is_some(),
+                crate::setup_providers::detect_binary("command -v piper"),
+                "TTS written only when piper is present"
+            );
             assert!(cfg.computer_use.is_some(), "recommended computer use");
             let _ = std::fs::remove_dir_all(&dir);
         }

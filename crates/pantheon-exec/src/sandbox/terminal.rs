@@ -453,8 +453,15 @@ impl BubblewrapProbe {
         if !self.found {
             return "install bubblewrap: apt install bubblewrap";
         }
-        if self.userns_allowed == Some(false) {
+        if self.userns_allowed == Some(false)
+            && self
+                .reason
+                .contains("apparmor_restrict_unprivileged_userns")
+        {
             return "sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0";
+        }
+        if self.userns_allowed == Some(false) {
+            return "check the host sandbox restrictions (mounts/namespaces refused)";
         }
         "check the bwrap install"
     }
@@ -524,6 +531,7 @@ pub fn probe_bubblewrap() -> BubblewrapProbe {
             "--unshare-cgroup",
             "--unshare-uts",
             "--unshare-ipc",
+            "--unshare-net",
             "--",
             "/bin/true",
         ],

@@ -2483,7 +2483,7 @@ pub mod team_remote {
                 "/team: dashboard unreachable ({t}) - is `pantheon serve` running?"
             )),
             ApiErr::Status(404, _) => match id {
-                Some(id) => state.add_status(format!("/team: no team '{id}'")),
+                Some(id) => state.add_status(format!("/team: no team '{id}' (404) - if that is unexpected, the server on the [server] address may be stale or the wrong server; start `pantheon serve` from this build or fix [server] host/port")),
                 None => state.add_status(
                     "/team: not found (404) - the server on the [server] address is not a current Pantheon dashboard (stale or wrong server); start `pantheon serve` from this build or fix [server] host/port"
                         .into(),

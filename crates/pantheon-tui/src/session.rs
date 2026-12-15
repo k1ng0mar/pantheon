@@ -14552,6 +14552,14 @@ fn set_goal_and_kick_off(
     state.announce(format!(
         "Set the goal ({max_iterations} iterations): {text}"
     ));
+    if !session.judge_configured() {
+        if let Some(g) = state.goal.as_mut() {
+            g.fallback_announced = true;
+        }
+        state.add_status(
+            "no judge configured - deciding by criteria; set [judge] for a model verdict".into(),
+        );
+    }
     kick_off_goal(state, session, tx, &text);
 }
 
@@ -16944,8 +16952,13 @@ fn maybe_continue_after_turn(
             if !g.fallback_announced {
                 g.fallback_announced = true;
                 state.add_status(
-                    "no judge configured - deciding by criteria; set [judge] for a model verdict"
-                        .into(),
+                    match cont.fallback {
+                        Some(pantheon_runtime::session::GoalFallback::JudgeFailed) => {
+                            "the judge did not answer - deciding by criteria this round"
+                        }
+                        _ => "no judge configured - deciding by criteria; set [judge] for a model verdict",
+                    }
+                    .into(),
                 );
             }
         }
@@ -30720,15 +30733,17 @@ mod goal_criteria_dispatch_tests {
         let announced = |s: &TuiState| {
             s.blocks
                 .iter()
-                .filter(|b| {
-                    matches!(&b.kind, BlockKind::Status(t) if t.contains("no judge configured"))
-                })
+                .filter(|b| format!("{:?}", b.kind).contains("deciding by criteria"))
                 .count()
         };
         s.ready = true;
         s.active_run = None;
         super::maybe_continue_after_turn(&mut s, &sess, &tx, false);
-        assert_eq!(announced(&s), 1, "said once on the first fallback verdict");
+        assert_eq!(
+            announced(&s),
+            1,
+            "said once, up front or on the first fallback verdict"
+        );
         assert!(s.goal.as_ref().unwrap().fallback_announced);
         s.ready = true;
         s.active_run = None;

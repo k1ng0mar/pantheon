@@ -4481,7 +4481,11 @@ impl Session {
         }
         let unfinished_names = unfinished_call_names(&entries, &unfinished);
         let last_text = last_assistant_text(&entries);
+        let mut fallback = None;
         if let Some(g) = active_goal {
+            if self.build_judge(run_id).is_none() {
+                fallback = Some(GoalFallback::NoJudge);
+            }
             if let Some(judge) = self.build_judge(run_id) {
                 match judge_goal_verdict(&judge, run_id, Some(g), &unfinished_names, &last_text) {
                     Some(c) => {
@@ -4491,6 +4495,7 @@ impl Session {
                         return Some(c);
                     }
                     None => {
+                        fallback = Some(GoalFallback::JudgeFailed);
                         if self.note_judge_failure() {
                             // Three straight judge failures: the goal is
                             // paused rather than looped on a broken helper.
@@ -4508,6 +4513,7 @@ impl Session {
                     verdict: GoalVerdict::Done,
                     prompt: String::new(),
                     judged: false,
+                    fallback,
                 });
             }
         }
@@ -4522,6 +4528,7 @@ impl Session {
                     unfinished_names.join(", ")
                 ),
                 judged: false,
+                fallback,
             });
         }
         if let Some(g) = active_goal {
@@ -4532,6 +4539,7 @@ impl Session {
                     g.objective.trim()
                 ),
                 judged: false,
+                fallback,
             });
         }
         None
@@ -6216,6 +6224,13 @@ impl Session {
     /// Resolution mirrors the title generator: the `[judge]` section when
     /// set, otherwise `auto` (the run's default model). The key resolves
     /// through the broker at this boundary and never enters the transcript.
+    /// Whether a `[judge]` auxiliary is configured at all.
+    pub fn judge_configured(&self) -> bool {
+        self.policy_snapshot()
+            .auxiliary(&pantheon_api::model::AuxiliaryKind::Judge)
+            .is_some()
+    }
+
     fn build_judge(&self, run_id: &str) -> Option<pantheon_providers::JudgeClient> {
         let policy = self.policy_snapshot();
         let aux = policy.auxiliary(&pantheon_api::model::AuxiliaryKind::Judge)?;
@@ -11955,6 +11970,13 @@ pub enum GoalVerdict {
 
 /// What to do next after a turn, from `Session::goal_continuation`.
 /// One mechanism for the queue drain and the goal loop.
+/// Why a goal verdict came from the fallback instead of a judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalFallback {
+    NoJudge,
+    JudgeFailed,
+}
+
 #[derive(Debug, Clone)]
 pub struct GoalContinuation {
     pub verdict: GoalVerdict,
@@ -11964,6 +11986,8 @@ pub struct GoalContinuation {
     /// True when a judge model decided; false when the criteria/cap
     /// fallback decided (no judge configured, or the judge failed).
     pub judged: bool,
+    /// Which fallback decided, when `judged` is false for a goal.
+    pub fallback: Option<GoalFallback>,
 }
 
 /// Ask the judge whether the goal is done, and what to do next. `None`
@@ -12028,6 +12052,7 @@ fn judge_goal_verdict(
         verdict,
         prompt,
         judged: true,
+        fallback: None,
     })
 }
 
