@@ -1730,6 +1730,11 @@ pub mod computer {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
+            // Local desktop automation over stdio (screenshot, click,
+            // keys via the local GUI): no URL, no env, nothing in the
+            // wiring asks for host network, and a driver holding screen
+            // contents is exactly what must not get egress by default.
+            network: false,
         })
     }
 

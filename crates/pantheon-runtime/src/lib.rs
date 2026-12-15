@@ -1065,7 +1065,14 @@ impl Supervisor {
         let mut resolved: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for e in entries {
             match &e.event {
-                Event::ApprovalRequested { scope, .. } => requested.push(scope),
+                // A resume re-emitting the same scope must not list it
+                // twice (or refresh its age: freshness is measured
+                // from the FIRST request, see require_approval_fresh).
+                Event::ApprovalRequested { scope, .. } => {
+                    if !requested.contains(&scope.as_str()) {
+                        requested.push(scope);
+                    }
+                }
                 Event::ApprovalGranted { scope, .. } | Event::ApprovalDenied { scope, .. } => {
                     resolved.insert(scope);
                 }
@@ -1118,7 +1125,10 @@ impl Supervisor {
         scope: &str,
         entries: &[pantheon_storage::LedgerEntry],
     ) -> Result<(), PantheonError> {
-        let requested_ts = entries.iter().rev().find_map(|e| match &e.event {
+        // FIRST request wins: a resume that re-emits ApprovalRequested
+        // for the same scope must not refresh the TTL, or a parked
+        // approval could be kept alive forever by resuming it.
+        let requested_ts = entries.iter().find_map(|e| match &e.event {
             Event::ApprovalRequested { scope: s, .. } if s == scope => Some(e.ts_ms),
             _ => None,
         });
@@ -1818,7 +1828,99 @@ impl Supervisor {
                 restored.push(root_run_id);
             }
         }
+        // Child -> root links are durable too (the restriction
+        // envelope rows): without them a child resumed after a
+        // restart resolves to itself and forks a fresh budget.
+        if let Ok(children) = self.ledger().child_restrictions() {
+            for (child_run_id, _parent, root_run_id, _envelope) in children {
+                store.link_child(&child_run_id, &root_run_id);
+            }
+        }
         Ok(restored)
+    }
+
+    /// Persist a delegated child's restriction envelope at spawn.
+    /// See [`Ledger::record_child_restriction`](pantheon_storage::Ledger::record_child_restriction).
+    pub fn record_child_restriction(
+        &self,
+        child_run_id: &str,
+        parent_run_id: &str,
+        root_run_id: &str,
+        envelope_json: &str,
+    ) -> Result<(), PantheonError> {
+        self.ledger().record_child_restriction(
+            child_run_id,
+            parent_run_id,
+            root_run_id,
+            envelope_json,
+        )
+    }
+
+    /// The persisted restriction envelope for a child run, as
+    /// `(parent_run_id, root_run_id, envelope_json)`.
+    pub fn child_restriction(
+        &self,
+        child_run_id: &str,
+    ) -> Result<Option<(String, String, String)>, PantheonError> {
+        self.ledger().child_restriction(child_run_id)
+    }
+
+    /// Parent run that spawned `child_run_id`, derived from the
+    /// ledger's spawn rows (legacy children with no envelope).
+    pub fn delegation_parent_of(
+        &self,
+        child_run_id: &str,
+    ) -> Result<Option<String>, PantheonError> {
+        self.ledger().delegation_parent_of(child_run_id)
+    }
+
+    /// Resolve (and record) the root run for a possibly-legacy
+    /// child: walk spawn parentage up to the run nobody spawned,
+    /// linking every hop into the budget store so the child's own
+    /// delegations spend from the original root. Returns the root,
+    /// or `run_id` itself when it has no recorded parent. Bounded
+    /// and cycle-safe; a ledger error resolves to the run itself
+    /// (the caller then ensures a budget for it, fail-closed on
+    /// cap, rather than guessing a wider root).
+    pub fn restore_delegation_link(&self, run_id: &str) -> String {
+        let store = crate::delegate_budget::DelegateBudgetStore::global();
+        let known = store.resolve_root(run_id);
+        if known != run_id {
+            return known;
+        }
+        // A run with its own ensured budget is a root: no scan.
+        // (Every delegate path ensures the caller's budget first.)
+        if store.has_budget(run_id) {
+            return run_id.to_string();
+        }
+        // Envelope first: it carries the root directly.
+        if let Ok(Some((_parent, root, _envelope))) = self.child_restriction(run_id) {
+            if store.link_child(run_id, &root) {
+                let _ = self.restore_delegate_budgets();
+            }
+            return root;
+        }
+        // Legacy: derive from AgentSpawned parentage, hop by hop.
+        let mut chain = vec![run_id.to_string()];
+        let mut current = run_id.to_string();
+        for _ in 0..1024 {
+            match self.delegation_parent_of(&current) {
+                Ok(Some(parent)) if parent != current && !chain.contains(&parent) => {
+                    chain.push(parent.clone());
+                    current = parent;
+                }
+                _ => break,
+            }
+        }
+        let root = current;
+        if root != run_id {
+            for child in &chain[..chain.len() - 1] {
+                store.link_child(child, &root);
+            }
+            // Pull the root's persisted counter in with the link.
+            let _ = self.restore_delegate_budgets();
+        }
+        root
     }
     pub fn ledger_list_runs(
         &self,
@@ -2580,6 +2682,36 @@ mod fork_tests {
         );
         sup.grant_at_epoch(&run, "call-1:shell:{}", 2).unwrap();
         assert_eq!(sup.ledger_status(&run).unwrap().as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn approval_freshness_uses_first_request_not_resume_reemit() {
+        // A resume re-emitting ApprovalRequested must not refresh
+        // the TTL: first request is ancient, re-emit is now, the
+        // scope is still expired. Pending list dedups it too.
+        let now = pantheon_api::logging::now_ms();
+        let entry = |id: i64, ts_ms: i64| pantheon_storage::LedgerEntry {
+            id,
+            run_id: "run".into(),
+            seq: id,
+            run_seq: id,
+            version: 1,
+            ts_ms,
+            event: Event::ApprovalRequested {
+                run_id: "run".into(),
+                scope: "call-1:shell:{}".into(),
+            },
+        };
+        let entries = vec![entry(1, now - APPROVAL_TTL_MS - 1), entry(2, now)];
+        let err = Supervisor::require_approval_fresh("run", "call-1:shell:{}", &entries)
+            .expect_err("re-emit must not refresh the TTL");
+        assert_eq!(err.code, "RT_APPROVAL_EXPIRED");
+        let (requested, _resolved) = Supervisor::approval_scan(&entries);
+        assert_eq!(requested, vec!["call-1:shell:{}"]);
+        // A genuinely fresh first request passes.
+        let fresh = vec![entry(1, now)];
+        Supervisor::require_approval_fresh("run", "call-1:shell:{}", &fresh)
+            .expect("fresh request is decidable");
     }
 
     #[test]

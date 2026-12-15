@@ -371,6 +371,13 @@ pub mod ledger {
       used INTEGER NOT NULL,
       max_delegations INTEGER NOT NULL,
       updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS child_restrictions (
+      child_run_id TEXT PRIMARY KEY,
+      parent_run_id TEXT NOT NULL,
+      root_run_id TEXT NOT NULL,
+      envelope_json TEXT NOT NULL,
+      updated_ms INTEGER NOT NULL
     );";
 
     /// One row of [`Ledger::list_runs`]:
@@ -1193,6 +1200,119 @@ pub mod ledger {
                 out.push(row.map_err(|e| err("LEDGER_DELEGATE_BUDGET", e.to_string()))?);
             }
             Ok(out)
+        }
+
+        /// Persist one delegated child's restriction envelope: the
+        /// intersected policy / credential grants / depth / modes /
+        /// workspace / root link captured at spawn, as opaque JSON
+        /// the runtime owns the shape of. An out-of-band resume of
+        /// the child run reapplies it instead of rebuilding a fresh
+        /// root session. Upsert: a re-spawn of the same child id
+        /// replaces the envelope wholesale.
+        pub fn record_child_restriction(
+            &self,
+            child_run_id: &str,
+            parent_run_id: &str,
+            root_run_id: &str,
+            envelope_json: &str,
+        ) -> Result<(), PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.execute(
+                "INSERT INTO child_restrictions (child_run_id, parent_run_id, root_run_id, envelope_json, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(child_run_id) DO UPDATE SET parent_run_id = excluded.parent_run_id, root_run_id = excluded.root_run_id, envelope_json = excluded.envelope_json, updated_ms = excluded.updated_ms",
+                params![child_run_id, parent_run_id, root_run_id, envelope_json, now_ms()],
+            )
+            .map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))?;
+            Ok(())
+        }
+
+        /// The persisted restriction envelope for one child run, as
+        /// `(parent_run_id, root_run_id, envelope_json)`. `None` for
+        /// a root run, or a child spawned before envelopes existed.
+        pub fn child_restriction(
+            &self,
+            child_run_id: &str,
+        ) -> Result<Option<(String, String, String)>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.query_row(
+                "SELECT parent_run_id, root_run_id, envelope_json FROM child_restrictions WHERE child_run_id = ?1",
+                params![child_run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))
+        }
+
+        /// Every persisted child restriction, as
+        /// `(child_run_id, parent_run_id, root_run_id, envelope_json)`.
+        /// Startup recovery restores the child -> root budget links
+        /// from these rows.
+        pub fn child_restrictions(
+            &self,
+        ) -> Result<Vec<(String, String, String, String)>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT child_run_id, parent_run_id, root_run_id, envelope_json FROM child_restrictions",
+                )
+                .map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))?);
+            }
+            Ok(out)
+        }
+
+        /// The parent run that spawned `child_run_id`, derived from
+        /// the ledger's `AgentSpawned` rows. This is the fallback
+        /// for children spawned before restriction envelopes (and
+        /// their durable root links) existed: their parentage is
+        /// still on the parent's event stream. Latest spawn row
+        /// wins. `None` when no spawn row names the child.
+        pub fn delegation_parent_of(
+            &self,
+            child_run_id: &str,
+        ) -> Result<Option<String>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT run_id, event_json FROM events WHERE event_json LIKE '%AgentSpawned%' ORDER BY id",
+                )
+                .map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))?;
+            let mut parent = None;
+            for row in rows {
+                let (run_id, json) =
+                    row.map_err(|e| err("LEDGER_CHILD_RESTRICTION", e.to_string()))?;
+                if let Ok(Event::AgentSpawned {
+                    child_run_id: Some(child),
+                    ..
+                }) = serde_json::from_str::<Event>(&json)
+                {
+                    if child == child_run_id {
+                        parent = Some(run_id);
+                    }
+                }
+            }
+            Ok(parent)
         }
 
         pub fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), PantheonError> {
@@ -4474,6 +4594,38 @@ pub mod ledger {
                 rows,
                 vec![("root-a".to_string(), 4, 5), ("root-b".to_string(), 1, 3),]
             );
+        }
+
+        #[test]
+        fn child_restrictions_round_trip_and_parentage_derives() {
+            let l = Ledger::open_in_memory().expect("in-memory ledger");
+            assert!(l.child_restriction("kid").expect("read").is_none());
+            l.record_child_restriction("kid", "parent", "root", "{\"depth\":1}")
+                .expect("record");
+            assert_eq!(
+                l.child_restriction("kid").expect("read back"),
+                Some((
+                    "parent".to_string(),
+                    "root".to_string(),
+                    "{\"depth\":1}".to_string()
+                ))
+            );
+            assert_eq!(l.child_restrictions().expect("all").len(), 1);
+            // Legacy child with no envelope: parentage derives from
+            // the parent's AgentSpawned row.
+            l.append(&Event::AgentSpawned {
+                run_id: "legacy-parent".to_string(),
+                agent: "subagent".to_string(),
+                child_run_id: Some("legacy-kid".to_string()),
+                call_id: None,
+                task: "work".to_string(),
+            })
+            .expect("spawn row");
+            assert_eq!(
+                l.delegation_parent_of("legacy-kid").expect("derive"),
+                Some("legacy-parent".to_string())
+            );
+            assert_eq!(l.delegation_parent_of("nobody").expect("derive"), None);
         }
     }
 }

@@ -260,22 +260,26 @@ impl ToolRegistry {
             return vec![Capability::Other(name.to_string())];
         };
         let mut caps = vec![tool.capability.clone()];
+        // Classify the canonical bytes `execute` will hand the tool,
+        // never the raw model output: a trailing comma or a fenced
+        // payload must not hide a git push / cf destroy / networked
+        // shell from the approval gate while execution repairs it
+        // back into a runnable call.
+        let canonical = self.canonical_args(name, args);
+        // Still unparseable after repair: nobody can see what this
+        // call does, so it must park for the operator rather than
+        // ride the static capability alone or fail inside the handler
+        // ungated. This applies to hookless tools too (write_file
+        // and friends): the check used to live inside the
+        // extra-capabilities branch, so only hooked tools parked.
+        // The policy marks this token Approval; an unlisted policy
+        // denies it.
+        if !canonical.trim().is_empty()
+            && serde_json::from_str::<serde_json::Value>(&canonical).is_err()
+        {
+            caps.push(Capability::Other("tool.malformed_args".into()));
+        }
         if let Some(extra) = &tool.extra_capabilities {
-            // Classify the canonical bytes `execute` will hand the
-            // tool, never the raw model output: a trailing comma or a
-            // fenced payload must not hide a git push / cf destroy /
-            // networked shell from the approval gate while execution
-            // repairs it back into a runnable call.
-            let canonical = self.canonical_args(name, args);
-            // Still unparseable after repair: the hook cannot see what
-            // this call does, so it must park for the operator rather
-            // than ride the static capability alone. The policy marks
-            // this token Approval; an unlisted policy denies it.
-            if !canonical.trim().is_empty()
-                && serde_json::from_str::<serde_json::Value>(&canonical).is_err()
-            {
-                caps.push(Capability::Other("tool.malformed_args".into()));
-            }
             for c in extra(&canonical) {
                 if !caps.contains(&c) {
                     caps.push(c);
@@ -572,6 +576,53 @@ mod call_context_tests {
         let canonical = reg.canonical_args("shell", r#"{"command":"git push origin main",}"#);
         assert_eq!(reg.canonical_args("shell", &canonical), canonical);
         assert_eq!(reg.execute("shell", &canonical).expect("runs"), "ran");
+    }
+
+    #[test]
+    fn hookless_tool_malformed_args_park_instead_of_failing_in_handler() {
+        // write_file-shaped tool: no extra-capabilities hook. Args
+        // that stay unparseable after repair must carry the
+        // malformed-args capability so the gate parks them, exactly
+        // like a hooked shell call.
+        let mut reg = ToolRegistry::new();
+        reg.register(
+            ToolSchema {
+                name: "write_file".into(),
+                description: "x".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    }
+                }),
+            },
+            Capability::FilesystemWrite,
+            |_| Ok("ran".into()),
+        );
+        let caps = reg.required_capabilities("write_file", "{path: /tmp/x, content:");
+        assert!(
+            caps.contains(&Capability::Other("tool.malformed_args".into())),
+            "hookless malformed args must park: {caps:?}"
+        );
+        // Well-formed (and repairable) args do not gain the token.
+        for args in [
+            r#"{"path":"/tmp/x","content":"y"}"#,
+            r#"{"path":"/tmp/x","content":"y",}"#,
+            "",
+        ] {
+            let caps = reg.required_capabilities("write_file", args);
+            assert!(
+                !caps.contains(&Capability::Other("tool.malformed_args".into())),
+                "{args} -> {caps:?}"
+            );
+        }
+        // The gated path refuses (parks upstream) instead of running
+        // the handler on unparseable bytes.
+        let err = reg
+            .execute_gated(&Policy::baseline(), "write_file", "{path: /tmp/x, content:")
+            .expect_err("malformed hookless call must not execute");
+        assert_eq!(err.code, "TOOL_DENIED");
     }
 
     #[test]

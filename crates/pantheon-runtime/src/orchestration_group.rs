@@ -138,24 +138,26 @@ pub mod delegate_budget {
 
     use std::collections::HashMap;
     use std::fmt;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     /// The delegation budget owned by one root run.
     ///
-    /// `max_delegations` is set once (from `[budget].max_delegations`,
-    /// default [`pantheon_api::config::DEFAULT_MAX_DELEGATIONS`]) and never
-    /// changed afterwards; `delegations_used` is incremented atomically, one
-    /// per successfully created descendant session, across the whole tree.
+    /// `max_delegations` comes from `[budget].max_delegations`
+    /// (default [`pantheon_api::config::DEFAULT_MAX_DELEGATIONS`]) and is
+    /// refreshed by the ROOT run's `ensure_budget` when config changes;
+    /// `delegations_used` is incremented atomically, one per successfully
+    /// created descendant session, across the whole tree, and is never
+    /// reset by a cap change.
     pub struct RunBudget {
-        max_delegations: u32,
+        max_delegations: AtomicU32,
         delegations_used: AtomicU64,
     }
 
     impl RunBudget {
         fn new(max_delegations: u32) -> Self {
             Self {
-                max_delegations,
+                max_delegations: AtomicU32::new(max_delegations),
                 delegations_used: AtomicU64::new(0),
             }
         }
@@ -165,7 +167,7 @@ pub mod delegate_budget {
         /// under a larger cap must not resurrect spent budget.
         fn restored(max_delegations: u32, used: u64) -> Self {
             Self {
-                max_delegations,
+                max_delegations: AtomicU32::new(max_delegations),
                 delegations_used: AtomicU64::new(used.min(max_delegations as u64)),
             }
         }
@@ -174,7 +176,7 @@ pub mod delegate_budget {
         pub fn snapshot(&self) -> (u64, u32) {
             (
                 self.delegations_used.load(Ordering::Acquire),
-                self.max_delegations,
+                self.max_delegations.load(Ordering::Acquire),
             )
         }
     }
@@ -276,9 +278,9 @@ pub mod delegate_budget {
     /// [`DelegateDriver`](crate::session::DelegateDriver)-equivalent that
     /// needs to enforce the cap.
     pub struct DelegateBudgetStore {
-        /// Root run id → its budget. Insert-if-absent only; entries are
-        /// never replaced or reset, so a child's driver cannot clobber the
-        /// root's counter.
+        /// Root run id → its budget. Entries are never replaced and
+        /// `used` is never reset; only the root's own ensure refreshes
+        /// the cap, so a child's driver cannot clobber the counter.
         budgets: Mutex<HashMap<String, RunBudget>>,
         /// Child run id → root run id. Written once per successful
         /// consumption, removed on rollback. Observability only;
@@ -319,20 +321,56 @@ pub mod delegate_budget {
         /// `max_delegations` when absent. Returns `true` when a budget was
         /// created, `false` when one already existed.
         ///
-        /// Never resets: an existing budget keeps its `max_delegations` and
-        /// its `delegations_used`, even if this is called again with a
-        /// different max. Because the root is resolved first, a nested
-        /// child's driver setup (`ensure_budget(child_id, ...)`) lands on
-        /// the same root budget instead of forking a new one. The wiring
-        /// calls this once per turn/driver setup with the run's own id.
+        /// Never resets `delegations_used`. The cap, however, follows
+        /// config: when the ROOT run itself ensures (its own turn setup),
+        /// `max_delegations` replaces the stored cap, so an explicit
+        /// `max_delegations = 0` after the root (or a persisted row from
+        /// an older config) actually closes delegation instead of the
+        /// stale cap living forever. A nested child's ensure resolves to
+        /// the root but does NOT touch the cap: a child must not raise
+        /// (or lower) its root's budget. Because the root is resolved
+        /// first, a child's driver setup lands on the same root budget
+        /// instead of forking a new one.
         pub fn ensure_budget(&self, run_id: &str, max_delegations: u32) -> bool {
             let root_run_id = self.resolve_root(run_id);
             let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-            if budgets.contains_key(&root_run_id) {
+            if let Some(budget) = budgets.get(&root_run_id) {
+                if root_run_id == run_id {
+                    budget
+                        .max_delegations
+                        .store(max_delegations, Ordering::Release);
+                }
                 return false;
             }
             budgets.insert(root_run_id, RunBudget::new(max_delegations));
             true
+        }
+
+        /// Record a child -> root link recovered from durable state
+        /// (the persisted restriction envelope, or the ledger's spawn
+        /// parentage for pre-envelope children), so a child resumed
+        /// after a restart resolves its original root budget instead
+        /// of forking a fresh one. Insert-if-absent: a live link from
+        /// an actual consumption in this process wins.
+        pub fn link_child(&self, child_run_id: &str, root_run_id: &str) -> bool {
+            if child_run_id == root_run_id {
+                return false;
+            }
+            let mut links = self.parent_of.lock().unwrap_or_else(|e| e.into_inner());
+            if links.contains_key(child_run_id) {
+                return false;
+            }
+            links.insert(child_run_id.to_string(), root_run_id.to_string());
+            true
+        }
+
+        /// Whether a budget exists for exactly this run id (it is a
+        /// known root, not a child resolving elsewhere).
+        pub fn has_budget(&self, run_id: &str) -> bool {
+            self.budgets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(run_id)
         }
 
         /// Restore one root budget from its persisted ledger row, as read
@@ -387,33 +425,36 @@ pub mod delegate_budget {
         /// [`DelegationGuard`] is returned: [`DelegationGuard::commit`] it
         /// once the child is running, or let it drop to roll back.
         ///
-        /// If no budget exists for the resolved root (wiring has not called
-        /// [`DelegateBudgetStore::ensure_budget`] on this path), one is
-        /// created lazily with
-        /// [`pantheon_api::config::DEFAULT_MAX_DELEGATIONS`] so delegation
-        /// keeps working instead of failing closed on bookkeeping.
+        /// If no budget exists for the resolved root, the delegation
+        /// fails closed: the wiring ensures a budget (with the
+        /// configured cap) before any delegate path, and lazily
+        /// inventing the default cap here would silently override an
+        /// operator's explicit `max_delegations = 0` on any path that
+        /// skipped the ensure.
         pub fn try_consume_delegation(
             &self,
             caller_run_id: &str,
             child_run_id: &str,
         ) -> Result<DelegationGuard<'_>, BudgetExceeded> {
             let root_run_id = self.resolve_root(caller_run_id);
-            // Fetch-or-create the root budget. The entry is never replaced
-            // afterwards, so the reference-free CAS below always hits the
-            // root's one true counter.
-            let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-            let budget = budgets
-                .entry(root_run_id.clone())
-                .or_insert_with(|| RunBudget::new(pantheon_api::config::DEFAULT_MAX_DELEGATIONS));
+            let budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(budget) = budgets.get(&root_run_id) else {
+                return Err(BudgetExceeded {
+                    root_run_id,
+                    used: 0,
+                    max: 0,
+                });
+            };
             // Atomic check-and-increment: exactly one winner per slot, no
             // overshoot under contention.
             loop {
                 let used = budget.delegations_used.load(Ordering::Acquire);
-                if used >= budget.max_delegations as u64 {
+                let max = budget.max_delegations.load(Ordering::Acquire);
+                if used >= max as u64 {
                     return Err(BudgetExceeded {
                         root_run_id: root_run_id.clone(),
                         used,
-                        max: budget.max_delegations,
+                        max,
                     });
                 }
                 match budget.delegations_used.compare_exchange_weak(
@@ -609,19 +650,30 @@ pub mod delegate_budget {
             assert_eq!(store.delegations_used("root"), Some(0));
         }
 
-        /// Re-ensuring a budget never resets it: children (and repeated
-        /// driver setups) share the root's counter and cap.
+        /// Re-ensuring never resets `used`. The root's own ensure
+        /// refreshes the cap from config (an explicit 0 closes
+        /// delegation); a nested child's ensure touches neither.
         #[test]
-        fn budget_is_never_reset_by_reensure() {
+        fn budget_used_is_never_reset_and_root_ensure_refreshes_cap() {
             let store = DelegateBudgetStore::new();
             assert!(store.ensure_budget("root", 3));
             store.try_consume_delegation("root", "c1").unwrap().commit();
-            // A nested child's driver setup must not reset or raise the cap.
-            assert!(!store.ensure_budget("root", 99));
+            // A nested child's driver setup must not raise the cap.
             assert!(!store.ensure_budget("c1", 99));
             let stats = store.stats("root").unwrap();
             assert_eq!(stats.max_delegations, 3);
             assert_eq!(stats.delegations_used, 1);
+            // The root re-ensuring with a new config cap updates the
+            // cap only; spent slots stay spent.
+            assert!(!store.ensure_budget("root", 1));
+            let stats = store.stats("root").unwrap();
+            assert_eq!(stats.max_delegations, 1);
+            assert_eq!(stats.delegations_used, 1);
+            assert!(store.try_consume_delegation("root", "c2").is_err());
+            // Explicit zero after the root exists: closed.
+            assert!(!store.ensure_budget("root", 0));
+            assert_eq!(store.stats("root").unwrap().max_delegations, 0);
+            assert!(store.try_consume_delegation("c1", "c3").is_err());
         }
 
         /// Per-run observability: each child records parent = root, while
@@ -645,23 +697,39 @@ pub mod delegate_budget {
             assert_eq!(root.delegations_used, 1);
         }
 
-        /// Unknown roots are treated as their own root with the default
-        /// cap, so delegation keeps working on paths the wiring has not
-        /// explicitly seeded yet.
+        /// No ensured budget = fail closed. Lazily inventing the
+        /// default cap would override an explicit
+        /// `max_delegations = 0` on any path that skipped the ensure.
         #[test]
-        fn unknown_run_lazily_gets_default_budget() {
+        fn unknown_run_fails_closed_without_a_budget() {
             let store = DelegateBudgetStore::new();
-            store
+            let err = store
                 .try_consume_delegation("lonely", "kid")
-                .unwrap()
+                .expect_err("no budget ensured: delegation is refused");
+            assert_eq!(err.max, 0);
+            assert!(store.stats("lonely").is_none());
+            assert_eq!(store.resolve_root("kid"), "kid");
+        }
+
+        /// A restored child -> root link makes a resumed child spend
+        /// from its original root budget, not a fresh one.
+        #[test]
+        fn restored_link_resolves_original_root() {
+            let store = DelegateBudgetStore::new();
+            assert!(store.restore("root", 2, 3));
+            store.link_child("pre-restart-child", "root");
+            assert_eq!(store.resolve_root("pre-restart-child"), "root");
+            // The child's own ensure does not fork or raise the cap.
+            assert!(!store.ensure_budget("pre-restart-child", 99));
+            assert_eq!(store.stats("root").unwrap().max_delegations, 3);
+            store
+                .try_consume_delegation("pre-restart-child", "grandchild")
+                .expect("one slot left in the root budget")
                 .commit();
-            let stats = store.stats("lonely").unwrap();
-            assert_eq!(stats.root_run_id, "lonely");
-            assert_eq!(
-                stats.max_delegations,
-                pantheon_api::config::DEFAULT_MAX_DELEGATIONS
-            );
-            assert_eq!(stats.delegations_used, 1);
+            assert_eq!(store.delegations_used("root"), Some(3));
+            assert!(store
+                .try_consume_delegation("pre-restart-child", "another")
+                .is_err());
         }
 
         /// Concurrent delegates never overshoot max: with max = 50 and 200
