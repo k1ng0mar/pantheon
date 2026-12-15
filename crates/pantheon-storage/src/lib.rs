@@ -119,7 +119,10 @@ pub use ideas::{
     FeedbackSignal, Idea, IdeaKind, IdeaStatus, IdeaStore, NewIdea, ScheduleSpec, TopicSignals,
 };
 pub use leases::{LostLeaseError, RunLease, RunLeaseStore};
-pub use ledger::{Artifact, Ledger, LedgerEntry, RunListing, RunMetrics, HOME_SESSION_ID};
+pub use ledger::{
+    Artifact, BackgroundTask, Ledger, LedgerEntry, RunGoal, RunListing, RunMetrics,
+    HOME_SESSION_ID,
+};
 pub use misc_group::audit;
 pub use misc_group::backup;
 pub use misc_group::collaboration;

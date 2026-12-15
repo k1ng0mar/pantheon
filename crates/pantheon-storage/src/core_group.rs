@@ -121,6 +121,30 @@ pub mod ledger {
         pub created_ms: i64,
     }
 
+    /// A run's persisted `/goal`: objective plus its iteration budget.
+    /// The TUI keeps its goal in session memory; this row is what lets a
+    /// goal set from another surface (the dashboard) reach the turn
+    /// child that actually runs the next turn, and survive restarts.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RunGoal {
+        pub text: String,
+        pub iterations_used: u32,
+        pub max_iterations: u32,
+    }
+
+    /// One `/btw` background task: the child run it drives and the run
+    /// that spawned it. Status and output are not stored here; they are
+    /// read from the child run's own ledger rows, so this table can
+    /// never disagree with the run it points at.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BackgroundTask {
+        pub id: i64,
+        pub parent_run_id: String,
+        pub run_id: String,
+        pub label: String,
+        pub started_ms: i64,
+    }
+
     pub struct Ledger {
         conn: Mutex<Connection>,
         /// Extra scrubber applied to every string in an event before it is
@@ -378,7 +402,23 @@ pub mod ledger {
       root_run_id TEXT NOT NULL,
       envelope_json TEXT NOT NULL,
       updated_ms INTEGER NOT NULL
-    );";
+    );
+    CREATE TABLE IF NOT EXISTS run_goals (
+      run_id TEXT PRIMARY KEY,
+      text TEXT NOT NULL,
+      iterations_used INTEGER NOT NULL DEFAULT 0,
+      max_iterations INTEGER NOT NULL,
+      updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS background_tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      parent_run_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      started_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_background_tasks_parent
+      ON background_tasks(parent_run_id, id);";
 
     /// One row of [`Ledger::list_runs`]:
     /// `(run_id, status, created_ms, title, project, pinned, archived)`.
@@ -1589,6 +1629,204 @@ pub mod ledger {
             }
         }
 
+        /// The run's persisted goal, if one is set.
+        pub fn run_goal(&self, run_id: &str) -> Result<Option<RunGoal>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.query_row(
+                "SELECT text, iterations_used, max_iterations FROM run_goals WHERE run_id=?1",
+                params![run_id],
+                |r| {
+                    Ok(RunGoal {
+                        text: r.get(0)?,
+                        iterations_used: r.get::<_, i64>(1)?.max(0) as u32,
+                        max_iterations: r.get::<_, i64>(2)?.max(0) as u32,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| err("LEDGER_GOAL", e.to_string()))
+        }
+
+        /// Set (or replace) the run's goal. Replacing resets the
+        /// iteration count: the budget belongs to the objective, and a
+        /// new objective has spent none of it.
+        pub fn set_run_goal(
+            &self,
+            run_id: &str,
+            text: &str,
+            max_iterations: u32,
+        ) -> Result<RunGoal, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.execute(
+                "INSERT INTO run_goals (run_id, text, iterations_used, max_iterations, updated_ms)
+                 VALUES (?1, ?2, 0, ?3, ?4)
+                 ON CONFLICT(run_id) DO UPDATE SET text=excluded.text,
+                   iterations_used=0, max_iterations=excluded.max_iterations,
+                   updated_ms=excluded.updated_ms",
+                params![run_id, text, max_iterations, now_ms()],
+            )
+            .map_err(|e| err("LEDGER_GOAL", e.to_string()))?;
+            Ok(RunGoal {
+                text: text.to_string(),
+                iterations_used: 0,
+                max_iterations,
+            })
+        }
+
+        /// Drop the run's goal. True when one was set.
+        pub fn clear_run_goal(&self, run_id: &str) -> Result<bool, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let n = conn
+                .execute("DELETE FROM run_goals WHERE run_id=?1", params![run_id])
+                .map_err(|e| err("LEDGER_GOAL", e.to_string()))?;
+            Ok(n > 0)
+        }
+
+        /// Retune the goal's iteration cap, keeping the count spent.
+        /// `None` when no goal is set, so the caller can say so instead
+        /// of inventing a goal to retune.
+        pub fn set_run_goal_max(
+            &self,
+            run_id: &str,
+            max_iterations: u32,
+        ) -> Result<Option<RunGoal>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let n = conn
+                .execute(
+                    "UPDATE run_goals SET max_iterations=?2, updated_ms=?3 WHERE run_id=?1",
+                    params![run_id, max_iterations, now_ms()],
+                )
+                .map_err(|e| err("LEDGER_GOAL", e.to_string()))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            drop(conn);
+            self.run_goal(run_id)
+        }
+
+        /// Spend one goal iteration on a turn about to start.
+        /// `None` = no goal set (nothing to spend), `Some(true)` =
+        /// spent, `Some(false)` = cap exhausted and nothing spent.
+        /// The increment is one conditional UPDATE, so two surfaces
+        /// starting turns at once cannot both spend the last iteration.
+        pub fn consume_run_goal_iteration(
+            &self,
+            run_id: &str,
+        ) -> Result<Option<bool>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let n = conn
+                .execute(
+                    "UPDATE run_goals SET iterations_used=iterations_used+1, updated_ms=?2
+                     WHERE run_id=?1 AND iterations_used < max_iterations",
+                    params![run_id, now_ms()],
+                )
+                .map_err(|e| err("LEDGER_GOAL", e.to_string()))?;
+            if n > 0 {
+                return Ok(Some(true));
+            }
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM run_goals WHERE run_id=?1",
+                    params![run_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|c| c > 0)
+                .map_err(|e| err("LEDGER_GOAL", e.to_string()))?;
+            Ok(exists.then_some(false))
+        }
+
+        /// Record a `/btw` background task driving `run_id` for
+        /// `parent_run_id`. The id is the table's autoincrement, so
+        /// `bg-<id>` names one task across every run.
+        pub fn create_background_task(
+            &self,
+            parent_run_id: &str,
+            run_id: &str,
+            label: &str,
+        ) -> Result<BackgroundTask, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let started_ms = now_ms();
+            conn.execute(
+                "INSERT INTO background_tasks (parent_run_id, run_id, label, started_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![parent_run_id, run_id, label, started_ms],
+            )
+            .map_err(|e| err("LEDGER_BG", e.to_string()))?;
+            Ok(BackgroundTask {
+                id: conn.last_insert_rowid(),
+                parent_run_id: parent_run_id.to_string(),
+                run_id: run_id.to_string(),
+                label: label.to_string(),
+                started_ms,
+            })
+        }
+
+        fn background_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundTask> {
+            Ok(BackgroundTask {
+                id: r.get(0)?,
+                parent_run_id: r.get(1)?,
+                run_id: r.get(2)?,
+                label: r.get(3)?,
+                started_ms: r.get(4)?,
+            })
+        }
+
+        /// Every background task spawned from `parent_run_id`, oldest first.
+        pub fn background_tasks(
+            &self,
+            parent_run_id: &str,
+        ) -> Result<Vec<BackgroundTask>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, parent_run_id, run_id, label, started_ms
+                     FROM background_tasks WHERE parent_run_id=?1 ORDER BY id",
+                )
+                .map_err(|e| err("LEDGER_BG", e.to_string()))?;
+            let rows = stmt
+                .query_map(params![parent_run_id], Self::background_task_row)
+                .map_err(|e| err("LEDGER_BG", e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| err("LEDGER_BG", e.to_string()))
+        }
+
+        /// One background task by id.
+        pub fn background_task(&self, id: i64) -> Result<Option<BackgroundTask>, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.query_row(
+                "SELECT id, parent_run_id, run_id, label, started_ms
+                 FROM background_tasks WHERE id=?1",
+                params![id],
+                Self::background_task_row,
+            )
+            .optional()
+            .map_err(|e| err("LEDGER_BG", e.to_string()))
+        }
+
         /// Associate a process group with a run and the lease that owns it.
         pub fn register_process_group(
             &self,
@@ -2570,6 +2808,17 @@ pub mod ledger {
             // (or signal) pgids that belong to a dead run.
             tx.execute("DELETE FROM todos WHERE run_id = ?1", params![run_id])
                 .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            // Same reasoning for the goal row and the background-task
+            // rows naming this run on either side: a goal would ride
+            // into a recreated run id, and a task row would point at a
+            // child (or parent) that no longer exists.
+            tx.execute("DELETE FROM run_goals WHERE run_id = ?1", params![run_id])
+                .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            tx.execute(
+                "DELETE FROM background_tasks WHERE parent_run_id = ?1 OR run_id = ?1",
+                params![run_id],
+            )
+            .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
             tx.execute(
                 "DELETE FROM run_process_groups WHERE run_id = ?1",
                 params![run_id],
@@ -4019,6 +4268,36 @@ pub mod ledger {
                 ]
             );
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn run_goal_budget_and_background_tasks_round_trip() {
+            let l = Ledger::open_in_memory().expect("in-memory ledger");
+            // No goal: nothing to spend, nothing to retune.
+            assert_eq!(l.consume_run_goal_iteration("r").unwrap(), None);
+            assert_eq!(l.set_run_goal_max("r", 3).unwrap(), None);
+
+            let goal = l.set_run_goal("r", "ship it", 2).unwrap();
+            assert_eq!(goal.iterations_used, 0);
+            assert_eq!(l.consume_run_goal_iteration("r").unwrap(), Some(true));
+            assert_eq!(l.consume_run_goal_iteration("r").unwrap(), Some(true));
+            // Cap spent: the third turn is refused and spends nothing.
+            assert_eq!(l.consume_run_goal_iteration("r").unwrap(), Some(false));
+            assert_eq!(l.run_goal("r").unwrap().unwrap().iterations_used, 2);
+            // Raising the cap keeps the count; replacing the goal resets it.
+            let goal = l.set_run_goal_max("r", 5).unwrap().unwrap();
+            assert_eq!((goal.iterations_used, goal.max_iterations), (2, 5));
+            let goal = l.set_run_goal("r", "ship the other thing", 5).unwrap();
+            assert_eq!(goal.iterations_used, 0);
+            assert!(l.clear_run_goal("r").unwrap());
+            assert_eq!(l.run_goal("r").unwrap(), None);
+
+            let a = l.create_background_task("r", "child-a", "check a").unwrap();
+            let b = l.create_background_task("r", "child-b", "check b").unwrap();
+            assert!(b.id > a.id, "task ids are global and increasing");
+            assert_eq!(l.background_tasks("r").unwrap(), vec![a.clone(), b]);
+            assert_eq!(l.background_task(a.id).unwrap(), Some(a));
+            assert_eq!(l.background_task(999_999).unwrap(), None);
         }
 
         #[test]
