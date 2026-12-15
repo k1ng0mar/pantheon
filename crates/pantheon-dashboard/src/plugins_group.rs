@@ -875,6 +875,30 @@ pub mod plugin_import {
         if let Some(slug) = raw.strip_prefix("clawhub:") {
             return parse_clawhub_slug(slug).map(|slug| SourceSpec::ClawHub { slug });
         }
+        // The web URL people actually paste (complaint 68):
+        // https://clawhub.ai/<owner>/plugins/<name> or
+        // https://clawhub.ai/plugins/<name>.
+        if let Some(rest) = raw
+            .strip_prefix("https://clawhub.ai/")
+            .or_else(|| raw.strip_prefix("http://clawhub.ai/"))
+        {
+            let rest = rest.trim_end_matches('/');
+            let slug = match rest.split_once("/plugins/") {
+                Some((owner, name)) if !owner.is_empty() && !name.contains('/') => {
+                    format!("{owner}/{name}")
+                }
+                _ => match rest.strip_prefix("plugins/") {
+                    Some(name) if !name.contains('/') => name.to_string(),
+                    _ => {
+                        return Err(ImportError::BadRequest(
+                            "bad clawhub URL (want https://clawhub.ai/<owner>/plugins/<name> or clawhub:<owner>/<name>)"
+                                .into(),
+                        ))
+                    }
+                },
+            };
+            return parse_clawhub_slug(&slug).map(|slug| SourceSpec::ClawHub { slug });
+        }
         parse_github_url(raw, ref_field)
     }
 
@@ -3094,6 +3118,24 @@ pub mod plugin_import {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        #[test]
+        fn clawhub_web_url_parses_to_slug() {
+            // Complaint 68: the pasted web URL form.
+            for (raw, slug) in [
+                (
+                    "https://clawhub.ai/openclaw/plugins/brave-plugin",
+                    "openclaw/brave-plugin",
+                ),
+                ("https://clawhub.ai/plugins/brave-plugin", "brave-plugin"),
+            ] {
+                match parse_source_spec(raw, None).expect("clawhub web URL parses") {
+                    SourceSpec::ClawHub { slug: got } => assert_eq!(got, slug),
+                    other => panic!("expected ClawHub, got {other:?}"),
+                }
+            }
+            assert!(parse_source_spec("https://clawhub.ai/about", None).is_err());
+        }
+
         /// Cluster 1 (f): converted foreign manifests must write flat
         /// `plugin.yaml` keys. Before the fix the converter wrote dotted
         /// keys (`"meta.name"`), which the manifest parser files under
@@ -4036,6 +4078,7 @@ pub mod mcp {
                     auth: McpAuth::default(),
                     scopes: Vec::new(),
                     client_id: None,
+                    writable: false,
                 });
             }
         }

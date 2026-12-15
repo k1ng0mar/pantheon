@@ -15,7 +15,7 @@
   /* Ink */
   --ink: oklch(92% 0.008 265);
   --ink-2: oklch(68% 0.012 265);
-  --ink-3: oklch(48% 0.016 265);
+  --ink-3: oklch(62% 0.016 265);
 
   /* Rule */
   --rule: oklch(28% 0.01 265);
@@ -30,7 +30,7 @@
   --accent-ink: oklch(99% 0 0);
 
   /* Focus */
-  --focus: oklch(62% 0.2 260);
+  --focus: oklch(68% 0.2 290);
 
   /* Status - hue only for urgency */
   --green: oklch(72% 0.17 155);
@@ -99,7 +99,7 @@
 
   --ink: oklch(22% 0.015 265);
   --ink-2: oklch(45% 0.02 265);
-  --ink-3: oklch(58% 0.02 265);
+  --ink-3: oklch(48% 0.02 265);
 
   --rule: oklch(88% 0.008 265);
   --rule-soft: oklch(92% 0.005 265);

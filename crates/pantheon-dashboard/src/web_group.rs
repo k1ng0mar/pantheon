@@ -1661,14 +1661,10 @@ pub mod uploads {
                 if f.is_dir() || f.is_symlink() {
                     continue;
                 }
-                let rel = PathBuf::from(&name);
-                if rel.is_absolute()
-                    || rel
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err(format!("unsafe entry path: {name}"));
-                }
+                // String-level validation: Windows root-relative and
+                // drive-relative forms (\evil, C:\evil, C:evil) are
+                // not recognised by Unix `Path` components.
+                let rel = pantheon_exec::skills::safe_bundle_rel(&name)?;
                 let remaining = MAX_ZIP_INFLATED_BYTES.saturating_sub(total);
                 let mut buf = Vec::new();
                 let n = std::io::Read::take(&mut f, remaining + 1)
@@ -1878,9 +1874,6 @@ pub mod util {
     pub(crate) fn round_cost_usd(v: f64) -> f64 {
         (v * 10000.0).round() / 10000.0
     }
-
-    /// Default agent/namespace name when none is configured.
-    pub(crate) const DEFAULT_AGENT_NAME: &str = "nyx";
 }
 
 pub mod ui_actions {

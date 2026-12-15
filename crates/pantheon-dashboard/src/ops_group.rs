@@ -1,9 +1,12 @@
 pub mod approvals {
     //! Approval queue: the real [`pantheon_runtime::Supervisor`] decision path.
     //!
-    //! Scopes are `call_id:tool:args` (args may contain colons); the approval
-    //! id in the URL is the exact scope string, percent-decoded per path
-    //! segment by the router. Tool arguments are redacted before display.
+    //! Scopes are `call_id:tool:args` (args may contain colons). The
+    //! approval id exposed to clients is an opaque hash of run + scope,
+    //! never the scope itself: the scope embeds the argument bytes
+    //! verbatim, which would undo the redaction and leak them into URLs
+    //! and logs (audit C7). `decide` resolves the hash server-side
+    //! against pending scopes (a legacy exact scope still resolves).
 
     use crate::{conflict, err_json, json_ok, spawn_pantheon, App};
     use pantheon_api::logging::redact;
@@ -13,6 +16,12 @@ pub mod approvals {
 
     /// Split `call_id:tool:args`. Documented scope shape; args keep their
     /// colons via `splitn(3, ...)`.
+    /// Opaque client-facing approval id: hash of run + scope.
+    fn approval_id(run_id: &str, scope: &str) -> String {
+        pantheon_api::approval::bytes_hash(format!("{run_id}\u{0}{scope}").as_bytes())[..32]
+            .to_string()
+    }
+
     fn split_scope(scope: &str) -> (&str, &str, &str) {
         let mut parts = scope.splitn(3, ':');
         (
@@ -51,7 +60,7 @@ pub mod approvals {
             for scope in pending {
                 let (call_id, tool, args) = split_scope(&scope);
                 out.push(serde_json::json!({
-                    "id": scope,
+                    "id": approval_id(&run_id, &scope),
                     "run_id": run_id,
                     "run_title": title,
                     "run_created_ms": created_ms,
@@ -72,7 +81,7 @@ pub mod approvals {
     /// `choice` in the grant body is `once` (default) or `always`; `always`
     /// also records the tool and its exact argument bytes, so the same call
     /// need not ask again in a later session.
-    pub fn decide(app: &App, scope: &str, granted: bool, req: &Request) -> Response {
+    pub fn decide(app: &App, id: &str, granted: bool, req: &Request) -> Response {
         let ledger = match Ledger::open(&app.data_dir.join("ledger.db")) {
             Ok(l) => l,
             Err(e) => return err_json(500, "LEDGER", &format!("open ledger: {e}")),
@@ -81,27 +90,28 @@ pub mod approvals {
             Ok(s) => s,
             Err(e) => return err_json(500, "SUPERVISOR", &format!("open supervisor: {e}")),
         };
-        // Find the run holding this scope. Scopes are unique per pending set;
-        // the first match wins.
-        let mut run_id: Option<String> = None;
-        for (id, status, ..) in ledger.list_runs(10_000).unwrap_or_default() {
+        // Find the run holding this approval. The client id is the
+        // opaque hash from `list`; a legacy exact scope still resolves.
+        let mut found: Option<(String, String)> = None;
+        for (run, status, ..) in ledger.list_runs(10_000).unwrap_or_default() {
             if status != "awaiting_approval" {
                 continue;
             }
-            if supervisor
-                .pending_approvals(&id)
+            if let Some(scope) = supervisor
+                .pending_approvals(&run)
                 .unwrap_or_default()
-                .iter()
-                .any(|s| s == scope)
+                .into_iter()
+                .find(|s| s == id || approval_id(&run, s) == id)
             {
-                run_id = Some(id);
+                found = Some((run, scope));
                 break;
             }
         }
-        let run_id = match run_id {
-            Some(id) => id,
+        let (run_id, scope) = match found {
+            Some(pair) => pair,
             None => return err_json(404, "NOT_FOUND", "no pending approval with that id"),
         };
+        let scope = scope.as_str();
         // How far this answer reaches. The body is optional: an older client
         // that sends nothing gets `once`, exactly the previous behavior.
         use pantheon_api::approval::{InvocationApprovals, InvocationChoice};
@@ -128,6 +138,12 @@ pub mod approvals {
                     "approval expired; send a new message to have the agent request approval again",
                 );
             }
+            if e.code == "LEDGER_APPROVAL_CANCELED" || e.code == "RT_NOT_PARKED" {
+                return conflict(
+                    "APPROVAL_CANCELED",
+                    "run was canceled or already settled; decision not recorded",
+                );
+            }
             return err_json(500, "DECISION", &format!("record decision: {e}"));
         }
         // "Always" outlives this call: the same tool with the same argument
@@ -137,9 +153,24 @@ pub mod approvals {
             parts.next();
             let tool = parts.next().unwrap_or("");
             let args = parts.next().unwrap_or("");
-            let mut store = InvocationApprovals::load(&app.data_dir);
-            if let Err(e) = store.grant(tool, args) {
-                return err_json(500, "APPROVAL", &format!("record the always answer: {e}"));
+            // Bind to the run's recorded workspace, never this
+            // process's cwd. Unknown workspace (legacy run): the grant
+            // stands once, but no "always" is recorded against a guess.
+            match supervisor.ledger_run_workspace(&run_id).ok().flatten() {
+                Some(workspace) => {
+                    let mut store = InvocationApprovals::load(&app.data_dir);
+                    if let Err(e) = store.grant_in(tool, args, std::path::Path::new(&workspace)) {
+                        return err_json(
+                            500,
+                            "APPROVAL",
+                            &format!("record the always answer: {e}"),
+                        );
+                    }
+                }
+                None => eprintln!(
+                    "dashboard: run {run_id} has no recorded workspace; \
+                     always answer not recorded"
+                ),
             }
         }
         if let Some(cb) = &app.on_approval {
@@ -190,6 +221,58 @@ pub mod approvals {
             "run_id": run_id,
             "granted": granted,
         }))
+    }
+
+    /// Opaque id for one stored "always" entry (args stay server-side).
+    fn always_id(tool: &str, args: &str, workspace: &str) -> String {
+        pantheon_api::approval::bytes_hash(format!("{tool}\u{0}{args}\u{0}{workspace}").as_bytes())
+            [..32]
+            .to_string()
+    }
+
+    /// `GET /api/approvals/always`: stored "always" answers, args
+    /// redacted, each with an opaque revoke id.
+    pub fn list_always(app: &App) -> Response {
+        let store = pantheon_api::approval::InvocationApprovals::load(&app.data_dir);
+        let out: Vec<_> = store
+            .keys()
+            .iter()
+            .map(|k| {
+                serde_json::json!({
+                    "id": always_id(&k.tool, &k.args, &k.workspace),
+                    "tool": k.tool,
+                    "args": redact(&k.args),
+                    "workspace": k.workspace,
+                    "granted_at_ms": k.granted_at_ms,
+                })
+            })
+            .collect();
+        json_ok(serde_json::json!({ "always": out }))
+    }
+
+    /// `POST /api/approvals/always/revoke` `{id}`: forget one stored
+    /// "always" answer. Live sessions re-read the store per check, so
+    /// revocation takes effect on the next call.
+    pub fn revoke_always(app: &App, req: &Request) -> Response {
+        let id = serde_json::from_slice::<serde_json::Value>(&req.body)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(String::from));
+        let Some(id) = id else {
+            return err_json(400, "BAD_REQUEST", "body must carry the entry id");
+        };
+        let mut store = pantheon_api::approval::InvocationApprovals::load(&app.data_dir);
+        let Some(entry) = store
+            .keys()
+            .iter()
+            .find(|k| always_id(&k.tool, &k.args, &k.workspace) == id)
+            .cloned()
+        else {
+            return err_json(404, "NOT_FOUND", "no such always entry");
+        };
+        match store.revoke_in(&entry.tool, &entry.args, &entry.workspace) {
+            Ok(_) => json_ok(serde_json::json!({ "ok": true })),
+            Err(e) => err_json(500, "APPROVAL", &format!("revoke: {e}")),
+        }
     }
 }
 
@@ -677,7 +760,13 @@ pub mod runs {
 
         for entry in entries {
             match &entry.event {
-                Event::AssistantMessage { message, .. } if message.role != Role::Tool => {
+                // Only conversation roles render: the persisted row
+                // also carries System/Tool messages, and a system
+                // prompt is not a transcript line (tool results have
+                // their own ToolMessage arm below).
+                Event::AssistantMessage { message, .. }
+                    if matches!(message.role, Role::User | Role::Assistant) =>
+                {
                     transcript.push(transcript_message(
                         message,
                         tool_starts,
@@ -1766,6 +1855,9 @@ pub mod runs {
                 json_ok(serde_json::json!({"ok": true, "events_deleted": events}))
             }
             Ok(_) => err_json(404, "NOT_FOUND", "unknown run"),
+            Err(e) if e.code == "LEDGER_RUN_LIVE" => {
+                conflict("RUN_LIVE", "run is live; cancel it before deleting")
+            }
             Err(e) => err_json(500, "LEDGER", &format!("delete: {e}")),
         }
     }
@@ -2380,7 +2472,7 @@ pub mod schedule {
     //! Triggering a run does not reimplement the runner: it spawns the real
     //! `pantheon schedule run <id>` CLI path in the background.
 
-    use crate::util::{now_ms, DEFAULT_AGENT_NAME};
+    use crate::util::now_ms;
     use crate::{bad_json, body_json, err_json, json_ok, spawn_pantheon, App};
     use pantheon_gateway::http::{Request, Response};
     use pantheon_scheduler::{
@@ -2710,9 +2802,8 @@ pub mod schedule {
             Ok(k) => k,
             Err(e) => return bad_json(&e),
         };
-        let agent = input
-            .agent
-            .unwrap_or_else(|| DEFAULT_AGENT_NAME.to_string());
+        // No agent named means no agent pin: the job runs anonymous.
+        let agent = input.agent.unwrap_or_default();
         let job_id = format!("job_{}", pantheon_runtime::new_run_id());
         let mut job = Job::new(&job_id, kind, &agent);
         if let Err(e) = job.validate() {

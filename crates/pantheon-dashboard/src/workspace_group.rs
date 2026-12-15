@@ -597,7 +597,7 @@ pub mod memory {
     //! uses. The consolidation score is honestly `null`: the persisted record
     //! carries no score field, and the dashboard will not invent one.
 
-    use crate::util::{now_ms, DEFAULT_AGENT_NAME};
+    use crate::util::now_ms;
     use crate::{bad_json, body_json, created_json, err_json, json_ok, query_usize, App};
     use pantheon_api::capability::Policy;
     use pantheon_api::error::PantheonError;
@@ -617,7 +617,7 @@ pub mod memory {
             .cloned()
             .filter(|s| !s.is_empty())
             .or_else(|| std::env::var("PANTHEON_MEMORY_NAMESPACE").ok())
-            .unwrap_or_else(|| DEFAULT_AGENT_NAME.to_string())
+            .unwrap_or_else(|| "anonymous".to_string())
     }
 
     /// `GET /api/memory?namespace=&q=&limit=`
@@ -1680,8 +1680,9 @@ pub mod teams {
         pub expert_id: String,
         /// One-line job description within this team (roster UI).
         pub role: String,
-        /// Agent profile ref (`[agents.<name>]`); `"default"` is the
-        /// conventional default profile (see [`resolve_member_profile`]).
+        /// Agent profile ref (`[agents.<name>]`); empty means the
+        /// member runs anonymous, with no profile (see
+        /// [`resolve_member_profile`]).
         pub profile: String,
     }
 
@@ -1834,9 +1835,12 @@ pub mod teams {
             if m.role.trim().is_empty() {
                 return Err(format!("member {:?} role must not be empty", m.expert_id));
             }
-            if m.profile.trim().is_empty() {
+            // An empty profile is the anonymous member (bundled teams
+            // seed that way); a whitespace-only one is a typo, not a
+            // profile name.
+            if !m.profile.is_empty() && m.profile.trim().is_empty() {
                 return Err(format!(
-                    "member {:?} profile must not be empty",
+                    "member {:?} profile must not be blank",
                     m.expert_id
                 ));
             }
@@ -2069,75 +2073,34 @@ pub mod teams {
     /// Resolve a member's profile ref to the concrete profile the swarm
     /// agent should run as.
     ///
-    /// `"default"` is the conventional default profile name
-    /// (`pantheon_api::agent_profile::DEFAULT_PROFILE` - "the identity used
-    /// when no profile is selected"). It resolves exactly like
-    /// `Config::resolve_profile` does: the config's active `agent` (the same
-    /// field `profiles.rs` reads as the default profile) wins, else the
-    /// literal `"default"`. The resolved name must be declared in `[agents]`,
-    /// except in the fully-anonymous case (no active agent and an empty or
-    /// missing `[agents]` table), where `"default"` passes through
-    /// untouched: swarm count mode already runs such turns without `--agent`
-    /// (see `swarm::agent_flag_for`), so the bundled teams stay usable on
-    /// installs that predate profiles.
+    /// There is no default agent: an empty ref resolves to the empty
+    /// string, and the swarm child runs anonymous with no `--agent`
+    /// flag (see `swarm::agent_flag_for`), so bundled teams stay usable
+    /// on installs that predate profiles.
     ///
-    /// Any other name must be declared in `[agents]`, exactly like
-    /// `swarm::create` profiles mode - unknown → Err naming the bad profile,
-    /// and nothing spawns (fail closed; a typo must never silently run the
-    /// wrong identity).
+    /// Any named profile must be declared in `[agents]`, exactly like
+    /// `swarm::create` profiles mode - unknown → Err naming the bad
+    /// profile, and nothing spawns (fail closed; a typo must never
+    /// silently run the wrong identity).
     fn resolve_member_profile(
         cfg: Option<&pantheon_api::config::Config>,
         profile: &str,
     ) -> Result<String, String> {
         let profile = profile.trim();
         if profile.is_empty() {
-            return Err("member profile must not be empty".into());
+            return Ok(String::new());
         }
-        let default_name = pantheon_api::agent_profile::DEFAULT_PROFILE;
-        if profile != default_name {
-            let known = cfg
-                .as_ref()
-                .map(|c| c.agents.contains_key(profile))
-                .unwrap_or(false);
-            return if known {
-                Ok(profile.to_string())
-            } else {
-                Err(format!(
-                    "unknown profile \"{profile}\": not declared in [agents]"
-                ))
-            };
-        }
-        // "default": the active `agent` wins (profiles.rs's default-profile
-        // field); it must be declared - an active name pointing nowhere is a
-        // broken config, fail closed on it.
-        let active = cfg
+        let known = cfg
             .as_ref()
-            .and_then(|c| c.agent.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(name) = active {
-            let known = cfg
-                .as_ref()
-                .map(|c| c.agents.contains_key(name))
-                .unwrap_or(false);
-            return if known {
-                Ok(name.to_string())
-            } else {
-                Err(format!(
-                    "unknown profile \"{name}\": the active `agent` is not declared in [agents]"
-                ))
-            };
+            .map(|c| c.agents.contains_key(profile))
+            .unwrap_or(false);
+        if known {
+            Ok(profile.to_string())
+        } else {
+            Err(format!(
+                "unknown profile \"{profile}\": not declared in [agents]"
+            ))
         }
-        if cfg
-            .as_ref()
-            .map(|c| c.agents.contains_key(default_name))
-            .unwrap_or(false)
-        {
-            return Ok(default_name.to_string());
-        }
-        // Anonymous install: nothing declared at all. Pass "default" through;
-        // the turn child degrades to no `--agent` instead of failing.
-        Ok(default_name.to_string())
     }
 
     fn swarm_err(e: SwarmError) -> Response {
@@ -2303,6 +2266,7 @@ pub mod teams {
             lead_profile,
             max_review_iterations: 3,
         };
+        crate::swarm::refresh_declared_profiles(app);
         match app.swarm.create_staged(&base_task, plan, judge) {
             Ok(created) => {
                 // The lead's coordination run is the user-facing run.
@@ -2336,11 +2300,11 @@ pub mod teams {
         TeamMember {
             expert_id: expert_id.to_string(),
             role: role.to_string(),
-            // Bundled members run as the conventional default profile; the
-            // concrete identity resolves at `use` time (see
+            // Bundled members run anonymous, with no profile; a team
+            // that names a profile resolves it at `use` time (see
             // `resolve_member_profile`). Never validated at seed time - the
             // user's config is unknown until then.
-            profile: pantheon_api::agent_profile::DEFAULT_PROFILE.to_string(),
+            profile: String::new(),
         }
     }
 
@@ -2363,7 +2327,7 @@ pub mod teams {
     }
 
     /// The five bundled teams. Every member references a real expert id;
-    /// rosters are the project spec - teams are genuinely composed of experts.
+    /// rosters follow the bundled-team spec - teams are genuinely composed of experts.
     fn bundled_teams() -> Vec<Team> {
         vec![
             Team {

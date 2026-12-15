@@ -170,10 +170,23 @@ pub fn spawn_pantheon(args: &[&str]) -> std::io::Result<()> {
 /// `resolve_say_stdin` path the CLI documents. The payload is written before
 /// returning; the child is already running, so a large message can't
 /// deadlock the pipe.
+/// The run a turn child was spawned to drive, from its `--taskID`.
+/// The child carries it as `PANTHEON_TURN_CHILD_RUN` so its startup
+/// recovery sweep spares that admitted-but-unleased run.
+fn turn_child_run<'a>(args: &[&'a str]) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == "--taskID" || w[0] == "--id")
+        .map(|w| w[1])
+        .filter(|v| !v.is_empty())
+}
+
 pub fn spawn_turn_child_with_stdin(args: &[&str], stdin_payload: &[u8]) -> std::io::Result<u32> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pantheon"));
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args);
+    if let Some(run) = turn_child_run(args) {
+        cmd.env("PANTHEON_TURN_CHILD_RUN", run);
+    }
     cmd.stdin(std::process::Stdio::piped());
     #[cfg(unix)]
     {
@@ -224,6 +237,9 @@ pub fn spawn_turn_child(args: &[&str]) -> std::io::Result<u32> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pantheon"));
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args);
+    if let Some(run) = turn_child_run(args) {
+        cmd.env("PANTHEON_TURN_CHILD_RUN", run);
+    }
     #[cfg(unix)]
     {
         cmd.stdin(std::process::Stdio::null())
@@ -519,6 +535,8 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "experts", id, "use", "") => experts::use_expert(app, id, req),
         // Approvals
         ("GET", "approvals", "", "", "") => approvals::list(app),
+        ("GET", "approvals", "always", "", "") => approvals::list_always(app),
+        ("POST", "approvals", "always", "revoke", "") => approvals::revoke_always(app, req),
         ("POST", "approvals", id, "grant", "") => approvals::decide(app, id, true, req),
         ("POST", "approvals", id, "deny", "") => approvals::decide(app, id, false, req),
         // Schedule
@@ -1373,6 +1391,43 @@ mod route_tests {
     /// A delegate step's `tool_calls` entry carries the child run it spawned,
     /// linked from the `AgentCompleted` ledger row; ordinary calls carry null.
     /// pre-link rows (no fields) stay null.
+    /// Only conversation roles render in the detail transcript: a
+    /// persisted System row is not a transcript line, while the
+    /// user and assistant rows both show, labelled by role.
+    #[test]
+    fn run_detail_transcript_skips_system_rows() {
+        let (app, dir) = test_app();
+        let ledger = Ledger::open(&dir.join("ledger.db")).expect("open ledger");
+        for message in [
+            Message::system("be terse"),
+            Message::user("do work"),
+            Message::assistant("done"),
+        ] {
+            ledger
+                .append(&Event::AssistantMessage {
+                    run_id: "run-1".to_string(),
+                    message,
+                })
+                .expect("append AssistantMessage");
+        }
+        drop(ledger);
+        let resp = dispatch(&app, &plain_req("GET", "/api/runs/run-1"));
+        assert_eq!(status_of(&resp), 200, "detail must load");
+        let body = match &resp {
+            Response::Buffered { body, .. } => body.clone(),
+            _ => panic!("expected a buffered response"),
+        };
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        let roles: Vec<&str> = v["transcript"]
+            .as_array()
+            .expect("transcript array")
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn run_detail_transcript_carries_child_run_link() {
         let (app, dir) = test_app();
@@ -1789,6 +1844,45 @@ mod route_tests {
         assert!(
             !raw.contains("token"),
             "status response must not mention token material"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Swarm create validation happens before any agent spawns, so these
+    /// are all 400s: a bad body must never reach the orchestrator, and a
+    /// huge count must be refused before the specs vec is allocated.
+    #[test]
+    fn swarm_create_rejects_bad_bodies_before_spawning() {
+        let (app, dir) = test_app();
+        let post = |body: &str| {
+            let req = json_req("POST", "/api/swarm", body);
+            super::swarm::create(&app, &req)
+        };
+        assert_eq!(
+            status_of(&post(r#"{"task":"search for bugs","subagent_count":0}"#)),
+            400,
+            "count 0 is not a swarm"
+        );
+        assert_eq!(
+            status_of(&post(
+                r#"{"task":"search for bugs","subagent_count":100000000}"#
+            )),
+            400,
+            "an unbounded count must fail before allocation"
+        );
+        assert_eq!(
+            status_of(&post(
+                r#"{"task":"search for bugs","subagent_count":2,"profiles":["nyx","zeus"]}"#
+            )),
+            400,
+            "count mode with profiles contradicts itself; the names must not be silently dropped"
+        );
+        assert_eq!(
+            status_of(&post(
+                r#"{"task":"search for bugs","mode":"profiles","profiles":["nyx"]}"#
+            )),
+            400,
+            "an undeclared profile is refused, never run as a subagent"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

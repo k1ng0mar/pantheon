@@ -79,20 +79,15 @@ impl SubprocessWorker {
 
 /// whether a swarm worker child should carry `--agent <profile>`.
 ///
-/// Profiles-mode agents always run as their declared profile. Count mode's
-/// `"default"` sentinel only passes `--agent` when a profile is actually
-/// declared under that name - otherwise the child would fail closed and every
-/// count-mode swarm would break on installs that predate profiles.
-fn agent_flag_for(data_dir: &Path, profile: &str) -> Option<String> {
-    if profile != "default" {
-        return Some(profile.to_string());
+/// A named profile runs as that profile. Count mode's workers have no
+/// profile, so they get no `--agent` flag at all - the child runs
+/// anonymous. An empty profile string is the only anonymous marker;
+/// there is no made-up profile name.
+fn agent_flag_for(profile: &str) -> Option<String> {
+    if profile.is_empty() {
+        return None;
     }
-    let declared = crate::session_factory::load_config(data_dir)
-        .ok()
-        .flatten()
-        .map(|c| c.agents.contains_key(profile))
-        .unwrap_or(false);
-    declared.then(|| profile.to_string())
+    Some(profile.to_string())
 }
 
 /// argv for a swarm worker child: `pantheon run --taskID <run_id> --say
@@ -146,7 +141,7 @@ impl SubprocessWorker {
                 .map_err(|e| SwarmError::worker(format!("start run: {e}")))?;
             // profile rides in the title for visibility, and is threaded into
             // the child via `--agent` so the subprocess runs under it
-            let mut title = if profile == "default" {
+            let mut title = if profile.is_empty() {
                 format!("swarm {swarm_id} · {agent_name}")
             } else {
                 format!("swarm {swarm_id} · {agent_name} ({profile})")
@@ -164,7 +159,7 @@ impl SubprocessWorker {
         // borrow dance: `spawn_turn_child` takes `&[&str]` with one lifetime,
         // so the slices must outlive the call
         let task_id = run_id.clone();
-        let agent = agent_flag_for(&self.data_dir, profile);
+        let agent = agent_flag_for(profile);
         let args = swarm_child_argv(task_id.as_str(), agent.as_deref(), verdict_tool);
         let pid = spawn_turn_child_with_stdin(&args, task.as_bytes())
             .map_err(|e| SwarmError::worker(format!("spawn turn child: {e}")))?;
@@ -302,14 +297,47 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Fold one run's ledger events into plain-text transcript lines.
+///
+/// `AssistantMessage` is the persisted-message row, not proof of
+/// authorship: a live turn also stores the prompt there with
+/// Role::User, beside the raw `UserMessage`. Label by role and
+/// pair the two prompt rows in ledger order, so the prompt prints
+/// once as `user:` and is never echoed as an assistant line.
+/// Imported runs have only the persisted row; it still prints.
 fn transcript_text(entries: &[pantheon_storage::LedgerEntry]) -> String {
     let mut lines = Vec::new();
+    let mut pending_user: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for entry in entries {
         let line: Option<String> = match &entry.event {
-            Event::UserMessage { text, .. } => Some(format!("user: {text}")),
-            Event::AssistantMessage { message, .. } => {
-                Some(format!("assistant: {}", message.text_with_image_notes()))
+            Event::UserMessage { text, .. } => {
+                *pending_user.entry(text.as_str()).or_default() += 1;
+                Some(format!("user: {text}"))
             }
+            Event::AssistantMessage { message, .. } => match message.role {
+                pantheon_api::message::Role::Assistant => {
+                    Some(format!("assistant: {}", message.text_with_image_notes()))
+                }
+                pantheon_api::message::Role::User => {
+                    let paired = pending_user
+                        .get_mut(message.content.as_str())
+                        .is_some_and(|n| {
+                            if *n > 0 {
+                                *n -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if paired {
+                        None
+                    } else {
+                        Some(format!("user: {}", message.text_with_image_notes()))
+                    }
+                }
+                // System/tool rows are not transcript lines; tool
+                // results print via ToolMessage below.
+                _ => None,
+            },
             Event::ToolMessage { message, .. } => {
                 Some(format!("tool: {}", message.text_with_image_notes()))
             }
@@ -397,11 +425,28 @@ pub fn orchestrator_for(data_dir: &Path) -> Arc<SwarmOrchestrator> {
     let worker = Arc::new(SubprocessWorker::new(data_dir.to_path_buf()));
     let judge: Option<Arc<dyn JudgeTransport>> =
         judge_transport_for(data_dir).map(|t| Arc::new(t) as Arc<dyn JudgeTransport>);
-    Arc::new(SwarmOrchestrator::with_data_dir(
-        data_dir.to_path_buf(),
-        worker,
-        judge,
-    ))
+    let orch = SwarmOrchestrator::with_data_dir(data_dir.to_path_buf(), worker, judge);
+    let names = crate::session_factory::load_config(data_dir)
+        .ok()
+        .flatten()
+        .map(|c| c.agents.into_keys().collect::<Vec<_>>())
+        .unwrap_or_default();
+    orch.set_declared_profiles(names);
+    Arc::new(orch)
+}
+
+/// Refresh the runtime's declared-profile registry from config, so the
+/// hard error on a named-but-undeclared profile holds at the runtime
+/// spawn paths (create/resume/retry), not only at this HTTP edge, and
+/// tracks config edits made while the dashboard runs. No config = no
+/// declared profiles: named profiles refuse, count mode still runs.
+pub(crate) fn refresh_declared_profiles(app: &App) {
+    let names = crate::session_factory::load_config(&app.data_dir)
+        .ok()
+        .flatten()
+        .map(|c| c.agents.into_keys().collect::<Vec<_>>())
+        .unwrap_or_default();
+    app.swarm.set_declared_profiles(names);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,11 +463,12 @@ fn status_json(view: &SwarmStatusView) -> serde_json::Value {
 
 /// `POST /api/swarm`: create a swarm - body
 /// `{"task": "...", "mode": "count"|"profiles", "subagent_count": 4,
-///   "profiles": ["nyx"], "judge": true}`.
+///   "profiles": ["nyx", "zeus"], "judge": true}`.
 /// `mode` defaults to `"count"`; `subagent_count` 1..=8 defaults to 4
 /// (legacy `"agents"` integer is accepted as an alias); `profiles` mode
 /// needs 1..=8 names that exist in the config's `[agents]` table;
-/// `judge` defaults to true.
+/// `judge` defaults to true. Count mode runs anonymous subagents: no
+/// profile is invented for them, so children spawn with no `--agent` flag.
 pub fn create(app: &App, req: &Request) -> Response {
     let body = match body_json(req) {
         Ok(b) => b,
@@ -454,7 +500,8 @@ pub fn create(app: &App, req: &Request) -> Response {
             return bad_json("field \"profiles\" must be 1..=8 profile names");
         }
         // every named profile must be declared - never silently run one that
-        // doesn't exist
+        // doesn't exist. Subagents are what you get when no profiles are
+        // given (count mode), not a fallback for a misspelled name.
         let cfg = crate::session_factory::load_config(&app.data_dir)
             .ok()
             .flatten();
@@ -476,6 +523,19 @@ pub fn create(app: &App, req: &Request) -> Response {
         }
         specs
     } else {
+        // Profiles given with count mode contradict it: subagents are
+        // what you get when no profiles are given, not a silent drop
+        // for names that were spelled out.
+        if let Some(arr) = body.get("profiles").and_then(|v| v.as_array()) {
+            if arr
+                .iter()
+                .any(|v| !v.as_str().map(str::trim).unwrap_or("").is_empty())
+            {
+                return bad_json(
+                    "mode is \"count\" but \"profiles\" was given; use mode \"profiles\" or drop the profiles",
+                );
+            }
+        }
         let count = match body.get("subagent_count").or_else(|| body.get("agents")) {
             None => DEFAULT_AGENTS,
             Some(v) => match v.as_u64() {
@@ -483,13 +543,20 @@ pub fn create(app: &App, req: &Request) -> Response {
                 None => return bad_json("field \"subagent_count\" must be an integer"),
             },
         };
+        // Range-check before allocating: the specs are built from the
+        // count, so an unbounded count would materialize the whole vec
+        // before the runtime's own 1..=8 check ever ran.
+        if count == 0 || count > 8 {
+            return bad_json("field \"subagent_count\" must be 1..=8");
+        }
         (1..=count)
             .map(|i| pantheon_runtime::swarm_exec::AgentSpec {
                 name: format!("subagent-{i}"),
-                profile: "default".to_string(),
+                profile: String::new(),
             })
             .collect()
     };
+    refresh_declared_profiles(app);
     match app.swarm.create_with_specs(task, specs, judge) {
         Ok(created) => {
             let names: Vec<&str> = created
@@ -591,6 +658,7 @@ pub fn transcript(app: &App, req: &Request) -> Response {
 /// `POST /api/swarm/<id>/retry`: start a new round on an incomplete swarm,
 /// or resume an interrupted one (crashed mid-run) from its ledger transcripts.
 pub fn retry(app: &App, id: &str, _req: &Request) -> Response {
+    refresh_declared_profiles(app);
     match app.swarm.retry(id) {
         Ok(view) => json_ok(serde_json::json!({
             "swarm_id": id,
@@ -604,3 +672,113 @@ pub fn retry(app: &App, id: &str, _req: &Request) -> Response {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The prompt is recorded twice on a live turn (raw UserMessage +
+    /// persisted Role::User row); the transcript prints it once, as
+    /// user - never echoed as an assistant line. An imported run's
+    /// persisted-only user row still prints.
+    #[test]
+    fn transcript_text_never_echoes_the_prompt_as_assistant() {
+        use pantheon_api::message::Message;
+        let entry = |id: i64, event: Event| pantheon_storage::LedgerEntry {
+            id,
+            run_id: "run-1".to_string(),
+            seq: id,
+            run_seq: id,
+            version: 1,
+            ts_ms: id,
+            event,
+        };
+        let live = vec![
+            entry(
+                1,
+                Event::UserMessage {
+                    run_id: "run-1".to_string(),
+                    text: "do work".to_string(),
+                },
+            ),
+            entry(
+                2,
+                Event::AssistantMessage {
+                    run_id: "run-1".to_string(),
+                    message: Message::user("do work"),
+                },
+            ),
+            entry(
+                3,
+                Event::AssistantMessage {
+                    run_id: "run-1".to_string(),
+                    message: Message::assistant("done"),
+                },
+            ),
+        ];
+        assert_eq!(transcript_text(&live), "user: do work\nassistant: done");
+        let imported = vec![entry(
+            1,
+            Event::AssistantMessage {
+                run_id: "run-1".to_string(),
+                message: Message::user("old prompt"),
+            },
+        )];
+        assert_eq!(transcript_text(&imported), "user: old prompt");
+    }
+
+    /// Anonymous subagents carry no `--agent` flag: the child runs
+    /// anonymous instead of failing on a profile that was never declared.
+    #[test]
+    fn anonymous_swarm_child_gets_no_agent_flag() {
+        assert_eq!(agent_flag_for(""), None);
+        let argv = swarm_child_argv("run-1", None, false);
+        assert!(
+            !argv.contains(&"--agent"),
+            "anonymous child argv must not name a profile: {argv:?}"
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "run",
+                "--taskID",
+                "run-1",
+                "--say",
+                "-",
+                "--deliver",
+                "session"
+            ]
+        );
+    }
+
+    /// A named profile runs as that profile. Declaration is checked at
+    /// swarm creation (`create` refuses an undeclared name with a 400),
+    /// so by the time a worker spawns a child the name is already known
+    /// good - the flag does not re-check the config here. An undeclared
+    /// name never reaches a worker: subagents are what you get when no
+    /// profiles are given (count mode), not a fallback for a misspelled
+    /// name.
+    #[test]
+    fn declared_profile_swarm_child_gets_its_agent_flag() {
+        assert_eq!(
+            agent_flag_for("nyx"),
+            Some("nyx".to_string()),
+            "a named profile keeps its flag"
+        );
+        let argv = swarm_child_argv("run-1", Some("nyx"), false);
+        assert_eq!(
+            argv,
+            vec![
+                "run",
+                "--taskID",
+                "run-1",
+                "--say",
+                "-",
+                "--agent",
+                "nyx",
+                "--deliver",
+                "session"
+            ]
+        );
+    }
+}

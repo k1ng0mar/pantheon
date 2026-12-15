@@ -291,6 +291,17 @@ pub fn open_maintenance_session(data_dir: &Path) -> Result<Session, String> {
     // the live `[budget]` section too, so `delegate` turns spawned from
     // maintenance sessions resolve the delegation knobs exactly as configured
     session.set_budget_section(cfg_ref.and_then(|c| c.budget.clone()).unwrap_or_default());
+    // `[egress]`/`[admin]` install, same as the TUI entrypoint: a
+    // dashboard-created session must not run unrestricted when the
+    // operator configured restrictions.
+    pantheon_providers::http::install_policies_from_config(cfg_ref.unwrap_or(&Config::default()));
+    if let Some(cfg) = cfg_ref {
+        session.set_swarm_section(cfg.swarm_section());
+        pantheon_api::config::set_limits(cfg.limits.clone());
+        if let Some(rt) = &cfg.runtime {
+            pantheon_runtime::capacity::configure_turn_queue_wait(rt.turn_queue_wait_secs);
+        }
+    }
     // configured token cap kept apart from the live budget, so `/tokens off`
     // falls back to it instead of forgetting it
     session.set_budget_max_tokens(configured_max_tokens(cfg_ref));

@@ -103,6 +103,15 @@ async function download(path, filename) {
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
+/* Head-and-tail truncation for approval arguments: the destructive part
+   of a long command lives at the end, so middle-ellipsis by CSS alone
+   hides exactly what the operator must see (audit C6). */
+function headTail(s, max) {
+  s = String(s == null ? "" : s);
+  if (s.length <= max) return s;
+  const head = Math.ceil(max * 0.6), tail = max - head - 3;
+  return s.slice(0, head) + " … " + s.slice(-tail);
+}
 /* Scheme allowlist for URLs that become href attributes. esc() makes a
    URL attribute-safe, but it cannot stop `javascript:alert(1)` - that
    payload needs no metacharacters and executes on click. Mirrors the
@@ -169,7 +178,7 @@ function linkCardHtml(p) {
 }
 function fmtNum(n) {
   if (n == null) return " - ";
-  return Number(n).toLocaleString("en-US");
+  return Number(n).toLocaleString(undefined);
 }
 function fmtCost(n) {
   if (n == null) return " - ";
@@ -475,10 +484,10 @@ renderers.overview = async function () {
       "<tr><td><span class='agent-id'><span class='agent-avatar'>" + esc((a.tool || "?").charAt(0).toUpperCase()) + "</span>" +
       "<span><span class='agent-name'>" + esc(a.tool) + "</span><br>" +
       "<span class='agent-sub'>" + esc(a.run_id.slice(0, 12)) + "</span></span></span></td>" +
-      "<td class='mono' style='max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(a.args) + "</td>" +
-      "<td><span class='btn-row'><button class='btn small' data-grant='" + esc(a.id) + "'>Grant</button>" +
-      "<button class='btn small' data-always='" + esc(a.id) + "'>Always</button>" +
-      "<button class='btn small danger' data-deny='" + esc(a.id) + "'>Deny</button></span></td></tr>"
+      "<td class='mono' style='max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(headTail(a.args, 90)) + "</td>" +
+      "<td><span class='btn-row'><button class='btn small danger' data-deny='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Deny</button>" +
+      "<button class='btn small' data-grant='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Approve</button>" +
+      "<button class='btn small' data-always='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Always allow</button></span></td></tr>"
     ).join("");
     $("#ov-approvals").innerHTML = approvals
       ? '<div class="card-body flush"><table class="agent-table"><thead><tr><th>Tool</th><th>Arguments</th><th></th></tr></thead><tbody>' +
@@ -1216,19 +1225,19 @@ function wireApprovalButtons(root) {
       const id = b.dataset.grant || b.dataset.deny || b.dataset.always;
       const granted = always || !!b.dataset.grant;
       const ok = await confirmDialog({
-        title: (always ? "Always grant" : granted ? "Grant" : "Deny") + " approval?",
-        body: '<p class="m-sub mono">' + esc(id) + "</p>" +
+        title: (always ? "Always allow" : granted ? "Approve" : "Deny") + " approval?",
+        body: '<p class="m-sub mono">' + esc(b.dataset.label || id) + "</p>" +
           (always
-            ? "<p>This call is granted, and the same tool call with the same arguments stops asking from now on. A different call with different arguments still asks.</p>"
+            ? "<p>This call is granted, and the same tool call with the same arguments stops asking in this workspace for 90 days. A different call, different arguments, or a different workspace still asks.</p>"
             : ""),
-        confirmLabel: always ? "Always grant" : granted ? "Grant" : "Deny",
+        confirmLabel: always ? "Always allow" : granted ? "Approve" : "Deny",
         danger: !granted,
       });
       if (!ok) return;
       try {
         await api("POST", "/api/approvals/" + encodeURIComponent(id) + (granted ? "/grant" : "/deny"),
           always ? { choice: "always" } : undefined);
-        toast(always ? "Granted, always" : granted ? "Granted" : "Denied", "ok");
+        toast(always ? "Always allowed" : granted ? "Approved" : "Denied", "ok");
         renderers[state.route]();
         refreshStatus();
       } catch (e) { toast("Decision failed: " + e.message, "err"); }
@@ -1240,26 +1249,45 @@ renderers.approvals = async function () {
   setView(viewHead("Approvals", "pending across all runs") + loading("approvals"));
   try {
     const data = await api("GET", "/api/approvals");
+    const always = (await api("GET", "/api/approvals/always")).always || [];
     state.pendingApprovals = data.approvals.length;
     updateBadges();
+    // Stored "always" answers: workspace-bound, 90-day expiry, revocable
+    // here. Revocation takes effect on the next call.
+    const alwaysHtml = always.length
+      ? '<div class="panel"><div class="panel-head">Always granted</div><div class="panel-body flush"><table class="grid"><thead><tr>' +
+        "<th>Tool</th><th>Arguments (redacted)</th><th>Workspace</th><th></th></tr></thead><tbody>" +
+        always.map((a) =>
+          "<tr><td class='mono'>" + esc(a.tool) + "</td>" +
+          "<td class='mono' title='" + esc(a.args) + "'>" + esc(headTail(a.args, 120)) + "</td>" +
+          "<td class='mono'>" + esc(a.workspace || "(legacy, inactive)") + "</td>" +
+          "<td><button class='btn small danger' data-revoke-always='" + esc(a.id) + "'>Revoke</button></td></tr>"
+        ).join("") + "</tbody></table></div></div>"
+      : "";
     if (!data.approvals.length) {
       setView(viewHead("Approvals", "pending across all runs") +
-        emptyState("Nothing waiting", "Approval requests from running agents land here."));
-      return;
+        emptyState("Nothing waiting", "Approval requests from running agents land here.") + alwaysHtml);
+    } else {
+      setView(viewHead("Approvals", data.approvals.length + " pending") +
+        '<div class="panel"><div class="panel-body flush"><table class="grid"><thead><tr>' +
+        "<th>Run</th><th>Tool</th><th>Call</th><th>Arguments (redacted)</th><th></th></tr></thead><tbody>" +
+        data.approvals.map((a) =>
+          "<tr><td><a class='mono' href='#/runs/" + encodeURIComponent(a.run_id) + "'>" + esc(a.run_id.slice(0, 12)) + "</a>" +
+          (a.run_title ? "<div class='view-sub'>" + esc(a.run_title) + "</div>" : "") + "</td>" +
+          "<td class='mono'>" + esc(a.tool) + "</td><td class='mono'>" + esc(a.call_id) + "</td>" +
+          "<td class='mono' style='max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(headTail(a.args, 160)) + "</td>" +
+          "<td><span class='btn-row'><button class='btn small danger' data-deny='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Deny</button>" +
+          "<button class='btn small' data-grant='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Approve</button>" +
+          "<button class='btn small' data-always='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Always allow</button></span></td></tr>"
+        ).join("") + "</tbody></table></div></div>" + alwaysHtml);
+      wireApprovalButtons();
     }
-    setView(viewHead("Approvals", data.approvals.length + " pending") +
-      '<div class="panel"><div class="panel-body flush"><table class="grid"><thead><tr>' +
-      "<th>Run</th><th>Tool</th><th>Call</th><th>Arguments (redacted)</th><th></th></tr></thead><tbody>" +
-      data.approvals.map((a) =>
-        "<tr><td><a class='mono' href='#/runs/" + encodeURIComponent(a.run_id) + "'>" + esc(a.run_id.slice(0, 12)) + "</a>" +
-        (a.run_title ? "<div class='view-sub'>" + esc(a.run_title) + "</div>" : "") + "</td>" +
-        "<td class='mono'>" + esc(a.tool) + "</td><td class='mono'>" + esc(a.call_id) + "</td>" +
-        "<td class='mono' style='max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(a.args) + "</td>" +
-        "<td><span class='btn-row'><button class='btn small' data-grant='" + esc(a.id) + "'>Grant</button>" +
-        "<button class='btn small' data-always='" + esc(a.id) + "'>Always</button>" +
-        "<button class='btn small danger' data-deny='" + esc(a.id) + "'>Deny</button></span></td></tr>"
-      ).join("") + "</tbody></table></div></div>");
-    wireApprovalButtons();
+    document.querySelectorAll("[data-revoke-always]").forEach((b) => {
+      b.onclick = async () => {
+        await api("POST", "/api/approvals/always/revoke", { id: b.dataset.revokeAlways });
+        renderers.approvals();
+      };
+    });
   } catch (e) {
     setView(viewHead("Approvals", "") + errorState(e.message, true));
     $("[data-retry]").onclick = () => renderers.approvals();
@@ -1570,12 +1598,12 @@ renderers.stats = async function () {
 renderers.memory = async function () {
   setView(viewHead("Memory", "agent-layer records with provenance") +
     '<div class="toolbar"><input id="mq" class="input" placeholder="search keys and values" style="width:220px" aria-label="search memory">' +
-    '<input id="mns" class="input mono" style="width:140px" value="nyx" aria-label="namespace">' +
+    '<input id="mns" class="input mono" style="width:140px" value="anonymous" aria-label="namespace">' +
     '<button class="btn" id="mgo">Search</button></div><div id="mbody">' + loading("memory") + "</div>");
   const load = async () => {
     $("#mbody").innerHTML = loading("memory");
     try {
-      const q = $("#mq").value.trim(), ns = $("#mns").value.trim() || "nyx";
+      const q = $("#mq").value.trim(), ns = $("#mns").value.trim() || "anonymous";
       let path = "/api/memory?limit=200&namespace=" + encodeURIComponent(ns);
       if (q) path += "&q=" + encodeURIComponent(q);
       const data = await api("GET", path);
