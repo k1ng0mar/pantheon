@@ -1865,6 +1865,10 @@ pub mod mcp_boot {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
+                    // Declarations carry no network declaration, so a
+                    // declared stdio server spawns offline until the
+                    // operator moves it into config with `network = true`.
+                    network: false,
                 });
             }
         }
@@ -1978,7 +1982,12 @@ pub mod mcp_boot {
         let cfg = McpServerConfig::new(&spec.name, command)
             .with_args(spec.args.clone())
             .with_env(env)
-            .with_timeout(timeout);
+            .with_timeout(timeout)
+            // Probe under the same declared shape a session spawns: a
+            // launcher that declared `network = true` must not read as
+            // unhealthy for being probed offline.
+            .with_writable(spec.writable)
+            .with_network(spec.network);
         // The probe spawns the server the way a session would: through the capability
         // gate and its sandbox profile. Skipping both runs configured servers
         // unsandboxed on the host (audit SEC-15). The policy only grants McpEnable;

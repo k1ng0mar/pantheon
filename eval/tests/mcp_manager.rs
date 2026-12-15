@@ -42,7 +42,21 @@ fn spec(name: &str, log: Option<&Path>) -> McpServerSpec {
         scopes: Vec::new(),
         client_id: None,
         writable: false,
+        network: false,
     }
+}
+
+/// Stdio spawns are sandboxed even with no policy configured; a host
+/// that cannot build the boundary fails closed by design, so tests
+/// that need a live fake server skip there instead of failing.
+fn boundary_or_skip() -> bool {
+    if pantheon_exec::sandbox::boundary_available(
+        pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+    ) {
+        return true;
+    }
+    eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
+    false
 }
 
 fn scope() -> tempfile::TempDir {
@@ -84,6 +98,9 @@ fn unapproved_server_never_launches() {
 
 #[test]
 fn approve_then_register_and_invoke() {
+    if !boundary_or_skip() {
+        return;
+    }
     let tmp = scope();
     let m = manager(tmp.path(), vec![spec("fake", None)]);
 
@@ -119,6 +136,9 @@ fn approve_then_register_and_invoke() {
 
 #[test]
 fn version_change_alone_does_not_invalidate_approval() {
+    if !boundary_or_skip() {
+        return;
+    }
     // The MCP gate is hash-only since the decisions round: the version
     // is self-reported and display-only, so a version bump with
     // identical content does not lapse consent. Content change still
@@ -148,6 +168,9 @@ fn version_change_alone_does_not_invalidate_approval() {
 
 #[test]
 fn content_change_invalidates_approval() {
+    if !boundary_or_skip() {
+        return;
+    }
     let tmp = scope();
     let m = manager(tmp.path(), vec![spec("fake", None)]);
     let rec = m.approve_server("fake").expect("approve");
@@ -170,6 +193,9 @@ fn content_change_invalidates_approval() {
 
 #[test]
 fn tool_names_are_namespaced_and_sanitized() {
+    if !boundary_or_skip() {
+        return;
+    }
     let tmp = scope();
     let m = manager(
         tmp.path(),
@@ -213,6 +239,9 @@ fn tool_names_are_namespaced_and_sanitized() {
 /// the call goes through on the live connection.)
 #[test]
 fn revoked_approval_blocks_call_tool_on_live_connection() {
+    if !boundary_or_skip() {
+        return;
+    }
     let tmp = scope();
     let m = manager(tmp.path(), vec![spec("fake", None)]);
     m.approve_server("fake").expect("approve");
@@ -251,6 +280,9 @@ fn revoked_approval_blocks_call_tool_on_live_connection() {
 /// per-call gate must not break the normal call flow.
 #[test]
 fn approved_unchanged_server_call_still_proceeds() {
+    if !boundary_or_skip() {
+        return;
+    }
     let tmp = scope();
     let m = manager(tmp.path(), vec![spec("fake", None)]);
     m.approve_server("fake").expect("approve");
@@ -294,6 +326,7 @@ fn launcher_pin_bump_lapses_approval() {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
+            network: false,
         }
     }
     let tmp = scope();

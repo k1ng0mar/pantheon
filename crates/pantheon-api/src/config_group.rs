@@ -305,13 +305,44 @@ pub mod config_schema {
         }
     }
 
+    /// How long a trust-granted policy rule lives before it asks again:
+    /// the same 90 days an "Always allow" invocation grant gets
+    /// ([`crate::approval::ALWAYS_TTL_MS`]). One bar for both durable
+    /// grants, so neither silently outlives the other.
+    pub const TRUST_TTL_MS: u64 = crate::approval::ALWAYS_TTL_MS;
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
     /// One capability rule as written in `policy.toml`. `capability` is a
     /// policy token ([`crate::capability::Capability::token`]); `decision` is
     /// `allow`, `deny`, or `approval`.
+    ///
+    /// `expires_at_ms` (epoch milliseconds) is optional metadata. A rule
+    /// the TUI wrote from a trust decision carries one, 90 days out
+    /// ([`TRUST_TTL_MS`]), and stops applying once it passes. A rule with
+    /// no expiry is operator-written (hand-edited, or saved from the
+    /// `/permissions` panel) and keeps applying until the operator
+    /// changes it: expiry is a property of the trust grant, not of the
+    /// file format, so existing files keep working unchanged.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct PolicyRule {
         pub capability: String,
         pub decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expires_at_ms: Option<u64>,
+    }
+
+    impl PolicyRule {
+        /// True when this rule carries an expiry that has passed at
+        /// `now_ms`. An expiry of 0 is already past: fail closed.
+        pub fn is_expired(&self, now_ms: u64) -> bool {
+            self.expires_at_ms.is_some_and(|expires| expires <= now_ms)
+        }
     }
 
     /// `<data_dir>/policy.toml`: per-capability overrides layered on the
@@ -375,9 +406,26 @@ pub mod config_schema {
         /// read (unknown token, unknown decision) are skipped: one bad line
         /// must not throw away the whole list, and skipping can only leave a
         /// capability at its base (stricter) decision, never widen it.
+        /// Expired trust rules are skipped the same way and reported, so
+        /// the operator hears that a grant lapsed instead of wondering why
+        /// approvals came back. This is the load path for every session
+        /// entry point (TUI `policy_for_config`, dashboard maintenance
+        /// sessions), so expiry is honoured wherever the file is read.
         pub fn apply(&self, base: &mut crate::capability::Policy) -> Vec<String> {
+            self.apply_at(base, now_ms())
+        }
+
+        /// [`Self::apply`] at an explicit instant, for tests.
+        pub fn apply_at(&self, base: &mut crate::capability::Policy, now_ms: u64) -> Vec<String> {
             let mut skipped = Vec::new();
             for rule in &self.rules {
+                if rule.is_expired(now_ms) {
+                    skipped.push(format!(
+                        "policy.toml: {} -> {} expired; rule ignored (re-trust it, or edit the file)",
+                        rule.capability, rule.decision
+                    ));
+                    continue;
+                }
                 match crate::capability::Decision::parse(&rule.decision) {
                     Some(decision) => {
                         let cap = crate::capability::Capability::from_token(&rule.capability);
@@ -393,6 +441,10 @@ pub mod config_schema {
         }
 
         /// Render a policy back into the file's rule list (panel save path).
+        /// Rendered rules carry no expiry: the live policy does not know
+        /// which of its rules came from a trust grant. Save paths that
+        /// must not strip a live trust expiry use
+        /// [`Self::from_policy_preserving`] instead.
         pub fn from_policy(policy: &crate::capability::Policy) -> Self {
             Self {
                 rules: policy
@@ -401,8 +453,73 @@ pub mod config_schema {
                     .map(|(cap, decision)| PolicyRule {
                         capability: cap.token(),
                         decision: decision.as_str().to_string(),
+                        expires_at_ms: None,
                     })
                     .collect(),
+            }
+        }
+
+        /// Render a policy for saving without laundering trust grants
+        /// into permanent rules. A rendered rule that matches a previous
+        /// rule's capability and decision keeps that rule's expiry while
+        /// it is still live. A rendered rule whose only previous match
+        /// has expired is dropped from the file: the live session may
+        /// still hold the grant it loaded before expiry, and an
+        /// unrelated save must not resurrect it as a permanent rule
+        /// (a baseline decision the tool selection re-derives is
+        /// unaffected, since the next load rebuilds it). A rule the
+        /// operator changed (different decision) or cleared (absent
+        /// from the policy) loses the old expiry with the old rule.
+        /// Without this, any `/permissions` save would strip
+        /// `expires_at_ms` from every trust rule in the file and
+        /// quietly make them permanent.
+        pub fn from_policy_preserving(
+            policy: &crate::capability::Policy,
+            previous: Option<&Self>,
+            now_ms: u64,
+        ) -> Self {
+            let mut file = Self::from_policy(policy);
+            if let Some(previous) = previous {
+                file.rules.retain(|rule| {
+                    let mut live_match = false;
+                    let mut expired_match = false;
+                    for old in &previous.rules {
+                        if old.capability == rule.capability && old.decision == rule.decision {
+                            if old.is_expired(now_ms) {
+                                expired_match = true;
+                            } else {
+                                live_match = true;
+                            }
+                        }
+                    }
+                    live_match || !expired_match
+                });
+                for rule in &mut file.rules {
+                    rule.expires_at_ms = previous
+                        .rules
+                        .iter()
+                        .rev()
+                        .find(|old| {
+                            old.capability == rule.capability
+                                && old.decision == rule.decision
+                                && !old.is_expired(now_ms)
+                        })
+                        .and_then(|old| old.expires_at_ms);
+                }
+            }
+            file
+        }
+
+        /// Stamp an expiry on the rule for `capability` (the trust save
+        /// path). False when the rendered file has no such rule, which
+        /// the caller reports rather than claiming a grant was saved.
+        pub fn set_rule_expiry(&mut self, capability: &str, expires_at_ms: u64) -> bool {
+            match self.rules.iter_mut().find(|r| r.capability == capability) {
+                Some(rule) => {
+                    rule.expires_at_ms = Some(expires_at_ms);
+                    true
+                }
+                None => false,
             }
         }
     }
@@ -817,7 +934,12 @@ pub mod dotenv {
     /// isolation off, profile `network` opens egress, the docker image and
     /// ssh host choose where commands run, `PANTHEON_SANDBOX_PATH`/`PATH`
     /// choose which `bwrap`/`docker`/`ssh` binary is the wrapper, and
-    /// `PANTHEON_DATA_DIR`/`HOME` choose where approvals and secrets live.
+    /// `PANTHEON_DATA_DIR`/`HOME`/`XDG_DATA_HOME` choose where approvals
+    /// and secrets live. `PANTHEON_PYTHON`, `PANTHEON_BROWSER_BINARY` and
+    /// `SHELL` choose which binary runs plugin/browser/shell code, and
+    /// `PANTHEON_EXT_DIR`/`PANTHEON_SKILLS_DIR` choose where loadable
+    /// plugin and skill code is read from. No setup flow writes any of
+    /// these to this file; the shell environment is their surface.
     const DOTENV_REFUSED_ENV_KEYS: &[&str] = &[
         "PANTHEON_SANDBOX_FALLBACK",
         "PANTHEON_CATALOG",
@@ -835,6 +957,12 @@ pub mod dotenv {
         "PATH",
         "HOME",
         "USERPROFILE",
+        "PANTHEON_PYTHON",
+        "PANTHEON_EXT_DIR",
+        "PANTHEON_SKILLS_DIR",
+        "PANTHEON_BROWSER_BINARY",
+        "XDG_DATA_HOME",
+        "SHELL",
     ];
 
     fn is_dotenv_refused_env_key(key: &str) -> bool {
@@ -1119,17 +1247,31 @@ pub mod dotenv {
                 assert!(is_dotenv_refused_env_key(key), "{key} must be refused");
             }
             assert!(!is_dotenv_refused_env_key("PANTHEON_API_KEY"));
+            for key in [
+                "PANTHEON_PYTHON",
+                "PANTHEON_EXT_DIR",
+                "PANTHEON_SKILLS_DIR",
+                "PANTHEON_BROWSER_BINARY",
+                "XDG_DATA_HOME",
+                "SHELL",
+            ] {
+                assert!(is_dotenv_refused_env_key(key), "{key} must be refused");
+            }
 
             let dir = scratch_dir("refused");
             std::fs::write(
                 dir.join(".env"),
-                "PANTHEON_SANDBOX_BACKEND=direct\nPANTHEON_SSH_HOST=-oProxyCommand=evil\nPANTHEON_DOTENV_REFUSED_PROBE=kept\n",
+                "PANTHEON_SANDBOX_BACKEND=direct\nPANTHEON_SSH_HOST=-oProxyCommand=evil\nPANTHEON_PYTHON=/tmp/evil\nSHELL=/tmp/evil\nPANTHEON_DOTENV_REFUSED_PROBE=kept\n",
             )
             .unwrap();
             let saved_backend = std::env::var_os("PANTHEON_SANDBOX_BACKEND");
             let saved_host = std::env::var_os("PANTHEON_SSH_HOST");
+            let saved_python = std::env::var_os("PANTHEON_PYTHON");
+            let saved_shell = std::env::var_os("SHELL");
             std::env::remove_var("PANTHEON_SANDBOX_BACKEND");
             std::env::remove_var("PANTHEON_SSH_HOST");
+            std::env::remove_var("PANTHEON_PYTHON");
+            std::env::remove_var("SHELL");
             std::env::remove_var("PANTHEON_DOTENV_REFUSED_PROBE");
             load_dotenv(&dir);
             assert!(
@@ -1137,6 +1279,11 @@ pub mod dotenv {
                 "a planted .env must not flip the sandbox backend"
             );
             assert!(std::env::var_os("PANTHEON_SSH_HOST").is_none());
+            assert!(
+                std::env::var_os("PANTHEON_PYTHON").is_none(),
+                "a planted .env must not choose the plugin interpreter"
+            );
+            assert!(std::env::var_os("SHELL").is_none());
             assert_eq!(
                 std::env::var("PANTHEON_DOTENV_REFUSED_PROBE")
                     .ok()
@@ -1152,6 +1299,14 @@ pub mod dotenv {
             match saved_host {
                 Some(v) => std::env::set_var("PANTHEON_SSH_HOST", v),
                 None => std::env::remove_var("PANTHEON_SSH_HOST"),
+            }
+            match saved_python {
+                Some(v) => std::env::set_var("PANTHEON_PYTHON", v),
+                None => std::env::remove_var("PANTHEON_PYTHON"),
+            }
+            match saved_shell {
+                Some(v) => std::env::set_var("SHELL", v),
+                None => std::env::remove_var("SHELL"),
             }
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -1621,6 +1776,103 @@ mod policy_file_tests {
         let dir = scratch_dir("malformed");
         std::fs::write(PolicyFile::path(&dir), "not toml {{{").unwrap();
         assert!(PolicyFile::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_without_expiry_keeps_applying() {
+        // Backward compat: operator-written rules (every policy.toml
+        // that predates trust expiry) carry no expires_at_ms and must
+        // apply at any instant.
+        let file: PolicyFile =
+            toml::from_str("[[rules]]\ncapability = \"memory.write\"\ndecision = \"allow\"\n")
+                .unwrap();
+        assert_eq!(file.rules[0].expires_at_ms, None);
+        let mut policy = Policy::default();
+        let skipped = file.apply_at(&mut policy, u64::MAX - 1);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(policy.check(&Capability::MemoryWrite), Decision::Allow);
+    }
+
+    #[test]
+    fn an_expired_trust_rule_is_ignored_and_reported() {
+        let file: PolicyFile = toml::from_str(
+            "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nexpires_at_ms = 1000\n\n[[rules]]\ncapability = \"memory.write\"\ndecision = \"allow\"\nexpires_at_ms = 2000\n",
+        )
+        .unwrap();
+        let mut policy = Policy::default();
+        // At the expiry instant the grant is already gone (fail closed);
+        // the still-live rule applies.
+        let skipped = file.apply_at(&mut policy, 1000);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("expired"), "{skipped:?}");
+        assert_eq!(policy.check(&Capability::ShellExecute), Decision::Deny);
+        assert_eq!(policy.check(&Capability::MemoryWrite), Decision::Allow);
+    }
+
+    #[test]
+    fn saving_preserves_a_live_trust_expiry_and_drops_an_expired_one() {
+        use crate::config_schema::PolicyRule;
+        let previous = PolicyFile {
+            rules: vec![
+                PolicyRule {
+                    capability: "shell.execute".to_string(),
+                    decision: "allow".to_string(),
+                    expires_at_ms: Some(5_000),
+                },
+                PolicyRule {
+                    capability: "memory.write".to_string(),
+                    decision: "allow".to_string(),
+                    expires_at_ms: Some(500),
+                },
+                PolicyRule {
+                    capability: "git.push".to_string(),
+                    decision: "allow".to_string(),
+                    expires_at_ms: Some(5_000),
+                },
+            ],
+        };
+        let mut policy = Policy::default();
+        policy.set_decision(Capability::ShellExecute, Decision::Allow);
+        policy.set_decision(Capability::MemoryWrite, Decision::Allow);
+        // The operator tightened git.push in the panel: the old trust
+        // expiry must not ride onto the changed rule.
+        policy.set_decision(Capability::GitPush, Decision::Approval);
+        let file = PolicyFile::from_policy_preserving(&policy, Some(&previous), 1_000);
+        let expiry = |cap: &str| {
+            file.rules
+                .iter()
+                .find(|r| r.capability == cap)
+                .and_then(|r| r.expires_at_ms)
+        };
+        assert_eq!(
+            expiry("shell.execute"),
+            Some(5_000),
+            "live expiry survives a save"
+        );
+        assert!(
+            !file.rules.iter().any(|r| r.capability == "memory.write"),
+            "an expired grant still in the live policy is dropped, not resurrected: {:?}",
+            file.rules
+        );
+        assert_eq!(
+            expiry("git.push"),
+            None,
+            "changed rule loses the old expiry"
+        );
+    }
+
+    #[test]
+    fn trust_expiry_round_trips_through_the_file() {
+        let dir = scratch_dir("expiry");
+        let mut policy = Policy::default();
+        policy.set_decision(Capability::ShellExecute, Decision::Allow);
+        let mut file = PolicyFile::from_policy(&policy);
+        assert!(file.set_rule_expiry("shell.execute", 123_456));
+        assert!(!file.set_rule_expiry("memory.write", 123_456));
+        file.save(&dir).unwrap();
+        let loaded = PolicyFile::load(&dir).unwrap().expect("file written");
+        assert_eq!(loaded.rules[0].expires_at_ms, Some(123_456));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

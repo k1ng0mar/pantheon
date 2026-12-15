@@ -2859,6 +2859,10 @@ pub mod skills {
             let offline = crate::skill_exec::skill_exec_profile(&exec, false);
             assert!(!offline.network, "network must be off unless requested");
             assert!(
+                !offline.allow_env_fallback,
+                "PANTHEON_SANDBOX_FALLBACK must not un-sandbox skill code"
+            );
+            assert!(
                 !offline.hidden_paths.is_empty(),
                 "the data dir and credential paths must be masked"
             );
@@ -3949,6 +3953,9 @@ pub mod skill_exec {
     pub fn skill_exec_profile(exec: &SkillExec, network: bool) -> SandboxProfile {
         let mut p = SandboxProfile::from(SandboxLevel::High);
         p.network = network;
+        // Skill code is third-party: the ambient env fallback must not
+        // silently un-sandbox it, same as plugin/hook/MCP spawns.
+        p.allow_env_fallback = false;
         p.wall_clock_ms = exec.timeout_secs.saturating_mul(1000);
         let home = crate::sandbox::home_dir();
         p.hidden_paths =

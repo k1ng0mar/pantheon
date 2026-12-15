@@ -3723,6 +3723,11 @@ pub mod mcp_catalog {
         /// `Some("oauth")` for Cloudflare's hosted endpoint. `None` means
         /// no auth (cloudflare-docs is public and correctly needs none).
         pub auth: Option<String>,
+        /// The stdio server process needs the host network (launcher
+        /// fetch, cloud API, or browser navigation). Declared per recipe
+        /// and materialized as `network = true`; remote recipes are
+        /// false because no local process spawns.
+        pub network: bool,
     }
 
     impl BundledMcpServer {
@@ -3756,6 +3761,7 @@ pub mod mcp_catalog {
                 scopes: Vec::new(),
                 client_id: None,
                 writable: false,
+                network: self.network,
             }
         }
     }
@@ -3816,6 +3822,7 @@ pub mod mcp_catalog {
                     Docker, not by Pantheon."
                     .to_string(),
                 auth: None,
+                network: true,
             },
             BundledMcpServer {
                 name: "google-workspace".to_string(),
@@ -3857,6 +3864,7 @@ pub mod mcp_catalog {
                     as untrusted - emails and docs can carry hidden instructions."
                     .to_string(),
                 auth: None,
+                network: true,
             },
             BundledMcpServer {
                 name: "chrome-devtools".to_string(),
@@ -3900,6 +3908,7 @@ pub mod mcp_catalog {
                     disabled; performance tools call the CrUX API."
                     .to_string(),
                 auth: None,
+                network: true,
             },
             BundledMcpServer {
                 name: "cloudflare".to_string(),
@@ -3935,6 +3944,7 @@ pub mod mcp_catalog {
                     local code runs - trust is in the endpoint and your account."
                     .to_string(),
                 auth: Some("oauth".to_string()),
+                network: false,
             },
             BundledMcpServer {
                 name: "cloudflare-docs".to_string(),
@@ -3962,6 +3972,7 @@ pub mod mcp_catalog {
                     unauthenticated."
                     .to_string(),
                 auth: None,
+                network: false,
             },
             BundledMcpServer {
                 name: "playwright".to_string(),
@@ -3996,6 +4007,7 @@ pub mod mcp_catalog {
                     restricted to workspace roots unless relaxed."
                     .to_string(),
                 auth: None,
+                network: true,
             },
             BundledMcpServer {
                 name: "notion".to_string(),
@@ -4037,6 +4049,7 @@ pub mod mcp_catalog {
                     unmaintained and may sunset it - plan a remote-Notion path."
                     .to_string(),
                 auth: None,
+                network: true,
             },
         ]
     }
@@ -4100,6 +4113,9 @@ pub mod mcp_catalog {
                 env_table.insert(k, toml::Value::String(v));
             }
             table.insert("env".to_string(), toml::Value::Table(env_table));
+        }
+        if entry.network {
+            table.insert("network".to_string(), toml::Value::Boolean(true));
         }
         if let Some(pin) = &recipe.package {
             table.insert(
@@ -4246,6 +4262,17 @@ pub mod mcp_catalog {
             assert_eq!(cf.to_config_entry().auth.as_deref(), Some("oauth"));
             let docs = find("cloudflare-docs").expect("cloudflare-docs recipe");
             assert_eq!(docs.to_config_entry().auth, None);
+            // Every stdio recipe declares its network need explicitly;
+            // remote recipes spawn nothing locally.
+            for row in bundled_catalog() {
+                assert_eq!(
+                    row.network,
+                    row.transport == "stdio",
+                    "{} must declare network iff it spawns locally",
+                    row.name
+                );
+                assert_eq!(row.to_config_entry().network, row.network);
+            }
         }
     }
 }

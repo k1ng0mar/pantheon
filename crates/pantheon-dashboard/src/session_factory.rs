@@ -238,7 +238,9 @@ fn policy_for_config(cfg: Option<&Config>, data_dir: &Path) -> Policy {
     let mut policy = base_policy_for_config(cfg);
     match pantheon_api::config_schema::PolicyFile::load(data_dir) {
         Ok(Some(file)) => {
-            file.apply(&mut policy);
+            for problem in file.apply(&mut policy) {
+                eprintln!("[pantheon] {problem}");
+            }
         }
         Ok(None) => {}
         Err(e) => eprintln!("[pantheon] policy.toml unreadable, selection only: {e}"),

@@ -3,12 +3,13 @@
 //! the skill doctor, and third-party plugin approval.
 //!
 //! Security posture: plugins are third-party code. Secrets are scrubbed from the
-//! child environment. When a capability policy is configured, hook spawns go
-//! through the capability gate and the VeryHigh sandbox (`build_sandboxed_checked`
-//! in `python_runner`), and refuse to run un-isolated when the boundary's
-//! wrapper cannot initialize unless the direct fallback is explicitly opted in.
-//! When no policy is configured (standalone and test use only), the runner
-//! spawns directly. Approval remains informed consent to run third-party code
+//! child environment. Hook spawns always run masked inside the VeryHigh
+//! sandbox (`build_sandboxed_checked` in `python_runner`) and refuse to run
+//! un-isolated when the boundary's wrapper cannot initialize unless the
+//! direct fallback is explicitly opted in. A configured capability policy
+//! additionally gates whether the spawn may run at all; with no policy
+//! (standalone, gateway, operator-direct use) only that gate is skipped,
+//! never the isolation. Approval remains informed consent to run third-party code
 //! under that gate (see [`pantheon_api::approval`]).
 //!
 //! The approval store itself lives in `pantheon-api` (shared with

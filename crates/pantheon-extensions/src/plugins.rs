@@ -576,8 +576,7 @@ pub mod doctor {
                             "USES_NET_OR_EXEC",
                             format!(
                             "__init__.py mentions '{pat}': hook plugins run behind the capability \
-                             gate and the VeryHigh sandbox whenever a policy is configured (direct \
-                             spawn only when no policy is configured); tool plugins run with your \
+                             gate and the VeryHigh sandbox; tool plugins run with your \
                              full privileges and no namespace sandbox. Approve only what you trust"
                         ),
                         ));
@@ -2114,6 +2113,12 @@ pub mod manager {
 
         #[test]
         fn context_error_bumps_streak_and_does_not_consume_once_per_session() {
+            if !pantheon_exec::sandbox::boundary_available(
+                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+            ) {
+                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
+                return;
+            }
             let root = scratch("streak");
             let ext = root.join("ext");
             let dir = ext.join("flaky");
@@ -2152,6 +2157,12 @@ pub mod manager {
 
         #[test]
         fn transform_error_envelope_bumps_streak() {
+            if !pantheon_exec::sandbox::boundary_available(
+                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+            ) {
+                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
+                return;
+            }
             let root = scratch("transform");
             let ext = root.join("ext");
             let dir = ext.join("boom");
@@ -2181,6 +2192,12 @@ pub mod manager {
 
         #[test]
         fn hook_fire_receives_project_root_in_extra() {
+            if !pantheon_exec::sandbox::boundary_available(
+                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+            ) {
+                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
+                return;
+            }
             let root = scratch("projroot");
             let ext = root.join("ext");
             let dir = ext.join("echo");
@@ -2459,9 +2476,9 @@ pub mod python_runner {
         /// Capability policy gating plugin spawns. `Some` = every spawn goes
         /// through [`enforce`] first: `Deny` refuses the spawn, `Approval`
         /// holds it at the boundary, `Allow` runs it inside the enforcement's
-        /// sandbox profile. `None` = no policy configured: spawns run as
-        /// before (direct child, minimal env), preserving the standalone /
-        /// test behavior.
+        /// sandbox profile. `None` = no policy configured: no capability
+        /// gate, but the spawn still runs masked inside the VeryHigh
+        /// boundary - isolation is not part of the gate exception.
         pub policy: Option<Policy>,
     }
 
@@ -2776,8 +2793,8 @@ print(json.dumps(result))
         let payload = serde_json::to_string(input)
             .map_err(|e| xerr("EXT_INPUT_ENCODE", e.to_string(), false))?;
         // Sandbox enforcement: the capability policy owns *whether* the
-        // plugin process may run at all. `None` = no policy configured
-        // (standalone/test use): the spawn proceeds un-gated, as before.
+        // plugin process may run at all. `None` = no policy configured:
+        // the spawn proceeds un-gated but still isolated (below).
         let mut profile = match cfg.policy.as_ref() {
             // Bundled, already-enabled plugins were authorized when the
             // operator shipped/enabled them; re-gating every spawn with the
@@ -2805,9 +2822,11 @@ print(json.dumps(result))
             // hook bug must not mean unsandboxed host access with the
             // data dir handed over.
             Some(_) if plugin.bundled => Some(profile_for(SandboxLevel::VeryHigh)),
-            // No policy configured (standalone/operator-direct use): no
-            // spawn gate, as before.
-            _ => None,
+            // No policy configured (standalone/gateway/operator-direct
+            // use): no spawn gate, but the same masked VeryHigh boundary
+            // as a gated spawn. The exception is the capability check,
+            // never the isolation.
+            _ => Some(profile_for(SandboxLevel::VeryHigh)),
         };
         // Plugin and hook spawns never honor the ambient env fallback:
         // PANTHEON_SANDBOX_FALLBACK=allow is a deployment-level opt-in for
@@ -2860,31 +2879,17 @@ print(json.dumps(result))
         // The plugin runs in its own directory; canonicalize always yields an
         // absolute path, so it is a valid cwd for build_sandboxed.
         let cwd = arg_dir.clone();
-        let (mut cmd, group_leader) = match &profile {
-            // Policy allowed it: the enforcement's sandbox profile decides
-            // how isolated the child runs. `build_sandboxed_checked` applies
-            // the same fail-closed gate as `run_sandboxed`: a boundary that
-            // needs a wrapper which cannot initialize refuses the spawn
-            // (`EXT_SANDBOX`) unless the direct fallback is opted in - the
-            // policy gate above decides *whether*, this guarantees *how
-            // isolated*.
-            Some(profile) => {
-                let (cmd, _sandboxed) = build_sandboxed_checked(profile, &cfg.python, &args, &cwd)
-                    .map_err(|e| xerr("EXT_SANDBOX", e.cause, false))?;
-                // The checked build confines the child via pre_exec setsid(),
-                // so it is a process-group leader and run_drained may killpg
-                // the group on a stuck drain. A direct spawn is not a group
-                // leader - signalling its pid as a group could hit unrelated
-                // processes.
-                (cmd, true)
-            }
-            None => {
-                let mut cmd = Command::new(&cfg.python);
-                cmd.args(args);
-                cmd.current_dir(&cwd);
-                (cmd, false)
-            }
-        };
+        // `build_sandboxed_checked` applies the same fail-closed gate as
+        // `run_sandboxed`: a boundary that needs a wrapper which cannot
+        // initialize refuses the spawn (`EXT_SANDBOX`) unless the direct
+        // fallback is opted in - the policy gate above decides *whether*,
+        // this guarantees *how isolated*. The checked build confines the
+        // child via pre_exec setsid(), so it is a process-group leader
+        // and run_drained may killpg the group on a stuck drain.
+        let profile = profile.expect("every hook spawn has a sandbox profile");
+        let (mut cmd, _sandboxed) = build_sandboxed_checked(&profile, &cfg.python, &args, &cwd)
+            .map_err(|e| xerr("EXT_SANDBOX", e.cause, false))?;
+        let group_leader = true;
         // Third-party plugin code: no ambient host env crosses the boundary.
         crate::minimal_child_env(&mut cmd);
         // One allowlisted exception: the data dir, so plugins can resolve
@@ -3187,6 +3192,12 @@ print(json.dumps(result))
         /// pipe buffer still completes with its answer instead of timing out.
         #[test]
         fn hook_full_completes_despite_chatty_stderr() {
+            if !pantheon_exec::sandbox::boundary_available(
+                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+            ) {
+                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
+                return;
+            }
             let dir = chatty_plugin_dir();
             let plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
             let cfg = RunnerConfig {
@@ -3325,6 +3336,12 @@ print(json.dumps(result))
 
         #[test]
         fn bundled_hook_fires_when_config_has_no_entry_for_it() {
+            if !pantheon_exec::sandbox::boundary_available(
+                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+            ) {
+                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
+                return;
+            }
             let (root, dir) = toggle_fixture_dir();
             let mut plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
             plugin.bundled = true;

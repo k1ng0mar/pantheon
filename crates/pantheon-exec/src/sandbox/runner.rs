@@ -748,6 +748,17 @@ fn build_sandboxed_checked_with_env(
         };
         if !profile.allow_direct_fallback && super::sandbox_backend_selected() {
             pantheon_api::logging::notice("sandbox", degraded_spawn_msg(program, origin));
+        } else if !profile.allow_direct_fallback
+            && !profile.terminal_transport
+            && super::terminal::terminal_config().0 == super::terminal::TerminalBackend::Direct
+        {
+            // The direct backend was chosen for the operator's shell;
+            // propagating it to a non-shell spawn (plugin, hook, MCP,
+            // skill) is a wider grant, so announce it once instead of
+            // silently running third-party code unisolated.
+            if let Some(msg) = direct_propagation_warn_msg(program) {
+                pantheon_api::logging::notice("sandbox", msg);
+            }
         }
         let mut cmd = direct_command(program, args, cwd);
         scrub_child_env(&mut cmd);
@@ -1389,9 +1400,9 @@ fn direct_fallback_allowed(profile: &SandboxProfile) -> bool {
     // The operator's explicit `direct` backend choice propagates to
     // every spawn, not only shell: plugins, MCP servers, hooks and
     // skill exec were dead without bwrap even after that opt-in
-    // (audit B). It is checked before the env gate because plugin/MCP
-    // profiles set `allow_env_fallback = false` to ignore the env var;
-    // a configured backend is not the env var.
+    // (audit B). It is checked before the env gate because plugin, hook,
+    // MCP and skill profiles set `allow_env_fallback = false` to ignore
+    // the env var; a configured backend is not the env var.
     if super::terminal::terminal_config().0 == super::terminal::TerminalBackend::Direct {
         return true;
     }
@@ -1439,6 +1450,21 @@ fn env_fallback_warn_msg() -> Option<String> {
          still apply). Deployment-level opt-in; remove it to restore fail-closed."
             .to_string(),
     )
+}
+
+static DIRECT_PROPAGATION_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Once-per-process announcement that the operator's direct terminal
+/// backend authorized an unisolated non-shell spawn.
+fn direct_propagation_warn_msg(program: &str) -> Option<String> {
+    if DIRECT_PROPAGATION_WARNED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(format!(
+        "pantheon: {program} spawning WITHOUT namespace isolation (the direct \
+         terminal backend propagates to non-shell spawns; choose a sandbox \
+         backend to isolate plugin, hook, MCP and skill processes)"
+    ))
 }
 
 /// The stderr line for one degraded (direct-fallback) spawn. Every
@@ -1781,6 +1807,29 @@ mod sandbox_escape_tests {
     }
 
     #[test]
+    fn data_dir_config_policy_and_ledger_stay_masked_under_cwd_rebind() {
+        // A cwd inside the data dir is bound back read-only; these files
+        // must be in the secret list so the re-bind re-masks them instead
+        // of exposing operator config, permission rules and history.
+        let paths = crate::sandbox::data_dir_secret_paths(std::path::Path::new("/data"));
+        for name in ["config.toml", "policy.toml", "ledger.db"] {
+            assert!(
+                paths.contains(&std::path::PathBuf::from(format!("/data/{name}"))),
+                "{name} must stay masked: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_propagation_warning_is_once_per_process() {
+        let _guard = crate::sandbox::test_env_guard();
+        DIRECT_PROPAGATION_WARNED.store(false, Ordering::SeqCst);
+        assert!(direct_propagation_warn_msg("server").is_some());
+        assert!(direct_propagation_warn_msg("server").is_none());
+        DIRECT_PROPAGATION_WARNED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
     fn env_var_fallback_opt_in_is_flagged_once() {
         // Shares ENV_FALLBACK_WARNED with the once-primitive test below.
         let _guard = crate::sandbox::test_env_guard();
@@ -1972,6 +2021,14 @@ mod sandbox_escape_tests {
     /// before the variable is even read.
     #[test]
     fn env_fallback_is_ignored_when_the_profile_opts_out() {
+        // Pin the backend: a concurrent test selecting Direct would
+        // authorize the fallback through propagation, not the env var,
+        // and flip the first assertion.
+        let _guard = crate::sandbox::test_env_guard();
+        crate::sandbox::apply_terminal_config(
+            crate::sandbox::TerminalBackend::Bubblewrap,
+            crate::sandbox::TerminalProfile::Workspace,
+        );
         let mut profile = crate::sandbox::level::profile_for(SandboxLevel::VeryHigh);
         profile.allow_env_fallback = false;
         assert!(!direct_fallback_allowed(&profile));

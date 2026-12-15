@@ -50,6 +50,7 @@ fn poisoned_playwright_spec_requires_approval() {
         scopes: Vec::new(),
         client_id: None,
         writable: false,
+        network: false,
     };
     let spec = McpServerSpec::from_entry("playwright", &entry).expect("spec builds");
     mgr.configure(vec![spec]);
@@ -81,6 +82,7 @@ fn poisoned_notion_spec_requires_approval() {
         scopes: Vec::new(),
         client_id: None,
         writable: false,
+        network: false,
     };
     let spec = McpServerSpec::from_entry("notion", &entry).expect("spec builds");
     mgr.configure(vec![spec]);

@@ -114,9 +114,18 @@ pub fn home_secret_paths(home: Option<&std::path::Path>) -> Vec<std::path::PathB
 }
 
 /// dotenv (provider keys, gateway tokens), vault key + vault, OAuth logins,
-/// gateway env, secure-forms metadata - all under the data dir
+/// gateway env, secure-forms metadata, operator config/policy and the
+/// ledger - all under the data dir. Config and policy name providers,
+/// servers and permission rules; the ledger holds session history. They
+/// are listed individually so a cwd inside the data dir (bound back
+/// read-only by the runner) does not re-expose them.
 pub const DATA_DIR_SECRET_FILES: &[&str] = &[
     ".env",
+    "config.toml",
+    "policy.toml",
+    "ledger.db",
+    "ledger.db-wal",
+    "ledger.db-shm",
     ".secrets.key",
     "secrets",
     "secrets.json",
