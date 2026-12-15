@@ -1,10 +1,12 @@
 # Live voice mode (mobile) - design
 
-Opt-in live voice conversation for the mobile client (the PWA / AG-UI chat
-page served at `/agui`). The user speaks live; the agent hears a transcript
-and replies in voice. **This is a feature, never the default** - text chat
-remains the default everywhere. Barge-in (interrupting the agent mid-reply)
-is explicitly future work and out of scope for v1.
+Opt-in live voice conversation for the mobile client (the Flutter app, and
+the PWA / AG-UI chat page served at `/agui`). The user speaks live; the
+agent hears a transcript and replies in voice. **This is a feature, never
+the default** - text chat remains the default everywhere. Barge-in works:
+speaking (or `start` / `interrupt`) while a turn is in flight aborts it.
+The call ends on the user's goodbye/hang-up instruction only - the agent
+has no end-call tool and can never end the call on its own judgement.
 
 ## Transport
 
@@ -42,6 +44,7 @@ chattiness is contained. Revisit Opus if bandwidth ever matters.
 | text `{"type":"start"}` | begin an utterance |
 | binary | PCM audio chunk (part of the open utterance) |
 | text `{"type":"end"}` | end utterance → transcribe now |
+| text `{"type":"interrupt"}` | barge in: abort the in-flight turn |
 | text `{"type":"stop"}` | end the live session |
 
 ### Server → client
@@ -53,7 +56,8 @@ chattiness is contained. Revisit Opus if bandwidth ever matters.
 | text `{"type":"reply_text","text":"..."}` | agent's reply as text (always sent, even in voice mode) |
 | binary | PCM audio chunk of the spoken reply |
 | text `{"type":"audio_end"}` | reply audio finished |
-| text `{"type":"busy"}` | audio received while a turn is in flight - ignored, not queued |
+| text `{"type":"interrupted"}` | barge-in aborted the in-flight turn; stop playback, drop buffered reply audio |
+| text `{"type":"call_ended","reason":"user_goodbye"}` | user said goodbye / asked to hang up; farewell already sent, `end` follows |
 | text `{"type":"approval_needed","text":"..."}` | a tool approval parked; the turn pauses until approved via the normal (text) approval path |
 | text `{"type":"error","code":"..."}` | machine-readable error; never includes key material |
 | text `{"type":"end"}` | session closed by server (limit reached, backend lost, etc.) |
@@ -64,9 +68,18 @@ chattiness is contained. Revisit Opus if bandwidth ever matters.
 (tap-to-talk, or auto-`end` on client-side pause detection). Server-side
 safety net: a simple energy-based VAD - if RMS stays below threshold for
 `silence_timeout_ms` after speech was detected, the utterance auto-closes;
-`max_utterance_secs` force-closes runaway utterances. While a turn
-(STT → agent → TTS) is in flight, incoming audio is dropped with a
-`busy` event - **no barge-in in v1**.
+`max_utterance_secs` force-closes runaway utterances. **Barge-in:** `start`,
+`interrupt`, or speech-level audio while a turn (STT → agent → TTS) is in
+flight aborts that turn (the agent run is cancelled through `agui.cancel`;
+the realtime path sends `response.cancel` and suppresses the cancelled
+response's frames) and opens a new utterance. The server answers
+`interrupted` so the client stops playback immediately.
+
+**Bounded end-call:** when the user's own transcript is an explicit
+goodbye or hang-up instruction (`is_end_call_instruction`, deliberately
+strict - mentions and negations don't match), the agent is prompted for a
+brief farewell and the server then sends `call_ended` + `end`. Nothing the
+agent says or decides can end the call.
 
 ## Pipeline (per utterance)
 
@@ -132,7 +145,6 @@ PCM. Keep styling minimal and consistent with the existing page.
 
 ## Explicitly out of scope (v1)
 
-- Barge-in / interruption handling.
 - Provider-native streaming STT (Deepgram/AssemblyAI WS) - v1 uses the
   existing chunked `transcribe()` trait; streaming providers are
   preferred only in that the utterance path stays identical.
@@ -141,6 +153,9 @@ PCM. Keep styling minimal and consistent with the existing page.
 
 ## Verification limits (honest)
 
-Live provider streaming, real mobile mic capture, and actual end-to-end
-latency are not verifiable in this environment. Tests use fake STT/TTS
-backends and fixtures only.
+Verified with stub backends over a real socket (gateway integration test)
+and through `pantheon serve` with command STT/TTS stubs and a stub model
+endpoint: utterance → transcript → reply + audio, barge-in aborting a slow
+turn, and goodbye ending the call after the farewell. Real-provider
+latency and real phone mic/speaker behaviour (echo cancellation, route
+changes) still need a configured provider key and a device pass.

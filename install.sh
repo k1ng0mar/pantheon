@@ -14,9 +14,11 @@
 #   PANTHEON_NO_INIT      =1 to skip the init stage
 #   PANTHEON_NO_VERIFY    =1 to skip the verify stage
 #   PANTHEON_NO_PYTHON_DEPS =1 to skip optional Python plugin dependencies
-#   PANTHEON_ALLOW_UNVERIFIED =1 to install without a checksum (fail-closed otherwise)
+#   PANTHEON_ALLOW_UNVERIFIED =1 to install without checksum/signature
+#                              verification (fail-closed otherwise)
 #   PANTHEON_MINISIGN_PUBKEY   base64 minisign public key (`RW...`) to
-#                              authenticate the archive; verified when set
+#                              authenticate the archive instead of the
+#                              embedded release key
 #   PANTHEON_MINISIGN_PUBKEY_FILE  file containing that key (alternative)
 set -euo pipefail
 
@@ -139,17 +141,14 @@ if curl -fsSL "${URL}.sha256" -o "$TMPDIR/$ASSET.sha256" 2>/dev/null; then
     ok "Checksum verified"
     # Say what the check actually proves. The .sha256 file comes from the
     # same origin as the archive, so it detects corruption, never
-    # authorship. Release authentication needs the pinned minisign key,
-    # which is not provisioned yet - `pantheon update` refuses unsigned
-    # releases for that reason.
+    # authorship. Authorship comes from the minisign signature below,
+    # checked against the release key embedded in this script (the same
+    # key `pantheon update` pins; see docs/release-signing.md). The
+    # checksum alone never authenticates a release.
     run "Integrity only: the checksum is published alongside the archive; it is not a signature."
-    # Authenticate when the caller pinned a key. The checksum above comes from
-    # the same origin as the archive, so it proves corruption only; the
-    # signature is the one control that proves authorship (audit F7). The
-    # installer used to ignore the .minisig that the release workflow
-    # publishes and tell the user to "install by hand" instead.
-    PUBKEY="${PANTHEON_MINISIGN_PUBKEY:-}"
-    if [ -z "$PUBKEY" ] && [ -n "${PANTHEON_MINISIGN_PUBKEY_FILE:-}" ]; then
+    EMBEDDED_PUBKEY="RWQfdih4Dd0BpT+16PEvcBm9h0F1LOmTY/mHksosHvt/sl0JUbIlXlpO"
+    PUBKEY="${PANTHEON_MINISIGN_PUBKEY:-$EMBEDDED_PUBKEY}"
+    if [ -z "${PANTHEON_MINISIGN_PUBKEY:-}" ] && [ -n "${PANTHEON_MINISIGN_PUBKEY_FILE:-}" ]; then
       if [ -r "${PANTHEON_MINISIGN_PUBKEY_FILE}" ]; then
         # The key file is `untrusted comment: ...` then the base64 key line.
         PUBKEY="$(grep -E '^RW' "${PANTHEON_MINISIGN_PUBKEY_FILE}" | tail -n 1 || true)"
@@ -158,8 +157,16 @@ if curl -fsSL "${URL}.sha256" -o "$TMPDIR/$ASSET.sha256" 2>/dev/null; then
       fi
     fi
     if [ -n "$PUBKEY" ]; then
-      command -v minisign >/dev/null 2>&1 \
-        || fail "PANTHEON_MINISIGN_PUBKEY is set but `minisign` is not installed (apt/brew install minisign)"
+      if ! command -v minisign >/dev/null 2>&1; then
+        if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+          warn "minisign is not installed; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
+          PUBKEY=""
+        else
+          fail "minisign is not installed, so the release signature cannot be checked (apt/brew install minisign; PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+        fi
+      fi
+    fi
+    if [ -n "$PUBKEY" ]; then
       if ! curl -fsSL "${URL}.minisig" -o "$TMPDIR/$ASSET.minisig" 2>/dev/null; then
         if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
           warn "no .minisig published for $ASSET; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
@@ -180,8 +187,8 @@ if curl -fsSL "${URL}.sha256" -o "$TMPDIR/$ASSET.sha256" 2>/dev/null; then
           fail "signature verification FAILED for $ASSET - the archive is not the one signed by the pinned key (do not install)"
         fi
       fi
-    else
-      warn "Release signing is not provisioned yet, so \`pantheon update\` refuses releases until the key is pinned. Install updates by hand, or build from source (see docs/release-signing.md). Set PANTHEON_MINISIGN_PUBKEY to authenticate this install against a key you trust."
+    elif [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+      fail "no usable release public key - refusing to install unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
     fi
   else
     code=$?

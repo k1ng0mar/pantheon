@@ -26,7 +26,7 @@ or, to fan out to specific agent profiles:
 ```json
 { "task": "Draft the launch post",
   "mode": "profiles",
-  "profiles": ["nyx", "atlas"],
+  "profiles": ["atlas", "researcher"],
   "judge": true }
 ```
 
@@ -77,9 +77,9 @@ round settles, then returns the status view:
   "round": 1,
   "judge": true,
   "agents": [
-    { "name": "subagent-1", "profile": "default", "run_id": "r_0",
+    { "name": "subagent-1", "profile": "", "run_id": "r_0",
       "status": "working", "round": 1, "summary": null },
-    { "name": "nyx", "profile": "nyx", "run_id": "r_1",
+    { "name": "subagent-2", "profile": "", "run_id": "r_1",
       "status": "done", "round": 1, "summary": "result: compared SSO pricing" }
   ],
   "verdict": null }
@@ -121,7 +121,7 @@ With `&agent=<name>`, one agent's live transcript:
 { "swarm_id": "sw_1",
   "id": "sw_1",
   "agent": "subagent-1",
-  "profile": "default",
+  "profile": "",
   "status": "working",
   "transcript": "task: ...\nassistant: ..." }
 ```
@@ -226,9 +226,8 @@ Each swarm agent is a real Pantheon turn, not a simulation:
    agents pass `--agent <profile>`: the child resolves the profile from
    config `[agents]` and runs the turn as that profile - its SOUL.md /
    USER.md / AGENTS.md ride the session prompt. Unknown profiles fail
-   closed at the child with a clear error. Count mode's `"default"`
-   sentinel only passes `--agent` when a profile is actually declared
-   under that name, so undeclared installs keep the anonymous behavior.
+   closed at the child with a clear error. Count mode's workers have
+   no profile, so no `--agent` flag is passed and they run anonymous.
 3. Status polling reads the ledger run status; a dead child PID with a
    non-terminal ledger status maps to `failed` so the swarm judges on
    what's there instead of polling forever.

@@ -49,7 +49,7 @@ Rules:
 - `api_key_env` is only needed for a non-default provider. A default-inheriting provider inherits `[model].api_key_env`.
 - `timeout` is optional per section. When omitted, each job keeps its built-in default (10s for title/judge, 15s embeddings, 30s compression and verify, 60s reflection/consolidation/repair, 120s everything else).
 
-Leave a section out entirely and it uses your main model. `[embeddings]` defaults to a local embedder instead. Environment overrides look like `PANTHEON_RERANK_MODEL` and beat the config file.
+Leave a section out entirely and it uses your main model. `[embeddings]` is the exception: leave it out and there is no vector layer at all. Recall (memory and session search) is keyword search, FTS5 with BM25 ranking, and makes no model call. Pin an `[embeddings]` provider only if you want semantic recall on top of that. Environment overrides look like `PANTHEON_RERANK_MODEL` and beat the config file.
 
 `[compression]` takes one extra knob the other sections don't have:
 
@@ -61,7 +61,7 @@ target_percent = 50   # summary size as % of the absorbed transcript chars (1-10
 
 Higher keeps more detail (less aggressive), lower compresses harder. `0` and values over `100` are config errors. The default `12` preserves the historic summary budget.
 
-Note: `[extraction]`, `[rerank]`, `[planner]`, `[search_synthesis]`, and `[mcp_synthesis]` have no features using them yet. They exist so you can pin models ahead of time. `[vision]`, `[video]` and `[judge]` **are** wired: vision and video run host-side passes over attached media, and `[judge]` adjudicates approval-gated tool calls in `PermissionMode::Smart` (an unreachable judge parks the call for a human rather than running it). Everything else is wired: `[compression]`/`[title_gen]` run in the session, `[embeddings]` powers semantic recall, `[scheduled]` sets the model for background runs, `[verify]` checks delegated results, and `[reflect]`/`[consolidation]`/`[repair]` serve the nightly pass (`[repair]` is the only slot the fix loop uses to revise drafts; `[reflect]` still handles pre-pass proposal refinement and replay transcript scoring).
+All of these slots are wired, each opt-in with a raw-result fallback when unconfigured: `[search_synthesis]` briefs `web_search` results, `[rerank]` reorders session/vault search hits, `[extraction]` and `[mcp_synthesis]` post-process tool results, and `[planner]` plans goals. `[vision]`, `[video]` and `[judge]` are wired too: vision and video run host-side passes over attached media, and `[judge]` adjudicates approval-gated tool calls in `PermissionMode::Smart` (an unreachable judge parks the call for a human rather than running it). Everything else is wired: `[compression]`/`[title_gen]` run in the session, `[embeddings]` powers opt-in semantic recall (absent = keyword-only recall), `[scheduled]` sets the model for background runs, `[verify]` checks delegated results, and `[reflect]`/`[consolidation]`/`[repair]` serve the nightly pass (`[repair]` is the only slot the fix loop uses to revise drafts; `[reflect]` still handles pre-pass proposal refinement and replay transcript scoring).
 
 `[verify]` is the exception to the "leave a section out and it uses your main model" rule: **absent `[verify]` means no verification happens at all** (off by default, no `auto` entry). Pin a section and every delegated subagent's claimed result is adversarially checked by that model before the parent accepts it:
 
@@ -183,6 +183,10 @@ planner_steps        = 20
 ```
 
 Every key is optional. Environment overrides win over the file: `PANTHEON_LIMIT_VOICE_AUDIO_BYTES=52428800` and so on, one per field, uppercased with underscores.
+
+## Defaults and where they came from
+
+Critical tunables (serve port/host, `[runtime]` capacity, `[swarm]` caps, `[budget] max_delegations`, the `[limits]` caps above, retention, loop ticks) are registered defaults, not hardcoded literals. Each one resolves with the same precedence, highest first: CLI flag, then environment variable, then `config.toml`, then the built-in value. `pantheon doctor --verbose` (or `--json`) prints every registered default with its effective value and source, for example `server.port = 18789 (built-in)` or `limits.images_per_message = 3 (config)`. A key absent from the file reports `built-in`, even when its section exists.
 
 ## Time awareness
 

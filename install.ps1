@@ -91,12 +91,23 @@ try {
     }
 }
 
-# The checksum proves integrity, not authorship. Authenticate when a key is pinned.
+# The checksum proves integrity, not authorship. Authorship comes from the
+# minisign signature, checked against the release key embedded here (the
+# same key `pantheon update` pins; see docs/release-signing.md).
+# PANTHEON_MINISIGN_PUBKEY overrides it for key rotation or testing.
 $publicKey = $env:PANTHEON_MINISIGN_PUBKEY
-if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
-    if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
-        Fail "PANTHEON_MINISIGN_PUBKEY is set but minisign is not installed"
+if ([string]::IsNullOrWhiteSpace($publicKey)) {
+    $publicKey = "RWQfdih4Dd0BpT+16PEvcBm9h0F1LOmTY/mHksosHvt/sl0JUbIlXlpO"
+}
+if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
+    if ($AllowUnverified) {
+        Warn "minisign is not installed; continuing unauthenticated (-AllowUnverified)"
+        $publicKey = $null
+    } else {
+        Fail "minisign is not installed, so the release signature cannot be checked (winget install jedisct1.minisign; pass -AllowUnverified to override)"
     }
+}
+if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
     $keyLine = $publicKey -split "`n" | Where-Object { $_ -match '^RW' } | Select-Object -First 1
     if (-not $keyLine) { Fail "PANTHEON_MINISIGN_PUBKEY holds no 'RW...' key line" }
     $pubFile = Join-Path $tmp "minisign.pub"
@@ -112,7 +123,7 @@ if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
         if ($LASTEXITCODE -ne 0) { Fail "signature verification FAILED for $asset" }
         Ok "Signature verified against the pinned key"
     }
-} elseif (-not $AllowUnverified -and -not $verified) {
+} elseif (-not $AllowUnverified) {
     Fail "no authenticated release verification was possible"
 }
 

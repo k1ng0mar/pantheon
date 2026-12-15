@@ -43,8 +43,8 @@ Usually a typo in its manifest file. Run `pantheon doctor <dir>` first, then `pa
 ## Diagnostics
 
 ```sh
-pantheon doctor              # health check: config, agents, model key,
-                             # history, memory, skills, gateway, plugins
+pantheon doctor              # health check; --check takes one subsystem:
+                             # runtime, providers, memory, tools, security, config
 pantheon doctor <plugin_dir> # check one plugin
 pantheon repair --dry-run    # show what repair would change, touching nothing
 pantheon repair              # fix what can be fixed safely (backs up first)

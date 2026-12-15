@@ -43,6 +43,11 @@ jobs:
       - name: fmt
         run: cargo fmt --all --check
 
+      # Registered defaults (pantheon-api defaults.rs) vs hardcoded
+      # literals: flag new magic numbers in critical paths.
+      - name: defaults lint
+        run: python3 scripts/check-defaults.py
+
       - name: clippy
         run: cargo clippy --workspace --all-targets --all-features
 
@@ -67,6 +72,43 @@ jobs:
         # The same audit.toml applies: its exceptions are transitive Tauri
         # crates, named one by one with a review date.
         run: cargo audit --file desktop/src-tauri/Cargo.lock
+      # The .cargo/audit.toml exceptions expire 2026-12-31 (curve25519
+      # bump is the named fix). A comment is not a deadline: fail once
+      # the date passes while exceptions remain.
+      - name: cargo-audit exceptions expiry
+        run: |
+          set -euo pipefail
+          today="$(date -u +%Y%m%d)"
+          if [ "$today" -ge 20261231 ] && grep -q 'RUSTSEC-' .cargo/audit.toml; then
+            echo "::error::.cargo/audit.toml exceptions expired 2026-12-31; bump curve25519-dalek/x25519-dalek (and review the rest) or renew each exception with a new date"
+            exit 1
+          fi
+          echo "cargo-audit exceptions within their window (today: $today)"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      # npm advisories for every lockfile in the tree. cargo-audit
+      # alone left ~1,200 npm packages unchecked. The script fails on
+      # high/critical except named, dated exceptions (Expo-toolchain
+      # and website majors that cannot land as lockfile refreshes).
+      - name: npm advisories
+        run: python3 scripts/check-npm-audit.py
+      # npm audit/OSV cannot see a dependency pinned to a CDN tarball
+      # (the desktop once carried one for its spreadsheet reader), so
+      # every resolved desktop package must come from the npm registry.
+      - name: no CDN tarball dependencies
+        run: |
+          set -euo pipefail
+          if grep -hE '"resolved": "https://' desktop/package-lock.json | grep -qv '"resolved": "https://registry.npmjs.org/'; then
+            echo "::error::desktop/package-lock.json resolves a package outside registry.npmjs.org; scanners cannot see CDN tarballs"
+            grep -hE '"resolved": "https://' desktop/package-lock.json | grep -v '"resolved": "https://registry.npmjs.org/' || true
+            exit 1
+          fi
+          if grep -qE '": "https://[^"]*\.tgz"' desktop/package.json; then
+            echo "::error::desktop/package.json pins a tarball URL; use a registry version so scanners can see it"
+            exit 1
+          fi
+          echo "all desktop packages resolve from registry.npmjs.org"
 
   sandbox-root:
     name: sandbox tests as root

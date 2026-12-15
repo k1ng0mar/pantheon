@@ -27,7 +27,7 @@ max_results = 8
 
 ## Browser automation
 
-Pantheon drives a real Chromium through the [gsd-browser](https://github.com/gsd-build/gsd-browser) binary (MIT/Apache licensed). Install it once:
+Six backends can drive the `browser_*` tools, selected with `[browser] backend`: `gsd` (default, the [gsd-browser](https://github.com/gsd-build/gsd-browser) binary), `chromiumoxide` (local Chrome over raw CDP, no sidecar), `playwright` (the `playwright-cli` subprocess), `camofox` (Camoufox anti-detect), and the hosted/self-hosted `steel` and `browserbase` session services. Only `gsd` registers `browser_act` and the auth vault. For the default backend, install gsd-browser once:
 
 ```sh
 curl -fsSL https://install.gsd.build/browser | bash
@@ -46,7 +46,9 @@ Config (`[browser]` in `config.toml`):
 ```toml
 [browser]
 enabled = true
-# binary = "/usr/local/bin/gsd-browser"  # absent = resolved from PATH
+backend = "gsd"  # gsd | chromiumoxide | playwright | camofox | steel | browserbase
+# binary = "/usr/local/bin/gsd-browser"  # gsd only; absent = resolved from PATH
+# chrome_binary = "/usr/bin/chromium"    # chromiumoxide only; absent = auto-detect
 act_require_approval = true
 idle_timeout_secs = 900
 vault_key_secret = "GSD_BROWSER_VAULT_KEY"

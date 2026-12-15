@@ -200,8 +200,8 @@
 <p class="my-3 leading-relaxed"><code>PANTHEON_GATEWAY_ALLOW</code> is required, and it lists who may talk to it. Anyone not on the list is turned away before the assistant ever sees the message.</p>
 <h2 id="diagnostics" class="text-xl font-bold tracking-tight mt-10 mb-3">Diagnostics</h2>
 <pre><code>
-pantheon doctor              # health check: config, agents, model key,
-                             # history, memory, skills, gateway, plugins
+pantheon doctor              # health check; --check takes one subsystem:
+                             # runtime, providers, memory, tools, security, config
 pantheon doctor &lt;plugin_dir&gt; # check one plugin
 pantheon repair --dry-run    # show what repair would change, touching nothing
 pantheon repair              # fix what can be fixed safely (backs up first)

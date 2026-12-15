@@ -18,7 +18,7 @@ iwr https://raw.githubusercontent.com/k1ng0mar/pantheon/master/install.ps1 -useb
 
 That downloads the program and puts it in `~/.local/bin`. Running it again later never wipes your settings.
 
-The installer verifies the published `.sha256` file. That is an integrity check, not a signature: the checksum comes from the same place as the archive, so it catches a corrupt download, not a malicious one. Published releases also carry minisign signatures, and `pantheon update` checks them against the pinned public key before it swaps the binary. Unsigned releases are refused. See [release-signing.md](release-signing.md) for the key and the install path if verification fails. Until a release is published, use the install command above or build from source.
+The installer verifies the published `.sha256` file and the minisign signature, checked against the release key embedded in the installer. The checksum alone is only an integrity check: it comes from the same place as the archive, so it catches a corrupt download, not a malicious one; the signature is what proves authorship. `pantheon update` checks the same pinned key before it swaps the binary. Unsigned releases are refused. See [release-signing.md](release-signing.md) for the key and the install path if verification fails. Until a release is published, use the install command above or build from source.
 
 Want to build it yourself? Clone the repo and run `cargo build --release`. It needs Rust, nothing else.
 

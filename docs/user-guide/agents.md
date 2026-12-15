@@ -5,18 +5,18 @@ An agent is a named assistant with its own personality, memory, skills, and sett
 ## Create one
 
 ```toml
-[agents.default]
-display_name = "Default"
-agents_file  = "agents/default/AGENTS.md"
-soul_file    = "agents/default/SOUL.md"
+[agents.atlas]
+display_name = "Atlas"
+agents_file  = "agents/atlas/AGENTS.md"
+soul_file    = "agents/atlas/SOUL.md"
 
 [agents.zeus]
-inherits     = "default"
+inherits     = "atlas"
 display_name = "Zeus"
 soul_file    = "agents/zeus/SOUL.md"
 ```
 
-`pantheon setup` creates the `default` agent for you. Add more for specialists: a researcher, a coder, a planner. Each one inherits the shared defaults but keeps its own name and memory. Pick the active one with `agent = "zeus"`. What an agent may do is not per-agent: every agent runs under the `[tools]` selection, so an agent profile can never widen it. If you define no agents at all, Pantheon just runs anonymously, like before.
+There is no default agent: `pantheon setup` creates none, and a run with no profile attached is anonymous. Add agents for specialists: a researcher, a coder, a planner. Each one inherits the shared defaults but keeps its own name and memory. Pick the active one with `agent = "zeus"`. What an agent may do is not per-agent: every agent runs under the `[tools]` selection, so an agent profile can never widen it. If you define no agents at all, Pantheon just runs anonymously, like before.
 
 To open the terminal as a different agent for one session without changing the config:
 
@@ -44,8 +44,22 @@ Optionally, add a `[verify]` section to your config and each child's claimed res
 
 ```sh
 pantheon swarm status [<id>] | list   # see past collaborations (read-only)
-pantheon swarm <N> "<task>"            # spawn N collaborating agents for a task
+pantheon swarm <N> "<task>"            # spawn N anonymous subagents for a task
+pantheon swarm <N> "<task>" --roles nyx,zeus  # or run as named agent profiles
 ```
+
+In the TUI the same choice is `--profiles`, task first:
+
+```
+/swarm search for bugs --profiles nyx,zeus,athena
+/swarm search for bugs --profile nyx --profile zeus --profile athena
+/swarm search for bugs   # no profiles: anonymous subagents
+```
+
+Profile names are values, never flag names: `--nyx zeus athena` is not
+a flag and is refused with a pointer at `--profiles`. A named profile
+that was never declared is refused too - subagents are what you get
+when no profiles are given, not a fallback for a misspelled name.
 
 ## See also
 

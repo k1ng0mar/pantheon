@@ -156,7 +156,7 @@ preserves them for review. Both flags require a git checkout.
 | `PANTHEON_DISCORD_TOKEN` / `PANTHEON_TELEGRAM_BOT_TOKEN` | Chat app tokens |
 | `PANTHEON_GATEWAY_ALLOW` | **Required** for the gateway: who may talk to it |
 | `PANTHEON_SERVE_TOKEN` | Password for `serve` |
-| `PANTHEON_MEMORY_NAMESPACE` | Namespace for memory commands (default `nyx`) |
+| `PANTHEON_MEMORY_NAMESPACE` | Namespace for memory commands (default `anonymous`) |
 | `PANTHEON_EXT_DIR` / `PANTHEON_SKILLS_DIR` | Where plugins live / extra skill folder |
 | `PANTHEON_HTTP_TIMEOUT_MS` | How long to wait for the AI (default 120000) |
 | `PANTHEON_STALL_BUDGET_MS` | Watchdog patience (default 30000) |

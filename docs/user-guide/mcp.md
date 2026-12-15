@@ -42,7 +42,7 @@ pantheon mcp remove github        # the table and its recorded approval
 
 `add` refuses a server it cannot launch (no command or URL, both at once, an unknown transport, a zero timeout) before it touches `config.toml`, and it names the next step: `approve`. Adding enables the server but never approves it - approval is the separate, explicit step below.
 
-`test` is the check `add` cannot make for you: it connects, asks the server for its tool list, prints it (`--json` for scripts), and shuts the child down again. A server that fails to answer here will fail to answer for the agent, and it is cheaper to find that out now.
+`test` is the check `add` cannot make for you: it connects, asks the server for its tool list, prints it (`--json` for scripts), and shuts the child down again. A server that fails to answer here will fail to answer for the agent, and it is cheaper to find that out now. `test` needs the approval below first: an unapproved server refuses to connect, including for a test.
 
 `remove` deletes only a config-defined server. One that came from a migration declaration is refused with the file to edit, because `migrate apply` would write it back.
 
@@ -55,6 +55,16 @@ pantheon mcp approve github
 ```
 
 The approval is bound to three things: the server's name, the version it reports, and a hash of what would run (the binary and its script arguments for `stdio`, the endpoint URL for remote servers). Upgrade the server or change its arguments and the approval stops matching - you're asked again. To see what's declared and whether it's approved: `pantheon mcp list`.
+
+Approval is one of three gates, and all three are deliberate. The server must also be enabled (`enabled = true`, which `add` writes), and the session policy must allow the `mcp.enable` capability before a stdio server spawns: by default it parks for approval, and a spawn cannot park, so the server simply does not launch and `pantheon mcp status` shows `mcp.enable requires approval`. Set it to allow in `/permissions`, or in `<data_dir>/policy.toml`:
+
+```toml
+[[rules]]
+capability = "mcp.enable"
+decision = "allow"
+```
+
+Third-party tool calls then park for approval individually (`mcp.unclassified`) until you grant them, in the session or with `pantheon run --taskID <id> --grant '<scope>'`.
 
 Secrets a server needs go in its `env` map as `"env:NAME"` references. They resolve from your vault (or environment) when the server launches and are never printed - `mcp list` and the dashboard only ever show variable *names*.
 
