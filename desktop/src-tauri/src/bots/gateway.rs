@@ -60,7 +60,14 @@ pub(crate) enum Command {
 }
 
 pub(crate) fn parse_command(text: &str, has_pending_approval: bool) -> Command {
-    let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    // Telegram groups address commands as `/status@BotName`; the suffix
+    // is addressing, not part of the command, on every channel.
+    let text = text.trim();
+    let text = match text.split_once('@') {
+        Some((head, _)) if head.starts_with('/') && !head.contains(char::is_whitespace) => head,
+        _ => text,
+    };
+    let word = text.trim_end_matches(['.', '!']).to_lowercase();
     match word.as_str() {
         "/stop" | "stop!" => Command::Stop,
         "/help" => Command::Help,

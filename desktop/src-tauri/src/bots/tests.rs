@@ -292,6 +292,20 @@ fn approval_replies_only_count_while_something_is_waiting() {
         gateway::parse_command("/sethome", false),
         gateway::Command::SetHome
     );
+    // Telegram group addressing: the @BotName suffix is not the command.
+    assert_eq!(
+        gateway::parse_command("/status@PantheonBot", false),
+        gateway::Command::Status
+    );
+    assert_eq!(
+        gateway::parse_command("/sethome@PantheonBot", false),
+        gateway::Command::SetHome
+    );
+    // An @ in ordinary text is still a message, not a command.
+    assert_eq!(
+        gateway::parse_command("mail me@example.com", false),
+        gateway::Command::Message
+    );
 }
 
 #[test]

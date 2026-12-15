@@ -89,8 +89,10 @@ pub(crate) async fn run(
     }
     // Publish the command menu so /help, /status, /new, /stop and
     // /sethome are discoverable in the client, not tribal knowledge.
-    // A failure here must not block polling.
-    let _ = call(
+    // A failure here must not block polling, but it is not silent:
+    // the channel status says the menu did not publish, so a missing
+    // command list is diagnosable instead of looking connected.
+    let commands_published = call(
         &token,
         "setMyCommands",
         &json!({"commands": [
@@ -102,7 +104,16 @@ pub(crate) async fn run(
         ]}),
     )
     .await;
-    update_status(app, &channel.id, &format!("Connected as @{username}"));
+    match &commands_published {
+        Ok(_) => update_status(app, &channel.id, &format!("Connected as @{username}")),
+        Err(error) => update_status(
+            app,
+            &channel.id,
+            &format!(
+                "Connected as @{username} (command menu not published: {error}; /help, /status, /new, /stop and /sethome still work typed)"
+            ),
+        ),
+    }
     let mut offset = 0i64;
     loop {
         let request = json!({"offset": offset, "timeout": 50, "allowed_updates": ["message"]});
