@@ -24,7 +24,7 @@ test('offers only the access modes this harness can actually be put into', async
   const menu = page.getByRole('dialog', { name: 'Permissions', exact: true });
   await trigger.click();
   await expect(menu.getByRole('menuitemradio')).toHaveCount(3);
-  for (const name of ['Standard', 'Plan mode', 'Full access']) {
+  for (const name of ['Ask first', 'Plan mode', 'Full access']) {
     await expect(menu.getByRole('menuitemradio', { name, exact: true })).toHaveCount(1);
   }
   await expect(menu.getByRole('menuitemradio', { name: 'Accept edits', exact: true })).toHaveCount(0);

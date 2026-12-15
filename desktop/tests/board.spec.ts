@@ -124,7 +124,7 @@ test.describe('project board', () => {
     await openBoard(page);
     await queueTask(page, 'Fix the settings keyboard order', 'Tab through every setting and preserve a logical focus order.');
     const task = await savedTask(page, 'Fix the settings keyboard order');
-    expect(task).toMatchObject({ mode: 'full', projectId: 'project-2', taskStage: 'pending', taskDescription: 'Tab through every setting and preserve a logical focus order.', status: 'idle', archived: false, completedAt: null });
+    expect(task).toMatchObject({ mode: 'ask', projectId: 'project-2', taskStage: 'pending', taskDescription: 'Tab through every setting and preserve a logical focus order.', status: 'idle', archived: false, completedAt: null });
     expect(await storedMessages(page, task.id)).toEqual([]);
     expect(await calls(page, 'start_task')).toEqual([]);
     expect(await calls(page, 'send_message')).toEqual([]);

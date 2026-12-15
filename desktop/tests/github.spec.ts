@@ -123,7 +123,7 @@ test('importing issues creates linked Pending tasks, skips ones already on the b
   await expect(pending.locator('.link-chip')).toHaveCount(3);
   const created = await calls(page, 'create_board_task');
   expect(created).toHaveLength(2);
-  expect(created[0].args).toMatchObject({ projectId: 'project-1', mode: 'full', title: 'Search index rebuilds on every keystroke' });
+  expect(created[0].args).toMatchObject({ projectId: 'project-1', mode: 'ask', title: 'Search index rebuilds on every keystroke' });
   expect(created[0].args.description).toContain('GitHub issue: https://github.com/orbit-labs/orbit/issues/128');
   expect((await calls(page, 'set_task_link')).map((entry: any) => entry.args.link.number).sort((a: number, b: number) => a - b)).toEqual([97, 128]);
   expect(await calls(page, 'send_message')).toHaveLength(0);
