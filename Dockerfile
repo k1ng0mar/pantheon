@@ -65,9 +65,9 @@ EXPOSE 18789
 
 # /agui/health is the one unauthenticated route, which makes it the right probe.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:18789/agui/health >/dev/null || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PANTHEON_SERVE_PORT:-18789}/agui/health" >/dev/null || exit 1
 
 # tini reaps the agent/subprocess children Pantheon spawns (PTY sessions, MCP
 # servers); without it a long-running container accumulates zombies.
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["pantheon", "serve", "--host", "0.0.0.0", "--port", "18789"]
+CMD ["pantheon", "serve", "--host", "0.0.0.0"]

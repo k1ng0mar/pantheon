@@ -394,6 +394,29 @@ impl Component {
                 check_len("approval.detail", &a.detail, MAX_BODY_LEN)?;
                 a.approve.validate()?;
                 a.deny.validate()?;
+                // Approval inversion: a model-authored card whose deny
+                // button grants (or shares the approve action id, which
+                // find_action resolves approve-first) turns an explicit
+                // refusal into a grant. The kinds and ids are authority;
+                // labels are not.
+                let inverted = !matches!(
+                    a.approve.kind,
+                    ActionKind::Approval {
+                        decision: ApprovalDecision::Grant
+                    }
+                ) || !matches!(
+                    a.deny.kind,
+                    ActionKind::Approval {
+                        decision: ApprovalDecision::Deny
+                    }
+                ) || a.approve.action_id == a.deny.action_id;
+                if inverted {
+                    return Err(UiError::BadParams {
+                        reason: "approval card approve must grant, deny must deny, \
+                                 and their action ids must differ"
+                            .to_string(),
+                    });
+                }
             }
             Component::Layout(l) => {
                 // Children are validated by the document tree walk
@@ -968,7 +991,56 @@ impl UiDocument {
         if count > MAX_NODES {
             return Err(UiError::TooManyNodes { count });
         }
-        self.root.validate_tree(1)
+        self.root.validate_tree(1)?;
+        // Duplicate node/action ids make find/find_action first-match
+        // ambiguous: a second node can shadow the one the operator saw.
+        fn collect_ids<'a>(
+            node: &'a UiNode,
+            nodes: &mut Vec<&'a str>,
+            actions: &mut Vec<(&'a str, &'a str)>,
+        ) {
+            nodes.push(node.id.as_str());
+            match &node.component {
+                Component::Form(f) => actions.push((node.id.as_str(), f.submit.action_id.as_str())),
+                Component::Approval(a) => {
+                    actions.push((node.id.as_str(), a.approve.action_id.as_str()));
+                    actions.push((node.id.as_str(), a.deny.action_id.as_str()));
+                }
+                Component::Details(d) => collect_ids(&d.body, nodes, actions),
+                Component::Layout(l) => {
+                    for child in &l.children {
+                        collect_ids(child, nodes, actions);
+                    }
+                }
+                Component::Custom(c) => collect_ids(&c.fallback, nodes, actions),
+                _ => {}
+            }
+        }
+        let (mut nodes, mut actions) = (Vec::new(), Vec::new());
+        collect_ids(&self.root, &mut nodes, &mut actions);
+        nodes.sort_unstable();
+        if nodes.windows(2).any(|w| w[0] == w[1]) {
+            return Err(UiError::BadId {
+                field: "node.duplicate",
+                id: nodes
+                    .windows(2)
+                    .find(|w| w[0] == w[1])
+                    .map(|w| w[0].to_string())
+                    .unwrap_or_default(),
+            });
+        }
+        actions.sort_unstable();
+        if actions.windows(2).any(|w| w[0] == w[1]) {
+            return Err(UiError::BadId {
+                field: "action.duplicate",
+                id: actions
+                    .windows(2)
+                    .find(|w| w[0] == w[1])
+                    .map(|w| w[0].1.to_string())
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(())
     }
 
     /// Parse from a JSON value with graceful handling of unknown
@@ -1611,6 +1683,55 @@ mod tests {
         }));
         d.id = "not a slug!".to_string();
         assert!(matches!(d.validate(), Err(UiError::BadId { .. })));
+    }
+
+    #[test]
+    fn approval_inversion_and_duplicate_ids_are_rejected() {
+        let card = |approve: ActionRef, deny: ActionRef| {
+            doc(Component::Approval(ApprovalCard {
+                title: "t".into(),
+                detail: "d".into(),
+                approve,
+                deny,
+                scope_hint: String::new(),
+            }))
+        };
+        let act = |id: &str, decision: ApprovalDecision| ActionRef {
+            action_id: id.into(),
+            label: id.into(),
+            kind: ActionKind::Approval { decision },
+        };
+        assert!(card(
+            act("yes", ApprovalDecision::Grant),
+            act("no", ApprovalDecision::Deny)
+        )
+        .validate()
+        .is_ok());
+        // Deny button that grants, and shared action id: both inverted.
+        assert!(card(
+            act("yes", ApprovalDecision::Grant),
+            act("no", ApprovalDecision::Grant)
+        )
+        .validate()
+        .is_err());
+        assert!(card(
+            act("same", ApprovalDecision::Grant),
+            act("same", ApprovalDecision::Deny)
+        )
+        .validate()
+        .is_err());
+        // Duplicate node ids shadow each other in find().
+        let dup = doc(Component::Layout(Layout {
+            kind: LayoutKind::Stack,
+            children: vec![UiNode {
+                id: "root".into(),
+                component: Component::Markdown(Markdown {
+                    title: None,
+                    text: "a".into(),
+                }),
+            }],
+        }));
+        assert!(matches!(dup.validate(), Err(UiError::BadId { .. })));
     }
 
     #[test]

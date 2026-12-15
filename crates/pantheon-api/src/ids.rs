@@ -125,7 +125,7 @@ fn tail() -> String {
 
 /// A fresh id of `kind`: `{kind}_{YYYYMMDDHHMMSS}{4}` in UTC.
 pub fn new(kind: IdKind) -> String {
-    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
     format!("{}_{stamp}{}", kind.name(), tail())
 }
 
@@ -196,9 +196,10 @@ pub fn short(id: &str) -> String {
 pub fn time_ms(id: &str) -> Option<i64> {
     let p = parse(id)?;
     if p.stamp.len() == 14 {
-        return chrono::NaiveDateTime::parse_from_str(p.stamp, "%Y%m%d%H%M%S")
+        return jiff::civil::DateTime::strptime("%Y%m%d%H%M%S", p.stamp)
             .ok()
-            .map(|d| d.and_utc().timestamp_millis());
+            .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC).ok())
+            .map(|z| z.timestamp().as_millisecond());
     }
     p.stamp.parse::<i64>().ok()
 }

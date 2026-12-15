@@ -28,9 +28,6 @@ pub mod agent_profile {
     /// typo'd inherits loop fails fast instead of walking forever.
     pub const MAX_INHERIT_DEPTH: usize = 8;
 
-    /// implicit baseline, also what you get when nothing is selected.
-    pub const DEFAULT_PROFILE: &str = "default";
-
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
     pub enum Origin {

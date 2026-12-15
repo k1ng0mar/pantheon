@@ -72,15 +72,16 @@ pub mod approval {
 
     /// sha256 over a plugin dir: sorted relative paths + contents.
     ///
-    /// each file is opened once. the open resolves any symlink, bytes come off
-    /// that fd, and identity (dev+ino) comes from fstat on the same fd, never
-    /// from the path - so retargeting a link between resolve and read can't
-    /// slip bytes in.
+    /// each file is opened once. the open resolves any symlink and bytes
+    /// come off that fd, never from a second path lookup - so retargeting
+    /// a link between resolve and read can't slip bytes in.
     ///
-    /// dev+ino means identity is the file, not the path. renaming a target
-    /// doesn't lapse the approval, replacing it does, even with identical bytes.
-    /// non-unix falls back to size+mtime, which is weaker: a same-size,
-    /// same-mtime replacement would alias.
+    /// content only: relative path + length + bytes. identity (dev+ino)
+    /// is deliberately NOT bound, so copying an approved plugin,
+    /// restoring it from backup, or reinstalling identical bytes keeps
+    /// the approval instead of lapsing it (audit B). what executes is
+    /// the bytes; identical bytes are the approved code, wherever they
+    /// sit. a retarget to different bytes still changes the digest.
     ///
     /// errors, so nothing binds: dangling links, unreadable targets, links to
     /// non-regular files, link loops.
@@ -155,33 +156,15 @@ pub mod approval {
         Ok(hex_of(h.finalize()))
     }
 
-    /// mix one file's bytes + opened identity into the digest
-    fn hash_file_bytes(h: &mut Sha256, bytes: &[u8], md: &std::fs::Metadata) {
+    /// mix one file's content into the digest: length-prefixed bytes, so
+    /// file boundaries cannot be forged by moving bytes between files.
+    /// `_md` is the opened fd's metadata, kept in the signature so the
+    /// pinned-override caller passes what it fstat'd; identity is not
+    /// bound (see [`dir_hash`]).
+    fn hash_file_bytes(h: &mut Sha256, bytes: &[u8], _md: &std::fs::Metadata) {
+        h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
-        // identity of the fd we actually opened, not a path
-        file_identity(md, h);
         h.update([1u8]);
-    }
-
-    /// dev+ino from fstat. binds the digest to the file that was opened, so a
-    /// retarget after the open can't alias a recorded approval.
-    #[cfg(unix)]
-    fn file_identity(md: &std::fs::Metadata, h: &mut Sha256) {
-        use std::os::unix::fs::MetadataExt;
-        h.update(md.dev().to_le_bytes());
-        h.update(md.ino().to_le_bytes());
-    }
-
-    /// std has no stable file-id API off unix, so size+mtime. weaker than
-    /// dev+ino: a same-size, same-mtime swap would alias. explicit about it.
-    #[cfg(not(unix))]
-    fn file_identity(md: &std::fs::Metadata, h: &mut Sha256) {
-        h.update(md.len().to_le_bytes());
-        if let Ok(m) = md.modified() {
-            if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
-                h.update(d.as_nanos().to_le_bytes());
-            }
-        }
     }
 
     fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -487,13 +470,47 @@ pub mod approval {
 
     const INVOCATIONS_FILE: &str = "invocation-approvals.json";
 
+    /// How long an "always" answer lives before it asks again. Bytes are
+    /// not meaning forever: a grant made in one season should not silently
+    /// authorize the same command in another.
+    pub const ALWAYS_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+
     /// One invocation the operator approved for longer than one call: the
-    /// tool name and the exact argument bytes. Never a call id, and never a
-    /// capability: a capability-wide grant would let an unrelated call ride it.
+    /// tool name, the exact argument bytes, and the workspace it was
+    /// approved in. Never a call id, and never a capability: a
+    /// capability-wide grant would let an unrelated call ride it. The
+    /// workspace binding is the point (audit C8): `rm -rf build` approved
+    /// in a scratch repo must re-ask in every other repo. Entries written
+    /// before the binding existed read with an empty workspace and no
+    /// timestamp, match nothing, and re-ask once.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct InvocationApproval {
         pub tool: String,
         pub args: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub workspace: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        pub granted_at_ms: u64,
+    }
+
+    fn is_zero_u64(v: &u64) -> bool {
+        *v == 0
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Canonical spelling of a workspace root for binding comparison, so
+    /// a symlinked spelling of the same tree still matches.
+    fn workspace_key(workspace: &Path) -> String {
+        std::fs::canonicalize(workspace)
+            .unwrap_or_else(|_| workspace.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// The operator's "always" answers, persisted under the data dir.
@@ -542,10 +559,21 @@ pub mod approval {
             }
         }
 
-        /// true when this exact invocation is approved: same tool, same
-        /// argument bytes.
-        pub fn is_granted(&self, tool: &str, args: &str) -> bool {
-            self.keys.iter().any(|k| k.tool == tool && k.args == args)
+        /// true when this exact invocation is approved in `workspace`:
+        /// same tool, same argument bytes, same workspace root, and the
+        /// grant is younger than [`ALWAYS_TTL_MS`]. An unbound legacy
+        /// entry (empty workspace, no timestamp) never matches.
+        pub fn is_granted_in(&self, tool: &str, args: &str, workspace: &Path) -> bool {
+            let key = workspace_key(workspace);
+            let now = now_ms();
+            self.keys.iter().any(|k| {
+                k.tool == tool
+                    && k.args == args
+                    && !k.workspace.is_empty()
+                    && k.workspace == key
+                    && k.granted_at_ms > 0
+                    && now.saturating_sub(k.granted_at_ms) < ALWAYS_TTL_MS
+            })
         }
 
         pub fn keys(&self) -> &[InvocationApproval] {
@@ -560,27 +588,51 @@ pub mod approval {
             self.keys.is_empty()
         }
 
-        /// remember an "always" answer. Same write exclusion and re-read as
-        /// [`ApprovalStore::record`], so two processes approving at once
-        /// cannot lose each other's entries.
-        pub fn grant(&mut self, tool: &str, args: &str) -> Result<(), PantheonError> {
+        /// Remember an "always" answer bound to `workspace`. There is
+        /// deliberately no cwd-defaulting form: binding to the deciding
+        /// process's cwd is the rebinding bug. Same write exclusion and
+        /// re-read as [`ApprovalStore::record`], so two processes
+        /// approving at once cannot lose each other's entries. Re-granting
+        /// the same invocation refreshes its timestamp (and replaces any
+        /// unbound legacy entry for it, so the store converges).
+        pub fn grant_in(
+            &mut self,
+            tool: &str,
+            args: &str,
+            workspace: &Path,
+        ) -> Result<(), PantheonError> {
             let _guard = lock_for_write(&self.path)?;
             self.refresh_under_lock()?;
-            if !self.is_granted(tool, args) {
-                self.keys.push(InvocationApproval {
-                    tool: tool.to_string(),
-                    args: args.to_string(),
-                });
-            }
+            let key = workspace_key(workspace);
+            self.keys.retain(|k| {
+                !(k.tool == tool
+                    && k.args == args
+                    && (k.workspace.is_empty() || k.workspace == key))
+            });
+            self.keys.push(InvocationApproval {
+                tool: tool.to_string(),
+                args: args.to_string(),
+                workspace: key,
+                granted_at_ms: now_ms(),
+            });
             self.save()
         }
 
-        /// forget one invocation's "always" answer. true when one existed.
-        pub fn revoke(&mut self, tool: &str, args: &str) -> Result<bool, PantheonError> {
+        /// Forget one invocation's "always" answer in one workspace
+        /// (empty workspace = the legacy unbound entry). Revoking the
+        /// entry the operator clicked must not silently revoke the same
+        /// call's grants in other workspaces. True when one existed.
+        pub fn revoke_in(
+            &mut self,
+            tool: &str,
+            args: &str,
+            workspace: &str,
+        ) -> Result<bool, PantheonError> {
             let _guard = lock_for_write(&self.path)?;
             self.refresh_under_lock()?;
             let before = self.keys.len();
-            self.keys.retain(|k| !(k.tool == tool && k.args == args));
+            self.keys
+                .retain(|k| !(k.tool == tool && k.args == args && k.workspace == workspace));
             let removed = self.keys.len() != before;
             if removed {
                 self.save()?;
@@ -803,6 +855,43 @@ pub mod approval {
             p
         }
 
+        /// Audit C8: Always is bound to the workspace it was granted in
+        /// and expires; a legacy unbound entry re-asks.
+        #[test]
+        fn always_grant_is_workspace_bound_and_expires() {
+            let data = test_dir("always-scope");
+            let ws_a = test_dir("always-ws-a");
+            let ws_b = test_dir("always-ws-b");
+            let mut store = InvocationApprovals::load(&data);
+            store
+                .grant_in("shell", "{\"command\":\"rm -rf build\"}", &ws_a)
+                .unwrap();
+            assert!(store.is_granted_in("shell", "{\"command\":\"rm -rf build\"}", &ws_a));
+            assert!(
+                !store.is_granted_in("shell", "{\"command\":\"rm -rf build\"}", &ws_b),
+                "granted in A must re-ask in B"
+            );
+            // Legacy entry (no workspace/timestamp) never matches.
+            store.keys.push(InvocationApproval {
+                tool: "shell".into(),
+                args: "{\"command\":\"git push\"}".into(),
+                workspace: String::new(),
+                granted_at_ms: 0,
+            });
+            assert!(!store.is_granted_in("shell", "{\"command\":\"git push\"}", &ws_a));
+            // Expired entry re-asks.
+            store.keys.push(InvocationApproval {
+                tool: "shell".into(),
+                args: "{\"command\":\"make deploy\"}".into(),
+                workspace: workspace_key(&ws_a),
+                granted_at_ms: now_ms() - ALWAYS_TTL_MS - 1,
+            });
+            assert!(!store.is_granted_in("shell", "{\"command\":\"make deploy\"}", &ws_a));
+            let _ = std::fs::remove_dir_all(&data);
+            let _ = std::fs::remove_dir_all(&ws_a);
+            let _ = std::fs::remove_dir_all(&ws_b);
+        }
+
         #[test]
         fn corrupt_store_reads_empty_but_refuses_overwrite() {
             let scope = test_dir("corrupt-store");
@@ -918,7 +1007,7 @@ pub mod approval {
         }
 
         #[test]
-        fn dir_hash_symlink_retarget_still_changes_hash() {
+        fn dir_hash_symlink_retarget_to_identical_bytes_keeps_hash() {
             let scratch = test_dir("retarget");
             let a = scratch.join("a.py");
             let b = scratch.join("b.py");
@@ -928,10 +1017,10 @@ pub mod approval {
             let h1 = dir_hash(&p).unwrap();
             std::fs::remove_file(p.join("helper.py")).unwrap();
             symlink(&b, p.join("helper.py")).unwrap();
-            assert_ne!(
+            assert_eq!(
                 h1,
                 dir_hash(&p).unwrap(),
-                "retargeting a link must change the digest even when the bytes match"
+                "content-only binding: retargeting to identical bytes keeps the approval"
             );
             let _ = std::fs::remove_dir_all(&scratch);
         }
@@ -982,9 +1071,9 @@ pub mod approval {
         }
 
         #[test]
-        fn dir_hash_replaced_target_changes_digest_despite_identical_bytes() {
-            // same path, same bytes, NEW inode (delete + recreate): binding the
-            // canonical path string instead of the inode makes this invisible.
+        fn dir_hash_replaced_target_keeps_digest_for_identical_bytes() {
+            // same path, same bytes, NEW inode (delete + recreate): a
+            // backup restore or reinstall must not lapse the approval.
             let scratch = test_dir("identity-replace");
             let a = scratch.join("a.py");
             std::fs::write(&a, "same bytes").unwrap();
@@ -994,9 +1083,9 @@ pub mod approval {
             std::fs::write(&b, "same bytes").unwrap();
             std::fs::rename(&b, &a).unwrap(); // a now has b's inode
             let h2 = dir_hash(&p).unwrap();
-            assert_ne!(
+            assert_eq!(
                 h1, h2,
-                "replacing a symlink target (new inode, identical bytes and path) must change the digest"
+                "identical-byte restore keeps the digest (content-only binding)"
             );
             let _ = std::fs::remove_dir_all(&scratch);
         }
@@ -1409,6 +1498,34 @@ pub mod capability {
             self.rules.get(cap).copied().unwrap_or(Decision::Deny)
         }
 
+        /// The stricter of two policies, capability by capability
+        /// (Allow < Approval < Deny < Forbidden; an unlisted capability
+        /// counts as Deny on that side). A delegated child runs under
+        /// `parent.intersect(group_policy)`: it can never be wider than
+        /// the session that spawned it, so an operator Deny or a live
+        /// `/permissions` tightening cannot evaporate through delegation.
+        pub fn intersect(&self, other: &Policy) -> Policy {
+            fn rank(d: Decision) -> u8 {
+                match d {
+                    Decision::Allow => 0,
+                    Decision::Approval => 1,
+                    Decision::Deny => 2,
+                    Decision::Forbidden => 3,
+                }
+            }
+            let mut out = Policy::default();
+            for cap in self.rules.keys().chain(other.rules.keys()) {
+                if out.rules.contains_key(cap) {
+                    continue;
+                }
+                let a = self.check(cap);
+                let b = other.check(cap);
+                let stricter = if rank(a) >= rank(b) { a } else { b };
+                out.rules.insert(cap.clone(), stricter);
+            }
+            out
+        }
+
         /// Harness boundaries, checked before every rule and grant. A
         /// capability naming one of these files or operations is never
         /// grantable, whatever the policy or permission mode says.
@@ -1484,6 +1601,13 @@ pub mod capability {
             );
             policy.rules.insert(
                 Capability::Other("schedule.write".into()),
+                Decision::Approval,
+            );
+            // Args that stay unparseable after repair cannot be
+            // classified; park them for the operator, never run them
+            // on the tool's static capability alone.
+            policy.rules.insert(
+                Capability::Other("tool.malformed_args".into()),
                 Decision::Approval,
             );
             policy
@@ -1599,6 +1723,20 @@ pub mod capability {
     #[cfg(test)]
     mod forbidden_tests {
         use super::*;
+
+        #[test]
+        fn intersect_keeps_the_stricter_decision() {
+            let parent = Policy::baseline().deny(Capability::ShellExecute);
+            let group = Policy::baseline();
+            let child = parent.intersect(&group);
+            assert_eq!(child.check(&Capability::ShellExecute), Decision::Deny);
+            assert_eq!(child.check(&Capability::GitPush), Decision::Approval);
+            // A capability one side never listed counts as Deny there.
+            let narrow = Policy::default().allow(Capability::FilesystemRead);
+            let child = narrow.intersect(&group);
+            assert_eq!(child.check(&Capability::FilesystemRead), Decision::Allow);
+            assert_eq!(child.check(&Capability::ShellExecute), Decision::Deny);
+        }
 
         #[test]
         fn authority_boundaries_cannot_be_widened() {
@@ -2039,7 +2177,7 @@ pub mod permission_mode {
             match s.trim().to_lowercase().replace('-', "_").as_str() {
                 "ask" | "manual" | "default" => Some(PermissionMode::Ask),
                 "smart" | "auto" | "judge" => Some(PermissionMode::Smart),
-                "allow_all" | "allowall" | "yolo" | "bypass" | "all" => {
+                "allow_all" | "allowall" | "allow" | "yolo" | "bypass" | "all" => {
                     Some(PermissionMode::AllowAll)
                 }
                 _ => None,

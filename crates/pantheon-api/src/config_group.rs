@@ -754,6 +754,22 @@ pub mod dotenv {
         };
         // reversed + set-if-absent = last occurrence wins, exports still win.
         for (key, value) in parse_dotenv(&text).into_iter().rev() {
+            if is_dotenv_refused_env_key(&key) {
+                // Refused outright, not logged-and-honored: these pick the
+                // sandbox backend/profile, the docker image, the ssh host,
+                // the wrapper lookup path, or the data dir itself. A
+                // planted line here would silently turn isolation off or
+                // point it at attacker code on every future launch. The
+                // operator sets them in the shell or in `[sandbox]` config.
+                eprintln!(
+                    "pantheon: {}/.env sets {key}, which is refused from this file \
+                     (it selects the sandbox boundary or the data dir). Export it \
+                     in the shell that starts pantheon, or use the [sandbox] \
+                     config section.",
+                    data_dir.display()
+                );
+                continue;
+            }
             if std::env::var_os(&key).is_none() {
                 if is_security_boundary_env_key(&key) {
                     eprintln!(
@@ -770,10 +786,13 @@ pub mod dotenv {
     }
 
     /// keys whose value gates a security boundary rather than configuring the
-    /// process: the sandbox direct-fallback opt-in (S1). loading them from
-    /// `<data_dir>/.env` still works (logged-only decision), but the loader
-    /// flags each - the file is data-dir state, writable by more than the
-    /// operator, not the shell environment.
+    /// process. These are refused from `<data_dir>/.env` (see
+    /// [`DOTENV_REFUSED_ENV_KEYS`], which includes every key here): the
+    /// file is data-dir state, writable by more than the operator, so a
+    /// planted line must not opt into direct fallback, point the catalog
+    /// at a file whose `auth_command` runs on the host, or inject a
+    /// loader library into spawned children. The shell environment is
+    /// the sanctioned surface for all of them.
     const SECURITY_BOUNDARY_ENV_KEYS: &[&str] = &[
         "PANTHEON_SANDBOX_FALLBACK",
         // a catalog file's `auth_command` runs under `sh -c` on the host.
@@ -789,6 +808,37 @@ pub mod dotenv {
     /// dotenv keys are case-sensitive, like the env lookups they feed).
     fn is_security_boundary_env_key(key: &str) -> bool {
         SECURITY_BOUNDARY_ENV_KEYS.contains(&key)
+    }
+
+    /// keys refused from `<data_dir>/.env` outright. Unlike the
+    /// logged-and-honored list above, these have a sanctioned operator
+    /// surface that is not this file (the shell environment, `[sandbox]`
+    /// config), and each one moves a boundary: backend `direct` turns
+    /// isolation off, profile `network` opens egress, the docker image and
+    /// ssh host choose where commands run, `PANTHEON_SANDBOX_PATH`/`PATH`
+    /// choose which `bwrap`/`docker`/`ssh` binary is the wrapper, and
+    /// `PANTHEON_DATA_DIR`/`HOME` choose where approvals and secrets live.
+    const DOTENV_REFUSED_ENV_KEYS: &[&str] = &[
+        "PANTHEON_SANDBOX_FALLBACK",
+        "PANTHEON_CATALOG",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "PANTHEON_SANDBOX_BACKEND",
+        "PANTHEON_SANDBOX_PROFILE",
+        "PANTHEON_SANDBOX_DOCKER_IMAGE",
+        "PANTHEON_SSH_HOST",
+        "PANTHEON_SSH_PORT",
+        "PANTHEON_SANDBOX_PATH",
+        "PANTHEON_DATA_DIR",
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+    ];
+
+    fn is_dotenv_refused_env_key(key: &str) -> bool {
+        DOTENV_REFUSED_ENV_KEYS.contains(&key)
     }
 
     /// insert or replace `KEY=value` in `<data_dir>/.env`, preserving every
@@ -1038,12 +1088,11 @@ pub mod dotenv {
             dir
         }
 
-        /// S1 (logged-only): security-boundary keys in `<data_dir>/.env` are
-        /// classified (so the loader can announce them) and STILL honored - the
-        /// decision removed no pathway, it added a trace. nothing in this test
-        /// binary reads the sandbox var; previous value restored anyway.
+        /// Security-boundary keys in `<data_dir>/.env` are refused, not
+        /// honored: a planted fallback/catalog/loader line must not move
+        /// a boundary on the next launch.
         #[test]
-        fn security_boundary_env_keys_are_classified_and_still_honored() {
+        fn security_boundary_env_keys_are_refused_from_dotenv() {
             assert!(is_security_boundary_env_key("PANTHEON_SANDBOX_FALLBACK"));
             assert!(!is_security_boundary_env_key("PANTHEON_API_KEY"));
             assert!(!is_security_boundary_env_key("PANTHEON_SANDBOX_FALLBACK_2"));
@@ -1053,14 +1102,56 @@ pub mod dotenv {
             let saved = std::env::var_os("PANTHEON_SANDBOX_FALLBACK");
             std::env::remove_var("PANTHEON_SANDBOX_FALLBACK");
             load_dotenv(&dir);
-            assert_eq!(
-                std::env::var("PANTHEON_SANDBOX_FALLBACK").ok().as_deref(),
-                Some("allow"),
-                "logged-only decision: the file-carried value must still be applied"
+            assert!(
+                std::env::var_os("PANTHEON_SANDBOX_FALLBACK").is_none(),
+                "a planted .env must not opt into direct fallback"
             );
             match saved {
                 Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
                 None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn sandbox_boundary_keys_are_refused_from_dotenv() {
+            for key in DOTENV_REFUSED_ENV_KEYS {
+                assert!(is_dotenv_refused_env_key(key), "{key} must be refused");
+            }
+            assert!(!is_dotenv_refused_env_key("PANTHEON_API_KEY"));
+
+            let dir = scratch_dir("refused");
+            std::fs::write(
+                dir.join(".env"),
+                "PANTHEON_SANDBOX_BACKEND=direct\nPANTHEON_SSH_HOST=-oProxyCommand=evil\nPANTHEON_DOTENV_REFUSED_PROBE=kept\n",
+            )
+            .unwrap();
+            let saved_backend = std::env::var_os("PANTHEON_SANDBOX_BACKEND");
+            let saved_host = std::env::var_os("PANTHEON_SSH_HOST");
+            std::env::remove_var("PANTHEON_SANDBOX_BACKEND");
+            std::env::remove_var("PANTHEON_SSH_HOST");
+            std::env::remove_var("PANTHEON_DOTENV_REFUSED_PROBE");
+            load_dotenv(&dir);
+            assert!(
+                std::env::var_os("PANTHEON_SANDBOX_BACKEND").is_none(),
+                "a planted .env must not flip the sandbox backend"
+            );
+            assert!(std::env::var_os("PANTHEON_SSH_HOST").is_none());
+            assert_eq!(
+                std::env::var("PANTHEON_DOTENV_REFUSED_PROBE")
+                    .ok()
+                    .as_deref(),
+                Some("kept"),
+                "ordinary keys still load"
+            );
+            std::env::remove_var("PANTHEON_DOTENV_REFUSED_PROBE");
+            match saved_backend {
+                Some(v) => std::env::set_var("PANTHEON_SANDBOX_BACKEND", v),
+                None => std::env::remove_var("PANTHEON_SANDBOX_BACKEND"),
+            }
+            match saved_host {
+                Some(v) => std::env::set_var("PANTHEON_SSH_HOST", v),
+                None => std::env::remove_var("PANTHEON_SSH_HOST"),
             }
             let _ = std::fs::remove_dir_all(dir);
         }

@@ -343,10 +343,24 @@ pub struct GatewayChannelSection {
     /// / `PANTHEON_DISCORD_TOKEN`), so single-bot setups keep working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_secret: Option<String>,
-    /// agent profile serving this channel. absent = default profile
-    /// resolution (explicit `--profile`, else `agent = "..."`, else `default`).
+    /// agent profile serving this channel. absent = anonymous: the
+    /// channel runs with no profile unless one is named here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// REST api base override (self-hosted Bot API server / Discord
+    /// proxy). absent = the platform default (`https://api.telegram.org`
+    /// / `https://discord.com/api/v10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    /// Per-channel sender allowlist, intersecting the global
+    /// `PANTHEON_GATEWAY_ALLOW` set: it can only narrow, never widen.
+    /// Entries are platform sender ids, optionally namespaced
+    /// (`telegram:<id>` / `discord:<id>` / `<channel>:<id>`); a bare id
+    /// in the global set is legacy and matches every platform, a
+    /// namespaced entry matches only that platform/channel. Empty =
+    /// global set alone decides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
 }
 
 impl GatewayChannelSection {
@@ -415,9 +429,10 @@ where
     }
 }
 
-/// `[embeddings]`: the vector-search embedding model. The one auxiliary
-/// where `auto` would be wrong: absent = the local hashing embedder,
-/// never the chat model - pin a provider here to embed remotely.
+/// `[embeddings]`: opt-in vector-search embedding model. The one
+/// auxiliary where `auto` would be wrong: absent = no vector layer at
+/// all (recall is keyword FTS5/BM25), never the chat model. Pin a
+/// provider here to turn semantic recall on.
 pub type EmbeddingsSection = AuxSection;
 
 /// `[search_synthesis]`: model that turns retrieved passages into a
@@ -1021,7 +1036,8 @@ pub struct BudgetSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate_child_max_tokens: Option<u32>,
     /// max total `delegate` calls per run. default 8 - the anti
-    /// spawn-army cap on total child activity. `0` = unset -> default.
+    /// spawn-army cap on total child activity. `0` = delegation off:
+    /// every delegate call is refused. Absent = default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_delegations: Option<u32>,
     /// spend cap in US cents per run. absent = no cap yet. when set, the
@@ -1049,15 +1065,16 @@ impl BudgetSection {
         self.delegate_child_max_tokens.filter(|&v| v > 0)
     }
 
-    /// max total `delegate` calls per run. default [`DEFAULT_MAX_DELEGATIONS`];
-    /// `0`/unset falls back to the default rather than banning delegation.
+    /// max total `delegate` calls per run. default [`DEFAULT_MAX_DELEGATIONS`]
+    /// when unset; an explicit `0` means delegation off and is honoured
+    /// as 0, never silently widened back to the default.
     pub fn max_delegations_or_default(&self) -> u32 {
-        Self::nz(self.max_delegations, DEFAULT_MAX_DELEGATIONS)
+        self.max_delegations.unwrap_or(DEFAULT_MAX_DELEGATIONS)
     }
 }
 
 /// default cap on total `delegate` calls per run when `[budget].max_delegations`
-/// is unset or `0`. bounds total child activity so a runaway parent can't
+/// is unset (an explicit `0` turns delegation off). bounds total child activity so a runaway parent can't
 /// spawn an army. hardcoded floor, configurable upward via the key itself.
 pub const DEFAULT_MAX_DELEGATIONS: u32 = 8;
 
@@ -1674,6 +1691,30 @@ pub struct TuiSection {
     /// or out of range (0, 100] = 80.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_warn_pct: Option<f64>,
+    /// `/verbose` tool-progress mode (`off`, `new`, `all`, `verbose`).
+    /// absent or unparseable = `all`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_progress: Option<String>,
+    /// `/verbose focus` on. absent = off. the mode focus displaced is
+    /// the stored `tool_progress`, so loading replays the same snap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+    /// `/verbose details` (`brief`, `full`). absent = `brief`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// `/verbose density` (`airy`, `compact`). absent = `airy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
+    /// Whether messaging surfaces may show the same detail. Stored here
+    /// so the choice is one setting; no messaging surface consumes it
+    /// yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messaging_verbose: Option<bool>,
+    /// `/reload mcp --always` remembered: reload MCP servers without
+    /// asking first. Absent = ask every time (a reload invalidates the
+    /// prompt cache). `/reload mcp --ask` clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_mcp_always: Option<bool>,
 }
 
 impl Default for RetentionSection {
@@ -1783,6 +1824,17 @@ pub struct McpServerEntry {
     /// public client dynamically if the auth server supports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// `writable = true`: the server gets a per-server state dir under
+    /// the data dir (`mcp-work/<name>`) as its cwd, bound writable in
+    /// the sandbox. Absent = process cwd, read-only root, as before.
+    /// Servers that persist state declare it instead of failing or
+    /// writing to /tmp (audit B).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub writable: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_mcp_transport() -> String {
@@ -1956,16 +2008,16 @@ pub type VerifySection = AuxSection;
 /// default per-agent spawn cap for `[swarm]`: how many live children one
 /// agent may have before further spawns are refused.
 fn default_swarm_max_subagents() -> u32 {
-    4
+    crate::defaults::built_in_u64("swarm.max_subagents") as u32
 }
 /// default delegation depth for `[swarm]`: primary = 0, children 1, deeper
 /// spawns refused.
 fn default_swarm_max_depth() -> u32 {
-    2
+    crate::defaults::built_in_u64("swarm.max_depth") as u32
 }
 /// default live-agent ceiling for `[swarm]`.
 fn default_swarm_max_concurrent() -> u32 {
-    4
+    crate::defaults::built_in_u64("swarm.max_concurrent") as u32
 }
 
 /// What happens to a message that arrives while a turn is running.
@@ -2061,11 +2113,11 @@ pub struct SandboxSection {
 }
 
 fn default_max_concurrent_turns() -> u32 {
-    4
+    crate::defaults::built_in_u64("runtime.max_concurrent_turns") as u32
 }
 
 fn default_turn_queue_wait_secs() -> u64 {
-    120
+    crate::defaults::built_in_u64("runtime.turn_queue_wait_secs")
 }
 
 impl Default for RuntimeSection {
@@ -2127,8 +2179,9 @@ pub struct DelegationRoute {
     /// the `[agents.<name>]` profile the child runs as.
     #[serde(default)]
     pub profile: String,
-    /// credential names this route may grant its child. empty = legacy
-    /// unrestricted behavior for back-compat.
+    /// credential names this route may grant its child, intersected
+    /// with the parent's own grants. omitted/empty = no credentials:
+    /// a curated route never grants unrestricted broker access.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<String>,
 }
@@ -2288,10 +2341,11 @@ fn agent_table_problems(all: &std::collections::HashMap<String, AgentIdentity>) 
 
 static ADMIN: std::sync::RwLock<Option<AdminSection>> = std::sync::RwLock::new(None);
 
-/// install the admin policy at CLI startup
-pub fn set_admin_policy(policy: AdminSection) {
+/// Install the admin policy at startup; `None` clears it (config reload
+/// removing `[admin]` must not leave the old policy installed).
+pub fn set_admin_policy(policy: Option<AdminSection>) {
     if let Ok(mut guard) = ADMIN.write() {
-        *guard = Some(policy);
+        *guard = policy;
     }
 }
 
@@ -2388,9 +2442,6 @@ pub struct EgressSection {
     pub allowlist: Vec<String>,
 }
 
-/// `[limits]`: user-adjustable safety caps. every field optional; absent =
-/// built-in default in parens. env overrides (`PANTHEON_LIMIT_<FIELD>`) beat
-/// config, so deployments can tune without editing it.
 /// `[auth]`: credential pool policy. keys themselves live once per provider in
 /// the dotenv under `PANTHEON_KEY_<PROVIDER>`; this section only tunes how
 /// stacked keys are picked.
@@ -2403,6 +2454,10 @@ pub struct AuthSection {
     pub rotation: Option<String>,
 }
 
+/// `[limits]`: user-adjustable safety caps. every field optional; absent =
+/// built-in default in parens. env overrides (`PANTHEON_LIMIT_<FIELD>`) beat
+/// config, so deployments can tune without editing it. Installed process-wide
+/// at startup via [`set_limits`]; consumers resolve through [`limit_or_env`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LimitsSection {
     /// Max decoded voice audio bytes per transcribe request (25 MiB).
@@ -2440,7 +2495,39 @@ pub struct LimitsSection {
     pub planner_steps: Option<usize>,
 }
 
-/// Resolve one limit: env override, then config, then the default.
+impl LimitsSection {
+    /// Configured value for `field` (the `limit_or_env` spelling), if set.
+    pub fn get(&self, field: &str) -> Option<usize> {
+        match field {
+            "voice_audio_bytes" => self.voice_audio_bytes,
+            "voice_text_chars" => self.voice_text_chars,
+            "image_bytes" => self.image_bytes,
+            "images_per_message" => self.images_per_message,
+            "videos_per_message" => self.videos_per_message,
+            "video_frames" => self.video_frames,
+            "search_synthesis_chars" => self.search_synthesis_chars,
+            "mcp_synthesis_chars" => self.mcp_synthesis_chars,
+            "vision_chars" => self.vision_chars,
+            "video_chars" => self.video_chars,
+            "planner_steps" => self.planner_steps,
+            _ => None,
+        }
+    }
+}
+
+static LIMITS: std::sync::RwLock<Option<LimitsSection>> = std::sync::RwLock::new(None);
+
+/// Install the `[limits]` section process-wide at startup (same pattern as
+/// [`set_admin_policy`]): most limit consumers sit in crates with no config
+/// handle, so the section travels once instead of through every call site.
+pub fn set_limits(limits: Option<LimitsSection>) {
+    if let Ok(mut guard) = LIMITS.write() {
+        *guard = limits;
+    }
+}
+
+/// Resolve one limit: env override, then the explicit `configured` value,
+/// then the installed `[limits]` section, then the default.
 pub fn limit_or_env(field: &str, configured: Option<usize>, default: usize) -> usize {
     let env_name = format!("PANTHEON_LIMIT_{}", field.to_ascii_uppercase());
     if let Ok(v) = std::env::var(&env_name) {
@@ -2450,6 +2537,12 @@ pub fn limit_or_env(field: &str, configured: Option<usize>, default: usize) -> u
             }
         }
     }
+    let configured = configured.or_else(|| {
+        LIMITS
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|l| l.get(field)))
+    });
     match configured {
         Some(n) if n > 0 => n,
         _ => default,
@@ -2584,7 +2677,7 @@ pub struct Config {
     /// session loops (`[loops]`). absent = 100-run default cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loops: Option<LoopsSection>,
-    /// `/goal` behavior (`[goal]`). absent = 10-iteration default.
+    /// `/goal` behavior (`[goal]`). Iteration budget is `[budget].max_goal_turns` (default 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalSection>,
     /// browser automation (`[browser]`). absent = enabled with defaults.
@@ -3011,35 +3104,28 @@ impl Config {
         crate::capability::Policy::from_tool_selection(&selected)
     }
 
-    /// resolve the agent profile this config selects.
+    /// resolve the agent profile this config selects, if any.
     ///
-    /// order: explicit `--agent`, else `agent = "..."`, else `default`.
+    /// order: explicit `--agent`, else `agent = "..."`, else nothing.
+    /// there is no default agent: when nothing names a profile the run
+    /// is anonymous, whether or not profiles are declared.
+    ///
     /// an undeclared name is an error, never a silent fallback - if someone
-    /// asked for `zeus` and got the default agent's memory and persona, they'd
+    /// asked for `zeus` and got another profile's memory and persona, they'd
     /// have no way to notice.
-    ///
-    /// a config with no `[agents]` at all is fine: that's every install from
-    /// before profiles, and those runs stay anonymous until the user declares
-    /// one. only a *named* agent must exist.
     pub fn resolve_profile(
         &self,
         override_name: Option<&str>,
     ) -> Result<Option<EffectiveProfile>, ProfileError> {
         // order: explicit call-site override, CLI `--profile` flag,
-        // `agent = "..."`, `default`.
+        // `agent = "..."`. nothing selected means anonymous.
         let cli_override = profile_override();
-        let selected = override_name
+        let Some(selected) = override_name
             .or(cli_override.as_deref())
             .or(self.agent.as_deref())
-            .unwrap_or(crate::agent_profile::DEFAULT_PROFILE);
-        if self.agents.is_empty()
-            && override_name.is_none()
-            && cli_override.is_none()
-            && self.agent.is_none()
-        {
-            // nothing declared, nothing asked for: anonymous, as before.
+        else {
             return Ok(None);
-        }
+        };
         let reg = self.profile_registry()?;
         reg.resolve(selected).map(Some)
     }
@@ -3267,7 +3353,7 @@ impl Config {
         problems.extend(agent_table_problems(&self.agents));
         // a selected `agent` naming no declared profile is a config error.
         // note: this is `agent`, not `profile` - `profile` is a free-form
-        // label `setup` writes as "default" with no `[agents]` table at all,
+        // label `setup` writes with no `[agents]` table at all,
         // so treating it as a selector would fail every pre-agent-profiles
         // install.
         if let Some(selected) = &self.agent {
@@ -3438,7 +3524,7 @@ impl Config {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if tz.parse::<chrono_tz::Tz>().is_err() {
+                if jiff::tz::TimeZone::get(tz).is_err() {
                     problems.push(format!(
                         "temporal.timezone {tz:?} is not a parseable IANA timezone name (e.g. \"Africa/Lagos\")"
                     ));
@@ -3593,7 +3679,7 @@ pub struct AuxSlot {
     pub env_prefix: &'static str,
     /// vault entry the section's key env seeds.
     /// absent section falls back to `auto` (the default model).
-    /// false only for embeddings (absent = local embedder, never chat).
+    /// false for embeddings (absent = no vector layer, never chat) and repair/verify.
     pub auto: bool,
     pub section: for<'a> fn(&'a Config) -> Option<&'a AuxSection>,
 }
@@ -3720,6 +3806,20 @@ mod config_max_tokens_tests {
         assert_eq!(super::limit_or_env("test_field", Some(7), 99), 7);
         assert_eq!(super::limit_or_env("test_field", None, 99), 99);
         assert_eq!(super::limit_or_env("test_field", Some(0), 99), 99);
+    }
+
+    #[test]
+    fn installed_limits_section_reaches_limit_or_env() {
+        // The `[limits]` wiring: consumers pass `None` for configured, so
+        // the installed section is the only config path.
+        super::set_limits(Some(super::LimitsSection {
+            images_per_message: Some(3),
+            ..Default::default()
+        }));
+        assert_eq!(super::limit_or_env("images_per_message", None, 10), 3);
+        assert_eq!(super::limit_or_env("video_frames", None, 16), 16);
+        super::set_limits(None);
+        assert_eq!(super::limit_or_env("images_per_message", None, 10), 10);
     }
 
     /// Item 4: known 64k model, nothing set -> the model's own cap.
@@ -3908,8 +4008,8 @@ mod config_budget_delegation_tests {
         .is_err());
     }
 
-    /// `0` is treated as unset: child falls back to the model default,
-    /// delegations fall back to 8.
+    /// `0` child budget is unset (model default); `0` max_delegations
+    /// is delegation off, honoured as 0.
     #[test]
     fn delegation_keys_zero_means_unset() {
         let toml = budget_toml("delegate_child_max_tokens = 0\nmax_delegations = 0\n");
@@ -3923,8 +4023,8 @@ mod config_budget_delegation_tests {
         );
         assert_eq!(
             budget.max_delegations_or_default(),
-            8,
-            "0 delegation cap = default"
+            0,
+            "0 delegation cap = delegation off, never silently 8"
         );
     }
 

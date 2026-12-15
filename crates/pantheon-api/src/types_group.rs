@@ -1621,7 +1621,7 @@ pub mod model {
     /// Aids that have a config section (`[judge]`, `[embeddings]`, ...)
     /// resolve to the pinned target; the rest default to `auto` = the run's
     /// default model. Exceptions where `auto` would be wrong are documented
-    /// on the variant (embeddings: absent = local embedder, never chat).
+    /// on the variant (embeddings: absent = no vector layer, never chat).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum AuxiliaryKind {
         Embeddings,
@@ -2651,8 +2651,7 @@ pub mod temporal {
     //! it returns the hint or `None`. The pipeline hook in pantheon-runtime
     //! only wires ledger reads around it and fails open.
 
-    use chrono::TimeZone;
-    use chrono_tz::Tz;
+    use jiff::tz::TimeZone;
     use serde::{Deserialize, Serialize};
 
     fn default_true() -> bool {
@@ -2698,18 +2697,13 @@ pub mod temporal {
 
     /// Resolve the effective timezone: the explicit config name wins, then
     /// the OS local zone, then UTC. Total - never fails, never panics.
-    pub fn resolve_tz(cfg: &TemporalConfig) -> Tz {
+    pub fn resolve_tz(cfg: &TemporalConfig) -> TimeZone {
         if let Some(name) = cfg.timezone.as_deref() {
-            if let Ok(tz) = name.parse::<Tz>() {
+            if let Ok(tz) = TimeZone::get(name) {
                 return tz;
             }
         }
-        if let Ok(name) = iana_time_zone::get_timezone() {
-            if let Ok(tz) = name.parse::<Tz>() {
-                return tz;
-            }
-        }
-        Tz::UTC
+        TimeZone::try_system().unwrap_or(TimeZone::UTC)
     }
 
     /// Coarse inner sentence for an elapsed gap, e.g.
@@ -2757,7 +2751,7 @@ pub mod temporal {
     pub fn temporal_hint(
         last_assistant_ts_ms: Option<i64>,
         now_ms: i64,
-        tz: &Tz,
+        tz: &TimeZone,
         cfg: &TemporalConfig,
     ) -> Option<String> {
         if !cfg.enabled {
@@ -2782,14 +2776,12 @@ pub mod temporal {
         // silent, so a sub-`min_gap_secs` gap implies at most one midnight and
         // "yesterday" is literally correct.
         if cfg.notify_date_change {
-            let last_day = tz
-                .timestamp_millis_opt(last_ms)
-                .single()
-                .map(|dt| dt.date_naive());
-            let now_day = tz
-                .timestamp_millis_opt(now_ms)
-                .single()
-                .map(|dt| dt.date_naive());
+            let last_day = jiff::Timestamp::from_millisecond(last_ms)
+                .ok()
+                .map(|ts| ts.to_zoned(tz.clone()).date());
+            let now_day = jiff::Timestamp::from_millisecond(now_ms)
+                .ok()
+                .map(|ts| ts.to_zoned(tz.clone()).date());
             if let (Some(a), Some(b)) = (last_day, now_day) {
                 if a != b {
                     return Some("[temporal: the previous exchange was yesterday]".to_string());
@@ -3763,6 +3755,7 @@ pub mod mcp_catalog {
                 auth: self.auth.clone(),
                 scopes: Vec::new(),
                 client_id: None,
+                writable: false,
             }
         }
     }
