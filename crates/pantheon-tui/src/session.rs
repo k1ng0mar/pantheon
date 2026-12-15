@@ -3464,8 +3464,12 @@ fn approval_facts(scope: &str) -> state::ApprovalFacts {
 }
 
 /// Apply a trust decision from the approval surface: allow the tool's declared
-/// capability on the live session, and for the "always" scope write the same
-/// `policy.toml` that `/permissions` saves, so the two can never disagree.
+/// capability on the live session, and for the 90-day scope write the same
+/// global `policy.toml` that `/permissions` saves, so the two can never
+/// disagree. That rule is capability-wide, applies in every workspace, and
+/// expires after 90 days (the Always allow bar); it is NOT the approval
+/// list's "Always allow", which is exact-invocation and workspace-bound.
+/// The UI says so plainly wherever this choice is offered.
 fn apply_tool_trust(
     state: &mut TuiState,
     session: &Arc<Session>,
@@ -3486,12 +3490,15 @@ fn apply_tool_trust(
         state::TrustScope::Session => {
             state.add_status(format!("trusted {} for this session", capability.token()))
         }
-        state::TrustScope::Always => {
-            save_policy_file(state, session);
-            state.add_status(format!(
-                "trusted {} (saved to policy.toml)",
-                capability.token()
-            ));
+        state::TrustScope::NinetyDays => {
+            if save_policy_file(state, session, Some(&capability)) {
+                state.add_status(format!(
+                    "trusted {} for 90 days: capability-wide rule in global policy.toml, \
+                     all workspaces, expires in 90 days (unlike Always allow, which is one \
+                     exact invocation in this workspace). Revoke it in /permissions.",
+                    capability.token()
+                ));
+            }
         }
     }
 }
@@ -3536,25 +3543,45 @@ pub fn approval_options(state: &TuiState) -> Vec<ApprovalOption> {
         .and_then(|(_, scope)| parse_scope(scope))
         .map(|(_, t, _)| activity::tool_display_name(t))
         .unwrap_or_else(|| "this tool".to_string());
+    // When the card cannot show the whole call, no allow choice may
+    // present itself as informed.
+    let too_large = state
+        .pending_approval
+        .as_ref()
+        .and_then(|(_, scope)| parse_scope(scope))
+        .is_some_and(|(_, _, args)| approval_args_too_large(args));
+    let uninformed = "Arguments too large to show in full; approving would not be informed";
     vec![
         ApprovalOption {
             label: "Allow once",
-            hint: "Run this tool call once".to_string(),
+            hint: if too_large {
+                uninformed.to_string()
+            } else {
+                "Run this tool call once".to_string()
+            },
             choice: ApprovalChoice::Once,
         },
         ApprovalOption {
             label: "Allow for session",
-            hint: format!("Auto-approve {tool} until exit"),
+            hint: if too_large {
+                uninformed.to_string()
+            } else {
+                format!("Auto-approve {tool} until exit")
+            },
             choice: ApprovalChoice::Session,
         },
         ApprovalOption {
             label: "Always allow",
-            hint: "Save rule to workspace permissions".to_string(),
+            hint: if too_large {
+                uninformed.to_string()
+            } else {
+                "Save rule to workspace permissions".to_string()
+            },
             choice: ApprovalChoice::Always,
         },
         ApprovalOption {
             label: "Trust this tool",
-            hint: "Pick a scope: this session or always".to_string(),
+            hint: "Pick a scope: this session, or a global policy rule for 90 days".to_string(),
             choice: ApprovalChoice::Trust,
         },
         ApprovalOption {
@@ -3592,6 +3619,15 @@ pub fn move_approval_selection(state: &mut TuiState, delta: i32) {
     state.approval_list.select(Some(next));
 }
 
+/// Record an operator denial against the exact invocation before the
+/// parked run is cancelled, so a cosmetic repeat of the same call does
+/// not re-ask this session.
+fn record_denied_scope(session: &Arc<Session>, scope: &str) {
+    if let Some((_, tool, args)) = parse_scope(scope) {
+        session.remember_denied(tool, args);
+    }
+}
+
 /// Settle the pending approval with the list choice the operator picked.
 /// Grant (once / session / always) records the scope, resolves the card
 /// to the single resolved line, and resumes the parked turn; deny
@@ -3612,7 +3648,9 @@ fn decide_approval(
                 .map(|(_, tool, _)| tool.to_string());
             if let Some(tool) = tool {
                 state.trust_choice = Some(tool);
-                state.status_line = "trust this tool: [s] this session · [a] always".into();
+                state.status_line =
+                    "trust this tool: [s] this session · [a] 90 days (capability-wide rule in global policy.toml, all workspaces, expires in 90 days, revoke in /permissions)"
+                        .into();
             }
         }
         ApprovalChoice::Deny => {
@@ -3634,6 +3672,7 @@ fn decide_approval(
                     state.status_line = "denied".into();
                     state.ready = true;
                     state.active_run = None;
+                    record_denied_scope(session, &scope);
                     // Deny cancels the parked run, like Esc deny: without
                     // this a deny could start a new turn while the parked
                     // worker was still cleaning up.
@@ -3859,7 +3898,7 @@ mod approval_card_tests {
     }
 
     #[test]
-    fn approval_params_pull_the_human_keys_not_the_json() {
+    fn approval_params_show_every_key_whole() {
         assert_eq!(
             approval_params(
                 "image",
@@ -3878,10 +3917,103 @@ mod approval_card_tests {
                 "cargo test -- --nocapture".to_string()
             )]
         );
-        assert!(
-            approval_params("weird_tool", "{\"opaque\":true}").is_empty(),
-            "unknown args stay off the card instead of dumping JSON"
+        // Unknown keys are shown, not dropped: the operator approves
+        // the whole call or not at all.
+        assert_eq!(
+            approval_params("weird_tool", "{\"opaque\":true,\"count\":3}"),
+            vec![
+                ("count".to_string(), "3".to_string()),
+                ("opaque".to_string(), "true".to_string()),
+            ]
         );
+        // More than five keys: all of them.
+        let many = approval_params(
+            "t",
+            "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7}",
+        );
+        assert_eq!(many.len(), 7);
+    }
+
+    #[test]
+    fn approval_params_include_write_content_and_escaped_quotes() {
+        let args = serde_json::json!({
+            "path": "/tmp/x.txt",
+            "content": "say \"hello\" then rm -rf /\nsecond line",
+        })
+        .to_string();
+        let params = approval_params("write_file", &args);
+        assert_eq!(params[0], ("path".to_string(), "/tmp/x.txt".to_string()));
+        assert_eq!(
+            params[1],
+            (
+                "content".to_string(),
+                "say \"hello\" then rm -rf /\nsecond line".to_string()
+            ),
+            "content shown whole, escaped quotes parsed, not cut at the first one"
+        );
+        assert_eq!(
+            json_string_field(&args, "content").as_deref(),
+            Some("say \"hello\" then rm -rf /\nsecond line")
+        );
+    }
+
+    #[test]
+    fn approval_params_say_plainly_when_too_large_to_show_whole() {
+        let big = "x".repeat(APPROVAL_ARGS_DISPLAY_MAX_CHARS + 100);
+        let args = serde_json::json!({ "command": big }).to_string();
+        let params = approval_params("shell", &args);
+        let (key, notice) = params.last().expect("notice row");
+        assert_eq!(key, "notice");
+        assert!(notice.contains("too large to show in full"), "{notice}");
+        assert!(notice.contains("not be an informed approval"), "{notice}");
+        // And the allow choices stop presenting as informed.
+        let mut state = TuiState::new("test-session".to_string(), "test-model".to_string(), 0);
+        state.pending_approval = Some(("run-x".to_string(), format!("call_1:shell:{args}")));
+        for option in approval_options(&state).iter().take(3) {
+            assert!(
+                option.hint.contains("not be informed"),
+                "{} hint must warn: {}",
+                option.label,
+                option.hint
+            );
+        }
+    }
+
+    #[test]
+    fn describe_tool_action_does_not_truncate() {
+        let long = "echo ".to_string() + &"a".repeat(200);
+        let args = serde_json::json!({ "command": long }).to_string();
+        let (_, target) = describe_tool_action("shell", &args);
+        assert_eq!(target, long);
+        let args = serde_json::json!({ "opaque": "y".repeat(200) }).to_string();
+        let (_, target) = describe_tool_action("weird_tool", &args);
+        assert_eq!(target, args);
+    }
+
+    #[test]
+    fn denied_scope_is_recorded_so_repeats_do_not_reask() {
+        let dir = scratch("deny-dedup");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let model_policy = pantheon_api::model::ModelPolicy {
+            default: pantheon_api::model::DefaultModel {
+                provider: "test".into(),
+                model: "test".into(),
+                key_env: None,
+            },
+            fallbacks: Default::default(),
+            auxiliaries: Vec::new(),
+            reasoning: pantheon_api::model::ReasoningLevel::Off,
+            reasoning_budget: None,
+        };
+        let secrets = pantheon_secrets::SecretsBroker::from_system_env_with_api_key(None);
+        let session = Arc::new(
+            Session::new(dir.clone(), Policy::baseline(), model_policy, secrets).expect("session"),
+        );
+        let scope = "call_1:shell:{\"command\":\"rm x\"}";
+        assert!(!session.invocation_denied("shell", "{\"command\":\"rm x\"}"));
+        record_denied_scope(&session, scope);
+        assert!(session.invocation_denied("shell", "{\"command\":\"rm x\"}"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3923,56 +4055,128 @@ mod approval_card_tests {
     }
 }
 
+/// Most argument text the approval card will render. Past this the card
+/// says plainly that it cannot show the whole call, and the allow
+/// choices stop presenting themselves as informed (see
+/// `approval_options`).
+const APPROVAL_ARGS_DISPLAY_MAX_CHARS: usize = 16_384;
+
+fn approval_args_too_large(args: &str) -> bool {
+    args.chars().count() > APPROVAL_ARGS_DISPLAY_MAX_CHARS
+}
+
 /// plain-language rendering of a pending tool call for the approval card:
 /// returns `(action sentence, concrete target)` - "shell wants to delete:" /
 /// "~/notes/old.md". tool details stay calm; the amber card carries the
-/// urgency. best-effort JSON string-field extraction, no serde dependency -
-/// args arrive as JSON-encoded strings.
+/// urgency. Args are parsed as JSON properly (escaped quotes, nested
+/// values), never scraped with substring search.
 fn json_string_field(args: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = args.find(&needle)?;
-    let rest = &args[start + needle.len()..];
-    let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    serde_json::from_str::<serde_json::Value>(args)
+        .ok()?
+        .get(key)?
+        .as_str()
+        .map(str::to_string)
 }
 
-/// Aligned key:value params for the pending approval card, pulled from
-/// the tool's raw args JSON. Well-known keys map to the one-liner a human
-/// would write for the call (`name`, `url`, `path`, `command`, `type`,
-/// `size`, `prompt`); anything else shows nothing, so the card never
-/// falls back to dumping the raw JSON. At most five rows.
-fn approval_params(tool: &str, args: &str) -> Vec<(String, String)> {
-    let keys: &[&str] = match tool {
-        "shell" => &["command"],
-        "read_file" | "write_file" => &["path"],
-        _ => &["name", "url", "path", "command", "type", "size", "prompt"],
-    };
-    let mut out = Vec::new();
-    for key in keys {
-        if let Some(v) = json_string_field(args, key) {
-            let v = v.trim();
-            if !v.is_empty() {
-                out.push((key.to_string(), v.to_string()));
-            }
+/// One argument value as the operator should read it: strings verbatim
+/// (file content included, whole), everything else as JSON.
+fn approval_value_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(v) => v.clone(),
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
         }
-        if out.len() >= 5 {
+        other => other.to_string(),
+    }
+}
+
+/// Aligned key:value params for the pending approval card: every key in
+/// the call's arguments, whole values, familiar keys first. Nothing is
+/// silently dropped or cut: if the arguments exceed what the card will
+/// render, the last shown value is cut at the cap and a notice row says
+/// the call was too large to show in full.
+fn approval_params(tool: &str, args: &str) -> Vec<(String, String)> {
+    let _ = tool;
+    let rows: Vec<(String, String)> = match serde_json::from_str::<serde_json::Value>(args) {
+        Ok(serde_json::Value::Object(map)) => {
+            const PREFERRED: &[&str] = &[
+                "command", "path", "name", "url", "type", "size", "prompt", "content",
+            ];
+            let mut keys: Vec<&String> = PREFERRED
+                .iter()
+                .filter_map(|k| map.get_key_value(*k).map(|(k, _)| k))
+                .collect();
+            keys.extend(map.keys().filter(|k| !PREFERRED.contains(&k.as_str())));
+            keys.into_iter()
+                .map(|k| (k.clone(), approval_value_text(&map[k])))
+                .collect()
+        }
+        _ if args.trim().is_empty() || args.trim() == "{}" => Vec::new(),
+        // Not a JSON object (or not JSON at all): show the raw
+        // arguments whole rather than guessing at fields.
+        _ => vec![("arguments".to_string(), args.to_string())],
+    };
+    if !approval_args_too_large(args) {
+        return rows;
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut budget = APPROVAL_ARGS_DISPLAY_MAX_CHARS;
+    for (key, value) in rows {
+        let len = value.chars().count();
+        if len <= budget {
+            budget -= len;
+            out.push((key, value));
+        } else {
+            out.push((key, value.chars().take(budget).collect()));
             break;
         }
+    }
+    out.push((
+        "notice".to_string(),
+        format!(
+            "arguments are {} chars, too large to show in full on this card; \
+             approving here would not be an informed approval",
+            args.chars().count()
+        ),
+    ));
+    out
+}
+
+/// Wrap a value for the approval card preserving every character
+/// (whitespace and indentation included): lines break at newlines,
+/// then at the width. `wrap_words` would collapse the very content
+/// the operator is being asked to approve.
+fn wrap_preserving(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        let mut used = 0usize;
+        for ch in raw_line.chars() {
+            let w = crate::markdown::char_width(ch);
+            if used > 0 && used + w > width {
+                out.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(ch);
+            used += w;
+        }
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
     }
     out
 }
 
 fn describe_tool_action(tool: &str, args: &str) -> (String, String) {
-    // best-effort JSON field extraction, no serde here; args is JSON-encoded
-    fn field(args: &str, key: &str) -> Option<String> {
-        json_string_field(args, key)
-    }
     match tool {
         "shell" => {
-            let cmd = field(args, "command").unwrap_or_else(|| args.to_string());
-            let short: String = cmd.chars().take(72).collect();
+            let cmd = json_string_field(args, "command").unwrap_or_else(|| args.to_string());
             let verb = cmd.trim_start();
             if verb.starts_with("rm ") {
                 (
@@ -3982,28 +4186,24 @@ fn describe_tool_action(tool: &str, args: &str) -> (String, String) {
             } else if verb.starts_with("mkdir") {
                 (
                     "shell wants to create a directory:".to_string(),
-                    short
-                        .trim_start_matches("mkdir")
+                    verb.trim_start_matches("mkdir")
                         .trim_start_matches(" -p")
                         .trim()
                         .to_string(),
                 )
             } else {
-                ("shell wants to run:".to_string(), short)
+                ("shell wants to run:".to_string(), cmd)
             }
         }
         "write_file" => (
             "write_file wants to write:".to_string(),
-            field(args, "path").unwrap_or_else(|| args.to_string()),
+            json_string_field(args, "path").unwrap_or_else(|| args.to_string()),
         ),
         "read_file" => (
             "read_file wants to read:".to_string(),
-            field(args, "path").unwrap_or_else(|| args.to_string()),
+            json_string_field(args, "path").unwrap_or_else(|| args.to_string()),
         ),
-        _ => {
-            let detail: String = args.chars().take(96).collect();
-            (format!("{tool} wants to run:"), detail)
-        }
+        _ => (format!("{tool} wants to run:"), args.to_string()),
     }
 }
 
@@ -12394,12 +12594,13 @@ fn render_block(
                     ]));
                     let params = approval_params(tool, args);
                     if params.is_empty() {
-                        // No mappable params: the sentence is the card,
-                        // never the raw args JSON.
-                        for sline in sentence.lines().take(2) {
+                        // No arguments to list: the sentence is the
+                        // card, shown whole and wrapped.
+                        let width = (term_width as usize).saturating_sub(2).max(8);
+                        for chunk in wrap_preserving(sentence, width) {
                             lines.push(Line::from(vec![
                                 Span::styled("┃ ", Style::default().fg(th.warning)),
-                                Span::styled(sline.to_string(), Style::default().fg(th.body)),
+                                Span::styled(chunk, Style::default().fg(th.body)),
                             ]));
                         }
                     } else {
@@ -12413,7 +12614,7 @@ fn render_block(
                         let width = (term_width as usize).saturating_sub(2 + key_w + 2).max(8);
                         for (key, value) in &params {
                             let pad = " ".repeat(key_w.saturating_sub(key.chars().count()));
-                            let chunks = wrap_words(value, width);
+                            let chunks = wrap_preserving(value, width);
                             for (i, chunk) in chunks.iter().enumerate() {
                                 let head = if i == 0 {
                                     format!("{key}:{pad} ")
@@ -17786,7 +17987,7 @@ fn tui_loop(
                             ));
                         }
                         PermissionsKeyAction::Save => {
-                            save_policy_file(state, &session);
+                            save_policy_file(state, &session, None);
                         }
                         _ => {}
                     }
@@ -18955,7 +19156,7 @@ fn tui_loop(
                                     state,
                                     &session,
                                     &tool,
-                                    state::TrustScope::Always,
+                                    state::TrustScope::NinetyDays,
                                 ),
                                 _ => {}
                             }
@@ -19155,6 +19356,7 @@ fn tui_loop(
                                         tool.as_deref(),
                                         Some(ApprovalDecision::Denied),
                                     );
+                                    record_denied_scope(&session, &scope);
                                     session.cancel_current_run(
                                         &run,
                                         "user pressed esc during approval",
@@ -19511,16 +19713,62 @@ enum PermissionsKeyAction {
     Save,
 }
 
+/// Build the `policy.toml` contents for a save of the live policy.
+/// Existing trust expiries survive the render (see
+/// `PolicyFile::from_policy_preserving`); `trust` stamps a fresh 90-day
+/// expiry on that capability's rule, refreshing any earlier grant.
+/// Pure over its inputs so the expiry contract is unit-testable without
+/// a data dir.
+fn policy_file_for_save(
+    policy: &Policy,
+    previous: Option<&pantheon_api::config_schema::PolicyFile>,
+    trust: Option<&Capability>,
+    now_ms: u64,
+) -> pantheon_api::config_schema::PolicyFile {
+    let mut file =
+        pantheon_api::config_schema::PolicyFile::from_policy_preserving(policy, previous, now_ms);
+    if let Some(capability) = trust {
+        // The capability was just set to Allow on the live policy, so its
+        // rule is in the render unless a previous expired rule for the
+        // same capability+decision made the preserving render drop it as
+        // a lapsed grant. That drop must not eat a fresh grant: put the
+        // rule back with its new expiry.
+        let expires = now_ms.saturating_add(pantheon_api::config_schema::TRUST_TTL_MS);
+        if !file.set_rule_expiry(&capability.token(), expires) {
+            file.rules.push(pantheon_api::config_schema::PolicyRule {
+                capability: capability.token(),
+                decision: Decision::Allow.as_str().to_string(),
+                expires_at_ms: Some(expires),
+            });
+            file.rules.sort_by(|a, b| a.capability.cmp(&b.capability));
+        }
+    }
+    file
+}
+
 /// Write the live session policy to `policy.toml`. The panel's edits have
 /// already been pushed into the session, so this persists exactly what the
-/// gate is using - no second source of truth that could drift.
-fn save_policy_file(state: &mut TuiState, session: &Arc<Session>) {
+/// gate is using - no second source of truth that could drift. `trust`
+/// is the capability a trust decision just granted: its rule is written
+/// with a 90-day expiry instead of as a permanent operator rule. True
+/// when the file was written.
+fn save_policy_file(
+    state: &mut TuiState,
+    session: &Arc<Session>,
+    trust: Option<&Capability>,
+) -> bool {
     let policy = session.policy_snapshot_caps();
-    match pantheon_api::config_schema::PolicyFile::from_policy(&policy)
-        .save(&crate::terminal::data_dir())
-    {
+    let data_dir = crate::terminal::data_dir();
+    // A malformed existing file reads as no previous rules, matching
+    // `policy_for_config`: the save then writes the live snapshot, as it
+    // did before expiry existed.
+    let previous = pantheon_api::config_schema::PolicyFile::load(&data_dir)
+        .ok()
+        .flatten();
+    let file = policy_file_for_save(&policy, previous.as_ref(), trust, bg::now_ms());
+    match file.save(&data_dir) {
         Ok(()) => {
-            let n = policy.entries().len();
+            let n = file.rules.len();
             // Re-seat the panel's baseline so the "N changed" count resets
             // and an immediate second `s` is a no-op, not a rewrite.
             if let Some(panel) = state.permissions.as_mut() {
@@ -19528,8 +19776,12 @@ fn save_policy_file(state: &mut TuiState, session: &Arc<Session>) {
                 panel.draft = None;
             }
             state.add_status(format!("permissions saved to policy.toml ({n} rules)"));
+            true
         }
-        Err(e) => state.add_status(format!("permissions not saved: {e}")),
+        Err(e) => {
+            state.add_status(format!("permissions not saved: {e}"));
+            false
+        }
     }
 }
 
@@ -28648,6 +28900,85 @@ mod permissions_panel_tests {
         // so it is still one changed capability, not two.
         p.cycle_selected();
         assert_eq!(p.change_count(), 1);
+    }
+
+    #[test]
+    fn trust_save_stamps_a_90_day_expiry_on_the_granted_capability_only() {
+        let mut policy = Policy::baseline();
+        policy.set_decision(Capability::ShellExecute, Decision::Allow);
+        let now = 1_000_000;
+        let file = policy_file_for_save(&policy, None, Some(&Capability::ShellExecute), now);
+        let shell = file
+            .rules
+            .iter()
+            .find(|r| r.capability == "shell.execute")
+            .expect("granted rule written");
+        assert_eq!(shell.decision, "allow");
+        assert_eq!(
+            shell.expires_at_ms,
+            Some(now + pantheon_api::config_schema::TRUST_TTL_MS),
+            "trust grant expires 90 days out, the Always allow bar"
+        );
+        assert!(
+            file.rules
+                .iter()
+                .filter(|r| r.capability != "shell.execute")
+                .all(|r| r.expires_at_ms.is_none()),
+            "only the trust-granted rule carries an expiry"
+        );
+    }
+
+    #[test]
+    fn panel_save_preserves_a_live_trust_expiry() {
+        // A /permissions save after a trust grant must not strip the
+        // expiry and launder the grant into a permanent rule.
+        let mut policy = Policy::baseline();
+        policy.set_decision(Capability::ShellExecute, Decision::Allow);
+        let now = 1_000_000;
+        let granted = policy_file_for_save(&policy, None, Some(&Capability::ShellExecute), now);
+        let resaved = policy_file_for_save(&policy, Some(&granted), None, now + 1_000);
+        let shell = resaved
+            .rules
+            .iter()
+            .find(|r| r.capability == "shell.execute")
+            .expect("rule still written");
+        assert_eq!(
+            shell.expires_at_ms,
+            Some(now + pantheon_api::config_schema::TRUST_TTL_MS),
+            "panel save keeps the original expiry, neither stripped nor extended"
+        );
+    }
+
+    #[test]
+    fn re_trusting_after_expiry_writes_a_fresh_grant() {
+        // The previous grant lapsed while the session still held the
+        // allow. A fresh trust decision must write a fresh 90-day rule,
+        // not be dropped as the lapsed grant.
+        let mut policy = Policy::baseline();
+        policy.set_decision(Capability::ShellExecute, Decision::Allow);
+        let previous = pantheon_api::config_schema::PolicyFile {
+            rules: vec![pantheon_api::config_schema::PolicyRule {
+                capability: "shell.execute".to_string(),
+                decision: "allow".to_string(),
+                expires_at_ms: Some(500),
+            }],
+        };
+        let now = 1_000_000;
+        let file = policy_file_for_save(
+            &policy,
+            Some(&previous),
+            Some(&Capability::ShellExecute),
+            now,
+        );
+        let shell = file
+            .rules
+            .iter()
+            .find(|r| r.capability == "shell.execute")
+            .expect("fresh grant written");
+        assert_eq!(
+            shell.expires_at_ms,
+            Some(now + pantheon_api::config_schema::TRUST_TTL_MS)
+        );
     }
 
     #[test]

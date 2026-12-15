@@ -32,14 +32,21 @@ pub const SETTLED_LINGER_MS: u64 = 4_000;
 pub const TRUST_SUBJECT_PREFIX: &str = "trust:";
 
 /// Scopes a tool can be trusted for. Only scopes that exist today are listed:
-/// the live session policy, and `policy.toml` (what `/permissions` saves). A
-/// per-workspace policy file does not exist, so no such scope is offered.
+/// the live session policy, and the global `policy.toml` (what
+/// `/permissions` saves). A per-workspace policy file does not exist, so no
+/// such scope is offered. The durable scope is deliberately not called
+/// "always" or "permanent": the approval list's Always allow is one exact
+/// invocation, workspace-bound, expiring after 90 days and revocable,
+/// while this is a capability-wide rule for every workspace that expires
+/// after the same 90 days and is revocable in `/permissions`. Wider than
+/// Always allow, so it must not outlive it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustScope {
     /// Live session only; forgotten when pantheon exits.
     Session,
-    /// Written to `policy.toml`; applies to future sessions.
-    Always,
+    /// Capability-wide rule in global `policy.toml`; every workspace,
+    /// future sessions, expires after 90 days.
+    NinetyDays,
 }
 
 /// Where the session is. Independent of what its agent is doing: a paused
@@ -875,9 +882,9 @@ fn wanted_from(facts: &Facts) -> Vec<Wanted> {
             title: format!("Trust {tool}?"),
             detail: vec![
                 "this session — until pantheon exits".to_string(),
-                "always — written to policy.toml".to_string(),
+                "90 days — capability-wide rule in global policy.toml, all workspaces, expires in 90 days, revoke in /permissions (not Always allow)".to_string(),
             ],
-            options: vec!["session".to_string(), "always".to_string()],
+            options: vec!["session".to_string(), "90 days".to_string()],
         });
     }
 
@@ -1090,7 +1097,17 @@ mod tests {
         let prompts = center.pending();
         let trust = prompts.iter().find(|i| i.is_trust()).expect("trust prompt");
         assert_eq!(trust.trust_tool(), Some("shell"));
-        assert_eq!(trust.options, vec!["session", "always"]);
+        assert_eq!(trust.options, vec!["session", "90 days"]);
+        assert!(
+            trust.detail.iter().any(|d| {
+                d.contains("capability-wide")
+                    && d.contains("global policy.toml")
+                    && d.contains("expires in 90 days")
+                    && d.contains("/permissions")
+            }),
+            "durable trust must state its real scope and expiry: {:?}",
+            trust.detail
+        );
         let keys: Vec<&str> = trust.hints().iter().map(|h| h.key).collect();
         assert_eq!(keys, vec!["s", "a", "esc"]);
     }
