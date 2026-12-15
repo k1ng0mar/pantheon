@@ -5,7 +5,9 @@
 
 use super::{brief, channels, guard, owner_of, Bot};
 use crate::{message_queue, storage::Store, AppState, Result};
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
