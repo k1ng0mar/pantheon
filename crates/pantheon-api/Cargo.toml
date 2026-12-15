@@ -13,9 +13,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml.workspace = true
 sha2.workspace = true
-chrono.workspace = true
-chrono-tz = "0.10"
-iana-time-zone = "0.1"
+jiff.workspace = true
 # Image decode/resize for the vision pipeline (`downscale_image`): every
 # crate may depend on the leaf, so the one shared downscale lives here.
 # No default features: only the decoders/encoders the attach path sniffs

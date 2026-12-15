@@ -73,14 +73,18 @@ authors = ["Pantheon"]
 # split 0.10/0.11 and serde pinned to a patch version before this table).
 # Crates inherit with `dep.workspace = true`; feature differences are
 # additive at the crate (`features = [...]`), never a second version.
-chrono = "0.4"
+# Embedded tzdb (bundle-always, no host zoneinfo): timezone-name
+# validation/resolution must not depend on the host's zoneinfo install.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 flate2 = "1"
 fs2 = "0.4"
 libc = "0.2"
 rand = "0.10"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Floor 1.0.157: RUSTSEC-2026-0649/0650/0659 (RawValue validation,
+# untrusted-Value stack overflow) fixed there; do not regress below it.
+serde_json = "1.0.157"
 minisign-verify = "0.3"
 serde_yaml = "0.9"
 sha2 = "0.11"

@@ -53,8 +53,8 @@ ureq.workspace = true
 ctrlc = "3.4"
 # Minimal PNG inflate for the Sixel preview path (already in the lock).
 flate2.workspace = true
-# RFC3339 parsing for `schedule --at` (already in the lock).
-chrono.workspace = true
+# RFC3339 parsing for `schedule --at`, local-time rendering.
+jiff.workspace = true
 
 [lints]
 workspace = true

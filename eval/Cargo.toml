@@ -42,8 +42,7 @@ toml.workspace = true
 tempfile = "3"
 tungstenite.workspace = true
 serde_yaml.workspace = true
-chrono.workspace = true
-chrono-tz = "0.10"
+jiff.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 # Building fixture zips for the dashboard attachment-extraction tests.
 zip.workspace = true
