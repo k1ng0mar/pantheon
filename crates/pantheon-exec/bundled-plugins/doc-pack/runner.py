@@ -479,6 +479,10 @@ def handle_request(req):
                 "error": {"code": "DOC_PACK_UNKNOWN_TOOL",
                           "cause": "unknown tool %r (have: %s)" % (tool, ", ".join(sorted(TOOLS)))}}
     try:
+        # Fail closed on confinement before anything else: without a
+        # data dir the answer is DOC_PACK_NO_DATA_DIR even when a
+        # document library is also missing.
+        _work_dir()
         return {"call_id": call_id, "result": fn(args)}
     except DocPackError as e:
         return {"call_id": call_id, "error": {"code": e.code, "cause": e.cause}}

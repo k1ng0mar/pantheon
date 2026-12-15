@@ -92,7 +92,12 @@ fn gate_denial_aborts_before_wire() {
     if !boundary_or_skip() {
         return;
     }
-    let log = std::env::temp_dir().join(format!("mcp-gate-{}", std::process::id()));
+    // The sandboxed server gets a private /tmp, so the log it writes
+    // must live somewhere visible from inside the boundary.
+    let log_root = std::env::var_os("CARGO_TARGET_TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+    let log = log_root.join(format!("mcp-gate-{}", std::process::id()));
     let _ = std::fs::remove_file(&log);
     let mut client = McpClient::connect(&config("normal", Some(&log)), None).expect("connect");
     let deny = |_: &str, _: &Value| Err(McpError::GateDenied("policy says no".into()));

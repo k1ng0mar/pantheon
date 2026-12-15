@@ -112,7 +112,7 @@ async function expectPrivacyDetails(page: Page) {
   await expect(privacy).toContainText(/local|on your Mac/i);
   await expect(privacy).toContainText(/provider|third.party/i);
   await expect(privacy.locator('.privacy-intro')).toContainText('Pantheon collects nothing and has no telemetry');
-  await expect(privacy.locator('.privacy-intro')).toContainText('no telemetry, no analytics');
+  await expect(privacy.locator('.privacy-intro')).toContainText('no telemetry or analytics');
   await expect(privacy).not.toContainText(/Cloudflare Web Analytics|Featurebase|Stripe|license key/i);
   await expect(privacy.getByRole('link', {name: 'GitHub issues'})).toHaveAttribute('href', issues);
   const details = privacy.locator('details');

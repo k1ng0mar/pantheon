@@ -460,6 +460,11 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let Some((bot, thread, text)) = found else {
         return;
     };
+    if text.trim() == NOTHING {
+        // Scheduled/check-in turns with nothing worth reporting stay
+        // silent instead of notifying the sentinel itself.
+        return;
+    }
     if text.is_empty() {
         if !successful && thread.channel_id == "schedule" {
             notify(
@@ -500,6 +505,37 @@ pub(crate) async fn approval_requested(
     let Some((bot, thread)) = found else {
         return;
     };
+    // Standing rules decide first: an always-allow rule answers
+    // without a prompt, a deny rule refuses, anything else asks.
+    // Dangerous actions always ask (guard::decide enforces that).
+    let decision = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| guard::decide(&store, &bot.id, text).ok());
+    match decision {
+        Some(guard::Decision::Allow) | Some(guard::Decision::Deny) => {
+            let approved = decision == Some(guard::Decision::Allow);
+            if answer(app, session_id, request_id, approved).await.is_ok() {
+                super::note(
+                    app,
+                    &bot.id,
+                    "approval",
+                    &format!(
+                        "{} by rule: {}",
+                        if approved { "Allowed" } else { "Denied" },
+                        text.chars().take(160).collect::<String>()
+                    ),
+                    json!({"sessionId": session_id}),
+                );
+                let _ = app.emit("bots-changed", ());
+                return;
+            }
+            // Answering failed (agent gone): fall through to the
+            // prompt path so the request is not silently dropped.
+        }
+        _ => {}
+    }
     let text = text.to_owned();
     // Group threads never see the action text and never decide it;
     // a private prompt shows the full action, and one too long to
@@ -725,6 +761,7 @@ pub(crate) async fn stop_bot(app: &tauri::AppHandle, bot_id: &str) {
 /// Folds queued attachments into prompt context. Images ride by id so the
 /// run can attach the bytes; documents, folders and paths become text the
 /// model can read. Unknown kinds are skipped, never guessed at.
+#[cfg(test)]
 fn queued_prompt(attachments: &Value) -> (String, Vec<String>) {
     let mut context = String::new();
     let mut images = Vec::new();

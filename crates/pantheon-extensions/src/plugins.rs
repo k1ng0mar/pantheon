@@ -1969,7 +1969,12 @@ pub mod manager {
 
         fn scratch(tag: &str) -> PathBuf {
             let n = SEQ.fetch_add(1, Ordering::SeqCst);
-            let d = std::env::temp_dir().join(format!(
+            // Sandboxed plugins get a private /tmp; fixtures (and the
+            // marker files they probe) must live somewhere visible.
+            let root = std::env::var_os("CARGO_TARGET_TMPDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+            let d = root.join(format!(
                 "pantheon-ext-mgr-test-{tag}-{n}-{}",
                 std::process::id()
             ));

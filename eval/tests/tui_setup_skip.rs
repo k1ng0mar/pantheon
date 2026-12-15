@@ -181,7 +181,11 @@ fn skipped_browser_screen_removes_group_and_section() {
         value.get("websearch").is_some(),
         "unskipped groups still resolve their recommended provider"
     );
-    assert!(value.get("computer_use").is_some());
+    assert_eq!(
+        value.get("computer_use").is_some(),
+        detect_binary("command -v cua-driver || test -x \"$HOME/.local/bin/cua-driver\""),
+        "computer use written only when its driver is present"
+    );
 }
 
 #[test]

@@ -2104,7 +2104,9 @@ mod policy_file_tests {
         let project_b = dir.join("b");
         std::fs::create_dir_all(&project_a).unwrap();
         std::fs::create_dir_all(&project_b).unwrap();
-        let bound = crate::config_schema::canonical_workspace(&project_a).unwrap();
+        let bound = crate::config_schema::canonical_workspace(&project_a)
+            .unwrap()
+            .replace('\\', "\\\\");
         let file: PolicyFile = toml::from_str(&format!(
             "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nexpires_at_ms = 9000\nworkspace = \"{bound}\"\n"
         ))
@@ -2151,7 +2153,9 @@ mod policy_file_tests {
     #[test]
     fn a_project_rule_decides_its_workspace_over_a_global_one() {
         let dir = scratch_dir("project-over-global");
-        let bound = crate::config_schema::canonical_workspace(&dir).unwrap();
+        let bound = crate::config_schema::canonical_workspace(&dir)
+            .unwrap()
+            .replace('\\', "\\\\");
         // Global first in the file, project second; and the reverse
         // order must agree, so scope, not file order, decides.
         for text in [
@@ -2180,7 +2184,9 @@ mod policy_file_tests {
     #[test]
     fn an_expired_project_rule_is_ignored_in_its_workspace() {
         let dir = scratch_dir("project-expiry");
-        let bound = crate::config_schema::canonical_workspace(&dir).unwrap();
+        let bound = crate::config_schema::canonical_workspace(&dir)
+            .unwrap()
+            .replace('\\', "\\\\");
         let file: PolicyFile = toml::from_str(&format!(
             "[[rules]]\ncapability = \"shell.execute\"\ndecision = \"allow\"\nexpires_at_ms = 1000\nworkspace = \"{bound}\"\n"
         ))
@@ -2267,7 +2273,9 @@ mod policy_file_tests {
     #[test]
     fn no_rule_widens_a_hardline_capability() {
         let dir = scratch_dir("hardline");
-        let bound = crate::config_schema::canonical_workspace(&dir).unwrap();
+        let bound = crate::config_schema::canonical_workspace(&dir)
+            .unwrap()
+            .replace('\\', "\\\\");
         let file: PolicyFile = toml::from_str(&format!(
             "[[rules]]\ncapability = \"other.policy.write\"\ndecision = \"allow\"\n\n[[rules]]\ncapability = \"other.policy.write\"\ndecision = \"allow\"\nworkspace = \"{bound}\"\n"
         ))

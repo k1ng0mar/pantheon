@@ -4241,7 +4241,13 @@ pub mod setup_wizard {
                 crate::setup_providers::detect_binary("command -v piper"),
                 "TTS written only when piper is present"
             );
-            assert!(cfg.computer_use.is_some(), "recommended computer use");
+            assert_eq!(
+                cfg.computer_use.is_some(),
+                crate::setup_providers::detect_binary(
+                    "command -v cua-driver || test -x \"$HOME/.local/bin/cua-driver\""
+                ),
+                "computer use written only when its driver is present"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 

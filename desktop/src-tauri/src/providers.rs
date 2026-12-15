@@ -374,7 +374,7 @@ fn approval_text(tool_call: &Value) -> Option<String> {
             if path.is_empty() {
                 return None;
             }
-            text.push_str("\n");
+            text.push('\n');
             text.push_str(path);
             if let Some(line) = location["line"].as_u64() {
                 text.push_str(&format!(":{line}"));
@@ -388,7 +388,7 @@ fn approval_text(tool_call: &Value) -> Option<String> {
             return None;
         }
         if !preview.is_empty() {
-            text.push_str("\n");
+            text.push('\n');
             text.push_str(&preview);
         }
     }
@@ -406,7 +406,7 @@ fn approval_text(tool_call: &Value) -> Option<String> {
             return None;
         }
         if !preview.trim().is_empty() {
-            text.push_str("\n");
+            text.push('\n');
             text.push_str(&preview);
         }
     }

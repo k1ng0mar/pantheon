@@ -849,8 +849,8 @@ for bad in ("/etc/evil-learnings", "../evil-learnings",
 # A contained value still resolves.
 with open(os.path.join(copy_dir, "config.json"), "w") as f:
     json.dump({"learnings_dir": os.path.join(home, "proj-learnings")}, f)
-assert sia2.resolve_learnings_dir() == os.path.join(
-    home, "proj-learnings"), sia2.resolve_learnings_dir()
+assert os.path.realpath(sia2.resolve_learnings_dir()) == os.path.realpath(
+    os.path.join(home, "proj-learnings")), sia2.resolve_learnings_dir()
 print("OK")
 "###;
     let home = tmp_dir("sia-home");

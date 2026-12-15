@@ -603,6 +603,10 @@ pub mod client {
             let tail = self.stderr_text();
             if tail.is_empty() {
                 McpError::Closed
+            } else if tail.contains("execvp") && tail.contains("No such file or directory") {
+                // bwrap reports a missing server binary on stderr and
+                // exits; that is a spawn failure, not a transport drop.
+                McpError::Spawn(tail)
             } else {
                 McpError::Io(format!("transport closed; server stderr: {tail}"))
             }

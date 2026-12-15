@@ -99,7 +99,7 @@ pub(crate) fn dangerous(text: &str) -> bool {
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
         .filter(|t| !t.is_empty())
         .collect();
-    let has = |word: &str| tokens.iter().any(|t| *t == word);
+    let has = |word: &str| tokens.contains(&word);
     // rm with recursive and/or force flags in any spelling/order.
     if has("rm")
         && tokens.iter().any(|t| {
