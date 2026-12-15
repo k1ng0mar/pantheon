@@ -83,7 +83,17 @@ fn translate(argv: &[String]) -> Result<Vec<String>, InvokeKind> {
             "eval".into(),
             build_extract_arrow(flag("--schema").as_deref(), flag("--selector").as_deref()),
         ],
+        // Canonical eval passes straight to the CLI's eval.
+        "eval" => vec!["eval".into(), s(1)],
+        // viewport/emulate have no verified playwright-cli spelling;
+        // unsupported honestly rather than guessing a command name.
+        "viewport" | "emulate" => return Err(InvokeKind::Unsupported(cmd.to_string())),
         "screenshot" => {
+            if argv.iter().any(|a| a == "--full-page" || a == "--quality") {
+                return Err(InvokeKind::Unsupported(
+                    "screenshot --full-page/--quality".to_string(),
+                ));
+            }
             let mut a = vec!["screenshot".into()];
             if let Some(out) = flag("--output") {
                 a.push("--filename".into());

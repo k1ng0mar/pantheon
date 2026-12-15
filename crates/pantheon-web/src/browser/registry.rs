@@ -134,7 +134,7 @@ pub fn all_backends() -> Vec<BackendInfo> {
             kind: BackendKind::Playwright,
             name: "Playwright CLI",
             role: "Mature fallback: industry-standard engine via the official stateful agent CLI.",
-            needs: "`playwright-cli` (@playwright/cli) on PATH; downloads its own browsers.",
+            needs: "`playwright-cli` (@playwright/cli@0.1.25, pinned) on PATH; downloads its own browsers.",
         },
         BackendInfo {
             kind: BackendKind::Camofox,

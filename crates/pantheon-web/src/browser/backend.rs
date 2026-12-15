@@ -24,6 +24,20 @@ use std::time::Duration;
 /// same call doesn't wait differently depending on which backend is active.
 pub const WAIT_CAP: Duration = Duration::from_secs(30);
 
+/// Canonical vocabulary (beyond navigate/snapshot/click-ref/...):
+/// `eval <js>`, `viewport --width W --height H
+/// [--device-scale-factor F] [--mobile]`, `emulate
+/// [--color-scheme S] [--reduced-motion M] [--user-agent UA]
+/// [--locale L] [--timezone TZ]`, `screenshot [--output P]
+/// [--format F] [--full-page] [--quality Q]`. Support is per backend
+/// and honest: a backend that cannot do a command/option returns
+/// [`BrowserError::UnsupportedCommand`], never a silent substitute
+/// browser or a silently dropped option. (CDP backends: all of it.
+/// Camofox: viewport w/h, emulate media features, screenshot options.
+/// Playwright CLI: eval; viewport/emulate and screenshot
+/// --full-page/--quality unsupported until their CLI spelling is
+/// verified. GSD: passed through to gsd-browser.)
+///
 /// `argv` is one canonical command plus args. on success you get the parsed
 /// json back.
 ///

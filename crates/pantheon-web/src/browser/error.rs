@@ -115,21 +115,21 @@ impl From<BrowserError> for PantheonError {
             ),
             BrowserError::Failed { argv, exit, stderr } => perr(
                 "BROWSER_FAILED",
-                format!("gsd-browser {:?} exited {exit:?}: {stderr}", argv),
+                format!("browser command {:?} failed (exit {exit:?}): {stderr}", argv),
                 false,
                 "check the command arguments; the browser session may be in an unexpected state - re-snapshot before interacting",
             ),
             BrowserError::Timeout { argv, secs } => perr(
                 "BROWSER_TIMEOUT",
-                format!("gsd-browser {argv:?} exceeded {secs}s and was killed"),
+                format!("browser command {argv:?} exceeded {secs}s and was killed"),
                 true,
                 "retry once; if it times out again the page or daemon is likely wedged - stop the session and start over",
             ),
             BrowserError::BadOutput { argv, detail } => perr(
                 "BROWSER_BAD_OUTPUT",
-                format!("gsd-browser {argv:?} output was not valid JSON: {detail}"),
+                format!("browser command {argv:?} output was not valid JSON: {detail}"),
                 false,
-                "the gsd-browser CLI may have changed its output format; check its version",
+                "the browser backend may have changed its output format; check its version",
             ),
             // stale ref is a *model* problem, not a retry problem: the
             // message goes through verbatim so the model knows to take a

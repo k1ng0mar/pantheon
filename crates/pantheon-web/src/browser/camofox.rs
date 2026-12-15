@@ -332,9 +332,8 @@ fn invoke_kind(argv: &[String]) -> InvokeKind {
             build_extract_arrow(flag("--schema").as_deref(), flag("--selector").as_deref()),
         ]),
         "navigate" | "back" | "forward" | "reload" | "snapshot" | "click-ref" | "hover-ref"
-        | "fill-ref" | "click" | "type" | "press" | "screenshot" | "page-source" | "eval" => {
-            InvokeKind::Shim(argv.to_vec())
-        }
+        | "fill-ref" | "click" | "type" | "press" | "screenshot" | "page-source" | "eval"
+        | "viewport" | "emulate" => InvokeKind::Shim(argv.to_vec()),
         other => InvokeKind::Unsupported(other.to_string()),
     }
 }

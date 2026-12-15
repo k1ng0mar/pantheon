@@ -29,7 +29,10 @@ Rust side passes most commands through unchanged:
   navigate <url> | back | forward | reload | snapshot
   click-ref <ref> | hover-ref <ref> | fill-ref <ref> <text>
   click <selector> | type <selector> <text> | press <key>
-  eval <js> | screenshot [--output P] [--format F] | page-source
+  eval <js> | viewport --width W --height H
+  emulate [--color-scheme S] [--reduced-motion M]
+  screenshot [--output P] [--format F] [--full-page] [--quality Q]
+  page-source
   close
 
 `snapshot` returns {"version": N, "refs": {"e0": {...}, ...}, "count": N}
@@ -60,7 +63,10 @@ INFO_JS = """el => {
   const cs = getComputedStyle(el);
   const visible = r.width > 0 && r.height > 0
     && cs.visibility !== 'hidden' && cs.display !== 'none';
-  const name = (el.innerText || el.value || el.getAttribute('aria-label')
+  // Never el.value: a password input has no innerText, so its filled
+  // value would become the element name and leak into model context.
+  const isPassword = (el.getAttribute('type') || '').toLowerCase() === 'password';
+  const name = isPassword ? '' : (el.innerText || el.getAttribute('aria-label')
     || el.getAttribute('title') || el.getAttribute('alt')
     || el.getAttribute('placeholder') || '').trim().slice(0, 80);
   return {
@@ -130,7 +136,7 @@ class Shim:
             n += 1
         return {
             "ok": True,
-            "result": {"version": self.version, "refs": refs, "count": n},
+            "result": {"version": self.version, "refs": refs, "count": n, "url": self.page.url},
         }
 
     def resolve(self, ref):
@@ -175,7 +181,7 @@ class Shim:
                     handle.hover(timeout=15000)
                 else:
                     handle.fill(argv[2] if len(argv) > 2 else "", timeout=15000)
-                return {"ok": True, "result": {"ok": True}}
+                return {"ok": True, "result": {"ok": True, "url": page.url}}
             if cmd == "click":
                 page.click(argv[1], timeout=15000)
                 return {"ok": True, "result": {"ok": True}}
@@ -188,12 +194,39 @@ class Shim:
             if cmd == "eval":
                 result = page.evaluate(argv[1] if len(argv) > 1 else "null")
                 return {"ok": True, "result": result}
+            if cmd == "viewport":
+                width = flag(argv, "--width")
+                height = flag(argv, "--height")
+                if not width or not height:
+                    return {"ok": False, "error": "viewport needs --width and --height"}
+                if flag(argv, "--device-scale-factor") or "--mobile" in argv:
+                    return {"ok": False, "error": "viewport --device-scale-factor/--mobile unsupported on camofox backend"}
+                page.set_viewport_size({"width": int(width), "height": int(height)})
+                return {"ok": True, "result": {"ok": True, "width": int(width), "height": int(height)}}
+            if cmd == "emulate":
+                kwargs = {}
+                scheme = flag(argv, "--color-scheme")
+                if scheme:
+                    kwargs["color_scheme"] = scheme
+                motion = flag(argv, "--reduced-motion")
+                if motion:
+                    kwargs["reduced_motion"] = motion
+                if flag(argv, "--user-agent") or flag(argv, "--locale") or flag(argv, "--timezone"):
+                    return {"ok": False, "error": "emulate --user-agent/--locale/--timezone unsupported on camofox backend (set at launch in [browser.camofox])"}
+                if not kwargs:
+                    return {"ok": False, "error": "emulate needs --color-scheme and/or --reduced-motion on camofox backend"}
+                page.emulate_media(**kwargs)
+                return {"ok": True, "result": {"ok": True}}
             if cmd == "screenshot":
                 path = flag(argv, "--output") or "screenshot.png"
                 fmt = (flag(argv, "--format") or "png").lower()
                 # Playwright-Python only supports png/jpeg.
                 shot_type = "jpeg" if fmt in ("jpeg", "jpg") else "png"
-                page.screenshot(path=path, type=shot_type)
+                kwargs = {"path": path, "type": shot_type, "full_page": "--full-page" in argv}
+                quality = flag(argv, "--quality")
+                if quality and shot_type == "jpeg":
+                    kwargs["quality"] = int(quality)
+                page.screenshot(**kwargs)
                 return {"ok": True, "result": {"path": path, "format": shot_type}}
             if cmd == "page-source":
                 return {"ok": True, "result": {"html": page.content()}}

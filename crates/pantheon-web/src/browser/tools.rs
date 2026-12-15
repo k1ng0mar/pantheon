@@ -111,7 +111,7 @@ fn berr(code: &str, cause: String) -> PantheonError {
 /// metadata names resolve to instance credentials. Ordinary loopback and LAN
 /// URLs stay allowed: local dev servers are a real browser use, and the
 /// capability gate still covers actions on the page.
-fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
+pub fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
     let trimmed = url.trim();
     let (scheme, rest) = match trimmed.split_once(':') {
         Some(parts) => parts,
@@ -149,6 +149,9 @@ fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
         Some(url::Host::Ipv4(v4)) => v4.is_link_local(),
         Some(url::Host::Ipv6(v6)) => {
             v6.is_unicast_link_local()
+                // IMDSv6: ULA, not link-local, so it needs the exact check
+                // here (the Domain arm below never sees a bracketed literal).
+                || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254)
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|v4: std::net::Ipv4Addr| v4.is_link_local())
@@ -238,18 +241,44 @@ impl Ctx {
             .backend
             .invoke(&argv, &session)
             .map_err(PantheonError::from);
-        // Track the last navigated URL per session so browser_fill_login
-        // can default its credential match to the current page's host.
-        // The navigate response carries the final (post-redirect) URL on
-        // most backends; fall back to the requested URL when it doesn't.
-        // Only on success: a failed navigation must not poison the
-        // record, or fill_login would match credentials against a page
-        // the session never actually reached.
-        if argv.first().map(String::as_str) == Some("navigate") {
-            if let Ok(value) = &result {
-                let url = extract_url(value).or_else(|| argv.get(1).cloned());
-                if let (Some(url), Ok(mut map)) = (url, self.last_url.lock()) {
-                    map.insert(session.clone(), url);
+        // Track the current page URL per session so browser_fill_login
+        // can verify the credential site against the actual page host.
+        // Any successful response carrying a URL updates the record
+        // (navigate/back/forward/reload/snapshot on backends that
+        // report it). A navigation-capable action whose response
+        // carries no URL invalidates the record instead: a click or
+        // keypress may have moved the page, and a stale host must
+        // never vouch for a credential fill. Only on success: a failed
+        // navigation must not poison the record.
+        if let Ok(value) = &result {
+            let cmd = argv.first().map(String::as_str).unwrap_or("");
+            if let Ok(mut map) = self.last_url.lock() {
+                match extract_url(value) {
+                    Some(url) => {
+                        map.insert(session.clone(), url);
+                    }
+                    None if cmd == "navigate" => {
+                        // Backend reported no final URL: the requested
+                        // URL is pre-redirect, so it cannot vouch for
+                        // the page. Record nothing.
+                        map.remove(&session);
+                    }
+                    None if matches!(
+                        cmd,
+                        "click"
+                            | "click-ref"
+                            | "back"
+                            | "forward"
+                            | "reload"
+                            | "press"
+                            | "type"
+                            | "act"
+                            | "act-instruction"
+                    ) =>
+                    {
+                        map.remove(&session);
+                    }
+                    None => {}
                 }
             }
         }
@@ -721,7 +750,7 @@ fn resolve_credential(
         None => ctx.current_host().ok_or_else(|| {
             login_err(
                 "LOGIN_NO_HOST",
-                "could not determine the current page's host (no browser_navigate recorded this session): pass the site explicitly, e.g. {\"site\": \"example.com\"}".to_string(),
+                "could not determine the current page's host: navigate to the login page with browser_navigate first".to_string(),
             )
         })?,
     };
@@ -749,6 +778,33 @@ fn resolve_credential(
     }
 }
 
+/// The credential site must match the actual current page host on
+/// every resolution path - explicit login id and explicit site
+/// included. Unknown host fails closed: a vault password is never
+/// filled into a page whose origin was not verified.
+fn verify_credential_host(
+    cred: &pantheon_secrets::LoginCredential,
+    actual_host: Option<&str>,
+) -> Result<(), PantheonError> {
+    match actual_host {
+        Some(host) if host_matches_site(&cred.site, host) => Ok(()),
+        Some(host) => Err(login_err(
+            "LOGIN_HOST_MISMATCH",
+            format!(
+                "refusing to fill login '{}' (site {}) on current page host {host}: navigate to the login's site first",
+                cred.id, cred.site
+            ),
+        )),
+        None => Err(login_err(
+            "LOGIN_HOST_MISMATCH",
+            format!(
+                "refusing to fill login '{}' (site {}): could not verify the current page host; navigate to the login page with browser_navigate first",
+                cred.id, cred.site
+            ),
+        )),
+    }
+}
+
 fn fill_login(ctx: &Ctx, store: &LoginStore, args: &str) -> Result<String, PantheonError> {
     let v = parse_args(args)?;
     let login = arg_opt_str(&v, "login");
@@ -758,6 +814,18 @@ fn fill_login(ctx: &Ctx, store: &LoginStore, args: &str) -> Result<String, Panth
     //    read here; the password leaves the vault straight into the
     //    backend argv in step 3 - never into model-visible text.
     let cred = resolve_credential(store, login.as_deref(), site.as_deref(), ctx)?;
+
+    // 2. Snapshot first, then verify the credential site against the
+    //    actual page host (the snapshot's own URL when the backend
+    //    reports one, else the tracked record, which navigation-
+    //    capable actions invalidate). The password is read only after
+    //    the host check passes.
+    let snap = ctx.call(vec!["snapshot".into()])?;
+    let actual_host = extract_url(&snap)
+        .map(|u| host_of(&u))
+        .filter(|h| !h.is_empty())
+        .or_else(|| ctx.current_host());
+    verify_credential_host(&cred, actual_host.as_deref())?;
     let password = store
         .password_for(&cred.id)
         .map_err(vault_err)?
@@ -768,9 +836,7 @@ fn fill_login(ctx: &Ctx, store: &LoginStore, args: &str) -> Result<String, Panth
             )
         })?;
 
-    // 2. Snapshot and locate the fields. Backend-agnostic: every
-    //    backend speaks the canonical snapshot vocabulary.
-    let snap = ctx.call(vec!["snapshot".into()])?;
+    // 3. Locate the fields in the snapshot taken above.
     let fields = find_login_fields(&snap).map_err(|e| match e {
         FillError::NoFields => login_err(
             "LOGIN_NO_FIELDS",
@@ -784,7 +850,7 @@ fn fill_login(ctx: &Ctx, store: &LoginStore, args: &str) -> Result<String, Panth
         ),
     })?;
 
-    // 3. Fill. Secrets go only into the backend argv; failures are
+    // 4. Fill. Secrets go only into the backend argv; failures are
     //    redacted by `Ctx::fill_secret`.
     let mut filled = Vec::new();
     if let Some(u) = &fields.username {
@@ -1238,6 +1304,107 @@ mod tools_tests {
         assert_eq!(ctx.current_host().as_deref(), Some("ok.example"));
     }
 
+    /// Backend whose snapshot reports a fixed page URL and records fills.
+    struct PageBackend {
+        url: String,
+        fills: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl BrowserBackend for PageBackend {
+        fn invoke(
+            &self,
+            argv: &[String],
+            _session: &str,
+        ) -> Result<serde_json::Value, BrowserError> {
+            match argv.first().map(String::as_str) {
+                Some("snapshot") => Ok(serde_json::json!({
+                    "version": 1,
+                    "url": self.url,
+                    "elements": [
+                        {"ref": "@v1:e0", "role": "textbox", "name": "Username"},
+                        {"ref": "@v1:e1", "role": "textbox", "name": "Password", "type": "password"}
+                    ]
+                })),
+                Some("fill-ref") => {
+                    self.fills
+                        .lock()
+                        .expect("fills lock")
+                        .push(argv.get(2).cloned().unwrap_or_default());
+                    Ok(serde_json::json!({"ok": true}))
+                }
+                _ => Ok(serde_json::json!({})),
+            }
+        }
+
+        fn stop_daemon(&self, _session: &str) -> Result<(), BrowserError> {
+            Ok(())
+        }
+    }
+
+    fn login_store_with_github() -> (std::path::PathBuf, LoginStore, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-fill-login-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = LoginStore::open(&dir);
+        let cred = store
+            .create("github.com", "octo", "hunter2-secret")
+            .expect("create login");
+        (dir, store, cred.id)
+    }
+
+    #[test]
+    fn fill_login_refuses_credential_on_wrong_page_host() {
+        let (dir, store, id) = login_store_with_github();
+        for args in [
+            format!(r#"{{"login":"{id}"}}"#),
+            r#"{"site":"github.com"}"#.to_string(),
+        ] {
+            let fills = Arc::new(Mutex::new(Vec::new()));
+            let mut ctx = stub_ctx();
+            ctx.backend = Arc::new(PageBackend {
+                url: "https://evil.example/login".into(),
+                fills: Arc::clone(&fills),
+            });
+            let err = fill_login(&ctx, &store, &args).expect_err("wrong host refused");
+            assert_eq!(err.code, "LOGIN_HOST_MISMATCH", "{args}: {err:?}");
+            assert!(
+                fills.lock().expect("fills lock").is_empty(),
+                "nothing filled on mismatch: {args}"
+            );
+        }
+        // Same credential on its own host fills.
+        let fills = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = stub_ctx();
+        ctx.backend = Arc::new(PageBackend {
+            url: "https://github.com/login".into(),
+            fills: Arc::clone(&fills),
+        });
+        let out = fill_login(&ctx, &store, &format!(r#"{{"login":"{id}"}}"#))
+            .expect("matching host fills");
+        assert!(out.contains("Filled saved login"), "{out}");
+        assert_eq!(fills.lock().expect("fills lock").len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_without_reported_url_invalidates_tracked_host() {
+        let ctx = stub_ctx();
+        ctx.call(vec!["navigate".into(), "https://ok.example/".into()])
+            .expect("navigate");
+        assert_eq!(ctx.current_host().as_deref(), Some("ok.example"));
+        // A click may navigate; with no URL in the response the old
+        // host must not vouch for a later credential fill.
+        ctx.call(vec!["click-ref".into(), "@v1:e0".into()])
+            .expect("click");
+        assert_eq!(ctx.current_host(), None);
+    }
+
     #[test]
     fn secret_scrubbed_from_argv_stderr_detail_and_stale_ref() {
         let secret = "hunter2-secret";
@@ -1375,6 +1542,7 @@ mod tools_tests {
             "http://2852039166/latest/meta-data/",
             "http://0xa9fea9fe/latest/meta-data/",
             "http://[fe80::1]/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
             "http://[::ffff:169.254.169.254]/",
             "http://metadata.google.internal/computeMetadata/v1/",
             "http://metadata/",

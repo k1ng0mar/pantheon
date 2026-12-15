@@ -25,6 +25,11 @@ pub struct NativeConfig {
     pub no_sandbox: bool,
     /// Command timeout, in seconds.
     pub timeout_secs: u64,
+    /// Attach to an already-running browser instead of launching one:
+    /// the `webSocketDebuggerUrl` from its `/json/version` endpoint
+    /// (e.g. `ws://127.0.0.1:9222/devtools/browser/<id>`). `None` =
+    /// launch a fresh instance. Set by `/browser connect`.
+    pub remote_ws_url: Option<String>,
 }
 
 impl NativeConfig {
@@ -42,9 +47,17 @@ impl NativeBackend {
     pub fn new(config: NativeConfig) -> Result<Self, BrowserError> {
         let timeout = config.timeout_secs.max(1);
         let headless = config.headless();
-        let driver = CdpDriver::launch_lazy(config.chrome_binary, headless, "chromiumoxide")
-            .with_no_sandbox(config.no_sandbox)
-            .with_op_timeout(timeout);
+        // An attached debugger wins over a launch: the operator pointed
+        // `/browser connect` at a running instance, and launching a
+        // second browser behind its back would split the toolset.
+        let driver = match config.remote_ws_url {
+            Some(url) => CdpDriver::connect_lazy(url, "chromiumoxide")?
+                .with_no_sandbox(config.no_sandbox)
+                .with_op_timeout(timeout),
+            None => CdpDriver::launch_lazy(config.chrome_binary, headless, "chromiumoxide")
+                .with_no_sandbox(config.no_sandbox)
+                .with_op_timeout(timeout),
+        };
         Ok(Self { driver })
     }
 }

@@ -440,7 +440,13 @@ impl CdpDriver {
                     .build()
                     .map_err(|e| self.cdp_err(argv, e))?;
                 page.goto(params).await.map_err(err)?;
-                Ok(serde_json::json!({"ok": true, "url": url}))
+                // Report the actual post-redirect URL, never the
+                // requested one: credential fill verifies against it.
+                let actual: String = self
+                    .eval_js(page, argv, "location.href")
+                    .await
+                    .unwrap_or_else(|_| url.clone());
+                Ok(serde_json::json!({"ok": true, "url": actual}))
             }
             "back" => {
                 self.history_step(page, argv, -1).await?;
@@ -526,6 +532,32 @@ impl CdpDriver {
                     .map_err(err)?;
                 Ok(serde_json::json!({"ok": true}))
             }
+            // Canonical eval: JS expression, by-value JSON result.
+            "eval" => {
+                let js = argv
+                    .get(1)
+                    .ok_or_else(|| self.unsupported("eval (missing js)"))?;
+                let value: serde_json::Value = self.eval_js(page, argv, js).await?;
+                Ok(serde_json::json!({"ok": true, "result": value}))
+            }
+            "viewport" => {
+                let width = self.pixel_flag(argv, "viewport", "--width")?;
+                let height = self.pixel_flag(argv, "viewport", "--height")?;
+                let scale = flag_value(argv, "--device-scale-factor")
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|s| *s > 0.0 && *s <= 4.0)
+                    .unwrap_or(1.0);
+                let mobile = argv.iter().any(|a| a == "--mobile");
+                let params = emulation::SetDeviceMetricsOverrideParams::new(
+                    width as i64,
+                    height as i64,
+                    scale,
+                    mobile,
+                );
+                page.execute(params).await.map_err(err)?;
+                Ok(serde_json::json!({"ok": true, "width": width, "height": height}))
+            }
+            "emulate" => self.emulate(page, argv).await,
             "wait-for" => self.wait_for(page, argv).await,
             "extract" => self.extract(page, argv).await,
             "screenshot" => self.screenshot(page, argv).await,
@@ -617,7 +649,11 @@ impl CdpDriver {
             .get_mut(session)
             .map(|s| s.refs.rebuild(&nodes))
             .unwrap_or((0, vec![]));
-        Ok(serde_json::json!({"version": version, "elements": elements}))
+        let url: String = self
+            .eval_js(page, argv, "location.href")
+            .await
+            .unwrap_or_default();
+        Ok(serde_json::json!({"version": version, "elements": elements, "url": url}))
     }
 
     /// resolve `argv[1]` to the live remote object id of the ref's node
@@ -748,16 +784,83 @@ impl CdpDriver {
             Some("jpeg") | Some("jpg") => cdp_page::CaptureScreenshotFormat::Jpeg,
             _ => cdp_page::CaptureScreenshotFormat::Png,
         };
-        let params = cdp_page::CaptureScreenshotParams::builder()
-            .format(format)
-            .build();
-        let bytes = page.screenshot(params).await.map_err(err)?;
+        let mut builder = cdp_page::CaptureScreenshotParams::builder().format(format);
+        if argv.iter().any(|a| a == "--full-page") {
+            builder = builder.capture_beyond_viewport(true);
+        }
+        if let Some(quality) = flag_value(argv, "--quality")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|q| (0..=100).contains(q))
+        {
+            builder = builder.quality(quality);
+        }
+        let bytes = page.screenshot(builder.build()).await.map_err(err)?;
         std::fs::write(&path, &bytes).map_err(|e| BrowserError::Failed {
             argv: argv.to_vec(),
             exit: None,
             stderr: format!("failed writing screenshot to {path}: {e}"),
         })?;
         Ok(serde_json::json!({"ok": true, "path": path, "bytes": bytes.len()}))
+    }
+
+    /// `emulate [--color-scheme dark|light|no-preference]
+    /// [--reduced-motion reduce|no-preference] [--user-agent UA]
+    /// [--locale L] [--timezone TZ]`: media features plus the CDP
+    /// user-agent/locale/timezone overrides. At least one option.
+    async fn emulate(
+        &self,
+        page: &Page,
+        argv: &[String],
+    ) -> Result<serde_json::Value, BrowserError> {
+        let err = |e: chromiumoxide::error::CdpError| self.cdp_err(argv, e);
+        let mut applied: Vec<&str> = Vec::new();
+        let mut features: Vec<emulation::MediaFeature> = Vec::new();
+        if let Some(scheme) = flag_value(argv, "--color-scheme") {
+            features.push(emulation::MediaFeature::new("prefers-color-scheme", scheme));
+            applied.push("color-scheme");
+        }
+        if let Some(motion) = flag_value(argv, "--reduced-motion") {
+            features.push(emulation::MediaFeature::new(
+                "prefers-reduced-motion",
+                motion,
+            ));
+            applied.push("reduced-motion");
+        }
+        if !features.is_empty() {
+            let params = emulation::SetEmulatedMediaParams::builder()
+                .features(features)
+                .build();
+            page.execute(params).await.map_err(err)?;
+        }
+        if let Some(ua) = flag_value(argv, "--user-agent") {
+            let params = emulation::SetUserAgentOverrideParams::builder()
+                .user_agent(ua)
+                .build()
+                .map_err(|e| self.cdp_err(argv, e))?;
+            page.execute(params).await.map_err(err)?;
+            applied.push("user-agent");
+        }
+        if let Some(locale) = flag_value(argv, "--locale") {
+            let params = emulation::SetLocaleOverrideParams::builder()
+                .locale(locale)
+                .build();
+            page.execute(params).await.map_err(err)?;
+            applied.push("locale");
+        }
+        if let Some(tz) = flag_value(argv, "--timezone") {
+            let params = emulation::SetTimezoneOverrideParams::builder()
+                .timezone_id(tz)
+                .build()
+                .map_err(|e| self.cdp_err(argv, e))?;
+            page.execute(params).await.map_err(err)?;
+            applied.push("timezone");
+        }
+        if applied.is_empty() {
+            return Err(self.unsupported(
+                "emulate (needs --color-scheme/--reduced-motion/--user-agent/--locale/--timezone)",
+            ));
+        }
+        Ok(serde_json::json!({"ok": true, "applied": applied}))
     }
 
     /// evaluate JS and deserialize the by-value result
