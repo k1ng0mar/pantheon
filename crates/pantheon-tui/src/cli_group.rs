@@ -1843,6 +1843,11 @@ pub mod commands {
                 category: "session",
             },
             CommandMeta {
+                name: "review-files",
+                desc: "review checkpointed file changes, keep or revert one file",
+                category: "session",
+            },
+            CommandMeta {
                 name: "fork",
                 desc: "branch this conversation at a turn into a new run",
                 category: "session",
