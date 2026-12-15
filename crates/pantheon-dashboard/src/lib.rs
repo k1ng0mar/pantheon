@@ -6,6 +6,7 @@
 //! `DashboardMount` adds routes to the gateway; it does not run a second server.
 
 mod design_group;
+mod mobile_group;
 mod ops_group;
 mod plugins_group;
 mod settings_group;
@@ -648,6 +649,42 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         // `<data_dir>/gateway/channel-health-*.json` (F-7). Unknown /api/*
         // routes are API errors: the envelope, not the plain 404 (B-15).
         ("GET", "health", "channels", "", "") => health_channels(app),
+        // Mobile surfaces: activity feed, background work, commitments,
+        // rooms, project meta, device sharing, devices, checkpoint review.
+        ("GET", "activity", "", "", "") => mobile_group::activity(app),
+        ("GET", "background", "", "", "") => mobile_group::background(app),
+        ("GET", "runs", id, "link", "") => mobile_group::run_link(app, id),
+        ("GET", "runs", id, "search", "") => mobile_group::run_search(app, id, req),
+        ("GET", "runs", id, "media", "") => mobile_group::run_media(app, id),
+        ("GET", "memory", "graph", "", "") => mobile_group::memory_graph(app, req),
+        ("GET", "commitments", "", "", "") => mobile_group::commitments_list(app),
+        ("POST", "commitments", "", "", "") => mobile_group::commitments_create(app, req),
+        ("PUT", "commitments", id, "", "") => mobile_group::commitments_update(app, id, req),
+        ("DELETE", "commitments", id, "", "") => mobile_group::commitments_delete(app, id),
+        ("POST", "commitments", id, "checkin", "") => mobile_group::commitments_checkin(app, id),
+        ("GET", "rooms", "", "", "") => mobile_group::rooms_list(app),
+        ("POST", "rooms", "", "", "") => mobile_group::rooms_create(app, req),
+        ("GET", "rooms", id, "", "") => mobile_group::rooms_get(app, id),
+        ("DELETE", "rooms", id, "", "") => mobile_group::rooms_delete(app, id),
+        ("POST", "rooms", id, "messages", "") => mobile_group::rooms_post(app, id, req),
+        ("GET", "projects", name, "meta", "") => mobile_group::project_meta_get(app, name),
+        ("PUT", "projects", name, "meta", "") => mobile_group::project_meta_put(app, name, req),
+        ("GET", "device-sharing", "", "", "") => mobile_group::sharing_get(app),
+        ("PUT", "device-sharing", "", "", "") => mobile_group::sharing_put(app, req),
+        ("POST", "device-data", category, "", "") => {
+            mobile_group::device_data_post(app, category, req)
+        }
+        ("GET", "device-data", category, "", "") => mobile_group::device_data_get(app, category),
+        ("GET", "devices", "", "", "") => mobile_group::devices_list(app),
+        ("POST", "devices", "", "", "") => mobile_group::devices_register(app, req),
+        ("DELETE", "devices", id, "", "") => mobile_group::devices_delete(app, id),
+        ("GET", "checkpoints", "", "", "") => mobile_group::checkpoints_list(app),
+        ("POST", "checkpoints", id, "revert-file", "") => {
+            mobile_group::checkpoint_revert_file(app, id, req)
+        }
+        ("POST", "checkpoints", id, "keep-file", "") => {
+            mobile_group::checkpoint_keep_file(app, id, req)
+        }
         _ => err_json(404, "not_found", "unknown api route"),
     }
 }

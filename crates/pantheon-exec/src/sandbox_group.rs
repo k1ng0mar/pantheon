@@ -5557,7 +5557,36 @@ pub mod safewrite {
         /// checkpoint rather than overwriting it. Every file is checked
         /// before any file is written, so a refusal leaves the tree as it was.
         pub fn restore_checkpoint(&self, id: &str) -> Result<Vec<PathBuf>, PantheonError> {
-            let cp = self.read_manifest(id)?;
+            self.restore_checkpoint_inner(id, None)
+        }
+
+        /// Restore one file from a checkpoint, leaving the rest of the
+        /// checkpoint's files as they are. Same divergence guard as the
+        /// whole-checkpoint restore, applied to that one file. This is the
+        /// per-file review surface: keep the files you like, revert one.
+        pub fn restore_checkpoint_file(
+            &self,
+            id: &str,
+            path: &Path,
+        ) -> Result<Vec<PathBuf>, PantheonError> {
+            self.restore_checkpoint_inner(id, Some(path))
+        }
+
+        fn restore_checkpoint_inner(
+            &self,
+            id: &str,
+            only: Option<&Path>,
+        ) -> Result<Vec<PathBuf>, PantheonError> {
+            let mut cp = self.read_manifest(id)?;
+            if let Some(only) = only {
+                cp.files.retain(|f| f.path == only);
+                if cp.files.is_empty() {
+                    return Err(serr(
+                        "SAFE_NO_CHECKPOINT_FILE",
+                        format!("checkpoint {id} holds no file {}", only.display()),
+                    ));
+                }
+            }
             let confined =
                 self.confine_all(&cp.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>())?;
             let mut planned: Vec<(PathBuf, Vec<u8>, bool)> = vec![];
