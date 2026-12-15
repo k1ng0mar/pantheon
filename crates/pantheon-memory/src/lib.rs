@@ -130,7 +130,12 @@ impl MarkdownMemory {
     }
 
     fn file_for(&self, namespace: &str) -> std::path::PathBuf {
-        if namespace == "nyx" {
+        // The anonymous namespace lives in the root MEMORY.md: a
+        // session with no agent profile still has one memory file, and
+        // it is the user's own. "nyx" is a legacy alias for the same
+        // file, kept so installs that stored records under the old
+        // default agent name still find them.
+        if namespace == "anonymous" || namespace == "nyx" {
             return self.data_dir.join("MEMORY.md");
         }
         let safe: String = namespace
@@ -252,7 +257,7 @@ mod markdown_backend_tests {
     fn proposal(layer: LayerKind, key: &str, value: &str) -> Proposal {
         Proposal {
             layer,
-            namespace: "nyx".into(),
+            namespace: "anonymous".into(),
             key: key.into(),
             value: value.into(),
             provenance: Provenance {
@@ -284,7 +289,7 @@ mod markdown_backend_tests {
         assert!(dir.join("MEMORY.md").exists(), "file is the store");
         // A fresh open reads the file back, so the record survives a restart.
         let reopened = MarkdownMemory::new(dir.clone());
-        let rows = reopened.list_agent("nyx").expect("list");
+        let rows = reopened.list_agent("anonymous").expect("list");
         assert!(
             rows.iter()
                 .any(|(k, v)| k == "project" && v.contains("/srv")),
@@ -296,7 +301,7 @@ mod markdown_backend_tests {
     fn record(key: &str, value: &str, trust: TrustTier) -> MemoryRecord {
         MemoryRecord {
             layer: LayerKind::Agent,
-            namespace: "nyx".into(),
+            namespace: "anonymous".into(),
             key: key.into(),
             value: value.into(),
             provenance: Provenance {

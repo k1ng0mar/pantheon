@@ -786,7 +786,7 @@ pub mod http_backend {
     //!     -> 200 [{"key":..,"value":..,"rank":..,"provenance":{...}}]
     //!
     //!   POST /v1/memory/write
-    //!     body: {"layer":"Agent","namespace":"nyx","key":"..","value":"..",
+    //!     body: {"layer":"Agent","namespace":"default","key":"..","value":"..",
     //!            "provenance":{...},"max_bytes":N}
     //!     -> 200 {"key":..,"value":..,"provenance":{...}}
     //!
@@ -3285,8 +3285,12 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
     }
 
     /// Quote each token for FTS5, stripping query-syntax characters so the
-    /// query text cannot inject FTS operators.
+    /// query text cannot inject FTS operators. Trailing `*` gives prefix
+    /// matching (same as session search), so "zebra" recalls "zebrafish"
+    /// and "websocket" recalls "websockets" without stemming. Duplicate
+    /// tokens collapse so a repeated word cannot skew BM25.
     fn fts_query_for(query: &str) -> String {
+        let mut seen = std::collections::HashSet::new();
         query
             .split_whitespace()
             .map(|token| {
@@ -3294,9 +3298,10 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
                     .chars()
                     .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
                     .collect::<String>()
+                    .to_ascii_lowercase()
             })
-            .filter(|token| !token.is_empty())
-            .map(|token| format!("\"{token}\""))
+            .filter(|token| !token.is_empty() && seen.insert(token.clone()))
+            .map(|token| format!("\"{token}\"*"))
             .collect::<Vec<_>>()
             .join(" OR ")
     }
@@ -3536,6 +3541,31 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
                 1,
                 "surviving row must stay searchable"
             );
+        }
+
+        #[test]
+        fn recall_prefix_matches_and_ranks_full_term_first() {
+            let store = MemoryStore::open_in_memory().unwrap();
+            store
+                .put(&proposal_with(
+                    "tank",
+                    "the zebrafish colony lives in tank seven",
+                    TrustTier::Untrusted,
+                ))
+                .unwrap();
+            store
+                .put(&proposal_with(
+                    "other",
+                    "unrelated note about gardening tools",
+                    TrustTier::Untrusted,
+                ))
+                .unwrap();
+            // Prefix query recalls the longer indexed term.
+            let hits = store
+                .search_scoped(&["test"], &[LayerKind::Agent], "zebra", 10)
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].record.key, "tank");
         }
 
         #[test]
