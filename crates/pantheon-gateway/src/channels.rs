@@ -58,6 +58,12 @@ pub mod channel {
         /// (bridges). The gateway allowlist keys on this.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub sender: Option<String>,
+        /// True for a private (1:1) chat, false for a group/guild chat,
+        /// `None` when the surface cannot say. Approval prompts carry
+        /// tool arguments: they are never posted to, or decided from, a
+        /// chat other members can read (audit C5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub private: Option<bool>,
     }
 
     /// Parse an approval button callback (`callback_data` / `custom_id`) into
@@ -767,9 +773,25 @@ pub mod telegram {
     /// shared channel event shape.
     pub fn parse_event(payload: &Value) -> Result<Option<ChannelEvent>, ChannelError> {
         if let Some(message) = payload.get("message") {
+            // Bot-authored messages never dispatch: another bot (or a
+            // refusal reply echoed back) must not drive the agent or
+            // loop refusals between bots in a group.
+            if message
+                .get("from")
+                .and_then(|from| from.get("is_bot"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Ok(None);
+            }
             let (chat_id, sender) = message_thread_sender(message)
                 .ok_or_else(|| ChannelError::new("TELEGRAM_EVENT", "message has no chat id"))?;
             let text = message.get("text").and_then(Value::as_str).unwrap_or("");
+            let private = message
+                .get("chat")
+                .and_then(|chat| chat.get("type"))
+                .and_then(Value::as_str)
+                .map(|t| t == "private");
             return Ok(Some(ChannelEvent {
                 thread_id: chat_id,
                 run_id: None,
@@ -777,6 +799,7 @@ pub mod telegram {
                 approval: None,
                 scope: None,
                 sender,
+                private,
             }));
         }
         if let Some(callback) = payload.get("callback_query") {
@@ -801,6 +824,12 @@ pub mod telegram {
                 .and_then(|from| from.get("id"))
                 .and_then(Value::as_i64)
                 .map(|id| id.to_string());
+            let private = callback
+                .get("message")
+                .and_then(|message| message.get("chat"))
+                .and_then(|chat| chat.get("type"))
+                .and_then(Value::as_str)
+                .map(|t| t == "private");
             return Ok(Some(ChannelEvent {
                 thread_id: chat_id,
                 run_id,
@@ -808,6 +837,7 @@ pub mod telegram {
                 approval,
                 scope: Some(scope),
                 sender,
+                private,
             }));
         }
         Ok(None)
@@ -847,6 +877,15 @@ pub mod telegram {
                 }
                 continue;
             };
+            // Bot-authored voice never downloads/transcribes either.
+            if message
+                .get("from")
+                .and_then(|from| from.get("is_bot"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                continue;
+            }
             let Some((chat_id, sender)) = message_thread_sender(message) else {
                 continue;
             };
@@ -903,9 +942,17 @@ pub mod telegram {
             }
         }
         pub fn rest(bot_token: impl Into<String>) -> Self {
+            Self::rest_with_api_base(bot_token, None)
+        }
+        /// `api_base` overrides the Bot API host (self-hosted server);
+        /// `None`/blank keeps `https://api.telegram.org`.
+        pub fn rest_with_api_base(bot_token: impl Into<String>, api_base: Option<&str>) -> Self {
             let bot_token = bot_token.into();
-            let transport = Arc::new(TelegramRestTransport::new(bot_token.clone()));
-            Self::new(bot_token, transport)
+            let mut transport = TelegramRestTransport::new(bot_token.clone());
+            if let Some(base) = api_base.map(str::trim).filter(|b| !b.is_empty()) {
+                transport = transport.with_api_base(base);
+            }
+            Self::new(bot_token, Arc::new(transport))
         }
         /// Attach the channel's voice capability (STT/TTS backends plus the
         /// `voice_replies` preference). Default is disabled: inbound voice is
@@ -959,8 +1006,8 @@ pub mod telegram {
                     "text": text,
                     "reply_markup": {"inline_keyboard": [[
                         {"text": "Grant", "callback_data": format!("grant:{}", frame.text)},
-                        {"text": "Always", "callback_data": format!("always:{}", frame.text)},
-                        {"text": "Deny", "callback_data": format!("deny:{}", frame.text)}
+                        {"text": "Deny", "callback_data": format!("deny:{}", frame.text)},
+                        {"text": "Always", "callback_data": format!("always:{}", frame.text)}
                     ]]}
                 })
             } else {
@@ -1078,6 +1125,23 @@ pub mod discord {
         fn poll_events(&self) -> Vec<ChannelEvent> {
             Vec::new()
         }
+        /// Acknowledge a component interaction. Discord shows
+        /// "interaction failed" and keeps the buttons live until the
+        /// interaction is answered, so this is not optional polish.
+        /// Default: unsupported (test recorders); the REST transport
+        /// answers for real.
+        fn ack_interaction(
+            &self,
+            interaction_id: &str,
+            interaction_token: &str,
+            content: &str,
+        ) -> Result<(), ChannelError> {
+            let _ = (interaction_id, interaction_token, content);
+            Err(ChannelError::new(
+                "DISCORD_TRANSPORT",
+                "interaction acknowledgement not supported by this transport",
+            ))
+        }
     }
 
     /// Live Discord REST transport. Gateway updates can be fed to
@@ -1100,6 +1164,26 @@ pub mod discord {
         pub fn with_api_base(mut self, base: impl Into<String>) -> Self {
             self.api_base = base.into().trim_end_matches('/').to_string();
             self
+        }
+
+        /// Build the interaction-callback request: type 7 updates the
+        /// original message, so the approval text stays and the buttons
+        /// are removed in the same answer that acknowledges the tap.
+        /// The interaction token is a credential: it goes in the URL
+        /// Discord issued it for and nowhere else (never a log line).
+        pub fn build_ack_request(
+            &self,
+            interaction_id: &str,
+            interaction_token: &str,
+            content: &str,
+        ) -> (String, Value) {
+            (
+                format!(
+                    "{}/interactions/{}/{}/callback",
+                    self.api_base, interaction_id, interaction_token
+                ),
+                json!({"type": 7, "data": {"content": content, "components": []}}),
+            )
         }
 
         /// Build the POST request for one message: `(url, authorization header
@@ -1128,6 +1212,31 @@ pub mod discord {
                 .map_err(|e| ChannelError::new("DISCORD_HTTP", e.to_string()))?;
             if resp.status().as_u16() >= 400 {
                 return Err(ChannelError::from_ureq("DISCORD_HTTP", &resp));
+            }
+            Ok(())
+        }
+        fn ack_interaction(
+            &self,
+            interaction_id: &str,
+            interaction_token: &str,
+            content: &str,
+        ) -> Result<(), ChannelError> {
+            let (url, body) = self.build_ack_request(interaction_id, interaction_token, content);
+            // No Authorization header: the interaction token in the URL
+            // is the credential for this one callback. Error text stays
+            // static so the token can never reach a log line.
+            let resp = self.agent.post(&url).send_json(body).map_err(|e| {
+                ChannelError::new(
+                    "DISCORD_HTTP",
+                    format!("interaction ack failed: {}", ureq_kind(&e)),
+                )
+            })?;
+            let code = resp.status().as_u16();
+            if code >= 400 {
+                return Err(ChannelError::new(
+                    "DISCORD_HTTP",
+                    format!("interaction ack failed: http {code}"),
+                ));
             }
             Ok(())
         }
@@ -1257,6 +1366,17 @@ pub mod discord {
         let kind = message_kind(payload);
         let data = payload.get("data").unwrap_or(payload);
         if kind == Some(0) {
+            // Bot/self messages never dispatch (see Telegram): the bot's
+            // own approval prompts and refusals would otherwise re-enter
+            // as commands, and other bots could drive the agent.
+            if data
+                .get("author")
+                .and_then(|author| author.get("bot"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Ok(None);
+            }
             let channel_id = data
                 .get("channel_id")
                 .and_then(Value::as_str)
@@ -1274,9 +1394,13 @@ pub mod discord {
                 approval: None,
                 scope: None,
                 sender,
+                private: Some(data.get("guild_id").is_none_or(Value::is_null)),
             }));
         }
-        if kind == Some(2) {
+        // Message-component interactions (the approval buttons) are
+        // type 3; type 2 is an application command and carries no
+        // custom_id. Accept both shapes so older fixtures still parse.
+        if kind == Some(3) || kind == Some(2) {
             let custom_id = data
                 .get("custom_id")
                 .and_then(Value::as_str)
@@ -1314,6 +1438,10 @@ pub mod discord {
                 approval,
                 scope: Some(scope),
                 sender,
+                private: Some(
+                    payload.get("guild_id").is_none_or(Value::is_null)
+                        && data.get("guild_id").is_none_or(Value::is_null),
+                ),
             }));
         }
         Ok(None)
@@ -1324,6 +1452,9 @@ pub mod discord {
         transport: Arc<dyn DiscordTransport>,
         inbox: Mutex<Vec<ChannelEvent>>,
         voice: VoicePipes,
+        /// This bot's own user id, learned from READY. Guild messages
+        /// must mention it; DMs need no mention.
+        self_id: Mutex<Option<String>>,
     }
 
     /// Hand-written so the bot token never reaches a log line. A `#[derive(Debug)]`
@@ -1343,12 +1474,21 @@ pub mod discord {
                 transport,
                 inbox: Mutex::new(Vec::new()),
                 voice: VoicePipes::disabled(),
+                self_id: Mutex::new(None),
             }
         }
         pub fn rest(token: impl Into<String>) -> Self {
+            Self::rest_with_api_base(token, None)
+        }
+        /// `api_base` overrides the Discord REST host (proxy);
+        /// `None`/blank keeps `https://discord.com/api/v10`.
+        pub fn rest_with_api_base(token: impl Into<String>, api_base: Option<&str>) -> Self {
             let token = token.into();
-            let transport = Arc::new(DiscordRestTransport::new(token.clone()));
-            Self::new(token, transport)
+            let mut transport = DiscordRestTransport::new(token.clone());
+            if let Some(base) = api_base.map(str::trim).filter(|b| !b.is_empty()) {
+                transport = transport.with_api_base(base);
+            }
+            Self::new(token, Arc::new(transport))
         }
         /// Attach the channel's voice capability (STT/TTS backends plus the
         /// `voice_replies` preference). Default is disabled: inbound voice is
@@ -1357,6 +1497,11 @@ pub mod discord {
             self.voice = voice;
             self
         }
+        /// Record this bot's user id (from the gateway READY dispatch).
+        pub fn set_self_id(&self, id: &str) {
+            *crate::channels::channel::lock(&self.self_id) = Some(id.to_string());
+        }
+
         pub fn push_inbound(&self, event: ChannelEvent) {
             crate::channels::channel::lock(&self.inbox).push(event);
         }
@@ -1369,6 +1514,12 @@ pub mod discord {
         pub fn ingest(&self, payload: &Value) -> Vec<VoiceOutcome> {
             let data = payload.get("data").unwrap_or(payload);
             if message_kind(payload) != Some(0) {
+                // A button tap must be acknowledged or Discord reports
+                // the interaction as failed and leaves the buttons
+                // clickable. Answer first, then route the event.
+                if matches!(message_kind(payload), Some(2) | Some(3)) {
+                    self.ack_approval(payload);
+                }
                 // Interactions etc.: plain normalization.
                 return parse_event(payload)
                     .ok()
@@ -1385,6 +1536,40 @@ pub mod discord {
             let Some(channel_id) = channel_id else {
                 return Vec::new();
             };
+            // Bot/self messages never dispatch or download voice.
+            if data
+                .get("author")
+                .and_then(|author| author.get("bot"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Vec::new();
+            }
+            // Guild messages are addressed to the bot only when they
+            // mention it. Unaddressed guild traffic (and, before READY
+            // names us, any guild message) never dispatches: otherwise
+            // every message in the server drives the agent and the
+            // refusal reply loops. DMs are inherently addressed.
+            if data.get("guild_id").is_some_and(|g| !g.is_null()) {
+                let me = crate::channels::channel::lock(&self.self_id).clone();
+                let mentioned = me.is_some_and(|me| {
+                    data.get("mentions")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ms| {
+                            ms.iter()
+                                .any(|m| m.get("id").and_then(Value::as_str) == Some(me.as_str()))
+                        })
+                        || data
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| {
+                                c.contains(&format!("<@{me}>")) || c.contains(&format!("<@!{me}>"))
+                            })
+                });
+                if !mentioned {
+                    return Vec::new();
+                }
+            }
             match audio_attachment(data) {
                 Some(audio) => {
                     let outcome = match self.transport.download(&audio.url) {
@@ -1406,6 +1591,48 @@ pub mod discord {
                     .flatten()
                     .map(|e| vec![VoiceOutcome::Event(e)])
                     .unwrap_or_default(),
+            }
+        }
+
+        /// Acknowledge an approval-button interaction: keep the original
+        /// message text, append the decision, drop the buttons. Best
+        /// effort - a failed ack must not lose the approval itself, so
+        /// the event still routes and only the failure is logged (with
+        /// no token or URL in it).
+        fn ack_approval(&self, payload: &Value) {
+            let data = payload.get("data").unwrap_or(payload);
+            let (Some(id), Some(token)) = (
+                payload.get("id").and_then(Value::as_str),
+                payload.get("token").and_then(Value::as_str),
+            ) else {
+                return;
+            };
+            let Some(custom_id) = data.get("custom_id").and_then(Value::as_str) else {
+                return;
+            };
+            let Some((answer, _, _)) = crate::channels::channel::parse_approval_callback(custom_id)
+            else {
+                return;
+            };
+            let decision = match answer {
+                crate::channels::channel::ApprovalAnswer::Grant => "Granted.",
+                crate::channels::channel::ApprovalAnswer::Deny => "Denied.",
+                crate::channels::channel::ApprovalAnswer::Always => {
+                    "Granted, and the same call will not ask again."
+                }
+            };
+            let original = payload
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let content = if original.is_empty() {
+                decision.to_string()
+            } else {
+                format!("{original}\n\n{decision}")
+            };
+            if let Err(e) = self.transport.ack_interaction(id, token, &content) {
+                eprintln!("discord: interaction ack failed [{}]", e.code);
             }
         }
 
@@ -1439,9 +1666,9 @@ pub mod discord {
                     "components": [{
                         "type": 1,
                         "components": [
-                            {"type": 2, "style": 2, "label": "Grant", "custom_id": format!("grant:{}", frame.text)},
-                            {"type": 2, "style": 1, "label": "Always", "custom_id": format!("always:{}", frame.text)},
-                            {"type": 2, "style": 2, "label": "Deny", "custom_id": format!("deny:{}", frame.text)}
+                            {"type": 2, "style": 1, "label": "Grant", "custom_id": format!("grant:{}", frame.text)},
+                            {"type": 2, "style": 4, "label": "Deny", "custom_id": format!("deny:{}", frame.text)},
+                            {"type": 2, "style": 2, "label": "Always", "custom_id": format!("always:{}", frame.text)}
                         ]
                     }]
                 })
@@ -1506,6 +1733,137 @@ pub mod discord {
             let mut events = std::mem::take(&mut *crate::channels::channel::lock(&self.inbox));
             events.extend(self.transport.poll_events());
             events
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Default)]
+        struct Recorder {
+            sent: StdMutex<Vec<Value>>,
+            acks: StdMutex<Vec<(String, String, String)>>,
+        }
+        impl DiscordTransport for Recorder {
+            fn send_message(&self, _channel_id: &str, payload: &Value) -> Result<(), ChannelError> {
+                self.sent.lock().unwrap().push(payload.clone());
+                Ok(())
+            }
+            fn ack_interaction(
+                &self,
+                id: &str,
+                token: &str,
+                content: &str,
+            ) -> Result<(), ChannelError> {
+                self.acks
+                    .lock()
+                    .unwrap()
+                    .push((id.into(), token.into(), content.into()));
+                Ok(())
+            }
+        }
+
+        fn approval_frame() -> ChannelEnvelope {
+            ChannelEnvelope {
+                thread_id: "chan".into(),
+                frame: UiFrame {
+                    id: 0,
+                    kind: UiFrameKind::Approval,
+                    run_id: "run_1".into(),
+                    thread_id: "chan".into(),
+                    name: "requested".into(),
+                    text: "run_1:tool".into(),
+                    interrupt: false,
+                    genui: None,
+                    component: None,
+                },
+            }
+        }
+
+        #[test]
+        fn grant_is_primary_and_always_is_last_and_secondary() {
+            let ch = DiscordChannel::new("t", Arc::new(Recorder::default()));
+            let payloads = ch.payloads(&approval_frame());
+            let buttons = &payloads[0]["components"][0]["components"];
+            let labels: Vec<(&str, u64)> = buttons
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["label"].as_str().unwrap(), b["style"].as_u64().unwrap()))
+                .collect();
+            assert_eq!(labels, vec![("Grant", 1), ("Deny", 4), ("Always", 2)]);
+        }
+
+        #[test]
+        fn bot_and_unaddressed_guild_messages_never_dispatch() {
+            let ch = DiscordChannel::new("t", Arc::new(Recorder::default()));
+            ch.set_self_id("bot-1");
+            let msg = |author: Value, guild: Value, mentions: Value| {
+                json!({
+                    "type": 0,
+                    "channel_id": "chan", "content": "hi", "author": author,
+                    "guild_id": guild, "mentions": mentions
+                })
+            };
+            // Bot/self author, even mentioning us.
+            assert!(ch
+                .ingest(&msg(
+                    json!({"id": "bot-1", "bot": true}),
+                    json!("g1"),
+                    json!([{"id": "bot-1"}])
+                ))
+                .is_empty());
+            // Human guild message not addressed to the bot.
+            assert!(ch
+                .ingest(&msg(json!({"id": "u1"}), json!("g1"), json!([])))
+                .is_empty());
+            // Mentioned guild message and plain DM both dispatch.
+            assert_eq!(
+                ch.ingest(&msg(
+                    json!({"id": "u1"}),
+                    json!("g1"),
+                    json!([{"id": "bot-1"}])
+                ))
+                .len(),
+                1
+            );
+            assert_eq!(
+                ch.ingest(&msg(json!({"id": "u1"}), Value::Null, json!([])))
+                    .len(),
+                1
+            );
+        }
+
+        #[test]
+        fn component_interaction_type3_parses_and_is_acknowledged() {
+            let recorder = Arc::new(Recorder::default());
+            let ch = DiscordChannel::new("t", recorder.clone());
+            // The shape Discord actually sends for a button tap.
+            let payload = json!({
+                "id": "interaction-1", "token": "interaction-token", "type": 3,
+                "channel_id": "chan",
+                "data": {"custom_id": "always:run_1:tool", "component_type": 2},
+                "message": {"content": "Approve this call?"},
+                "member": {"user": {"id": "user-1"}}
+            });
+            let outcomes = ch.ingest(&payload);
+            assert_eq!(outcomes.len(), 1);
+            match &outcomes[0] {
+                VoiceOutcome::Event(event) => {
+                    assert_eq!(
+                        event.approval,
+                        Some(crate::channels::channel::ApprovalAnswer::Always)
+                    );
+                    assert_eq!(event.sender.as_deref(), Some("user-1"));
+                }
+                other => panic!("expected event, got {other:?}"),
+            }
+            let acks = recorder.acks.lock().unwrap();
+            assert_eq!(acks.len(), 1, "the tap must be acknowledged");
+            assert_eq!(acks[0].0, "interaction-1");
+            assert!(acks[0].2.starts_with("Approve this call?"), "{}", acks[0].2);
+            assert!(acks[0].2.contains("will not ask again"), "{}", acks[0].2);
         }
     }
 }
@@ -1788,6 +2146,9 @@ pub mod discord_gateway {
                         let data = payload.get("d").cloned().unwrap_or(Value::Null);
                         match ev_name {
                             EV_READY => {
+                                if let Some(id) = data.pointer("/user/id").and_then(Value::as_str) {
+                                    inbox.set_self_id(id);
+                                }
                                 *state.session_id.lock().unwrap_or_else(|e| e.into_inner()) = data
                                     .get("session_id")
                                     .and_then(Value::as_str)
@@ -2152,7 +2513,12 @@ pub mod schedule_delivery {
             let chat = env_first(&["PANTHEON_DELIVER_TELEGRAM_TO"]).map_err(|_| {
                 "PANTHEON_DELIVER_TELEGRAM_TO is not set (the chat id to deliver to)".to_string()
             })?;
-            let transport = crate::channels::telegram::TelegramRestTransport::new(token);
+            let mut transport = crate::channels::telegram::TelegramRestTransport::new(token);
+            if let Ok(base) = std::env::var("PANTHEON_TELEGRAM_API_BASE") {
+                if !base.trim().is_empty() {
+                    transport = transport.with_api_base(base.trim());
+                }
+            }
             let payload = serde_json::json!({ "text": text });
             transport
                 .send_message(&chat, &payload)
@@ -2168,7 +2534,12 @@ pub mod schedule_delivery {
             let channel = env_first(&["PANTHEON_DELIVER_DISCORD_TO"]).map_err(|_| {
                 "PANTHEON_DELIVER_DISCORD_TO is not set (the channel id to deliver to)".to_string()
             })?;
-            let transport = crate::channels::discord::DiscordRestTransport::new(token);
+            let mut transport = crate::channels::discord::DiscordRestTransport::new(token);
+            if let Ok(base) = std::env::var("PANTHEON_DISCORD_API_BASE") {
+                if !base.trim().is_empty() {
+                    transport = transport.with_api_base(base.trim());
+                }
+            }
             let payload = serde_json::json!({ "content": text });
             transport
                 .send_message(&channel, &payload)

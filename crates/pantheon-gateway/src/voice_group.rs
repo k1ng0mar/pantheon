@@ -519,12 +519,18 @@ pub mod live_voice {
     //!
     //! - Client → server: text `{"type":"start"}` begins an utterance, binary
     //!   frames carry PCM chunks, text `{"type":"end"}` closes the utterance
-    //!   for transcription, text `{"type":"stop"}` ends the session.
+    //!   for transcription, text `{"type":"interrupt"}` barges in on an
+    //!   in-flight turn, text `{"type":"stop"}` ends the session. `start`
+    //!   (or speech-level binary audio) while a turn is in flight is also a
+    //!   barge-in: the turn is aborted and the new utterance opens.
     //! - Server → client: `ready` once the session is accepted; `transcript`
     //!   (STT result, `final: true`); `reply_text` (the agent's reply as text,
     //!   always sent); binary PCM chunks of the spoken reply; `audio_end`;
-    //!   `busy` when audio arrives while a turn is in flight (dropped, never
-    //!   queued - no barge-in in v1); `approval_needed` when a tool approval
+    //!   `interrupted` when a barge-in aborted the in-flight turn (the client
+    //!   stops playback and drops buffered reply audio); `call_ended` when
+    //!   the call ends because the *user* said goodbye / asked to hang up
+    //!   (see [`is_end_call_instruction`] - the agent can never end the call
+    //!   on its own judgement); `approval_needed` when a tool approval
     //!   parks the turn (never auto-approved); `error` with a machine-readable
     //!   `code`; `end` when the server closes the session.
     //!
@@ -565,13 +571,24 @@ pub mod live_voice {
     /// Sanity cap per inbound binary frame (2 s of audio); larger frames are
     /// rejected, not buffered.
     const MAX_CHUNK_BYTES: usize = 64 * 1024;
+
+    /// WebSocket limits matching [`MAX_CHUNK_BYTES`], so an oversized frame
+    /// or message is refused by the protocol layer before it is allocated
+    /// and handed to the session loop (the defaults allow 16 MiB frames /
+    /// 64 MiB messages). Text control frames are tiny JSON, well under the
+    /// same cap.
+    pub(crate) fn ws_config() -> tungstenite::protocol::WebSocketConfig {
+        tungstenite::protocol::WebSocketConfig::default()
+            .max_frame_size(Some(MAX_CHUNK_BYTES))
+            .max_message_size(Some(MAX_CHUNK_BYTES))
+    }
     /// Energy VAD: a chunk whose RMS clears this (16-bit sample units) counts
     /// as speech. Quiet-room noise sits well under 100; normal speech clears
     /// 1000 easily.
     const SPEECH_RMS_THRESHOLD: f32 = 400.0;
     /// Poll cadence of the session loop: socket reads, worker results, VAD
     /// deadlines.
-    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+    const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
     /// Process-wide live-voice state: `[voice]` limits plus the double-gated
     /// STT/TTS pipes. Built once; shared by every session.
@@ -699,7 +716,93 @@ pub mod live_voice {
     /// so live turns behave exactly like text turns (approvals park, never
     /// auto-approve). Runs on a worker thread; may block.
     pub trait LiveTurnDriver: Send + Sync {
-        fn run_turn(&self, transcript: &str) -> TurnOutcome;
+        /// `abort` flips on barge-in / session end: the driver should cancel
+        /// the underlying run and return promptly; its outcome is discarded.
+        fn run_turn(&self, transcript: &str, abort: &AtomicBool) -> TurnOutcome;
+    }
+
+    /// Bounded end-call gate: true only when the *user's own transcript* is
+    /// an explicit goodbye or hang-up instruction. This is the sole trigger
+    /// for the server ending a call after the agent's farewell - the agent
+    /// has no end-call tool and its judgement (or its reply text) can never
+    /// end the call. Deliberately strict: mentions ("say goodbye to him",
+    /// "what does goodbye mean"), negations ("don't hang up") and mid-task
+    /// uses do not match; a short closing utterance or an explicit
+    /// hang-up/end-the-call phrase does.
+    pub fn is_end_call_instruction(transcript: &str) -> bool {
+        let norm: String = transcript
+            .to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '\'' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        let words: Vec<&str> = norm.split_whitespace().collect();
+        if words.is_empty() {
+            return false;
+        }
+        let mut words = words;
+        while matches!(words.last(), Some(&"thanks") | Some(&"please")) {
+            words.pop();
+        }
+        if words.len() >= 2 && words[words.len() - 2..] == ["thank", "you"] {
+            words.truncate(words.len() - 2);
+        }
+        if words.is_empty() {
+            return false;
+        }
+        let joined = words.join(" ");
+        // Negations and mentions never end the call.
+        if [
+            "don't",
+            "do not",
+            "dont",
+            "never",
+            "not yet",
+            "say goodbye",
+            "said goodbye",
+        ]
+        .iter()
+        .any(|p| joined.contains(p))
+        {
+            return false;
+        }
+        // Explicit hang-up instructions anywhere in the utterance.
+        if [
+            "hang up",
+            "end the call",
+            "end this call",
+            "end call",
+            "stop the call",
+            "close the call",
+            "disconnect the call",
+        ]
+        .iter()
+        .any(|p| joined.contains(p))
+        {
+            return true;
+        }
+        // A goodbye as (the tail of) a short closing utterance.
+        let closing = [
+            "goodbye",
+            "good bye",
+            "bye bye",
+            "bye",
+            "see you later",
+            "talk later",
+            "that's all",
+            "that is all",
+            "thats all",
+        ];
+        closing.iter().any(|p| {
+            joined == *p
+                || joined.ends_with(&format!(" {p}"))
+                || joined.starts_with(&format!("{p} ")) && words.len() <= 6
+        }) && words.len() <= 8
     }
 
     /// RMS energy of 16-bit PCM samples. 0.0 for empty input.
@@ -940,7 +1043,7 @@ pub mod live_voice {
             pos: 0,
             stream,
         };
-        let mut ws = match tungstenite::accept(replay) {
+        let mut ws = match tungstenite::accept_with_config(replay, Some(ws_config())) {
             Ok(ws) => ws,
             Err(e) => {
                 eprintln!("live voice: websocket handshake failed: {e}");
@@ -1004,8 +1107,8 @@ pub mod live_voice {
     enum Phase {
         Idle,
         Utterance(OpenUtterance),
-        /// STT → agent turn → TTS running on the worker thread. Inbound audio
-        /// is dropped (a `busy` answers `start`); no barge-in in v1.
+        /// STT → agent turn → TTS running on the worker thread. Speech or
+        /// `start` here is a barge-in: the turn aborts, a new utterance opens.
         InFlight,
     }
 
@@ -1025,6 +1128,9 @@ pub mod live_voice {
         ApprovalNeeded(String),
         /// Machine-readable code for the `error` frame.
         Error(String),
+        /// The user said goodbye: after forwarding this turn's frames the
+        /// session sends `call_ended` + `end` and closes.
+        CallEnded,
         /// Terminal: the turn is over, the session returns to idle.
         TurnDone,
     }
@@ -1065,7 +1171,9 @@ pub mod live_voice {
                         break 'run;
                     }
                 }
-                self.drain_worker();
+                if self.drain_worker() {
+                    break 'run;
+                }
                 if self.session_start.elapsed() >= session_cap {
                     self.send_text(r#"{"type":"end"}"#);
                     break 'run;
@@ -1101,18 +1209,20 @@ pub mod live_voice {
             };
             match v.get("type").and_then(|v| v.as_str()) {
                 Some("start") => match self.phase {
-                    Phase::Idle => {
-                        let now = Instant::now();
-                        self.phase = Phase::Utterance(OpenUtterance {
-                            pcm: Vec::new(),
-                            speech_seen: false,
-                            last_voice: now,
-                            started: now,
-                        });
-                    }
+                    Phase::Idle => self.open_utterance(),
                     Phase::Utterance(_) => {}
-                    Phase::InFlight => self.send_text(r#"{"type":"busy"}"#),
+                    // Barge-in: abort the in-flight turn, listen instead.
+                    Phase::InFlight => {
+                        self.interrupt_turn();
+                        self.open_utterance();
+                    }
                 },
+                Some("interrupt") => {
+                    if matches!(self.phase, Phase::InFlight) {
+                        self.interrupt_turn();
+                        self.phase = Phase::Idle;
+                    }
+                }
                 Some("end") => {
                     if matches!(self.phase, Phase::Utterance(_)) {
                         self.close_utterance();
@@ -1132,8 +1242,18 @@ pub mod live_voice {
         /// while a turn is in flight is dropped with a `busy` event.
         fn on_binary(&mut self, b: &[u8], utterance_samples: usize) {
             if matches!(self.phase, Phase::InFlight) {
-                self.send_text(r#"{"type":"busy"}"#);
-                return;
+                // Barge-in on speech energy alone, even if the client VAD
+                // never sent `start`; silence (or speaker echo below the
+                // threshold) is dropped quietly, never busy-spammed.
+                let mut probe = Vec::with_capacity(b.len() / 2);
+                for pair in b.as_chunks::<2>().0 {
+                    probe.push(i16::from_le_bytes(*pair));
+                }
+                if !is_speech(&probe) {
+                    return;
+                }
+                self.interrupt_turn();
+                self.open_utterance();
             }
             if !matches!(self.phase, Phase::Utterance(_)) {
                 return;
@@ -1164,6 +1284,26 @@ pub mod live_voice {
             }
         }
 
+        fn open_utterance(&mut self) {
+            let now = Instant::now();
+            self.phase = Phase::Utterance(OpenUtterance {
+                pcm: Vec::new(),
+                speech_seen: false,
+                last_voice: now,
+                started: now,
+            });
+        }
+
+        /// Abort the in-flight turn (barge-in): flip its abort flag so the
+        /// worker/driver cancel, drop its result channel so nothing it
+        /// already produced is forwarded, and tell the client to stop
+        /// playback. The worker thread itself is abandoned, never joined.
+        fn interrupt_turn(&mut self) {
+            self.abort.store(true, Ordering::SeqCst);
+            self.worker_rx = None;
+            self.send_text(r#"{"type":"interrupted"}"#);
+        }
+
         /// Close the open utterance and run STT → turn → TTS on a worker
         /// thread; the loop keeps serving the socket (busy-drop, stop).
         fn close_utterance(&mut self) {
@@ -1176,6 +1316,9 @@ pub mod live_voice {
             };
             let (tx, rx) = mpsc::channel();
             self.worker_rx = Some(rx);
+            // Fresh abort flag per turn: interrupting this turn must not
+            // poison the next one.
+            self.abort = Arc::new(AtomicBool::new(false));
             let cfg = Arc::clone(&self.cfg);
             let turn = Arc::clone(&self.turn);
             let abort = Arc::clone(&self.abort);
@@ -1191,15 +1334,20 @@ pub mod live_voice {
             });
         }
 
-        fn drain_worker(&mut self) {
+        /// Forward worker frames. Returns true when the session must close
+        /// (the user said goodbye and the farewell has been forwarded).
+        fn drain_worker(&mut self) -> bool {
             // Drain first, then forward: holding the receiver borrow across a
             // `send_*` (which borrows `self` mutably) does not compile.
             let mut msgs = Vec::new();
             let mut done = false;
+            let mut call_ended = false;
             if let Some(rx) = self.worker_rx.as_ref() {
                 while let Ok(msg) = rx.try_recv() {
                     if matches!(msg, WorkerMsg::TurnDone) {
                         done = true;
+                    } else if matches!(msg, WorkerMsg::CallEnded) {
+                        call_ended = true;
                     } else {
                         msgs.push(msg);
                     }
@@ -1207,7 +1355,7 @@ pub mod live_voice {
             }
             for msg in msgs {
                 match msg {
-                    WorkerMsg::TurnDone => {}
+                    WorkerMsg::TurnDone | WorkerMsg::CallEnded => {}
                     WorkerMsg::Transcript(t) => {
                         self.send_json(
                             &serde_json::json!({"type":"transcript","text":t,"final":true}),
@@ -1235,6 +1383,12 @@ pub mod live_voice {
                 self.worker_rx = None;
                 self.phase = Phase::Idle;
             }
+            if call_ended {
+                self.send_text(r#"{"type":"call_ended","reason":"user_goodbye"}"#);
+                self.send_text(r#"{"type":"end"}"#);
+                return true;
+            }
+            false
         }
 
         fn send_text(&mut self, t: &str) {
@@ -1264,14 +1418,17 @@ pub mod live_voice {
         let send = |m: WorkerMsg| {
             let _ = tx.send(m);
         };
-        let finish = || {
+        let finish = |end_call: bool| {
+            if end_call {
+                let _ = tx.send(WorkerMsg::CallEnded);
+            }
             let _ = tx.send(WorkerMsg::TurnDone);
         };
         if !speech_seen || abort.load(Ordering::SeqCst) {
             // Nothing but silence was captured: report the empty transcript,
             // no turn.
             send(WorkerMsg::Transcript(String::new()));
-            finish();
+            finish(false);
             return;
         }
         let staged = match TempWav::stage(&pcm) {
@@ -1279,7 +1436,7 @@ pub mod live_voice {
             Err(e) => {
                 eprintln!("live voice: could not stage utterance audio: {e}");
                 send(WorkerMsg::Error("stt_stage_failed".to_string()));
-                finish();
+                finish(false);
                 return;
             }
         };
@@ -1288,12 +1445,12 @@ pub mod live_voice {
             // The gate held at session start; stay total if it ever didn't.
             _ => {
                 send(WorkerMsg::Error("voice_not_configured".to_string()));
-                finish();
+                finish(false);
                 return;
             }
         };
         if abort.load(Ordering::SeqCst) {
-            finish();
+            finish(false);
             return;
         }
         let text = match stt.transcribe(&SttRequest::new(staged.path.clone())) {
@@ -1301,7 +1458,7 @@ pub mod live_voice {
             Err(e) => {
                 eprintln!("live voice: transcription failed [{}]", e.code);
                 send(WorkerMsg::Error("stt_failed".to_string()));
-                finish();
+                finish(false);
                 return;
             }
         };
@@ -1311,26 +1468,35 @@ pub mod live_voice {
         let text = text.trim().to_string();
         send(WorkerMsg::Transcript(text.clone()));
         if text.is_empty() || abort.load(Ordering::SeqCst) {
-            finish();
+            finish(false);
             return;
         }
-        let outcome = turn.run_turn(&format!("{LIVE_TRANSCRIPT_PREFIX}{text}"));
+        // Bounded end-call: only the user's own goodbye/hang-up words arm
+        // it. The agent is told to say a brief farewell; the server closes
+        // after that reply. The agent cannot trigger this itself.
+        let end_call = is_end_call_instruction(&text);
+        let prompt = if end_call {
+            format!("{LIVE_TRANSCRIPT_PREFIX}{text}\n[The user asked to end this voice call. Say a brief goodbye and nothing else; the call will be ended for you.]")
+        } else {
+            format!("{LIVE_TRANSCRIPT_PREFIX}{text}")
+        };
+        let outcome = turn.run_turn(&prompt, abort);
         if let Some(scope) = outcome.approval {
             // Parked on approval: surface it, never auto-approve. The operator
             // answers through the normal (text) approval path.
             send(WorkerMsg::ApprovalNeeded(scope));
-            finish();
+            finish(false); // parked on approval: never end over it
             return;
         }
         if let Some(code) = outcome.error {
             send(WorkerMsg::Error(code));
-            finish();
+            finish(end_call);
             return;
         }
         // `reply_text` is always sent, even when TTS then fails.
         send(WorkerMsg::ReplyText(outcome.reply_text.clone()));
         if outcome.reply_text.trim().is_empty() || abort.load(Ordering::SeqCst) {
-            finish();
+            finish(end_call && !abort.load(Ordering::SeqCst));
             return;
         }
         let tts_audio = match cfg.pipes.synthesize(&outcome.reply_text, AudioFormat::Wav) {
@@ -1338,13 +1504,13 @@ pub mod live_voice {
             Err(code) => {
                 eprintln!("live voice: tts failed [{code}]");
                 send(WorkerMsg::Error(code));
-                finish();
+                finish(end_call);
                 return;
             }
         };
         if tts_audio.format != AudioFormat::Wav {
             send(WorkerMsg::Error("tts_format_unsupported".to_string()));
-            finish();
+            finish(end_call);
             return;
         }
         match wav_to_pcm_16k(&tts_audio.bytes) {
@@ -1366,9 +1532,241 @@ pub mod live_voice {
                 send(WorkerMsg::Error(code.to_string()));
             }
         }
-        finish();
+        finish(end_call);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::voice_group::channel_voice::{VoicePipes, VoiceSlot};
+        use pantheon_providers::voice::{SttResult, TtsProvider, TtsRequest, TtsResult};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        #[test]
+        fn ws_config_caps_frames_at_chunk_limit() {
+            let config = ws_config();
+            assert_eq!(config.max_frame_size, Some(MAX_CHUNK_BYTES));
+            assert_eq!(config.max_message_size, Some(MAX_CHUNK_BYTES));
+        }
+
+        #[test]
+        fn end_call_gate_only_user_goodbye() {
+            for yes in [
+                "goodbye",
+                "Okay, goodbye!",
+                "thanks, bye",
+                "bye bye",
+                "please hang up",
+                "end the call please",
+                "that's all, goodbye",
+                "okay goodbye thanks",
+            ] {
+                assert!(is_end_call_instruction(yes), "should end: {yes}");
+            }
+            for no in [
+                "",
+                "hello there",
+                "say goodbye to him for me",
+                "what does goodbye mean",
+                "don't hang up yet",
+                "do not end the call",
+                "write a goodbye poem about the sea and the long road home",
+                "the call ended yesterday",
+            ] {
+                assert!(!is_end_call_instruction(no), "should not end: {no}");
+            }
+        }
+
+        struct StubStt(Mutex<std::collections::VecDeque<String>>);
+        impl SttProvider for StubStt {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            fn transcribe(
+                &self,
+                _req: &SttRequest,
+            ) -> Result<SttResult, pantheon_api::error::PantheonError> {
+                std::thread::sleep(Duration::from_millis(30)); // provider-ish
+                Ok(SttResult {
+                    text: self.0.lock().unwrap().pop_front().unwrap_or_default(),
+                    language: None,
+                    duration_secs: None,
+                    provider: "stub".into(),
+                })
+            }
+        }
+        struct StubTts;
+        impl TtsProvider for StubTts {
+            fn name(&self) -> &str {
+                "stub"
+            }
+            fn synthesize(
+                &self,
+                _req: &TtsRequest,
+            ) -> Result<TtsResult, pantheon_api::error::PantheonError> {
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(TtsResult {
+                    bytes: wav_wrap(&vec![800i16; 4800]), // 300 ms tone
+                    format: AudioFormat::Wav,
+                    provider: "stub".into(),
+                })
+            }
+        }
+        struct StubDriver {
+            aborted: Arc<AtomicBool>,
+        }
+        impl LiveTurnDriver for StubDriver {
+            fn run_turn(&self, transcript: &str, abort: &AtomicBool) -> TurnOutcome {
+                if transcript.contains("slow") {
+                    for _ in 0..500 {
+                        if abort.load(Ordering::SeqCst) {
+                            self.aborted.store(true, Ordering::SeqCst);
+                            return TurnOutcome::failed("turn_canceled");
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return TurnOutcome::answered("slow reply".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                TurnOutcome::answered(format!("reply to: {transcript}"))
+            }
+        }
+
+        fn speech_pcm() -> Vec<u8> {
+            vec![2000i16; 4800]
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect()
+        }
+
+        /// End-to-end over a real socket: ready → utterance → transcript →
+        /// reply + audio → barge-in aborts a slow turn → goodbye ends the
+        /// call after the farewell. Prints measured latencies (stub STT/TTS
+        /// 30 ms, stub turn 50 ms) for `--nocapture` runs.
+        #[test]
+        fn live_session_barge_in_and_bounded_end_call() {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let cfg = Arc::new(LiveVoiceConfig {
+                limits: LiveVoiceSection {
+                    live_enabled: true,
+                    ..Default::default()
+                },
+                pipes: VoicePipes {
+                    stt: VoiceSlot::Ready(Box::new(StubStt(Mutex::new(
+                        [
+                            "hello there",
+                            "slow question",
+                            "second question",
+                            "okay goodbye thanks",
+                        ]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    )))),
+                    tts: VoiceSlot::Ready(Box::new(StubTts)),
+                    voice_replies: false,
+                },
+                realtime: None,
+            });
+            let driver: Arc<dyn LiveTurnDriver> = Arc::new(StubDriver {
+                aborted: Arc::clone(&aborted),
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let _ = stream.flush();
+                serve_live_session(stream, head, cfg, driver);
+            });
+            let t0 = Instant::now();
+            let (mut ws, _) = tungstenite::connect(format!("ws://{addr}/agui/voice/live")).unwrap();
+            if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() {
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            }
+            let mut events: Vec<(u128, String)> = Vec::new();
+            let mut next = |ws: &mut WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>| loop {
+                match ws.read().unwrap() {
+                    Message::Text(t) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        let label = format!(
+                            "{}:{}",
+                            v["type"].as_str().unwrap_or("?"),
+                            v["text"].as_str().unwrap_or("")
+                        );
+                        events.push((t0.elapsed().as_millis(), label.clone()));
+                        return label;
+                    }
+                    Message::Binary(b) => {
+                        events.push((t0.elapsed().as_millis(), format!("audio:{}", b.len())));
+                        return format!("audio:{}", b.len());
+                    }
+                    Message::Ping(p) => ws.send(Message::Pong(p)).unwrap(),
+                    Message::Close(_) => return "close".to_string(),
+                    _ => {}
+                }
+            };
+            assert_eq!(next(&mut ws), "ready:");
+            let say = |ws: &mut WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>| {
+                ws.send(Message::text(r#"{"type":"start"}"#)).unwrap();
+                ws.send(Message::Binary(speech_pcm().into())).unwrap();
+                ws.send(Message::text(r#"{"type":"end"}"#)).unwrap();
+            };
+            // Turn 1: plain utterance.
+            let sent = Instant::now();
+            say(&mut ws);
+            assert!(next(&mut ws).starts_with("transcript:hello"));
+            let t_transcript = sent.elapsed().as_millis();
+            assert!(next(&mut ws).starts_with("reply_text:"));
+            let t_reply = sent.elapsed().as_millis();
+            assert!(next(&mut ws).starts_with("audio:"));
+            let t_audio = sent.elapsed().as_millis();
+            while next(&mut ws).starts_with("audio:") {}
+            println!(
+                "live-voice latency ms: end->transcript={t_transcript} end->reply_text={t_reply} end->first_audio={t_audio} (stub stt=30 turn=50 tts=30)"
+            );
+            // Turn 2: slow turn, barged in on mid-flight.
+            say(&mut ws);
+            assert!(next(&mut ws).starts_with("transcript:slow"));
+            let barge = Instant::now();
+            say(&mut ws); // start while in flight = barge-in
+            assert_eq!(next(&mut ws), "interrupted:");
+            println!(
+                "live-voice latency ms: barge-in->interrupted={}",
+                barge.elapsed().as_millis()
+            );
+            assert!(next(&mut ws).starts_with("transcript:second"));
+            assert!(next(&mut ws).starts_with("reply_text:"));
+            assert!(next(&mut ws).starts_with("audio:"));
+            while next(&mut ws).starts_with("audio:") {}
+            assert!(aborted.load(Ordering::SeqCst), "slow turn saw the abort");
+            // Turn 3: user goodbye ends the call after the farewell reply.
+            say(&mut ws);
+            assert!(next(&mut ws).starts_with("transcript:okay goodbye"));
+            assert!(next(&mut ws).starts_with("reply_text:"));
+            assert!(next(&mut ws).starts_with("audio:"));
+            while next(&mut ws).starts_with("audio:") {}
+            assert_eq!(next(&mut ws), "call_ended:");
+            assert_eq!(next(&mut ws), "end:");
+            for (ms, e) in &events {
+                println!("  {ms:>6}ms {e}");
+            }
+            assert!(!events.iter().any(|(_, e)| e.starts_with("busy")));
+            drop(ws);
+            server.join().unwrap();
+        }
     }
 }
+
 pub mod realtime_voice {
     //! Provider-native realtime voice (OpenAI Realtime WebSocket).
     //!
@@ -1385,7 +1783,9 @@ pub mod realtime_voice {
     //! The module is deliberately pure where it can be: protocol builders and
     //! event decoders are unit-tested without a key or network.
 
-    use crate::voice_group::live_voice::{json_text, send_msg, HeadReplay};
+    use crate::voice_group::live_voice::{
+        is_end_call_instruction, is_speech, json_text, send_msg, HeadReplay,
+    };
     use pantheon_api::config::LiveVoiceSection;
     use pantheon_secrets::SecretValue;
     use serde_json::{json, Value};
@@ -1402,9 +1802,14 @@ pub mod realtime_voice {
     /// taken from `pantheon_providers::voice` so the two can never drift
     /// apart; `[voice] realtime_transcription_model` overrides it.
     const DEFAULT_TRANSCRIPTION_MODEL: &str = pantheon_providers::voice::DEFAULT_STT_MODEL;
-    const POLL: Duration = Duration::from_millis(20);
+    const POLL: Duration = Duration::from_millis(5);
     const SAMPLE_RATE_CLIENT: u32 = 16_000;
     const SAMPLE_RATE_PROVIDER: u32 = 24_000;
+    /// Cap on one provider frame/message. Audio deltas are base64 PCM in
+    /// JSON text frames, larger than the client's binary chunks but still
+    /// far under this; the protocol defaults (16 MiB / 64 MiB) would let a
+    /// hostile or broken provider allocate far past any real delta.
+    const MAX_PROVIDER_FRAME_BYTES: usize = 1024 * 1024;
 
     /// Resolved realtime adapter settings. `Debug` never prints the key.
     #[derive(Clone)]
@@ -1526,7 +1931,7 @@ pub mod realtime_voice {
             "type": "session.update",
             "session": {
                 "modalities": ["audio", "text"],
-                "instructions": "You are Pantheon's realtime voice interface. Keep replies concise and conversational. Do not claim to have run tools unless the provider actually ran them.",
+                "instructions": "You are Pantheon's realtime voice interface. Keep replies concise and conversational. Do not claim to have run tools unless the provider actually ran them. You cannot end the call: only the user ending it (goodbye / hang up) ends it, and the server handles that after your brief farewell.",
                 "voice": cfg.voice,
                 "input_audio_format": "pcm16",
                 "output_audio_format": "pcm16",
@@ -1548,6 +1953,11 @@ pub mod realtime_voice {
 
     pub fn commit_audio() -> Value {
         json!({"type": "input_audio_buffer.commit"})
+    }
+
+    /// Barge-in: cancel the in-flight provider response.
+    pub fn cancel_response() -> Value {
+        json!({"type": "response.cancel"})
     }
 
     pub fn create_response() -> Value {
@@ -1618,6 +2028,13 @@ pub mod realtime_voice {
         let mut reply = String::new();
         let mut reply_sent = false;
         let mut audio_sent = false;
+        // Barge-in: provider frames for the cancelled response are
+        // suppressed until its `response.done` lands.
+        let mut suppress = false;
+        // Utterance closed while the cancelled response was still draining:
+        // commit + respond as soon as it does.
+        let mut pending_response = false;
+        let mut last_transcript = String::new();
         loop {
             if Instant::now() >= deadline {
                 send_msg(ws, Message::text(r#"{"type":"end"}"#));
@@ -1634,31 +2051,49 @@ pub mod realtime_voice {
                     };
                     match v.get("type").and_then(|x| x.as_str()) {
                         Some("start") => {
-                            if in_response {
-                                send_msg(ws, Message::text(r#"{"type":"busy"}"#));
-                            } else {
-                                utterance.clear();
-                                utterance_open = true;
+                            if in_response && !suppress {
+                                // Barge-in: cancel the reply, listen instead.
                                 provider_tx
-                                    .send(Message::text(
-                                        json!({"type":"input_audio_buffer.clear"}).to_string(),
-                                    ))
+                                    .send(Message::text(cancel_response().to_string()))
                                     .ok();
+                                suppress = true;
+                                send_msg(ws, Message::text(r#"{"type":"interrupted"}"#));
+                            }
+                            utterance.clear();
+                            utterance_open = true;
+                            provider_tx
+                                .send(Message::text(
+                                    json!({"type":"input_audio_buffer.clear"}).to_string(),
+                                ))
+                                .ok();
+                        }
+                        Some("interrupt") => {
+                            if in_response && !suppress {
+                                provider_tx
+                                    .send(Message::text(cancel_response().to_string()))
+                                    .ok();
+                                suppress = true;
+                                utterance_open = false;
+                                send_msg(ws, Message::text(r#"{"type":"interrupted"}"#));
                             }
                         }
                         Some("end") => {
-                            if utterance_open && !in_response {
+                            if utterance_open {
                                 utterance_open = false;
-                                provider_tx
-                                    .send(Message::text(commit_audio().to_string()))
-                                    .ok();
-                                provider_tx
-                                    .send(Message::text(create_response().to_string()))
-                                    .ok();
-                                in_response = true;
-                                reply.clear();
-                                reply_sent = false;
-                                audio_sent = false;
+                                if suppress {
+                                    pending_response = true;
+                                } else if !in_response {
+                                    provider_tx
+                                        .send(Message::text(commit_audio().to_string()))
+                                        .ok();
+                                    provider_tx
+                                        .send(Message::text(create_response().to_string()))
+                                        .ok();
+                                    in_response = true;
+                                    reply.clear();
+                                    reply_sent = false;
+                                    audio_sent = false;
+                                }
                             }
                         }
                         Some("stop") => {
@@ -1672,12 +2107,30 @@ pub mod realtime_voice {
                     }
                 }
                 Ok(Message::Binary(b)) => {
-                    if in_response || !utterance_open {
-                        continue;
-                    }
                     let mut samples = Vec::with_capacity(b.len() / 2);
                     for pair in b.as_chunks::<2>().0 {
                         samples.push(i16::from_le_bytes(*pair));
+                    }
+                    if in_response && !utterance_open {
+                        // Speech while the provider is replying is a
+                        // barge-in even without a client `start`.
+                        if suppress || !is_speech(&samples) {
+                            continue;
+                        }
+                        provider_tx
+                            .send(Message::text(cancel_response().to_string()))
+                            .ok();
+                        suppress = true;
+                        utterance.clear();
+                        utterance_open = true;
+                        provider_tx
+                            .send(Message::text(
+                                json!({"type":"input_audio_buffer.clear"}).to_string(),
+                            ))
+                            .ok();
+                        send_msg(ws, Message::text(r#"{"type":"interrupted"}"#));
+                    } else if !utterance_open {
+                        continue;
                     }
                     utterance.extend_from_slice(&samples);
                     let cap = limits.live_max_utterance_secs.max(1) as usize
@@ -1696,12 +2149,19 @@ pub mod realtime_voice {
                 Err(_) => break,
             }
 
+            let mut end_after_farewell = false;
             while let Ok(v) = provider_events.try_recv() {
+                if suppress && !matches!(v, ProviderEvent::Done | ProviderEvent::Error(_)) {
+                    continue; // cancelled response draining
+                }
                 match v {
-                    ProviderEvent::Transcript(t) => send_msg(
-                        ws,
-                        json_text(&json!({"type":"transcript","text":t,"final":true})),
-                    ),
+                    ProviderEvent::Transcript(t) => {
+                        last_transcript = t.clone();
+                        send_msg(
+                            ws,
+                            json_text(&json!({"type":"transcript","text":t,"final":true})),
+                        );
+                    }
                     ProviderEvent::ReplyDelta(t) => reply.push_str(&t),
                     ProviderEvent::ReplyDone(t) => {
                         reply = t;
@@ -1728,23 +2188,50 @@ pub mod realtime_voice {
                         }
                     }
                     ProviderEvent::Done => {
-                        if !reply_sent && !reply.is_empty() {
-                            send_msg(ws, json_text(&json!({"type":"reply_text","text":reply})));
-                        }
-                        if audio_sent {
-                            send_msg(ws, Message::text(r#"{"type":"audio_end"}"#));
+                        let was_suppressed = suppress;
+                        suppress = false;
+                        if !was_suppressed {
+                            if !reply_sent && !reply.is_empty() {
+                                send_msg(ws, json_text(&json!({"type":"reply_text","text":reply})));
+                            }
+                            if audio_sent {
+                                send_msg(ws, Message::text(r#"{"type":"audio_end"}"#));
+                            }
+                            // Bounded end-call: only the user's own
+                            // goodbye/hang-up transcript ends the call,
+                            // after the farewell above. Never the model.
+                            end_after_farewell = is_end_call_instruction(&last_transcript);
                         }
                         in_response = false;
                         utterance.clear();
                         reply.clear();
                         reply_sent = false;
                         audio_sent = false;
+                        if pending_response && !end_after_farewell {
+                            pending_response = false;
+                            provider_tx
+                                .send(Message::text(commit_audio().to_string()))
+                                .ok();
+                            provider_tx
+                                .send(Message::text(create_response().to_string()))
+                                .ok();
+                            in_response = true;
+                        }
                     }
                     ProviderEvent::Error(code) => {
+                        suppress = false;
                         send_msg(ws, json_text(&json!({"type":"error","code":code})));
                         in_response = false;
                     }
                 }
+            }
+            if end_after_farewell {
+                send_msg(
+                    ws,
+                    Message::text(r#"{"type":"call_ended","reason":"user_goodbye"}"#),
+                );
+                send_msg(ws, Message::text(r#"{"type":"end"}"#));
+                break;
             }
             std::thread::sleep(POLL);
         }
@@ -1769,7 +2256,11 @@ pub mod realtime_voice {
             "OpenAI-Beta",
             "realtime=v1".parse().map_err(|_| "realtime_bad_header")?,
         );
-        let (mut ws, _resp) = tungstenite::connect(req).map_err(|_| "realtime_connect")?;
+        let config = tungstenite::protocol::WebSocketConfig::default()
+            .max_frame_size(Some(MAX_PROVIDER_FRAME_BYTES))
+            .max_message_size(Some(MAX_PROVIDER_FRAME_BYTES));
+        let (mut ws, _resp) = tungstenite::client::connect_with_config(req, Some(config), 3)
+            .map_err(|_| "realtime_connect")?;
         set_read_timeout(&mut ws);
         let (cmd_tx, cmd_rx) = mpsc::channel::<Message>();
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -2151,6 +2642,7 @@ pub mod channel_voice {
                                 approval: None,
                                 scope: None,
                                 sender,
+                                private: None,
                             })
                         }
                     }

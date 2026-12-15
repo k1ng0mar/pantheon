@@ -294,6 +294,31 @@ pub mod daemon {
             scope: &str,
             answer: crate::channels::channel::ApprovalAnswer,
         );
+        /// Message with chat privacy known (`private`: 1:1 vs group).
+        /// Default drops the flag for sinks that do not care; the
+        /// gateway sink overrides it so approval scopes never post to a
+        /// group chat.
+        fn on_message_private(
+            &self,
+            thread_id: &str,
+            sender: Option<&str>,
+            text: &str,
+            _private: Option<bool>,
+        ) {
+            self.on_message(thread_id, sender, text);
+        }
+        /// Approval with chat privacy known. Default drops the flag.
+        fn on_approval_private(
+            &self,
+            thread_id: &str,
+            sender: Option<&str>,
+            run_id: Option<&str>,
+            scope: &str,
+            answer: crate::channels::channel::ApprovalAnswer,
+            _private: Option<bool>,
+        ) {
+            self.on_approval(thread_id, sender, run_id, scope, answer);
+        }
     }
 
     /// Persisted `update_id` cursor so a daemon restart skips already-seen
@@ -405,18 +430,24 @@ pub mod daemon {
     fn route_event_inner(sink: &dyn EventSink, event: &ChannelEvent) -> String {
         match (&event.approval, &event.scope) {
             (Some(answer), Some(scope)) => {
-                sink.on_approval(
+                sink.on_approval_private(
                     &event.thread_id,
                     event.sender.as_deref(),
                     event.run_id.as_deref(),
                     scope,
                     *answer,
+                    event.private,
                 );
                 event.thread_id.clone()
             }
             _ => {
                 if !event.text.trim().is_empty() {
-                    sink.on_message(&event.thread_id, event.sender.as_deref(), &event.text);
+                    sink.on_message_private(
+                        &event.thread_id,
+                        event.sender.as_deref(),
+                        &event.text,
+                        event.private,
+                    );
                 }
                 event.thread_id.clone()
             }
@@ -910,6 +941,7 @@ pub mod daemon {
                 approval: None,
                 scope: None,
                 sender: Some("user-1".to_string()),
+                private: Some(true),
             }
         }
 
@@ -1269,7 +1301,7 @@ pub mod service {
     /// systemd unit name / launchd-agnostic service name.
     pub const UNIT_NAME: &str = "pantheon-gateway";
     /// macOS LaunchAgent label.
-    pub const LAUNCHD_LABEL: &str = "africa.exoseed.pantheon.gateway";
+    pub const LAUNCHD_LABEL: &str = "pantheon.gateway";
     /// Windows Task Scheduler task name.
     pub const TASK_NAME: &str = "PantheonGateway";
     /// Marker appended to the cron line we own, so the merge can find and

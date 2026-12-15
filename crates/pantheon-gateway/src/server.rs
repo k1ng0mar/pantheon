@@ -1864,6 +1864,7 @@ pub mod mcp_boot {
                     auth: pantheon_mcp::McpAuth::None,
                     scopes: Vec::new(),
                     client_id: None,
+                    writable: false,
                 });
             }
         }
