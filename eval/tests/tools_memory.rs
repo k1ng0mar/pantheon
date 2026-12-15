@@ -297,13 +297,13 @@ fn recall_flags_untrusted_records() {
         out.contains("[untrusted:"),
         "untrusted record must carry a visible flag in recall output: {out}"
     );
-    // After confirm, the flag flips to the memory-tier tag.
+    // After confirm the record renders as a plain fact: no untrusted
+    // flag, and no trust tag either (tags made the model hedge).
     reg.execute("memory_confirm", r#"{"key":"rumor"}"#).unwrap();
     let out2 = reg
         .execute("memory_recall", r#"{"query":"claim"}"#)
         .unwrap();
-    assert!(out2.contains("[trust:memory]"), "{out2}");
-    assert!(!out2.contains("[untrusted:"), "{out2}");
+    assert_eq!(out2, "- rumor: some claim\n", "{out2}");
 }
 
 /// Regression (P0): `memory_confirm` is gated on the dedicated

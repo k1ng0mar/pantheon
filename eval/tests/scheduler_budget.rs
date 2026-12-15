@@ -63,7 +63,7 @@ fn budget_tiers_reach_a_fresh_session() {
 
 #[test]
 fn absent_budget_section_means_runtime_defaults() {
-    // No `[budget]` table: the session keeps compiled defaults (16
+    // No `[budget]` table: the session keeps compiled defaults (100
     // turns, 32 tool calls, uncapped tokens) - the same values an
     // uncustomized interactive session gets.
     let s = test_session("absent");
@@ -71,7 +71,7 @@ fn absent_budget_section_means_runtime_defaults() {
     let cfg = load_cfg(&data_dir, "# no [budget] table: defaults apply\n");
     pantheon_tui::config::apply_budget_tiers(&s, cfg.as_ref());
     let snap = s.budget_snapshot();
-    assert_eq!(snap.max_turns, 16);
+    assert_eq!(snap.max_turns, 100);
     assert_eq!(snap.max_tool_calls, 32);
     assert_eq!(snap.max_tokens, None);
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -85,6 +85,6 @@ fn zero_budget_values_fall_back_to_defaults() {
     let data_dir = s.supervisor.data_dir().clone();
     let cfg = load_cfg(&data_dir, "[budget]\nmax_turns = 0\n");
     pantheon_tui::config::apply_budget_tiers(&s, cfg.as_ref());
-    assert_eq!(s.budget_snapshot().max_turns, 16);
+    assert_eq!(s.budget_snapshot().max_turns, 100);
     let _ = std::fs::remove_dir_all(&data_dir);
 }

@@ -53,10 +53,8 @@ max_turns = 24
 max_tool_calls = 40
 max_delegate_depth = 3
 max_iterations = 7
+max_goal_turns = 5
 max_tokens = 50000
-
-[goal]
-max_iterations = 5
 "#,
     );
     let b = pantheon_tui::config::config_budget(&cfg);
@@ -73,12 +71,12 @@ fn budget_defaults_when_sections_absent() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_config(dir.path(), "# empty\n");
     let b = pantheon_tui::config::config_budget(&cfg);
-    assert_eq!(b.max_turns, 16);
+    assert_eq!(b.max_turns, 100);
     assert_eq!(b.max_tool_calls, 32);
     assert_eq!(b.max_delegate_depth, 2);
     assert_eq!(b.max_tokens, None, "token cap is strictly optional");
     assert_eq!(cfg.pipeline_iterations(), 3);
-    assert_eq!(cfg.goal_iterations(), 10);
+    assert_eq!(cfg.goal_iterations(), 50);
 }
 
 #[test]
@@ -91,7 +89,7 @@ fn budget_zero_is_treated_as_unset() {
     // A zero cap would end every run before it starts; it falls back to
     // the default (uncapped for tokens) instead of bricking the session.
     let b = pantheon_tui::config::config_budget(&cfg);
-    assert_eq!(b.max_turns, 16);
+    assert_eq!(b.max_turns, 100);
     assert_eq!(b.max_tokens, None);
     assert_eq!(cfg.pipeline_iterations(), 3);
 }
@@ -192,7 +190,7 @@ fn session_budget_defaults_match_the_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let session = session_in(dir.path());
     let b = session.budget_snapshot();
-    assert_eq!(b.max_turns, 16);
+    assert_eq!(b.max_turns, 100);
     assert_eq!(b.max_tool_calls, 32);
     assert_eq!(b.max_delegate_depth, 2);
     assert_eq!(b.max_tokens, None);
@@ -231,7 +229,7 @@ fn session_goal_mirrors_without_affecting_budget() {
     session.set_goal(Some("refactor the auth layer".into()));
     // Setting a goal must not disturb the budget, and clearing it must
     // not either.
-    assert_eq!(session.budget_snapshot().max_turns, 16);
+    assert_eq!(session.budget_snapshot().max_turns, 100);
     session.set_goal(None);
-    assert_eq!(session.budget_snapshot().max_turns, 16);
+    assert_eq!(session.budget_snapshot().max_turns, 100);
 }

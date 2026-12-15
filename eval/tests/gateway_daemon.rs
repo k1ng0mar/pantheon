@@ -156,6 +156,7 @@ fn daemon_routes_claimed_thread_to_owning_channel() {
         approval: None,
         scope: None,
         sender: None,
+        private: None,
     });
     let channels: Vec<Arc<dyn Channel>> = vec![telegram.clone(), discord.clone()];
     let sink = RecordingSink {

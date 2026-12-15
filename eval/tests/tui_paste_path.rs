@@ -61,6 +61,7 @@ fn the_palette_hands_paths_and_typos_back() {
         PaletteState {
             input: input.to_string(),
             sel: 0,
+            followed: false,
             skills: Vec::new(),
         }
         .hand_back()

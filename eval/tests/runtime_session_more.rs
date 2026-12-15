@@ -174,7 +174,11 @@ fn resumed_turn_appends_the_new_prompt_to_the_transcript() {
     let last = msgs.last().unwrap();
     assert_eq!(last.role, Role::User);
     assert_eq!(last.content, "what number did I say?");
-    assert_eq!(msgs.len(), 3, "transcript plus the new prompt");
+    // The ledger carries no system row, so a resumed transcript gets
+    // the fresh system prompt prepended: system + history + prompt.
+    assert_eq!(msgs.len(), 4, "system, transcript, plus the new prompt");
+    assert_eq!(msgs[0].role, Role::System);
+    assert_eq!(msgs[0].content, "sys");
 }
 
 #[test]

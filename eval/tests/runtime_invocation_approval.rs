@@ -126,15 +126,26 @@ fn a_scope_answer_lands_on_the_invocation_it_names() {
 fn the_always_store_round_trips_and_revokes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut store = InvocationApprovals::load(dir.path());
-    store.grant("shell", STATUS).expect("grant");
-    assert!(InvocationApprovals::load(dir.path()).is_granted("shell", STATUS));
+    store.grant_in("shell", STATUS, dir.path()).expect("grant");
+    assert!(InvocationApprovals::load(dir.path()).is_granted_in("shell", STATUS, dir.path()));
     assert!(
-        !InvocationApprovals::load(dir.path()).is_granted("shell", PUSH),
+        !InvocationApprovals::load(dir.path()).is_granted_in("shell", PUSH, dir.path()),
         "the store is keyed by the argument bytes, not the tool alone"
     );
+    assert!(
+        !InvocationApprovals::load(dir.path()).is_granted_in(
+            "shell",
+            STATUS,
+            std::path::Path::new("/elsewhere")
+        ),
+        "an always grant is bound to its workspace, not global"
+    );
     let mut store = InvocationApprovals::load(dir.path());
-    assert!(store.revoke("shell", STATUS).expect("revoke"));
-    assert!(!InvocationApprovals::load(dir.path()).is_granted("shell", STATUS));
+    let workspace = store.keys()[0].workspace.clone();
+    assert!(store
+        .revoke_in("shell", STATUS, &workspace)
+        .expect("revoke"));
+    assert!(!InvocationApprovals::load(dir.path()).is_granted_in("shell", STATUS, dir.path()));
 }
 
 #[test]
@@ -146,11 +157,11 @@ fn a_corrupt_store_fails_closed_and_is_never_overwritten() {
 
     let mut store = InvocationApprovals::load(dir.path());
     assert!(
-        !store.is_granted("shell", STATUS),
+        !store.is_granted_in("shell", STATUS, dir.path()),
         "a corrupt store approves nothing"
     );
     assert!(
-        store.grant("shell", STATUS).is_err(),
+        store.grant_in("shell", STATUS, dir.path()).is_err(),
         "a corrupt store must refuse to record over itself"
     );
     assert_eq!(

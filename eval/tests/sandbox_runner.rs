@@ -32,6 +32,7 @@ fn timeout_kills_long_running_command() {
         landlock: false,
         writable_paths: Vec::new(),
         hidden_paths: Vec::new(),
+        terminal_transport: false,
     };
     let result = run_sandboxed(&profile, "sleep", &["5"], "/tmp");
     assert!(result.is_err(), "should have timed out");
@@ -107,13 +108,12 @@ fn pids_cap_is_applied_as_rlimit_nproc() {
     let mut profile = SandboxLevel::High.profile();
     profile.allow_direct_fallback = true;
     let want = u64::from(profile.max_pids.expect("High carries a pids cap"));
-    if host_is_root() {
-        // Root: the kernel does not enforce NPROC, so calibration
-        // declines to cap. The child must keep the inherited limit, not
-        // the probe's leftover soft limit of 1 (audit COR-01).
-        assert_nproc_inherited(&profile);
-        return;
-    }
+    // Root with CAP_SYS_RESOURCE: NPROC is not enforced, calibration
+    // declines, and the child keeps the inherited limit (still > want).
+    // Container root without the capability is enforced like anyone
+    // else and gets the calibrated cap. Either way the assertions
+    // below hold, and the child never keeps a probe leftover of 1
+    // (audit COR-01).
     let soft = proc_limit(&profile, "Max processes").expect("NPROC must be finite");
     assert!(
         soft > want,
@@ -139,18 +139,6 @@ fn host_is_root() -> bool {
         .is_some_and(|euid| euid == "0")
 }
 
-/// The child's NPROC soft limit equals this process's (the inherited
-/// value): the uncapped outcome.
-#[cfg(target_os = "linux")]
-fn assert_nproc_inherited(profile: &SandboxProfile) {
-    let soft = proc_limit(profile, "Max processes");
-    let host = host_limit("Max processes");
-    assert_eq!(
-        soft, host,
-        "uncapped NPROC must stay at the inherited soft limit {host:?}, got {soft:?}"
-    );
-}
-
 #[test]
 #[cfg(target_os = "linux")]
 fn in_process_boundary_also_gets_the_limits() {
@@ -171,15 +159,12 @@ fn in_process_boundary_also_gets_the_limits() {
         landlock: false,
         writable_paths: Vec::new(),
         hidden_paths: Vec::new(),
+        terminal_transport: false,
     };
     assert_eq!(
         proc_limit(&profile, "Max address space"),
         Some(512 * 1024 * 1024)
     );
-    if host_is_root() {
-        assert_nproc_inherited(&profile);
-        return;
-    }
     let soft = proc_limit(&profile, "Max processes").expect("NPROC must be finite");
     assert!(soft > 8, "nproc limit {soft} must cover the 8-pid cap");
     if let Some(hard) = host_limit("Max processes") {
@@ -416,6 +401,7 @@ fn timeout_error_redacts_secret_bearing_args() {
         landlock: false,
         writable_paths: Vec::new(),
         hidden_paths: Vec::new(),
+        terminal_transport: false,
     };
     // The canary rides in the args: a timeout error that echoes them
     // verbatim leaks secrets into the ledger and the model transcript.

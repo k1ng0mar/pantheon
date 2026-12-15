@@ -317,25 +317,11 @@ fn run_metrics_count_each_outcome_separately() {
     };
     let prov = pantheon_api::provenance::Provenance::system("test");
 
+    // Terminal events land last, as they do in a real run: the ledger
+    // refuses approval decisions for a run that already finished.
     start("r_ok");
-    led.append(&Event::RunCompleted {
-        run_id: "r_ok".into(),
-    })
-    .unwrap();
-
     start("r_bad");
-    led.append(&Event::RunFailed {
-        run_id: "r_bad".into(),
-        code: "BOOM".into(),
-    })
-    .unwrap();
-
     start("r_give");
-    led.append(&Event::RunCanceled {
-        run_id: "r_give".into(),
-        reason: "user".into(),
-    })
-    .unwrap();
 
     for run in ["r_ok", "r_bad", "r_give"] {
         led.append(&Event::ToolStarted {
@@ -383,6 +369,21 @@ fn run_metrics_count_each_outcome_separately() {
         chars_before: 100,
         chars_after: 20,
         summary: "test summary".into(),
+    })
+    .unwrap();
+
+    led.append(&Event::RunCompleted {
+        run_id: "r_ok".into(),
+    })
+    .unwrap();
+    led.append(&Event::RunFailed {
+        run_id: "r_bad".into(),
+        code: "BOOM".into(),
+    })
+    .unwrap();
+    led.append(&Event::RunCanceled {
+        run_id: "r_give".into(),
+        reason: "user".into(),
     })
     .unwrap();
 

@@ -110,7 +110,7 @@ struct FakeDriver {
 }
 
 impl LiveTurnDriver for FakeDriver {
-    fn run_turn(&self, transcript: &str) -> TurnOutcome {
+    fn run_turn(&self, transcript: &str, _abort: &std::sync::atomic::AtomicBool) -> TurnOutcome {
         self.heard.lock().unwrap().push(transcript.to_string());
         match &self.mode {
             DriverMode::Answer(t) => TurnOutcome::answered(t.clone()),
@@ -479,9 +479,10 @@ fn handler_gate_unit_conditions() {
 }
 
 #[test]
-fn handler_busy_and_silent_drop_during_inflight_turn() {
-    // (e) While a turn is in flight: `start` draws `busy`; binary audio is
-    // dropped with a `busy` event (never queued). No barge-in in v1.
+fn handler_barge_in_interrupts_inflight_turn() {
+    // (e) Barge-in: `start` while a turn is in flight aborts that turn
+    // (`interrupted`) and opens a fresh utterance; speech binary then
+    // lands in the new utterance instead of being dropped.
     let (pipes, _) = test_pipes();
     let cfg = LiveVoiceConfig {
         limits: enabled_limits(),
@@ -510,15 +511,17 @@ fn handler_busy_and_silent_drop_during_inflight_turn() {
         json!({"type":"transcript","text":"hello from the fake mic","final":true})
     );
     h.send_text(r#"{"type":"start"}"#);
-    assert_eq!(h.next_text(), json!({"type": "busy"}));
-    // Binary during the in-flight turn: dropped, answered with `busy`.
+    assert_eq!(h.next_text(), json!({"type": "interrupted"}));
+    // Speech binary now belongs to the new utterance.
     h.send_binary(&loud_pcm(3200));
+    h.send_text(r#"{"type":"end"}"#);
     assert_eq!(
         h.next_text(),
-        json!({"type": "busy"}),
-        "in-flight binary must be dropped with a busy event"
+        json!({"type":"transcript","text":"hello from the fake mic","final":true})
     );
-    // Release the turn: the parked turn completes normally.
+    // Release both blocked turns: the interrupted one's reply is
+    // discarded with its dropped result channel, the new turn answers.
+    gate_tx.send(()).unwrap();
     gate_tx.send(()).unwrap();
     let (texts, binaries) = h.collect_turn();
     assert_eq!(
@@ -529,8 +532,8 @@ fn handler_busy_and_silent_drop_during_inflight_turn() {
         ]
     );
     assert_eq!(binaries.len(), 2);
-    // The busy `start` did not open a second utterance: one turn total.
-    assert_eq!(h.driver.heard.lock().unwrap().len(), 1);
+    // Two turns ran; only the barged-in one was answered.
+    assert_eq!(h.driver.heard.lock().unwrap().len(), 2);
     h.stop();
 }
 

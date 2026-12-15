@@ -41,6 +41,7 @@ fn spec(name: &str, log: Option<&Path>) -> McpServerSpec {
         auth: McpAuth::None,
         scopes: Vec::new(),
         client_id: None,
+        writable: false,
     }
 }
 
@@ -292,6 +293,7 @@ fn launcher_pin_bump_lapses_approval() {
             auth: McpAuth::None,
             scopes: Vec::new(),
             client_id: None,
+            writable: false,
         }
     }
     let tmp = scope();

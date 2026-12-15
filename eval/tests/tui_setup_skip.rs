@@ -110,6 +110,9 @@ fn recommended_answers() -> SetupAnswers {
         computer: Some(computer),
         sandbox_backend: None,
         sandbox_profile: None,
+        sandbox_docker_image: None,
+        sandbox_ssh_host: None,
+        sandbox_ssh_port: None,
         key: None,
         custom_provider: None,
         skipped_tools: Vec::new(),
@@ -117,6 +120,7 @@ fn recommended_answers() -> SetupAnswers {
         skipped_tts: false,
         mcp_servers: Vec::new(),
         skill_deps_skipped: Vec::new(),
+        from_wizard: false,
     }
 }
 

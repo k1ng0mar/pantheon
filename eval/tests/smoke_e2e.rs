@@ -216,11 +216,17 @@ fn tool_provider_command(command: &str, final_text: &str) -> Handler {
 fn fake_session(data_dir: &Path, port: u16, policy: Policy) -> Session {
     // Opt-in only for this smoke test; the sandbox boundary is separately
     // covered by the sandbox_runner/tools_builtins suites.
-    // This VM has no bwrap, so the Container sandbox boundary is
-    // unavailable; without the documented direct-fallback opt-in every
-    // shell call would fail SANDBOX_UNAVAILABLE and the approval/config
-    // wiring under test could never be proven end to end.
+    // This VM has no working bwrap, so the Container sandbox boundary is
+    // unavailable; without an operator direct-backend opt-in every shell
+    // call would fail SANDBOX_UNAVAILABLE (the bundled security hook
+    // gate included: plugin hooks ignore the env fallback by design,
+    // only a configured direct backend propagates to them) and the
+    // approval/config wiring under test could never be proven end to end.
     std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+    pantheon_exec::sandbox::apply_terminal_config(
+        pantheon_exec::sandbox::TerminalBackend::Direct,
+        pantheon_exec::sandbox::TerminalProfile::Workspace,
+    );
     let model_policy = ModelPolicy {
         reasoning_budget: Default::default(),
         reasoning: Default::default(),
@@ -857,14 +863,18 @@ fn smoke_dashboard_approve_then_tool_use_cycle() {
     let listed = dash.get("/api/approvals");
     assert_eq!(listed.status, 200, "{}", listed.body);
     let v = listed.json();
-    let found = v["approvals"]
+    // The listed id is an opaque hash of run + scope, never the scope
+    // itself: the scope embeds the argument bytes verbatim.
+    let approval_id = v["approvals"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|a| a["run_id"] == run && a["id"] == scope);
+        .find(|a| a["run_id"] == run)
+        .map(|a| a["id"].as_str().unwrap_or_default().to_string())
+        .unwrap_or_default();
     assert!(
-        found,
-        "dashboard must list the parked scope: {}",
+        approval_id.len() == 32 && approval_id != scope,
+        "dashboard must list the parked approval under an opaque id: {}",
         listed.body
     );
     // Hold the run lease while deciding, so the dashboard's resume spawn
@@ -880,7 +890,7 @@ fn smoke_dashboard_approve_then_tool_use_cycle() {
     let guard = pantheon_runtime::RunLeaseGuard::try_new(session.supervisor.clone(), run.clone())
         .expect("lease guard");
     let granted = dash.post(
-        &format!("/api/approvals/{}/grant", pct_encode(&scope)),
+        &format!("/api/approvals/{}/grant", pct_encode(&approval_id)),
         "{}",
     );
     assert_eq!(granted.status, 200, "{}", granted.body);
@@ -1006,15 +1016,20 @@ fn smoke_fake_provider_resume_continues_not_restarts() {
     let run2 = pantheon_runtime::new_run_id();
     session.supervisor.start_run(&run2).expect("start run2");
     session.cancel_current_run(&run2, "stop for smoke");
-    assert_eq!(
-        session
-            .supervisor
-            .ledger_status(&run2)
-            .expect("status")
-            .as_deref(),
-        Some("canceled"),
-        "stop must leave the run canceled, not failed"
-    );
+    // Cancel is two-phase: durable intent now, process-group teardown
+    // and the terminal status on a worker thread. Poll for the settle.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = session.supervisor.ledger_status(&run2).expect("status");
+        if status.as_deref() == Some("canceled") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stop must leave the run canceled, not failed; still {status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     session.reset_cancel();
     let resumed = session
         .chat(&run2, "hello again")

@@ -3,8 +3,7 @@
 //!
 //! Behavioral / integration tests per the test-hygiene policy.
 //! Run with `cargo test -p pantheon-eval --test temporal`.
-use chrono::{TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 use pantheon_api::events::Event;
 use pantheon_api::message::Message;
 use pantheon_api::temporal::{resolve_tz, temporal_hint, TemporalConfig};
@@ -15,16 +14,22 @@ fn cfg() -> TemporalConfig {
     TemporalConfig::default()
 }
 
-fn lagos() -> Tz {
-    Tz::Africa__Lagos
+fn lagos() -> TimeZone {
+    TimeZone::get("Africa/Lagos").unwrap()
+}
+
+fn utc() -> TimeZone {
+    TimeZone::UTC
 }
 
 /// `2026-09-27 23:55` Lagos time, as epoch millis - deterministic.
 fn lagos_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
-    lagos()
-        .with_ymd_and_hms(y, mo, d, h, mi, 0)
+    jiff::civil::date(y as i16, mo as i8, d as i8)
+        .at(h as i8, mi as i8, 0, 0)
+        .to_zoned(lagos())
         .unwrap()
-        .timestamp_millis()
+        .timestamp()
+        .as_millisecond()
 }
 
 fn entry(ts_ms: i64, event: Event) -> LedgerEntry {
@@ -51,23 +56,22 @@ fn assistant_entry(ts_ms: i64, text: &str) -> LedgerEntry {
 
 #[test]
 fn gap_below_threshold_stays_silent() {
-    // Fixed noon UTC: a live `Utc::now()` breaks this test within an hour
+    // Fixed noon UTC: a live `Timestamp::now()` breaks this test within an hour
     // after a UTC midnight, when the date-rollover trigger ("yesterday")
     // legitimately fires for a 1h gap. Deterministic by construction.
-    let now = Utc
-        .with_ymd_and_hms(2026, 9, 29, 12, 0, 0)
+    let now = jiff::civil::date(2026, 9, 29)
+        .at(12, 0, 0, 0)
+        .to_zoned(utc())
         .unwrap()
-        .timestamp_millis();
+        .timestamp()
+        .as_millisecond();
     let one_hour_ago = now - 3_600_000;
-    assert_eq!(
-        temporal_hint(Some(one_hour_ago), now, &Tz::UTC, &cfg()),
-        None
-    );
+    assert_eq!(temporal_hint(Some(one_hour_ago), now, &utc(), &cfg()), None);
 }
 
 #[test]
 fn gap_grades_are_coarse_and_human() {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let c = TemporalConfig {
         min_gap_secs: 600, // 10 minutes, so the minute grade is reachable
         ..cfg()
@@ -109,7 +113,7 @@ fn gap_grades_are_coarse_and_human() {
     for (gap_secs, want) in cases {
         let last = now - gap_secs * 1000;
         assert_eq!(
-            temporal_hint(Some(last), now, &Tz::UTC, &c).as_deref(),
+            temporal_hint(Some(last), now, &utc(), &c).as_deref(),
             Some(*want),
             "gap {gap_secs}s"
         );
@@ -136,27 +140,27 @@ fn same_day_short_gap_stays_silent() {
 
 #[test]
 fn new_session_stays_silent() {
-    let now = Utc::now().timestamp_millis();
-    assert_eq!(temporal_hint(None, now, &Tz::UTC, &cfg()), None);
+    let now = jiff::Timestamp::now().as_millisecond();
+    assert_eq!(temporal_hint(None, now, &utc(), &cfg()), None);
 }
 
 #[test]
 fn disabled_stays_silent() {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let c = TemporalConfig {
         enabled: false,
         ..cfg()
     };
     let last = now - 30 * 86_400_000; // a month - would otherwise fire
-    assert_eq!(temporal_hint(Some(last), now, &Tz::UTC, &c), None);
+    assert_eq!(temporal_hint(Some(last), now, &utc(), &c), None);
 }
 
 #[test]
 fn clock_skew_stays_silent() {
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // Last turn timestamped in the future, or the same millisecond.
-    assert_eq!(temporal_hint(Some(now + 1000), now, &Tz::UTC, &cfg()), None);
-    assert_eq!(temporal_hint(Some(now), now, &Tz::UTC, &cfg()), None);
+    assert_eq!(temporal_hint(Some(now + 1000), now, &utc(), &cfg()), None);
+    assert_eq!(temporal_hint(Some(now), now, &utc(), &cfg()), None);
 }
 
 #[test]
@@ -192,9 +196,9 @@ fn rollover_opt_out_stays_silent() {
 #[test]
 fn multi_day_gap_does_not_stack_wordings() {
     // Three days implies the date changed; only the elapsed wording fires.
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let last = now - 3 * 86_400_000;
-    let hint = temporal_hint(Some(last), now, &Tz::UTC, &cfg()).unwrap();
+    let hint = temporal_hint(Some(last), now, &utc(), &cfg()).unwrap();
     assert_eq!(
         hint,
         "[temporal: about 3 days have passed since the previous exchange]"
@@ -208,7 +212,7 @@ fn resolve_tz_honors_explicit_config_then_fails_open() {
         timezone: Some("Africa/Lagos".to_string()),
         ..cfg()
     };
-    assert_eq!(resolve_tz(&c), Tz::Africa__Lagos);
+    assert_eq!(resolve_tz(&c), lagos());
     // Garbage never panics; falls back to system local, then UTC.
     let c = TemporalConfig {
         timezone: Some("not/a-zone".to_string()),
@@ -303,7 +307,7 @@ fn session_seam_computes_the_hint_from_replayed_entries() {
     .unwrap();
 
     // An assistant turn three days ago -> a hint fires through the seam.
-    let now = Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let entries = vec![assistant_entry(now - 3 * 86_400_000, "done")];
     let hint = session.temporal_hint_for_entries(&entries).unwrap();
     assert_eq!(

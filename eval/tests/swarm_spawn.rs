@@ -33,13 +33,12 @@ fn declare_roles(data_dir: &Path, roles: &[&str]) {
 /// Parse args, declare + resolve the spec's roles, then drive the spawn with
 /// the given stub. Returns the tempdir guard (keeps the dir alive) and the
 /// outcomes.
+type StubTurn<'a> = dyn Fn(Option<&pantheon_api::agent_profile::EffectiveProfile>, &str, &str) -> Result<String, String>
+    + 'a;
+
 fn spawn_with_stub(
     args: &[&str],
-    run_turn: &dyn Fn(
-        &pantheon_api::agent_profile::EffectiveProfile,
-        &str,
-        &str,
-    ) -> Result<String, String>,
+    run_turn: &StubTurn<'_>,
 ) -> (tempfile::TempDir, Vec<pantheon_tui::swarm::AgentOutcome>) {
     let dir = tempdir().unwrap();
     let spec: SpawnSpec = parse_swarm_spawn(&argv(args)).unwrap();
@@ -47,7 +46,11 @@ fn spawn_with_stub(
         dir.path(),
         &spec.roles.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
     );
-    let profiles = resolve_swarm_profiles(dir.path(), &spec.roles).unwrap();
+    let profiles: Vec<Option<_>> = resolve_swarm_profiles(dir.path(), &spec.roles)
+        .unwrap()
+        .into_iter()
+        .map(Some)
+        .collect();
     assert_eq!(profiles.len(), spec.n);
     let outcomes = run_swarm_spawn(dir.path(), &spec, &profiles, run_turn).unwrap();
     (dir, outcomes)

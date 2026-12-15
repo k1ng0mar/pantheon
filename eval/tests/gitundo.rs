@@ -80,24 +80,39 @@ fn snapshot_then_restore_roundtrip() {
     let _ = std::fs::remove_file(d.join("old.txt"));
     std::fs::write(d.join("new.txt"), "brand new\n").unwrap();
 
-    // 3. Undo the batch: tree returns to the snapshot state. The batch
-    //    extended the snapshot content, so the stored patch cannot apply
-    //    and the faithful snapshot checkout is used.
-    let res = undo.restore(&point).expect("restore");
-    assert!(
-        !res.via_patch,
-        "diverged tree must use the checkout path, got via_patch=true"
+    // 3. The batch extended the snapshot content, so the stored patch
+    //    cannot apply. Restore refuses rather than checking the snapshot
+    //    out over the tree: a checkout fallback would silently overwrite
+    //    hand edits and delete hand-added untracked files. The tree is
+    //    left exactly as it was.
+    let err = undo.restore(&point).expect_err("diverged tree must refuse");
+    assert_eq!(err.code, "UNDO_FAIL", "{err}");
+    assert_eq!(
+        std::fs::read_to_string(d.join("base.txt")).unwrap(),
+        "original\nwork-so-far\nmore\n",
+        "refused restore must not touch the tree"
     );
+    assert!(
+        !d.join("old.txt").exists(),
+        "refused restore must not touch the tree"
+    );
+    assert!(
+        d.join("new.txt").exists(),
+        "refused restore must not touch the tree"
+    );
+
+    // 4. Back at the base the patch was cut against, restore applies it
+    //    and the tree returns to the snapshot state.
+    git(&d, &["checkout", "--", "base.txt", "old.txt"]);
+    std::fs::remove_file(d.join("new.txt")).unwrap();
+    let res = undo.restore(&point).expect("restore at base");
+    assert!(res.via_patch, "clean base must take the patch path");
     assert_eq!(
         std::fs::read_to_string(d.join("base.txt")).unwrap(),
         "original\nwork-so-far\n",
         "base.txt should revert to the snapshot content"
     );
-    assert!(
-        d.join("old.txt").exists(),
-        "deleted file should be restored"
-    );
-    assert!(!d.join("new.txt").exists(), "added file should be removed");
+    assert!(d.join("old.txt").exists(), "old.txt stays present");
 }
 
 #[test]

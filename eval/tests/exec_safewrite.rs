@@ -276,8 +276,7 @@ fn restore_refuses_a_pre_image_that_does_not_match_its_hash() {
     // Damage the stored pre-image, as the old double-read could.
     let blob = dir
         .join("checkpoints")
-        .join(&cp.id)
-        .join("blobs")
+        .join("objects")
         .join(&cp.files[0].blob);
     std::fs::write(&blob, b"").unwrap();
     write(&p, "edited\n");
@@ -300,13 +299,20 @@ fn checkpoint_pre_image_matches_its_hash() {
     let cp = w.checkpoint(std::slice::from_ref(&p), 1).unwrap();
     let blob = std::fs::read(
         dir.join("checkpoints")
-            .join(&cp.id)
-            .join("blobs")
+            .join("objects")
             .join(&cp.files[0].blob),
     )
     .unwrap();
     assert_eq!(blob, b"content\n");
+    // A standalone checkpoint has no recorded after-hash, so a later
+    // change reads as a hand edit and restore refuses (SAFE_DIVERGED)
+    // rather than overwriting it.
     write(&p, "changed\n");
+    let err = w.restore_checkpoint(&cp.id).unwrap_err();
+    assert_eq!(err.code, "SAFE_DIVERGED", "{err}");
+    assert_eq!(read(&p), "changed\n");
+    // Back at the pre-image, restore is a clean no-op write.
+    write(&p, "content\n");
     w.restore_checkpoint(&cp.id).unwrap();
     assert_eq!(read(&p), "content\n");
 }

@@ -312,30 +312,29 @@ fn queue_and_theme_announce_what_changed() {
     let dir = tempfile::tempdir().unwrap();
     let mark = pantheon_tui::session::ANNOUNCE_MARK;
     let mut state = TuiState::default();
+    state.session_id = "sess-queue".to_string();
+    // A turn in flight: `/queue add` queues instead of starting at once.
+    state.active_run = Some("run-1".to_string());
+    let session = std::sync::Arc::new(test_runtime_session(dir.path()));
+    let (tx, _rx) = std::sync::mpsc::channel();
 
-    // `/queue collect`: one line saying what the mode now is, and no report.
-    state.cmd_capture = Some(("/queue collect".to_string(), Vec::new()));
-    pantheon_tui::session::do_queue(&mut state, "collect");
+    // `/queue add <prompt>`: one line saying what was queued.
+    state.cmd_capture = Some(("/queue add collect the logs".to_string(), Vec::new()));
+    pantheon_tui::session::do_queue(&mut state, &session, &tx, "add collect the logs");
     let (_, lines) = state.cmd_capture.take().expect("the capture is closed");
-    assert_eq!(
-        lines,
-        vec![format!(
-            "{mark} Set the queue mode to collect (this session)"
-        )],
-        "{lines:?}"
-    );
+    assert_eq!(lines, vec!["queued #1: collect the logs"], "{lines:?}");
 
-    // Bare `/queue` only reports, so it announces nothing: two rows of report
+    // Bare `/queue` only reports, so it announces nothing: rows of report
     // and not one change.
     state.cmd_capture = Some(("/queue".to_string(), Vec::new()));
-    pantheon_tui::session::do_queue(&mut state, "");
+    pantheon_tui::session::do_queue(&mut state, &session, &tx, "");
     let (_, lines) = state.cmd_capture.take().expect("the capture is closed");
     assert!(
         lines.iter().all(|l| !l.starts_with(mark)),
         "a report must not announce a change: {lines:?}"
     );
     assert!(
-        lines.iter().any(|l| l.contains("queue mode: collect")),
+        lines.iter().any(|l| l.contains("1. collect the logs")),
         "{lines:?}"
     );
 

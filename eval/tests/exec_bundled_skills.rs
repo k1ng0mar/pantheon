@@ -57,9 +57,11 @@ fn first_run_creates_and_discovery_sees_it() {
 fn second_run_is_idempotent_refresh() {
     let t = data();
     seed_bundled_skills(t.path());
+    // Nothing changed between runs, so nothing is rewritten: every
+    // copy already matches this build byte for byte.
     let out = seed_bundled_skills(t.path());
     for (name, outcome) in &out {
-        assert_eq!(*outcome, SeedOutcome::Refreshed, "{name}");
+        assert_eq!(*outcome, SeedOutcome::UpToDate, "{name}");
     }
 }
 

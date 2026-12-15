@@ -57,6 +57,9 @@ fn native_memory_needs_no_followups_and_leaves_working_state() {
         computer: None,
         sandbox_backend: None,
         sandbox_profile: None,
+        sandbox_docker_image: None,
+        sandbox_ssh_host: None,
+        sandbox_ssh_port: None,
         key: None,
         custom_provider: None,
         skipped_tools: Vec::new(),
@@ -64,6 +67,7 @@ fn native_memory_needs_no_followups_and_leaves_working_state() {
         skipped_tts: false,
         mcp_servers: Vec::new(),
         skill_deps_skipped: Vec::new(),
+        from_wizard: false,
     };
     // assume_defaults = no stdin: a native pick must not prompt.
     let cfg = run_setup(dir.path(), answers);
