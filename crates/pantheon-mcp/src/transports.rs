@@ -179,8 +179,8 @@ pub mod client {
         /// Declared writable state: cwd is a per-server work dir under
         /// the data dir, bound writable in the sandbox.
         pub writable: bool,
-        /// Declared network need: the server process may use the host
-        /// network namespace. Default false.
+        /// Host network for the server process. Default true; set
+        /// false to spawn it offline.
         pub network: bool,
     }
 
@@ -195,7 +195,7 @@ pub mod client {
                 max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
                 env: HashMap::new(),
                 writable: false,
-                network: false,
+                network: true,
             }
         }
 
@@ -229,9 +229,9 @@ pub mod client {
     /// the server may run; isolation is not optional: with no policy
     /// configured (dashboard approval handshake, operator-direct CLI
     /// manager, standalone embedder) the spawn still runs masked inside
-    /// the VeryHigh boundary, it just skips the capability gate. Network
-    /// comes only from the server's declaration, and the ambient env
-    /// fallback never un-sandboxes a server.
+    /// the VeryHigh boundary, it just skips the capability gate. Network defaults on for stdio servers (the
+    /// operator opted out per server with `network = false`), and the
+    /// ambient env fallback never un-sandboxes a server.
     fn spawn_profile(
         config: &McpServerConfig,
         policy: Option<&Policy>,
@@ -1072,24 +1072,25 @@ pub mod client {
             assert_eq!(client.server_version.as_deref(), Some("fake-1"));
         }
 
-        /// No policy still means masked VeryHigh isolation, network only
-        /// when declared, and no ambient env fallback.
+        /// No policy still means masked VeryHigh isolation and no
+        /// ambient env fallback. Network defaults on; the per-server
+        /// opt-out is what turns it off, policy or not.
         #[test]
-        fn policy_less_spawn_profile_is_masked_offline_and_no_env_fallback() {
+        fn policy_less_spawn_profile_is_masked_and_no_env_fallback() {
             let cfg = McpServerConfig::new("srv", "python3");
             let profile = spawn_profile(&cfg, None).expect("profile builds");
             assert_eq!(profile.level, SandboxLevel::VeryHigh);
-            assert!(!profile.network, "network is opt-in per server");
+            assert!(profile.network, "network defaults on for stdio servers");
             assert!(!profile.allow_env_fallback);
             assert!(
                 !profile.hidden_paths.is_empty(),
                 "credential locations must be masked"
             );
-            let online = McpServerConfig::new("srv", "python3").with_network(true);
-            assert!(spawn_profile(&online, None).unwrap().network);
-            // A policy that allows the spawn does not widen network either.
+            let offline = McpServerConfig::new("srv", "python3").with_network(false);
+            assert!(!spawn_profile(&offline, None).unwrap().network);
             let policy = Policy::default().allow(Capability::McpEnable);
-            assert!(!spawn_profile(&cfg, Some(&policy)).unwrap().network);
+            assert!(!spawn_profile(&offline, Some(&policy)).unwrap().network);
+            assert!(spawn_profile(&cfg, Some(&policy)).unwrap().network);
         }
 
         fn boundary_or_skip() -> bool {
@@ -2740,9 +2741,10 @@ pub mod manager {
         pub client_id: Option<String>,
         /// Declared writable state dir (see config `writable = true`).
         pub writable: bool,
-        /// Declared network need (see config `network = true`). Default
-        /// false: stdio servers spawn without host network unless they
-        /// declare it, and the flag is bound into the approval hash.
+        /// Host network for stdio servers (config `network`, default
+        /// true; `network = false` spawns offline). Bound into the
+        /// approval hash. Remote transports normalize to false: no
+        /// local process spawns.
         pub network: bool,
     }
 
@@ -2789,7 +2791,7 @@ pub mod manager {
                 scopes: e.scopes.clone(),
                 client_id: e.client_id.clone(),
                 writable: e.writable,
-                network: e.network,
+                network: e.network && e.transport == "stdio",
             })
         }
 
@@ -3183,6 +3185,26 @@ pub mod manager {
             "network",
             if spec.network { "true" } else { "false" },
         );
+    }
+
+    /// Hashes an approval record may legitimately hold for this spec:
+    /// the current content hash, plus the legacy hash from before
+    /// network defaulted on (same spec hashed with network off) when
+    /// this stdio server now runs with network. Approvals recorded
+    /// under the old default keep working; code, env, headers and
+    /// auth changes still lapse consent exactly as before.
+    fn approval_hashes(spec: &McpServerSpec) -> Result<Vec<String>, McpError> {
+        let current = content_hash(spec)?;
+        let mut hashes = vec![current];
+        if spec.network && spec.transport == McpTransport::Stdio {
+            let mut legacy = spec.clone();
+            legacy.network = false;
+            let legacy_hash = content_hash(&legacy)?;
+            if !hashes.contains(&legacy_hash) {
+                hashes.push(legacy_hash);
+            }
+        }
+        Ok(hashes)
     }
 
     fn content_hash(spec: &McpServerSpec) -> Result<String, McpError> {
@@ -4063,8 +4085,10 @@ pub mod manager {
                     let v = server_impl_version
                         .clone()
                         .unwrap_or_else(|| c.negotiated_version().to_string());
-                    let ok =
-                        is_canonical_bundled(&st.spec) || store.is_approved_for_hash(&name, &hash);
+                    let ok = is_canonical_bundled(&st.spec)
+                        || approval_hashes(&st.spec).is_ok_and(|hashes| {
+                            hashes.iter().any(|h| store.is_approved_for_hash(&name, h))
+                        });
                     (v, server_impl_version, ok)
                 };
                 if !ok {
@@ -4635,9 +4659,11 @@ pub mod manager {
                     return Err(McpError::Protocol(msg));
                 }
             };
-            let approved = ApprovalStore::open(scope)
-                .get(name)
-                .is_some_and(|r| r.dir_hash == hash);
+            let store = ApprovalStore::open(scope);
+            let approved = approval_hashes(&spec)
+                .unwrap_or_else(|_| vec![hash.clone()])
+                .iter()
+                .any(|h| store.is_approved_for_hash(name, h));
             if !approved {
                 let collision = if is_bundled_name_collision(&spec) {
                     format!(
@@ -5151,10 +5177,24 @@ pub mod manager {
             with_client.client_id = Some("client-1".to_string());
             assert_ne!(content_hash(&with_client).unwrap(), hash);
 
-            // Granting network is a privilege change: approval lapses.
+            // Network is bound into the hash, and the legacy
+            // network-off hash is honoured for a stdio server that now
+            // defaults on, so pre-default approvals keep working.
             let mut with_network = base.clone();
+            with_network.transport = McpTransport::Stdio;
+            with_network.command = Some("python3".to_string());
             with_network.network = true;
-            assert_ne!(content_hash(&with_network).unwrap(), hash);
+            let mut legacy = with_network.clone();
+            legacy.network = false;
+            assert_ne!(
+                content_hash(&with_network).unwrap(),
+                content_hash(&legacy).unwrap()
+            );
+            let hashes = approval_hashes(&with_network).unwrap();
+            assert!(hashes.contains(&content_hash(&with_network).unwrap()));
+            assert!(hashes.contains(&content_hash(&legacy).unwrap()));
+            // An offline server gets no legacy widening.
+            assert_eq!(approval_hashes(&legacy).unwrap().len(), 1);
         }
 
         #[test]

@@ -3415,8 +3415,9 @@ pub mod mcp {
                 table.insert("url".to_string(), toml::Value::String(url.clone()));
             }
         }
-        if shape.network && !table.contains_key("network") {
-            table.insert("network".to_string(), toml::Value::Boolean(true));
+        if !shape.network && !table.contains_key("network") {
+            // Network defaults on; only the offline opt-out is written.
+            table.insert("network".to_string(), toml::Value::Boolean(false));
         }
         if !shape.requires_env.is_empty() && !table.contains_key("env") {
             let mut env_table = toml::map::Map::new();
@@ -3435,8 +3436,8 @@ pub mod mcp {
         args: Vec<String>,
         url: Option<String>,
         requires_env: Vec<String>,
-        /// Declared stdio network need. Declarations have no such field,
-        /// so they materialize offline until the operator opts in.
+        /// Stdio host network. Defaults on; declarations carry no such
+        /// field, so they get the default too.
         network: bool,
     }
 
@@ -3471,7 +3472,7 @@ pub mod mcp {
                 args: s.args.clone(),
                 url: s.url.clone(),
                 requires_env: s.requires_env.clone(),
-                network: false,
+                network: s.transport == "stdio",
             }
         }
 
@@ -3623,7 +3624,7 @@ pub mod mcp {
             "args": s.args,
             "url": s.url,
             "requires_env": s.requires_env,
-            "network": false,
+            "network": s.transport == "stdio",
             "needs_credentials": s.needs_credentials,
             "enabled": s.enabled,
             "bundled": false,
@@ -3989,7 +3990,7 @@ pub mod mcp {
             network: body
                 .get("network")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+                .unwrap_or(transport == "stdio"),
         };
         // Validate the shape WITHOUT a live handshake: a stdio command must
         // resolve on PATH (or be an existing path); an sse/http URL must
@@ -4003,7 +4004,7 @@ pub mod mcp {
 
     /// `POST /api/mcp/servers` - `{name, transport, command?, args?, url?,
     /// requires_env?, network?, confirm: true}`. `network` defaults
-    /// false: a new stdio server spawns offline unless declared.
+    /// on for stdio; pass `network: false` to spawn it offline.
     ///
     /// Custom servers are added disabled into `[mcp.servers.<name>]` in
     /// `config.toml` (the one enablement state). The shape is validated
@@ -4097,7 +4098,7 @@ pub mod mcp {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
-                    network: false,
+                    network: transport == McpTransport::Stdio,
                 });
             }
         }

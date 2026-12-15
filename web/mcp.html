@@ -184,6 +184,7 @@ url = &quot;http://localhost:8080/mcp&quot;
 [mcp.servers.github.env]
 GITHUB_TOKEN = &quot;env:GITHUB_TOKEN&quot;
 </code></pre>
+<p class="my-3 leading-relaxed">A stdio server runs with host network by default, like any local program you chose to run. Set <code>network = false</code> in its table to spawn it offline instead. The setting is part of the approval hash below, and approvals recorded before network defaulted on are still honoured, so existing servers do not need re-approving to keep working.</p>
 <p class="my-3 leading-relaxed">Servers imported from another agent setup by <code>pantheon migrate apply</code> also work: their declarations live under <code>&lt;data_dir&gt;/mcp/*.json</code> and fill in any names the config section doesn&#x27;t define. The config section always wins on a name clash.</p>
 <p class="my-3 leading-relaxed">A codebase index is not special: it&#x27;s just another <code>[mcp.servers.&lt;name&gt;]</code> entry pointing at whatever MCP server indexes your repo. There is no bespoke codebase-memory integration to configure.</p>
 <p class="my-3 leading-relaxed">When you add one with overlapping tools, a name collision is resolved by a</p>
@@ -204,7 +205,7 @@ pantheon mcp test github          # connect, list its tools, disconnect
 pantheon mcp remove github        # the table and its recorded approval
 </code></pre>
 <p class="my-3 leading-relaxed"><code>add</code> refuses a server it cannot launch (no command or URL, both at once, an unknown transport, a zero timeout) before it touches <code>config.toml</code>, and it names the next step: <code>approve</code>. Adding enables the server but never approves it - approval is the separate, explicit step below.</p>
-<p class="my-3 leading-relaxed"><code>test</code> is the check <code>add</code> cannot make for you: it connects, asks the server for its tool list, prints it (<code>--json</code> for scripts), and shuts the child down again. A server that fails to answer here will fail to answer for the agent, and it is cheaper to find that out now.</p>
+<p class="my-3 leading-relaxed"><code>test</code> is the check <code>add</code> cannot make for you: it connects, asks the server for its tool list, prints it (<code>--json</code> for scripts), and shuts the child down again. A server that fails to answer here will fail to answer for the agent, and it is cheaper to find that out now. <code>test</code> needs the approval below first: an unapproved server refuses to connect, including for a test.</p>
 <p class="my-3 leading-relaxed"><code>remove</code> deletes only a config-defined server. One that came from a migration declaration is refused with the file to edit, because <code>migrate apply</code> would write it back.</p>
 <h2 id="approving-servers" class="text-xl font-bold tracking-tight mt-10 mb-3">Approving servers</h2>
 <p class="my-3 leading-relaxed">Nothing runs until you say so. <code>pantheon mcp approve &lt;name&gt;</code> shows you exactly what would launch (or where it would connect) and asks you to type the server name to confirm:</p>
@@ -212,6 +213,13 @@ pantheon mcp remove github        # the table and its recorded approval
 pantheon mcp approve github
 </code></pre>
 <p class="my-3 leading-relaxed">The approval is bound to three things: the server&#x27;s name, the version it reports, and a hash of what would run (the binary and its script arguments for <code>stdio</code>, the endpoint URL for remote servers). Upgrade the server or change its arguments and the approval stops matching - you&#x27;re asked again. To see what&#x27;s declared and whether it&#x27;s approved: <code>pantheon mcp list</code>.</p>
+<p class="my-3 leading-relaxed">Approval is one of three gates, and all three are deliberate. The server must also be enabled (<code>enabled = true</code>, which <code>add</code> writes), and the session policy must allow the <code>mcp.enable</code> capability before a stdio server spawns: by default it parks for approval, and a spawn cannot park, so the server simply does not launch and <code>pantheon mcp status</code> shows <code>mcp.enable requires approval</code>. Set it to allow in <code>/permissions</code>, or in <code>&lt;data_dir&gt;/policy.toml</code>:</p>
+<pre><code>
+[[rules]]
+capability = &quot;mcp.enable&quot;
+decision = &quot;allow&quot;
+</code></pre>
+<p class="my-3 leading-relaxed">Third-party tool calls then park for approval individually (<code>mcp.unclassified</code>) until you grant them, in the session or with <code>pantheon run --taskID &lt;id&gt; --grant &#x27;&lt;scope&gt;&#x27;</code>.</p>
 <p class="my-3 leading-relaxed">Secrets a server needs go in its <code>env</code> map as <code>&quot;env:NAME&quot;</code> references. They resolve from your vault (or environment) when the server launches and are never printed - <code>mcp list</code> and the dashboard only ever show variable *names*.</p>
 <h2 id="supplementary-sources-and-corpus-graphs" class="text-xl font-bold tracking-tight mt-10 mb-3">Supplementary sources and corpus graphs</h2>
 <p class="my-3 leading-relaxed">Agent Reach, Graphify and similar tools are ordinary third-party MCP or CLI</p>

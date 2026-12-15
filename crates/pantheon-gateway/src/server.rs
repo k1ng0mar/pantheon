@@ -1865,10 +1865,9 @@ pub mod mcp_boot {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
-                    // Declarations carry no network declaration, so a
-                    // declared stdio server spawns offline until the
-                    // operator moves it into config with `network = true`.
-                    network: false,
+                    // Declarations carry no network field: stdio gets
+                    // the default (on), remote spawns nothing local.
+                    network: transport == McpTransport::Stdio,
                 });
             }
         }

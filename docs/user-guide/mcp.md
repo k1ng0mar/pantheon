@@ -15,6 +15,8 @@ url = "http://localhost:8080/mcp"
 GITHUB_TOKEN = "env:GITHUB_TOKEN"
 ```
 
+A stdio server runs with host network by default, like any local program you chose to run. Set `network = false` in its table to spawn it offline instead. The setting is part of the approval hash below, and approvals recorded before network defaulted on are still honoured, so existing servers do not need re-approving to keep working.
+
 Servers imported from another agent setup by `pantheon migrate apply` also work: their declarations live under `<data_dir>/mcp/*.json` and fill in any names the config section doesn't define. The config section always wins on a name clash.
 
 A codebase index is not special: it's just another `[mcp.servers.<name>]` entry pointing at whatever MCP server indexes your repo. There is no bespoke codebase-memory integration to configure.

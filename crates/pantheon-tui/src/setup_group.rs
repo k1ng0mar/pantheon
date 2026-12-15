@@ -3760,7 +3760,7 @@ pub mod setup_wizard {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
-            network: false,
+            network: transport == "stdio",
         };
         match transport.as_str() {
             "stdio" => {

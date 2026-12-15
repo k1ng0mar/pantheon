@@ -1247,9 +1247,9 @@ pub mod config {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
-                    // Declarations carry no network declaration: offline
-                    // until moved into config with `network = true`.
-                    network: false,
+                    // Declarations carry no network field: stdio gets
+                    // the default (on), remote spawns nothing local.
+                    network: transport == McpTransport::Stdio,
                 });
             }
         }
@@ -8526,7 +8526,7 @@ pub mod mcp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
-            network: false,
+            network: s.transport == "stdio",
         }
     }
 
@@ -9351,9 +9351,9 @@ pub mod mcp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
-            // Like `writable`, not a CLI flag: a server that needs host
-            // network declares `network = true` in config and re-approves.
-            network: false,
+            // Network defaults on for stdio; `network = false` in
+            // config spawns the server offline.
+            network: true,
         })
     }
 

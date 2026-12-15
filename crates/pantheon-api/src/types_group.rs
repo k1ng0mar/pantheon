@@ -3723,10 +3723,10 @@ pub mod mcp_catalog {
         /// `Some("oauth")` for Cloudflare's hosted endpoint. `None` means
         /// no auth (cloudflare-docs is public and correctly needs none).
         pub auth: Option<String>,
-        /// The stdio server process needs the host network (launcher
-        /// fetch, cloud API, or browser navigation). Declared per recipe
-        /// and materialized as `network = true`; remote recipes are
-        /// false because no local process spawns.
+        /// Whether the stdio server process may use the host network.
+        /// Network defaults on, so stdio recipes are true and need no
+        /// materialized key; remote recipes are false because no local
+        /// process spawns, materialized as `network = false`.
         pub network: bool,
     }
 
@@ -4114,8 +4114,9 @@ pub mod mcp_catalog {
             }
             table.insert("env".to_string(), toml::Value::Table(env_table));
         }
-        if entry.network {
-            table.insert("network".to_string(), toml::Value::Boolean(true));
+        if !entry.network {
+            // Network defaults on; only the offline opt-out is written.
+            table.insert("network".to_string(), toml::Value::Boolean(false));
         }
         if let Some(pin) = &recipe.package {
             table.insert(

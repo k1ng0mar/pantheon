@@ -1831,19 +1831,28 @@ pub struct McpServerEntry {
     /// writing to /tmp (audit B).
     #[serde(default, skip_serializing_if = "is_false")]
     pub writable: bool,
-    /// `network = true`: the stdio server process may use the host
-    /// network namespace. Default false: a stdio server gets no network
-    /// unless it declares it here, and flipping it lapses approval (the
-    /// flag is bound into the approval hash). Remote transports ignore
-    /// it; their endpoint is the network. Existing stdio servers that
-    /// relied on ambient host network must add `network = true` and
-    /// re-approve.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Host network for the stdio server process. Default true: a
+    /// stdio server keeps the host network namespace, like any local
+    /// program the operator chose to run. Set `network = false` to
+    /// spawn it offline. The effective value is bound into the
+    /// approval hash; approvals recorded before network defaulted on
+    /// (hashed with network off) are still honoured, so existing
+    /// servers keep working without re-approving. Remote transports
+    /// ignore it; their endpoint is the network.
+    #[serde(default = "mcp_network_default", skip_serializing_if = "is_true")]
     pub network: bool,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn mcp_network_default() -> bool {
+    true
 }
 
 fn default_mcp_transport() -> String {

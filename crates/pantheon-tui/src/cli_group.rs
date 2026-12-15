@@ -4162,12 +4162,12 @@ pub mod acp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
-            // The client may declare the need explicitly; absent or
-            // non-bool means offline, never ambient host network.
+            // The client may opt out explicitly; absent means the
+            // stdio default (host network on).
             network: entry
                 .get("network")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(transport == McpTransport::Stdio),
         })
     }
 
