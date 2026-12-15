@@ -70,7 +70,7 @@ test('hero and complete page have valid resources and responsive layout', async 
   await expect(page.locator('#preview-notes')).toContainText('free, open-source software');
   await expect(page.locator('#preview-notes')).toContainText('model provider subscription and usage are separate');
   await expect(page.locator('#preview-notes')).toContainText('Apple silicon and Intel Macs, Windows x64 and arm64, and Linux x86_64 and aarch64 are published on GitHub Releases');
-  await expect(page.locator('#preview-notes').getByRole('link', { name: 'Pantheon License' })).toHaveAttribute('href', '/license/');
+  await expect(page.locator('#preview-notes').getByRole('link', { name: 'PandaCode License' })).toHaveAttribute('href', '/license/');
   await expect(page.locator('#preview-notes').getByRole('link', { name: /Report an issue/ })).toHaveAttribute('href', issues);
   await expect.poll(() => page.locator('img:visible').evaluateAll(images => images.filter(image => !(image as HTMLImageElement).complete || !(image as HTMLImageElement).naturalWidth).map(image => (image as HTMLImageElement).src))).toEqual([]);
   const resources = await page.evaluate(() => performance.getEntriesByType('resource').map(entry => {
@@ -149,7 +149,7 @@ async function expectComparison(page: Page) {
   }
   await expect(table).toHaveAccessibleName(/Pantheon.*T3 Code.*Conductor.*Herdr/);
   expect(await table.locator('tbody tr').count()).toBeGreaterThan(1);
-  await expect(table.getByRole('row', {name: /Price & license/})).toContainText('Open source · MIT-based · No account');
+  await expect(table.getByRole('row', {name: /Price & license/})).toContainText('Open source · MIT-based · No account locally');
   await expect(table).not.toContainText('$20');
   const sources = await comparison.locator('a[href^="https://"]').evaluateAll(links => links.map(link => ({name: link.textContent?.trim(), href: (link as HTMLAnchorElement).href})));
   expect(new Set(sources.map(source => new URL(source.href).hostname)).size).toBeGreaterThanOrEqual(3);
@@ -226,7 +226,7 @@ test('the open-source section explains the license, privacy and building from so
   const section = page.locator('#open-source');
   await expect(section).toBeInViewport();
   await expect(section.getByRole('heading', { level: 2 })).toHaveText('Free to use.Open to everyone.');
-  for (const fact of ['MIT-based license.', 'No account.', 'No telemetry.', 'Bring your own model.', 'Built in the open.']) await expect(section).toContainText(fact);
+  for (const fact of ['MIT-based license.', 'No account locally.', 'No telemetry.', 'Bring your own model.', 'Built in the open.']) await expect(section).toContainText(fact);
   const build = section.locator('pre');
   for (const command of [`git clone ${repo}.git`, 'cd pantheon', 'npm ci', 'npm run desktop']) await expect(build).toContainText(command);
   await expect(section.getByRole('link', { name: /Star on GitHub/ })).toHaveAttribute('href', repo);

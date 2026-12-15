@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises';
 const repo = 'https://github.com/k1ng0mar/pantheon';
 
 /* The reading pages: /changelog lists every releases/X.Y.Z.md, /privacy states that
- * Pantheon collects nothing, /license carries the LICENSE text word for word, and all three work without scripts. */
+ * Pantheon collects nothing, /license carries the desktop LICENSE text word for word, and all three work without scripts. */
 const test = base.extend<{ browserHealth: void }>({
   browserHealth: [async ({ page }, use) => {
     const errors: string[] = [];
@@ -63,8 +63,8 @@ test('privacy policy says Pantheon collects nothing, with a contents rail', asyn
   const prose = page.locator('.legal-prose');
   for (const fact of [
     'Pantheon collects nothing.',
-    'no accounts, no license checks, no telemetry, no analytics, no crash reports and no Pantheon servers',
-    'github.com', 'raw.githubusercontent.com', 'about every 6 hours',
+    'no license checks, no telemetry, no analytics and no crash reports',
+    'github.com', 'about every 6 hours', 'Pantheon Connect', 'end-to-end encrypted',
     'It sets no cookies, runs no analytics',
     'our web host may keep standard server logs',
     'Agents act with the permissions you give them',
@@ -77,7 +77,7 @@ test('privacy policy says Pantheon collects nothing, with a contents rail', asyn
   await expect(page.locator('.legal-toc a.is-current')).toHaveText('This website');
   await expect(prose.getByRole('link', { name: 'GitHub issues' })).toHaveAttribute('href', `${repo}/issues`);
   await expect(prose.getByRole('link', { name: 'security policy' })).toHaveAttribute('href', `${repo}/security/policy`);
-  await expect(prose.getByRole('link', { name: 'Pantheon License' })).toHaveAttribute('href', '/license/');
+  await expect(prose.getByRole('link', { name: 'desktop app license' })).toHaveAttribute('href', '/license/');
   await expect(page.locator('.nav-links a[aria-current="page"]')).toHaveText('Privacy');
   await expectNoOverflow(page);
 });
@@ -85,7 +85,7 @@ test('privacy policy says Pantheon collects nothing, with a contents rail', asyn
 test('license page carries LICENSE word for word, including the fork credit, and the agent permissions note', async ({ page }) => {
   await page.goto('/license/');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('The PandaCode License.');
-  // Same paragraphs as the repository's LICENSE; only quote marks are typeset.
+  // Same paragraphs as desktop/LICENSE; only quote marks are typeset.
   const normalize = (text: string) => text.replace(/[“”]/g, '"').replace(/’/g, "'").replace(/\s+/g, ' ').trim();
   const license = (await readFile(new URL('../../LICENSE', import.meta.url), 'utf8')).split(/\n\s*\n/).map(normalize).filter(Boolean);
   const shown = (await page.locator('.license-text p').allTextContents()).map(normalize);

@@ -3,7 +3,7 @@
  * site actually do; change this page with them. */
 import Page from '../layouts/Page.astro';
 import { project } from '../lib/distribution';
-const updated = { iso: '2026-10-17', label: 'October 17, 2026' };
+const updated = { iso: '2026-12-15', label: 'December 15, 2026' };
 const sections = [
   ['overview', 'The short version'],
   ['app', 'The desktop app'],
@@ -17,11 +17,11 @@ const sections = [
 ---
 <Page title="Privacy Policy" current="privacy" eyebrow="YOUR WORK. YOUR BUSINESS."
   heading="Privacy, plainly put."
-  description="Pantheon collects nothing: no account, no license checks, no telemetry, no analytics, no crash reports and no Pantheon servers. Your work stays on your computer."
-  lede="Pantheon is free, open-source software that runs on your computer. We don’t run servers for it, so there is nowhere for your data to go. Here is exactly what the app and this website do.">
+  description="Pantheon collects nothing: no license checks, no telemetry, no analytics and no crash reports. Local use needs no account; optional Pantheon Connect uses a relay that cannot read your tasks."
+  lede="Pantheon is free, open-source software that runs on your computer. Local use needs no account and no Pantheon server. The one server we run is the optional Pantheon Connect relay, and it only forwards encrypted traffic between your own computers. Here is exactly what the app and this website do.">
   <Fragment slot="hero">
     <div class="legal-summary page-rise">
-      <div><b>We collect nothing.</b><span>No account, no license checks and no Pantheon servers.</span></div>
+      <div><b>We collect nothing.</b><span>No license checks, and no account for local use.</span></div>
       <div><b>No telemetry.</b><span>No analytics, usage tracking or crash reports. None.</span></div>
       <div><b>Open to inspect.</b><span>Every line is on GitHub, so you can check all of this yourself.</span></div>
     </div>
@@ -34,7 +34,7 @@ const sections = [
       <section id="overview" aria-labelledby="overview-title">
         <h2 id="overview-title">The short version</h2>
         <ul>
-          <li><strong>Pantheon collects nothing.</strong> There are no accounts, no license checks, no telemetry, no analytics, no crash reports and no Pantheon servers.</li>
+          <li><strong>Pantheon collects nothing.</strong> There are no license checks, no telemetry, no analytics and no crash reports. Local use needs no account. Pantheon Connect is optional: signing in with GitHub creates a relay account that stores your device list and forwards end-to-end encrypted traffic it cannot read.</li>
           <li>Your projects, conversations, tasks, bots, memories and settings are stored <strong>on your device</strong>. We never receive a copy.</li>
           <li>The app talks only to the services <strong>you choose</strong>, directly from your computer, plus a few automatic requests that carry no personal data.</li>
           <li>This website is static. It sets no cookies, runs no analytics and loads nothing from other companies.</li>
@@ -51,8 +51,7 @@ const sections = [
         <h2 id="automatic-title">Automatic requests</h2>
         <p>The app makes a few requests on its own. They carry no content from your work and no identifier for you, only what any internet request includes, such as your IP address:</p>
         <ul>
-          <li><strong>Pantheon’s own updates</strong>, at launch and about every 6 hours: the latest release’s update manifest on GitHub (github.com). Updates are signed and verified before they install. Turn this off in Settings → About.</li>
-          <li><strong>A public model price list</strong> from GitHub (raw.githubusercontent.com), at most once a day, to estimate costs.</li>
+          <li><strong>Pantheon’s own updates</strong>, at launch and about every 6 hours: the latest release’s update manifest on GitHub (github.com). Updates are signed and verified before they install. Turn automatic updates off in Settings → About.</li>
         </ul>
         <p>If you open the usage panel, the app asks your providers for your usage limits with the sign-in those tools already saved on your computer. These requests go straight to those companies. Links you click open in your browser or in the built-in browser, and those websites make their own connections.</p>
       </section>
@@ -62,7 +61,8 @@ const sections = [
         <p>Pantheon is a workspace for tools you bring. When you use one, the app sends it what the work needs, directly from your computer, under your own account with that service and its privacy policy.</p>
         <ul>
           <li><strong>Pantheon and the model provider you configure</strong> receive your prompts, the files and context they read, attachments and tool output.</li>
-          <li><strong>GitHub</strong>, through the <code>gh</code> command-line tool you sign in to, when you link pull requests or use GitHub features.</li>
+          <li><strong>GitHub</strong>, through the <code>gh</code> command-line tool you sign in to, when you use GitHub features. That integration is on by default but does nothing until <code>gh</code> is installed and signed in; turn it off in Settings and no <code>gh</code> commands run.</li>
+          <li><strong>Pantheon Connect</strong> (optional, off until you sign in): GitHub sign-in creates an account on a relay we run as a Cloudflare Worker. The relay stores each device’s id, name, platform, public key, whether it accepts remote control, and when it was last seen. Task content between your computers is end-to-end encrypted; the relay forwards ciphertext and can see which devices are online and talking. A direct connection between two computers needs no account and no relay.</li>
           <li><strong>Bots</strong> run on your computer. Messages you exchange through Telegram, Slack, Discord or WhatsApp pass through those platforms. Web chat is served from your own computer.</li>
           <li><strong>Virtual machines and cloud sandboxes.</strong> Local VMs run on your Mac. Daytona, Cloudflare and AWS sandboxes run in your own accounts and receive the commands, files and screen interactions you or your agents send.</li>
           <li><strong>Deploys</strong> to Vercel, Cloudflare or AWS run their command-line tools in your project with your credentials and upload what you deploy.</li>
@@ -91,7 +91,7 @@ const sections = [
       <section id="contact" aria-labelledby="contact-title">
         <h2 id="contact-title">Contact</h2>
         <p>Questions about privacy? Open an issue in <a href={project.issues} target="_blank" rel="noopener noreferrer">GitHub issues</a>. To report a security problem privately, follow our <a href={project.security} target="_blank" rel="noopener noreferrer">security policy</a> (SECURITY.md in the repository).</p>
-        <p>See also the <a href="/license/">Pantheon License</a>.</p>
+        <p>See also the <a href="/license/">desktop app license</a>.</p>
       </section>
     </article>
   </div>
