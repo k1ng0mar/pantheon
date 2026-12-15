@@ -228,7 +228,16 @@ fn skipped_stt_keeps_tts() {
     // the gap the user explicitly declined.
     let _guard = ENV_GUARD.lock().unwrap();
     let dir = tempdir().unwrap();
-    let tts_answer = default_answer(&recommended_row(&setup_providers::tts_providers()));
+    // Answered TTS must be a backend that can actually be written on
+    // this host: the recommended local row is skipped when its binary
+    // is missing, which would turn Voice off for an unrelated reason.
+    let tts_rows = setup_providers::tts_providers();
+    let tts_row = tts_rows
+        .iter()
+        .find(|row| !default_answer(row).skipped)
+        .expect("at least one TTS backend is answerable here")
+        .clone();
+    let tts_answer = default_answer(&tts_row);
     let tts_id = tts_answer.id.clone();
     let mut answers = recommended_answers();
     let mut tools = ToolGroup::all().to_vec();
