@@ -11,6 +11,7 @@ mod ops_group;
 mod plugins_group;
 mod push_group;
 mod settings_group;
+mod voice_group;
 mod web_group;
 mod workspace_group;
 use design_group::design;
@@ -574,6 +575,13 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "secrets", name, "verify", "") => secrets::verify(app, req, name),
         ("DELETE", "secrets", name, "", "") => secrets::delete(app, name),
         ("DELETE", "env", key, "", "") => env::delete(app, key),
+        // Voice providers + voice lists (mobile voice page): the
+        // server-configured setup and per-provider voices. Keys stay
+        // server-side; writes ride PUT /api/env + PUT /api/config.
+        ("GET", "voice", "providers", "", "") => voice_group::providers(app),
+        ("GET", "voice", "voices", provider, "") if !provider.is_empty() => {
+            voice_group::voices(app, provider)
+        }
         // Website-login credentials (browser take-control logins)
         ("GET", "logins", "", "", "") => logins::list(app),
         ("POST", "logins", "", "", "") => logins::create(app, req),

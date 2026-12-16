@@ -122,6 +122,28 @@ The live session is refused unless `[tools] voice` is on, `[stt]` and
 `[tts]` are both present and constructible, **and**
 `[voice] live_enabled = true`.
 
+## Provider and voice selection (mobile voice page)
+
+- `GET /api/voice/providers` reports the server-configured `[stt]`/`[tts]`
+  backends (the "Server" option: use whatever this install is already
+  connected to, keys included, nothing re-entered), whether each backend
+  constructs, whether its key is configured (env var name only, never a
+  value), and the full STT/TTS catalogs.
+- `GET /api/voice/voices/:provider` lists a TTS provider's voices: fetched
+  live with the server-stored key where a list API exists (ElevenLabs
+  `GET /v1/voices`, Deepgram `GET /v1/models`, FishAudio `GET /model`),
+  the documented fixed set where none exists (OpenAI, Gemini), and an
+  honest manual-entry note for local/custom backends.
+- Writes ride the existing surfaces: a key entered on the voice page is
+  stored in `<data_dir>/.env` via `PUT /api/env`; the picked provider and
+  voice write `[stt]`/`[tts]` via `PUT /api/config` (`tts.options.voice`
+  is what TTS and the live pipes speak with; an OpenAI pick also wires
+  `voice.realtime_voice` when realtime is on and the slug is a realtime
+  voice).
+- The voice edge and live config are built at serve startup, so provider,
+  voice, and key changes apply on gateway restart. The providers payload
+  says so (`restart_required_to_apply`) and the app offers the restart.
+
 ## Client UI
 
 The AG-UI page (`WEB_UI` in `pantheon-runtime/src/serve.rs`) is the
