@@ -808,6 +808,70 @@ pub mod retention {
         pub events_pruned: usize,
         pub search_chunks_pruned: usize,
         pub claims_pruned: usize,
+        pub device_categories_pruned: usize,
+    }
+
+    /// How long one device-sharing category keeps its uploaded payload,
+    /// from the retention string the phone recorded. `None` = keep until
+    /// deleted. `session_only` has no server session to end, so it
+    /// expires a day after receipt: the next daily pass collects it.
+    fn device_retention_ms(retention: &str) -> Option<i64> {
+        match retention {
+            "30_days" => Some(30 * 86_400_000),
+            "90_days" => Some(90 * 86_400_000),
+            "session_only" => Some(86_400_000),
+            _ => None,
+        }
+    }
+
+    /// Purge uploaded device data past its recorded retention
+    /// (`device-sharing.json` says how long, `device-data.json` holds
+    /// `{received_ms, payload}` per category; both written by the
+    /// dashboard's mobile routes). A category that is off keeps
+    /// nothing. Returns how many categories were emptied. The
+    /// dashboard calls this on read too, so expired data is never
+    /// served between daily passes.
+    pub fn purge_device_data(data_dir: &Path, now: i64) -> Result<usize, String> {
+        let data_path = data_dir.join("device-data.json");
+        let Ok(text) = std::fs::read_to_string(&data_path) else {
+            return Ok(0);
+        };
+        let mut data: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("retention: device data: {e}"))?;
+        let Some(obj) = data.as_object_mut() else {
+            return Ok(0);
+        };
+        let sharing: serde_json::Value =
+            std::fs::read_to_string(data_dir.join("device-sharing.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+        let mut pruned = 0;
+        obj.retain(|cat, entry| {
+            let enabled = sharing[cat]["enabled"].as_bool().unwrap_or(false);
+            let received = entry["received_ms"].as_i64().unwrap_or(0);
+            let expired = device_retention_ms(
+                sharing[cat]["retention"]
+                    .as_str()
+                    .unwrap_or("until_deleted"),
+            )
+            .is_some_and(|keep| now - received >= keep);
+            let keep = enabled && !expired;
+            if !keep {
+                pruned += 1;
+            }
+            keep
+        });
+        if pruned > 0 {
+            let tmp = data_dir.join(".device-data.json.tmp");
+            std::fs::write(
+                &tmp,
+                serde_json::to_string_pretty(&data).unwrap_or_default(),
+            )
+            .and_then(|()| std::fs::rename(&tmp, &data_path))
+            .map_err(|e| format!("retention: write device data: {e}"))?;
+        }
+        Ok(pruned)
     }
 
     /// Run the retention pass now: prune ledger events, the FTS search
@@ -822,7 +886,7 @@ pub mod retention {
         };
 
         let ledger_path = data_dir.join("ledger.db");
-        if ledger_path.exists() {
+        if keep_days > 0 && ledger_path.exists() {
             let ledger = pantheon_storage::ledger::Ledger::open(&ledger_path)
                 .map_err(|e| format!("retention: cannot open ledger: {e}"))?;
             // The FTS sidecar lives in the same database file, and pruned history must
@@ -839,13 +903,16 @@ pub mod retention {
                 .map_err(|e| format!("retention: prune events: {e}"))?;
         }
         let claims_path = data_dir.join("claims.db");
-        if claims_path.exists() {
+        if keep_days > 0 && claims_path.exists() {
             let claims = DurableClaimLedger::open(&claims_path)
                 .map_err(|e| format!("retention: cannot open claim ledger: {e}"))?;
             report.claims_pruned = claims
                 .prune_before(cutoff)
                 .map_err(|e| format!("retention: prune claims: {e}"))?;
         }
+        // Device data has its own recorded retention per category; it
+        // runs even when ledger retention is disabled.
+        report.device_categories_pruned = purge_device_data(data_dir, now_ms())?;
         Ok(report)
     }
 
@@ -872,22 +939,24 @@ pub mod retention {
         let _ = std::fs::write(retention_state_path(data_dir), state.to_string());
     }
 
-    /// The automatic pass, for the gateway daemon's tick loop. No-op when
-    /// retention is disabled (`keep_days = 0`) or the last pass is fresh.
+    /// The automatic pass, for the gateway daemon's tick loop. No-op
+    /// when the last pass is fresh. `keep_days = 0` disables the
+    /// ledger prune only; device-data retention still runs.
     /// Logs what was pruned.
     pub fn maybe_run_retention(data_dir: &Path) {
         let keep_days = Config::load_or_report(data_dir)
             .map(|c| c.retention_days())
             .unwrap_or(DEFAULT_RETENTION_DAYS);
-        if keep_days == 0 || !retention_due(data_dir) {
+        if !retention_due(data_dir) {
             return;
         }
         match run_retention(data_dir, keep_days) {
             Ok(r) => {
                 record_retention_pass(data_dir);
                 println!(
-                "retention: pruned {} events, {} search chunks, {} claims older than {}d (active runs kept)",
-                r.events_pruned, r.search_chunks_pruned, r.claims_pruned, r.keep_days
+                "retention: pruned {} events, {} search chunks, {} claims older than {}d (active runs kept), {} device categories past their retention",
+                r.events_pruned, r.search_chunks_pruned, r.claims_pruned, r.keep_days,
+                r.device_categories_pruned
             );
             }
             Err(e) => eprintln!("{e}"),
@@ -958,20 +1027,90 @@ pub mod retention {
             assert_eq!(first, second, "fresh pass must not re-run");
         }
 
-        /// `keep_days = 0` disables retention: no pass, no state file.
+        /// `keep_days = 0` disables the ledger prune, but the pass
+        /// still runs for device data and records itself.
         #[test]
-        fn maybe_run_retention_disabled_when_keep_days_zero() {
+        fn maybe_run_retention_keep_days_zero_still_purges_device_data() {
             let dir = data_dir();
             std::fs::write(
                 dir.path().join("config.toml"),
                 "[retention]\nkeep_days = 0\n",
             )
             .expect("config");
-            maybe_run_retention(dir.path());
-            assert!(
-                !dir.path().join("retention.json").exists(),
-                "disabled retention must not record a pass"
+            write_device(
+                dir.path(),
+                "health",
+                true,
+                "30_days",
+                now_ms() - 31 * 86_400_000,
             );
+            maybe_run_retention(dir.path());
+            assert!(dir.path().join("retention.json").exists());
+            assert_eq!(device_data(dir.path()), serde_json::json!({}));
+        }
+
+        fn write_device(dir: &Path, cat: &str, enabled: bool, retention: &str, received_ms: i64) {
+            let mut sharing: serde_json::Value =
+                std::fs::read_to_string(dir.join("device-sharing.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+            sharing[cat] = serde_json::json!({"enabled": enabled, "retention": retention});
+            std::fs::write(dir.join("device-sharing.json"), sharing.to_string()).unwrap();
+            let mut data = device_data(dir);
+            data[cat] = serde_json::json!({"received_ms": received_ms, "payload": {"x": 1}});
+            std::fs::write(dir.join("device-data.json"), data.to_string()).unwrap();
+        }
+
+        fn device_data(dir: &Path) -> serde_json::Value {
+            std::fs::read_to_string(dir.join("device-data.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_else(|| serde_json::json!({}))
+        }
+
+        #[test]
+        fn device_data_purge_honours_recorded_retention() {
+            let dir = data_dir();
+            let now = now_ms();
+            write_device(dir.path(), "health", true, "30_days", now - 31 * 86_400_000);
+            write_device(
+                dir.path(),
+                "calendar",
+                true,
+                "30_days",
+                now - 29 * 86_400_000,
+            );
+            write_device(
+                dir.path(),
+                "contacts",
+                true,
+                "until_deleted",
+                now - 365 * 86_400_000,
+            );
+            write_device(dir.path(), "location", false, "until_deleted", now);
+            assert_eq!(purge_device_data(dir.path(), now).unwrap(), 2);
+            let data = device_data(dir.path());
+            assert!(data.get("health").is_none(), "past 30 days is gone");
+            assert!(data.get("calendar").is_some(), "inside 30 days stays");
+            assert!(data.get("contacts").is_some(), "until_deleted stays");
+            assert!(data.get("location").is_none(), "off keeps nothing");
+            // Second pass is a no-op.
+            assert_eq!(purge_device_data(dir.path(), now).unwrap(), 0);
+        }
+
+        #[test]
+        fn device_data_session_only_expires_after_a_day() {
+            let dir = data_dir();
+            let now = now_ms();
+            write_device(
+                dir.path(),
+                "location",
+                true,
+                "session_only",
+                now - 86_400_000,
+            );
+            assert_eq!(purge_device_data(dir.path(), now).unwrap(), 1);
         }
     }
 }
