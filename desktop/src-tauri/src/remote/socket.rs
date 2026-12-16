@@ -119,6 +119,8 @@ async fn session(app: &tauri::AppHandle, generation: u64, token: &str) -> Outcom
         return Outcome::Failed;
     };
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Ring is the deliberate provider choice here; the deprecation is about post-quantum support.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let hosting = remote(app).lock().settings.host_enabled;

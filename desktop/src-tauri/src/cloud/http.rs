@@ -7,6 +7,8 @@ const LIMIT: usize = 16 * 1024 * 1024;
 
 pub fn client(timeout: Duration) -> Result<reqwest::Client, String> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Ring is the deliberate provider choice here; the deprecation is about post-quantum support.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     reqwest::Client::builder()

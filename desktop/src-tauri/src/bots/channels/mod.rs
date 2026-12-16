@@ -550,6 +550,8 @@ fn running() -> &'static Mutex<Running> {
 /// Shared HTTP client for channel APIs: HTTPS only, bounded time.
 pub(crate) fn client() -> Result<reqwest::Client> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Ring is the deliberate provider choice here; the deprecation is about post-quantum support.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     reqwest::Client::builder()
