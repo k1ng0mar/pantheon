@@ -636,9 +636,12 @@ pub fn sharing_put(app: &App, req: &Request) -> Response {
                 state[cat]["precision"] = serde_json::json!(p);
             }
             if let Some(r) = update["retention"].as_str() {
-                if !matches!(r, "until_deleted" | "30_days" | "90_days" | "session_only") {
+                if !matches!(
+                    r,
+                    "until_deleted" | "7_days" | "30_days" | "90_days" | "session_only"
+                ) {
                     return bad_json(
-                        "retention is until_deleted, 30_days, 90_days, or session_only",
+                        "retention is until_deleted, 7_days, 30_days, 90_days, or session_only",
                     );
                 }
                 state[cat]["retention"] = serde_json::json!(r);

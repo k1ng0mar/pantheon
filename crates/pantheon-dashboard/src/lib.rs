@@ -468,7 +468,7 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("DELETE", "runs", id, "queue", "") => runs::clear_queue(app, id),
         ("GET", "runs", id, "todos", "") => runs::get_todos(app, id),
         ("PUT", "runs", id, "todos", "") => runs::put_todos(app, id, req),
-        ("POST", "runs", id, "compress", "") => runs::compress(app, id),
+        ("POST", "runs", id, "compress", "") => runs::compress(app, id, req),
         ("POST", "runs", id, "fork", "") => runs::fork(app, id, req),
         ("PUT", "runs", id, "title", "") => runs::set_title(app, id, req),
         ("POST", "runs", id, "mode", "") => runs::set_mode(app, id, req),

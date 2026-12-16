@@ -4763,6 +4763,17 @@ impl Session {
     /// anything changed. An uncataloged model has no known window, so
     /// there is nothing to fit against and this reports `unknown_window`.
     pub fn compress_now(&self, run_id: &str) -> Result<CompressReport, PantheonError> {
+        self.compress_now_with_focus(run_id, None)
+    }
+
+    /// Like `compress_now`, with an operator focus note ("keep X in
+    /// focus through compaction") pinned as a system message before
+    /// the fit, so the summarizer and the kept window both see it.
+    pub fn compress_now_with_focus(
+        &self,
+        run_id: &str,
+        focus: Option<&str>,
+    ) -> Result<CompressReport, PantheonError> {
         let d = self.policy_snapshot().default;
         let meta = pantheon_providers::catalog::model_meta(&d.provider, &d.model);
         let Some(limit) = meta.context_limit else {
@@ -4781,6 +4792,15 @@ impl Session {
         let entries = self.supervisor.replay(run_id)?;
         let mut messages = rebuild_messages(entries);
         let messages_before = messages.len();
+        if let Some(focus) = focus.filter(|f| !f.trim().is_empty()) {
+            messages.insert(
+                0,
+                Message::system(format!(
+                    "Keep in focus through compaction: {}",
+                    focus.trim()
+                )),
+            );
+        }
         let before = pantheon_exec::context::estimate_messages(&messages);
         let changed = self.fit_context(&mut messages, &budget, run_id)?;
         let after = pantheon_exec::context::estimate_messages(&messages);

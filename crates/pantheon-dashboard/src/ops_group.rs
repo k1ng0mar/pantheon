@@ -2469,15 +2469,32 @@ pub mod runs {
     /// now and report what changed. Built on the same Session the TUI
     /// resumes (coder policy, resolved model policy, secrets), so the fit
     /// behaves exactly like the terminal's `/compress`.
-    pub fn compress(app: &App, run_id: &str) -> Response {
+    pub fn compress(app: &App, run_id: &str, req: &Request) -> Response {
         if let Err(r) = known_run(app, run_id) {
             return r;
         }
+        // Optional {"focus": "..."}: what to keep in focus through
+        // compaction, threaded into the summarizer.
+        let focus = if req.body.is_empty() {
+            None
+        } else {
+            match body_json(req) {
+                Ok(b) => match b.get("focus") {
+                    None => None,
+                    Some(v) => match v.as_str() {
+                        Some(f) if !f.trim().is_empty() => Some(f.trim().to_string()),
+                        Some(_) => None,
+                        None => return bad_json("field \"focus\" must be a string"),
+                    },
+                },
+                Err(r) => return r,
+            }
+        };
         let session = match crate::session_factory::open_maintenance_session(&app.data_dir) {
             Ok(s) => s,
             Err(e) => return err_json(500, "CONFIG", &e),
         };
-        match session.compress_now(run_id) {
+        match session.compress_now_with_focus(run_id, focus.as_deref()) {
             Ok(report) => json_ok(serde_json::json!({
                 "ok": true,
                 "run_id": run_id,

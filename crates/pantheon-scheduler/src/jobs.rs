@@ -817,6 +817,7 @@ pub mod retention {
     /// expires a day after receipt: the next daily pass collects it.
     fn device_retention_ms(retention: &str) -> Option<i64> {
         match retention {
+            "7_days" => Some(7 * 86_400_000),
             "30_days" => Some(30 * 86_400_000),
             "90_days" => Some(90 * 86_400_000),
             "session_only" => Some(86_400_000),
