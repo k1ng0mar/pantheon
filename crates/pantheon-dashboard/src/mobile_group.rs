@@ -61,12 +61,19 @@ fn ledger(app: &App) -> Result<Ledger, Response> {
         .map_err(|e| err_json(500, "LEDGER", &format!("open ledger: {e}")))
 }
 
-fn run_row(id: &str, status: &str, created_ms: i64, title: &Option<String>) -> serde_json::Value {
+fn run_row(
+    ledger: &Ledger,
+    id: &str,
+    status: &str,
+    created_ms: i64,
+    title: &Option<String>,
+) -> serde_json::Value {
     serde_json::json!({
         "id": id,
         "status": status,
         "created_ms": created_ms,
         "title": title.clone().unwrap_or_default(),
+        "agent": ledger.run_agent(id).ok().flatten(),
         "link": format!("pantheon://session/{id}"),
     })
 }
@@ -85,7 +92,7 @@ pub fn activity(app: &App) -> Response {
     let mut running = Vec::new();
     let mut finished = Vec::new();
     for (id, status, created_ms, title, ..) in &runs {
-        let row = run_row(id, status, *created_ms, title);
+        let row = run_row(&ledger, id, status, *created_ms, title);
         match status.as_str() {
             "awaiting_approval" | "failed" => needs_you.push(row),
             "running" => running.push(row),
@@ -131,7 +138,7 @@ pub fn background(app: &App) -> Response {
     let live: Vec<_> = runs
         .iter()
         .filter(|(_, status, ..)| matches!(status.as_str(), "running" | "awaiting_approval"))
-        .map(|(id, status, created_ms, title, ..)| run_row(id, status, *created_ms, title))
+        .map(|(id, status, created_ms, title, ..)| run_row(&ledger, id, status, *created_ms, title))
         .collect();
     let processes: Vec<_> = app
         .turn_children
