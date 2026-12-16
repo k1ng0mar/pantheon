@@ -325,9 +325,10 @@ pub mod http {
         pub bind: String,
         pub bind_all: bool,
         pub sessions: SessionStore,
-        /// Host names whose Origin/Referer is trusted for mutations when the
-        /// dashboard is bound to a non-loopback address. Empty means no web
-        /// client is trusted for mutations on this listener.
+        /// Host names trusted for mutations beyond the bind address itself:
+        /// required on a non-loopback bind, and the explicit allowlist for a
+        /// loopback bind reached through a tunnel or reverse proxy under a
+        /// public host name. Empty means only the bind host is trusted.
         trusted_hosts: Vec<String>,
         /// Directory holding `access-tokens.json` (named tokens minted by
         /// `pantheon token create`). Checked on every request so a revoke
@@ -611,8 +612,16 @@ pub mod http {
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .to_ascii_lowercase();
+            // An explicitly trusted host (PANTHEON_DASHBOARD_TRUSTED_HOSTS)
+            // also passes on a loopback bind: that is the tunnel/reverse-proxy
+            // case, where the public Host never equals 127.0.0.1. The list is
+            // operator-configured, so the request cannot vouch for itself.
             let bind_ok = host_part == bind_name
-                || (is_loopback_bind(&ctx.bind) && is_loopback_bind(&host_part));
+                || (is_loopback_bind(&ctx.bind) && is_loopback_bind(&host_part))
+                || ctx
+                    .trusted_hosts
+                    .iter()
+                    .any(|trusted| trusted == &host_part);
             if !bind_ok {
                 return Err(Response::forbidden(
                     "Host does not match the dashboard bind address",
@@ -1456,6 +1465,21 @@ pub mod http {
                 &bind_all_ctx(&["dashboard.local"]),
             );
             assert_eq!(status_of(&res), Some(403));
+        }
+
+        /// A loopback bind behind a tunnel sees the public Host, never
+        /// 127.0.0.1. An explicitly trusted host passes; anything else
+        /// still fails closed.
+        #[test]
+        fn loopback_bind_accepts_only_trusted_tunnel_host() {
+            let ctx = ctx().with_trusted_hosts(["tunnel.example.com"]);
+            let req = patch_req("tunnel.example.com", None);
+            assert!(check_auth(&req, AuthGroup::DashboardApi, &ctx).is_ok());
+            let req = patch_req("attacker.example.com", None);
+            assert_eq!(
+                status_of(&check_auth(&req, AuthGroup::DashboardApi, &ctx)),
+                Some(403)
+            );
         }
 
         #[test]

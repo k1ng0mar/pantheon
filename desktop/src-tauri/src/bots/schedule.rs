@@ -45,7 +45,11 @@ pub struct ScheduleInput {
 /// The local UTC offset in ms at `at`, from the operating system's time zone.
 pub(crate) fn local_offset_ms(at: i64) -> i64 {
     jiff::Timestamp::from_millisecond(at).map_or(0, |ts| {
-        i64::from(ts.to_zoned_datetime(jiff::tz::TimeZone::system()).offset().seconds()) * 1000
+        i64::from(
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .offset()
+                .seconds(),
+        ) * 1000
     })
 }
 
