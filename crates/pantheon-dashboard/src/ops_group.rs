@@ -63,6 +63,7 @@ pub mod approvals {
                     "id": approval_id(&run_id, &scope),
                     "run_id": run_id,
                     "run_title": title,
+                    "agent": ledger.run_agent(&run_id).ok().flatten(),
                     "run_created_ms": created_ms,
                     "call_id": call_id,
                     "tool": tool,
@@ -535,6 +536,7 @@ pub mod runs {
         updated_ms: i64,
         /// Human-readable last activity, e.g. "Mapping registrations".
         last_activity: Option<String>,
+        first_user: Option<String>,
     }
 
     fn rollup(entries: &[pantheon_storage::LedgerEntry]) -> Rollup {
@@ -590,7 +592,7 @@ pub mod runs {
                 Event::RunProgress { detail, .. } => Some(redact(detail)),
                 Event::RunStarted { .. } => Some("Session started".to_string()),
                 Event::RunCompleted { .. } => Some("Run completed".to_string()),
-                Event::RunFailed { code, .. } => Some(format!("Failed: {code}")),
+                Event::RunFailed { code, .. } => Some(human_failure(code)),
                 Event::RunCanceled { .. } => Some("Run canceled".to_string()),
                 Event::RunRecovered { .. } => Some("Run recovered".to_string()),
                 Event::TurnStarted { .. } => Some("Working...".to_string()),
@@ -605,6 +607,14 @@ pub mod runs {
             if activity.is_some() {
                 r.last_activity = activity;
             }
+            if r.first_user.is_none() {
+                if let Event::UserMessage { text, .. } = &e.event {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        r.first_user = Some(redact(t));
+                    }
+                }
+            }
         }
         r
     }
@@ -615,6 +625,46 @@ pub mod runs {
     struct RunFlags {
         pinned: bool,
         archived: bool,
+    }
+
+    /// Human words for a failure code; raw codes never reach lists.
+    fn human_failure(code: &str) -> String {
+        let words = match code {
+            "PROVIDER_EXHAUSTED" => "provider ran out of capacity",
+            "PROVIDER_ERROR" => "provider error",
+            "RATE_LIMITED" => "rate limited",
+            "AUTH" | "UNAUTHORIZED" => "sign-in failed",
+            "TIMEOUT" => "timed out",
+            "CANCELED" | "CANCELLED" => "canceled",
+            _ => "",
+        };
+        if words.is_empty() {
+            "Failed".to_string()
+        } else {
+            format!("Failed: {words}")
+        }
+    }
+
+    /// Readable title: stored title unless it is a placeholder id,
+    /// else the first user message, else a plain name.
+    fn readable_title(run_id: &str, title: Option<&str>, r: &Rollup) -> String {
+        let t = title.unwrap_or("").trim();
+        let placeholder =
+            t.is_empty() || t.starts_with("session_") || t.starts_with("sw_") || t == run_id;
+        if !placeholder {
+            return t.to_string();
+        }
+        if let Some(first) = &r.first_user {
+            let line = first.lines().next().unwrap_or("").trim();
+            if !line.is_empty() {
+                return line.chars().take(60).collect();
+            }
+        }
+        if run_id.starts_with("sw_") || t.starts_with("sw_") {
+            "Team session".to_string()
+        } else {
+            "New session".to_string()
+        }
     }
 
     fn run_json(
@@ -630,7 +680,7 @@ pub mod runs {
             "id": run_id,
             "status": status,
             "created_ms": created_ms,
-            "title": title.unwrap_or(""),
+            "title": readable_title(run_id, title, r),
             "is_home": run_id == HOME_SESSION_ID,
             "model": r.model,
             "provider": r.provider,
@@ -701,6 +751,7 @@ pub mod runs {
         let limit = query_usize(&req.query, "limit", 100).min(1000);
         let q = req.query.get("q").map(|s| s.to_lowercase());
         let status_filter = req.query.get("status").cloned();
+        let agent_filter = req.query.get("agent").cloned();
         // Archived runs are hidden from the list by default; `?include_archived=1`
         // brings them back (the dashboard restores or prunes them from there).
         let include_archived = req.query.get("include_archived").map(String::as_str) == Some("1");
@@ -722,7 +773,7 @@ pub mod runs {
         for (id, status, created_ms, title, project, pinned, archived) in rows {
             let entries = ledger.replay(&id).unwrap_or_default();
             let r = rollup(&entries);
-            out.push(run_json(
+            let mut v = run_json(
                 &id,
                 &status,
                 created_ms,
@@ -730,7 +781,22 @@ pub mod runs {
                 &r,
                 project.as_deref(),
                 RunFlags { pinned, archived },
-            ));
+            );
+            let agent = ledger.run_agent(&id).ok().flatten();
+            if let Some(want) = &agent_filter {
+                let inside = if want == "__default__" {
+                    agent.is_none()
+                } else {
+                    agent.as_deref() == Some(want.as_str())
+                };
+                if !inside {
+                    continue;
+                }
+            }
+            v["agent"] = agent
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null);
+            out.push(v);
             if out.len() >= limit {
                 break;
             }
