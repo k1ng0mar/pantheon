@@ -8,7 +8,7 @@ pub mod approvals {
     //! and logs (audit C7). `decide` resolves the hash server-side
     //! against pending scopes (a legacy exact scope still resolves).
 
-    use crate::{conflict, err_json, json_ok, spawn_pantheon, App};
+    use crate::{bad_json, conflict, err_json, json_ok, spawn_pantheon, App};
     use pantheon_api::logging::redact;
     use pantheon_gateway::http::{Request, Response};
     use pantheon_runtime::Supervisor;
@@ -67,6 +67,10 @@ pub mod approvals {
                     "call_id": call_id,
                     "tool": tool,
                     "args": redact(args),
+                    // Editable only when the shown args are the real
+                    // bytes; editing from redacted text could execute
+                    // a placeholder.
+                    "editable": redact(args) == args,
                     // Only the tiers this surface can actually record:
                     // `session` lives in the driving session's memory,
                     // which a dashboard process cannot reach, so offering
@@ -229,6 +233,123 @@ pub mod approvals {
             "run_id": run_id,
             "granted": granted,
         }))
+    }
+
+    /// `POST /api/approvals/:id/edit`: replace a parked call's
+    /// arguments before deciding. Gate-safe: the edited args are
+    /// canonicalised and re-classified here, refused outright when
+    /// policy denies/forbids any required capability, and resume
+    /// re-gates the edited bytes before executing. Editing does not
+    /// grant; the approval stays parked on the new scope.
+    pub fn edit(app: &App, id: &str, req: &Request) -> Response {
+        let body: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return bad_json("body must be JSON with an args object"),
+        };
+        let raw_args = match body.get("args") {
+            Some(serde_json::Value::Object(_)) => {
+                serde_json::to_string(body.get("args").unwrap()).unwrap()
+            }
+            Some(serde_json::Value::String(s)) => s.clone(),
+            _ => return bad_json("args must be a JSON object"),
+        };
+        if raw_args.len() > 64 * 1024 {
+            return err_json(413, "ARGS_TOO_LARGE", "edited arguments exceed 64 KiB");
+        }
+        match serde_json::from_str::<serde_json::Value>(&raw_args) {
+            Ok(serde_json::Value::Object(_)) => {}
+            _ => return bad_json("args must be a JSON object"),
+        }
+        let ledger = match Ledger::open(&app.data_dir.join("ledger.db")) {
+            Ok(l) => l,
+            Err(e) => return err_json(500, "LEDGER", &format!("open ledger: {e}")),
+        };
+        let supervisor = match Supervisor::open(app.data_dir.clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(500, "SUPERVISOR", &format!("open supervisor: {e}")),
+        };
+        let mut found: Option<(String, String)> = None;
+        for (run, status, ..) in ledger.list_runs(10_000).unwrap_or_default() {
+            if status != "awaiting_approval" {
+                continue;
+            }
+            if let Some(scope) = supervisor
+                .pending_approvals(&run)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|s| s == id || approval_id(&run, s) == id)
+            {
+                found = Some((run, scope));
+                break;
+            }
+        }
+        let (run_id, scope) = match found {
+            Some(pair) => pair,
+            None => return err_json(404, "NOT_FOUND", "no pending approval with that id"),
+        };
+        let (_call_id, tool, old_args) = split_scope(&scope);
+        if redact(old_args) != old_args {
+            return conflict(
+                "APPROVAL_NOT_EDITABLE",
+                "arguments contain redacted secrets and cannot be edited safely",
+            );
+        }
+        // Classify the edited call exactly as resume will. Fail
+        // closed: no classification session, no edit.
+        let session = match crate::session_factory::open_maintenance_session(&app.data_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                return err_json(
+                    500,
+                    "CLASSIFY",
+                    &format!("cannot classify edited call: {e}"),
+                )
+            }
+        };
+        let (reg, _counts) = session.build_tool_registry();
+        if reg.get(tool).is_none() {
+            return conflict(
+                "APPROVAL_NOT_EDITABLE",
+                &format!("tool {tool} is not registered; edited call cannot be classified"),
+            );
+        }
+        let canonical = reg.canonical_args(tool, &raw_args);
+        let caps = reg.required_capabilities(tool, &canonical);
+        let policy = session.policy_snapshot_caps();
+        for cap in &caps {
+            let decision = policy.check(cap);
+            if matches!(
+                decision,
+                pantheon_api::capability::Decision::Deny
+                    | pantheon_api::capability::Decision::Forbidden
+            ) {
+                return conflict(
+                    "APPROVAL_EDIT_DENIED",
+                    &format!(
+                        "edited call requires {cap:?}, which policy {}",
+                        decision.as_str()
+                    ),
+                );
+            }
+        }
+        match supervisor.edit_approval(&run_id, &scope, &canonical) {
+            Ok(new_scope) => json_ok(serde_json::json!({
+                "ok": true,
+                "id": approval_id(&run_id, &new_scope),
+                "run_id": run_id,
+                "tool": tool,
+                "args": redact(&canonical),
+                "capabilities": caps.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+            })),
+            Err(e) if e.code == "RT_APPROVAL_EXPIRED" => conflict(
+                "APPROVAL_EXPIRED",
+                "approval expired; send a new message to have the agent request approval again",
+            ),
+            Err(e) if e.code == "RT_APPROVAL_UNCHANGED" => {
+                conflict("APPROVAL_UNCHANGED", "edited arguments are unchanged")
+            }
+            Err(e) => err_json(500, "EDIT", &format!("record edit: {e}")),
+        }
     }
 
     /// Opaque id for one stored "always" entry (args stay server-side).
@@ -792,6 +913,18 @@ pub mod runs {
         // pair and shouldn't need a second lookup to find.
         if let Some(id) = &m.tool_call_id {
             item["duration_ms"] = serde_json::json!(tool_duration_ms(id, tool_starts, tool_ends));
+        }
+        // Provenance the ledger already stamps: source/origin and
+        // trust tier, so clients can flag suspicious (untrusted)
+        // output instead of presenting it clean.
+        if let Some(p) = &m.provenance {
+            item["provenance"] = serde_json::json!({
+                "source": p.source,
+                "origin": p.source,
+                "trust": p.trust.as_str(),
+                "origin_seq": p.origin_seq,
+                "suspicious": p.trust == pantheon_api::provenance::TrustTier::Untrusted,
+            });
         }
         item
     }
@@ -1973,6 +2106,75 @@ pub mod runs {
             Err(e) if e.code == "RT_TERMINAL" => conflict("RT_TERMINAL", &format!("{e}")),
             Err(e) if e.code == "RT_NO_RUN" => err_json(404, "NOT_FOUND", "unknown run"),
             Err(e) => err_json(500, "RUNTIME", &format!("cancel: {e}")),
+        }
+    }
+
+    /// `POST /api/runs/:id/pause`: cooperative pause. A turn in
+    /// flight parks at its next boundary (`status` stays `running`
+    /// with `pause_requested` until then); an idle run parks now.
+    pub fn pause_run(app: &App, run_id: &str) -> Response {
+        if let Err(r) = known_run(app, run_id) {
+            return r;
+        }
+        let sup = match Supervisor::open(app.data_dir.clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(500, "RUNTIME", &format!("open runtime: {e}")),
+        };
+        match sup.pause_run(run_id) {
+            Ok(status) => json_ok(serde_json::json!({
+                "ok": true,
+                "status": status,
+                "pause_requested": true,
+            })),
+            Err(e) if e.code == "RT_TERMINAL" => conflict("RT_TERMINAL", &format!("{e}")),
+            Err(e) if e.code == "RT_NO_RUN" => err_json(404, "NOT_FOUND", "unknown run"),
+            Err(e) => err_json(500, "RUNTIME", &format!("pause: {e}")),
+        }
+    }
+
+    /// `POST /api/runs/:id/resume`: clear the pause and, when the run
+    /// was actually parked, spawn the resume turn the same way an
+    /// approval decision does.
+    pub fn resume_run(app: &App, run_id: &str) -> Response {
+        if let Err(r) = known_run(app, run_id) {
+            return r;
+        }
+        let sup = match Supervisor::open(app.data_dir.clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(500, "RUNTIME", &format!("open runtime: {e}")),
+        };
+        match sup.resume_run(run_id) {
+            Ok(was_paused) => {
+                if was_paused {
+                    let send_lock = app.send_guard(run_id);
+                    let _send_guard = send_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !sup.has_active_lease(run_id).unwrap_or(false) {
+                        let mode = sup
+                            .ledger_run_mode(run_id)
+                            .unwrap_or_else(|_| DEFAULT_RUN_MODE.to_string());
+                        if let Err(e) = crate::spawn_pantheon(&[
+                            "run",
+                            "--taskID",
+                            run_id,
+                            "--resume",
+                            "--deliver",
+                            "session",
+                            "--mode",
+                            mode.as_str(),
+                        ]) {
+                            return err_json(
+                                500,
+                                "SPAWN",
+                                &format!("run resumed but turn failed to start: {e}"),
+                            );
+                        }
+                    }
+                }
+                json_ok(serde_json::json!({"ok": true, "status": "running"}))
+            }
+            Err(e) if e.code == "RT_NOT_PAUSED" => conflict("RT_NOT_PAUSED", &format!("{e}")),
+            Err(e) if e.code == "RT_NO_RUN" => err_json(404, "NOT_FOUND", "unknown run"),
+            Err(e) => err_json(500, "RUNTIME", &format!("resume: {e}")),
         }
     }
 

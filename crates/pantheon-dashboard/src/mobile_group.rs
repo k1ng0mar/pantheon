@@ -857,6 +857,33 @@ pub fn checkpoint_revert_file(app: &App, id: &str, req: &Request) -> Response {
     }
 }
 
+/// `GET /api/checkpoints/:id/diff?path=`: unified diff of one file's
+/// checkpoint pre-image against the file as it stands now.
+pub fn checkpoint_diff(app: &App, id: &str, req: &Request) -> Response {
+    let Some(path) = req.query.get("path").filter(|p| !p.is_empty()) else {
+        return bad_json("diff needs a path query parameter");
+    };
+    let writer = match pantheon_exec::safewrite::SafeWriter::new(safewrite_dir(app)) {
+        Ok(w) => w,
+        Err(e) => return err_json(500, "SAFEWRITE", &format!("open checkpoints: {e}")),
+    };
+    match writer.checkpoint_file_diff(id, Path::new(path)) {
+        Ok(d) => json_ok(serde_json::json!({
+            "id": id,
+            "path": d.path.display().to_string(),
+            "existed": d.existed,
+            "current_exists": d.current_exists,
+            "binary": d.binary,
+            "truncated": d.truncated,
+            "diff": d.diff,
+        })),
+        Err(e) if e.code == "SAFE_NO_CHECKPOINT_FILE" || e.code == "SAFE_NO_CHECKPOINT" => {
+            err_json(404, "NOT_FOUND", &e.cause)
+        }
+        Err(e) => conflict(&e.code, &e.cause),
+    }
+}
+
 pub fn checkpoint_keep_file(app: &App, id: &str, req: &Request) -> Response {
     let body = match body_json(req) {
         Ok(b) => b,

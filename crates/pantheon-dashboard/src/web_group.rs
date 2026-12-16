@@ -21,6 +21,9 @@ pub mod browser {
     //!   action into the session. Actions: `tap` (`x`, `y` CSS px), `type`
     //!   (`text` into the focused element), `scroll` (`dx`, `dy`), `press`
     //!   (`key`), `navigate` (`url`), `back`, `forward`, `reload`.
+    //! * `POST /api/browser/stop` → `{session?}`; tears the session
+    //!   down server-side (`stop_daemon`), unlike disconnecting a
+    //!   stream, which only closes the view.
     //!
     //! WS instead of MJPEG/SSE because the transport already has the WS takeover
     //! primitive (used by live voice), tungstenite frames binary PNGs w/ no
@@ -463,6 +466,34 @@ pub mod browser {
                 "result": result,
             })),
             Err(e) => err_json(502, "BROWSER_INPUT", &e.to_string()),
+        }
+    }
+
+    /// `POST /api/browser/stop` - stop the browser agent's session
+    /// server-side. Body is optional: `{session?}`.
+    pub fn stop(app: &App, req: &Request) -> Response {
+        let body = serde_json::from_slice::<serde_json::Value>(&req.body)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let backend = match backend_for(app) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let session = session_name(body.get("session").and_then(|v| v.as_str()));
+        match backend.stop_daemon(&session) {
+            Ok(()) => {
+                record_takeover_activity(
+                    app,
+                    &session,
+                    "stop",
+                    "browser session stopped".to_string(),
+                );
+                json_ok(serde_json::json!({
+                    "ok": true,
+                    "stopped": true,
+                    "session": session,
+                }))
+            }
+            Err(e) => err_json(502, "BROWSER_STOP", &e.to_string()),
         }
     }
 

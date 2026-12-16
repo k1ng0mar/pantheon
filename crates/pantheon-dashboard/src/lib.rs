@@ -455,6 +455,8 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "runs", id, "pin-message", "") => runs::pin_message(app, req, id),
         ("POST", "runs", id, "clear-context", "") => runs::clear_context(app, id),
         ("POST", "runs", id, "cancel", "") => runs::cancel_run(app, id),
+        ("POST", "runs", id, "pause", "") => runs::pause_run(app, id),
+        ("POST", "runs", id, "resume", "") => runs::resume_run(app, id),
         ("POST", "runs", id, "kill", "") => runs::kill_run(app, id),
         ("DELETE", "runs", id, "queue", idx) if !idx.is_empty() => {
             runs::delete_queue_item(app, id, idx)
@@ -534,6 +536,7 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "approvals", "always", "revoke", "") => approvals::revoke_always(app, req),
         ("POST", "approvals", id, "grant", "") => approvals::decide(app, id, true, req),
         ("POST", "approvals", id, "deny", "") => approvals::decide(app, id, false, req),
+        ("POST", "approvals", id, "edit", "") => approvals::edit(app, id, req),
         // Schedule
         ("GET", "schedule", "jobs", "", "") => schedule::list_jobs(app),
         ("POST", "schedule", "jobs", "", "") => schedule::create_job(app, req),
@@ -580,6 +583,7 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("GET", "browser", "status", "", "") => browser::status(app, req),
         ("GET", "browser", "stream", "", "") => browser::stream(app, req),
         ("POST", "browser", "input", "", "") => browser::input(app, req),
+        ("POST", "browser", "stop", "", "") => browser::stop(app, req),
         // Bot Screen: desktop watch + takeover
         ("GET", "desktop", "status", "", "") => desktop::status(app, req),
         ("GET", "desktop", "stream", "", "") => desktop::stream(app, req),
@@ -681,6 +685,7 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "checkpoints", id, "keep-file", "") => {
             mobile_group::checkpoint_keep_file(app, id, req)
         }
+        ("GET", "checkpoints", id, "diff", "") => mobile_group::checkpoint_diff(app, id, req),
         _ => err_json(404, "not_found", "unknown api route"),
     }
 }

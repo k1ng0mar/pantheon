@@ -5007,6 +5007,147 @@ pub mod safewrite {
         pub chain_hash: String,
         pub files: Vec<CheckpointFile>,
     }
+    /// One file's diff: checkpoint pre-image against the file as it
+    /// stands now. Binary and truncated states are explicit, never
+    /// a fabricated text diff.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CheckpointDiff {
+        pub path: PathBuf,
+        pub existed: bool,
+        pub current_exists: bool,
+        pub binary: bool,
+        pub truncated: bool,
+        pub diff: String,
+    }
+
+    /// Unified diff of two texts, 3 context lines. Empty when
+    /// unchanged. Returns `(diff, truncated)`; oversized inputs and
+    /// bodies past the line cap say so instead of pretending.
+    fn unified_diff_text(old: &str, new: &str) -> (String, bool) {
+        if old == new {
+            return (String::new(), false);
+        }
+        let a: Vec<&str> = old.lines().collect();
+        let b: Vec<&str> = new.lines().collect();
+        if (a.len() + 1) * (b.len() + 1) > 4_000_000 {
+            return (
+                format!(
+                    "--- checkpoint\n+++ current\n@@ diff too large to render ({} -> {} lines) @@\n",
+                    a.len(),
+                    b.len()
+                ),
+                true,
+            );
+        }
+        // LCS lengths.
+        let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i][j] = if a[i] == b[j] {
+                    lcs[i + 1][j + 1] + 1
+                } else {
+                    lcs[i + 1][j].max(lcs[i][j + 1])
+                };
+            }
+        }
+        #[derive(PartialEq)]
+        enum Op<'x> {
+            Eq(&'x str),
+            Del(&'x str),
+            Add(&'x str),
+        }
+        let mut ops = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                ops.push(Op::Eq(a[i]));
+                i += 1;
+                j += 1;
+            } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+                ops.push(Op::Del(a[i]));
+                i += 1;
+            } else {
+                ops.push(Op::Add(b[j]));
+                j += 1;
+            }
+        }
+        while i < a.len() {
+            ops.push(Op::Del(a[i]));
+            i += 1;
+        }
+        while j < b.len() {
+            ops.push(Op::Add(b[j]));
+            j += 1;
+        }
+        // Hunks: changed ops with 3 context lines either side.
+        const CTX: usize = 3;
+        const MAX_BODY: usize = 400;
+        let mut out = String::from("--- checkpoint\n+++ current\n");
+        let mut body_lines = 0usize;
+        let mut idx = 0usize;
+        let mut truncated = false;
+        while idx < ops.len() {
+            let Some(first) = (idx..ops.len()).find(|&k| !matches!(ops[k], Op::Eq(_))) else {
+                break;
+            };
+            let start = first.saturating_sub(CTX);
+            let mut end = first;
+            let mut last_change = first;
+            while end < ops.len() {
+                if !matches!(ops[end], Op::Eq(_)) {
+                    last_change = end;
+                }
+                if end - last_change > CTX * 2 {
+                    break;
+                }
+                end += 1;
+            }
+            let end = (last_change + CTX + 1).min(ops.len());
+            let old_start = ops[..start]
+                .iter()
+                .filter(|o| !matches!(o, Op::Add(_)))
+                .count()
+                + 1;
+            let new_start = ops[..start]
+                .iter()
+                .filter(|o| !matches!(o, Op::Del(_)))
+                .count()
+                + 1;
+            let old_len = ops[start..end]
+                .iter()
+                .filter(|o| !matches!(o, Op::Add(_)))
+                .count();
+            let new_len = ops[start..end]
+                .iter()
+                .filter(|o| !matches!(o, Op::Del(_)))
+                .count();
+            out.push_str(&format!(
+                "@@ -{old_start},{old_len} +{new_start},{new_len} @@\n"
+            ));
+            for op in &ops[start..end] {
+                if body_lines >= MAX_BODY {
+                    truncated = true;
+                    break;
+                }
+                let (sign, line) = match op {
+                    Op::Eq(s) => (' ', s),
+                    Op::Del(s) => ('-', s),
+                    Op::Add(s) => ('+', s),
+                };
+                out.push(sign);
+                out.push_str(line);
+                out.push('\n');
+                body_lines += 1;
+            }
+            if truncated {
+                out.push_str("@@ diff truncated @@\n");
+                break;
+            }
+            idx = end;
+        }
+        (out, truncated)
+    }
+
     /// Staged batch manifest: proposed blobs + staleness baselines.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct StagedBatch {
@@ -5564,6 +5705,62 @@ pub mod safewrite {
         /// checkpoint's files as they are. Same divergence guard as the
         /// whole-checkpoint restore, applied to that one file. This is the
         /// per-file review surface: keep the files you like, revert one.
+        /// Diff one checkpoint file's pre-image against the file as
+        /// it stands now.
+        pub fn checkpoint_file_diff(
+            &self,
+            id: &str,
+            path: &Path,
+        ) -> Result<CheckpointDiff, PantheonError> {
+            let cp = self.read_manifest(id)?;
+            let f = cp.files.iter().find(|f| f.path == path).ok_or_else(|| {
+                serr(
+                    "SAFE_NO_CHECKPOINT_FILE",
+                    format!("checkpoint {id} holds no file {}", path.display()),
+                )
+            })?;
+            let before = if f.existed {
+                self.resolve_blob(id, f)?
+            } else {
+                Vec::new()
+            };
+            let (current, current_exists) = match std::fs::read(path) {
+                Ok(bytes) => (bytes, true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+                Err(e) => {
+                    return Err(serr(
+                        "SAFE_READ",
+                        format!("read {}: {e}", path.display()),
+                    ))
+                }
+            };
+            let binary = [&before, &current]
+                .iter()
+                .any(|bytes| bytes.iter().take(8192).any(|&byte| byte == 0));
+            if binary {
+                return Ok(CheckpointDiff {
+                    path: path.to_path_buf(),
+                    existed: f.existed,
+                    current_exists,
+                    binary: true,
+                    truncated: false,
+                    diff: String::new(),
+                });
+            }
+            let (diff, truncated) = unified_diff_text(
+                &String::from_utf8_lossy(&before),
+                &String::from_utf8_lossy(&current),
+            );
+            Ok(CheckpointDiff {
+                path: path.to_path_buf(),
+                existed: f.existed,
+                current_exists,
+                binary: false,
+                truncated,
+                diff,
+            })
+        }
+
         pub fn restore_checkpoint_file(
             &self,
             id: &str,
