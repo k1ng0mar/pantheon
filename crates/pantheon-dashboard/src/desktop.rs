@@ -434,7 +434,19 @@ pub fn approve(app: &App, req: &Request) -> Response {
 /// Strip `mcp_<server>_*` back to raw tool names. Screenshot is mandatory;
 /// the rest are optional and checked per action.
 fn resolve_tools(names: &[String], server: &str) -> Result<DesktopTools, String> {
-    let prefix = format!("mcp_{server}_");
+    // Projection sanitizes the server segment (cua-driver projects as
+    // mcp_cua_driver_*), so match that spelling, not the raw name.
+    let san_server: String = server
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let prefix = format!("mcp_{san_server}_");
     let bare: Vec<&str> = names
         .iter()
         .filter_map(|n| n.strip_prefix(&prefix))
@@ -1320,7 +1332,7 @@ mod tests {
 
     #[test]
     fn resolve_tools_requires_screenshot() {
-        let names = vec!["mcp_cua-driver_click".to_string()];
+        let names = vec!["mcp_cua_driver_click".to_string()];
         let err = resolve_tools(&names, "cua-driver").expect_err("no screenshot tool");
         assert!(err.contains("no screenshot tool"), "{err}");
     }
@@ -1328,9 +1340,9 @@ mod tests {
     #[test]
     fn resolve_tools_picks_bare_and_computer_names() {
         let names = vec![
-            "mcp_cua-driver_screenshot".to_string(),
-            "mcp_cua-driver_computer_click".to_string(),
-            "mcp_cua-driver_type_text".to_string(),
+            "mcp_cua_driver_screenshot".to_string(),
+            "mcp_cua_driver_computer_click".to_string(),
+            "mcp_cua_driver_type_text".to_string(),
         ];
         let tools = resolve_tools(&names, "cua-driver").expect("resolve");
         assert_eq!(tools.screenshot, "screenshot");
