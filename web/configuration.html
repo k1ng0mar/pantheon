@@ -476,6 +476,27 @@ timeout_secs  = &quot;300&quot;
 <p class="my-3 leading-relaxed">Check status with <code>/voice</code> in the TUI. There is no microphone capture or</p>
 <p class="my-3 leading-relaxed">speaker playback in the TUI - these backends move bytes for callers that</p>
 <p class="my-3 leading-relaxed">already have audio (files, other surfaces), they don&#x27;t record or play it.</p>
+<h2 id="push-notifications" class="text-xl font-bold tracking-tight mt-10 mb-3">Push notifications</h2>
+<p class="my-3 leading-relaxed">Registered phones (<code>/api/devices</code>) receive pushes through FCM or APNs</p>
+<p class="my-3 leading-relaxed">once credentials exist. Secrets are named, never inlined: each</p>
+<p class="my-3 leading-relaxed"><code>*_env</code> names a variable read from the process env or</p>
+<p class="my-3 leading-relaxed"><code>&lt;data_dir&gt;/.env</code>, holding the material itself or a path to the file.</p>
+<pre><code>
+[push]
+# fcm_service_account_env = &quot;PANTHEON_FCM_SERVICE_ACCOUNT&quot; # service-account JSON (one line) or path to it
+# apns_key_env = &quot;PANTHEON_APNS_KEY&quot;                       # .p8 PEM (\n-escaped) or path to it
+# apns_key_id = &quot;ABC123DEFG&quot;
+# apns_team_id = &quot;TEAM123456&quot;
+# apns_topic = &quot;dev.pantheon.app&quot;                          # iOS bundle id
+# apns_sandbox = false                                     # true for development builds
+</code></pre>
+<p class="my-3 leading-relaxed">Without credentials, or for a device registered with a local install</p>
+<p class="my-3 leading-relaxed">id instead of a push token, delivery stays <code>registered_only</code> and</p>
+<p class="my-3 leading-relaxed"><code>GET /api/push/status</code> names what is missing. <code>POST /api/push/send</code></p>
+<p class="my-3 leading-relaxed">dispatches and reports each device&#x27;s real outcome.</p>
+<p class="my-3 leading-relaxed">Device-sharing retention (<code>30_days</code>, <code>90_days</code>, <code>session_only</code>,</p>
+<p class="my-3 leading-relaxed"><code>until_deleted</code>) is enforced by the daily retention pass;</p>
+<p class="my-3 leading-relaxed"><code>session_only</code> expires a day after receipt.</p>
 <h2 id="gateway" class="text-xl font-bold tracking-tight mt-10 mb-3">Gateway</h2>
 <p class="my-3 leading-relaxed">Chat app tokens live in <code>&lt;data_dir&gt;/.env</code>, never in this file: <code>PANTHEON_DISCORD_TOKEN</code>, <code>PANTHEON_TELEGRAM_BOT_TOKEN</code>, plus the required <code>PANTHEON_GATEWAY_ALLOW</code> (who may talk to it). See <a href="channels.html">Channels</a>.</p>
 <h2 id="web-access" class="text-xl font-bold tracking-tight mt-10 mb-3">Web access</h2>
