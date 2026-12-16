@@ -789,17 +789,17 @@ pub mod config {
             }
         }
         for spec in pantheon_api::defaults::REGISTRY {
-            let entry = known.entry(spec.key.to_string()).or_insert_with(|| {
-                let parsed: Value = toml::from_str(&format!("v = {}", spec.built_in))
-                    .ok()
-                    .and_then(|d: Value| d.get("v").cloned())
-                    .unwrap_or_else(|| Value::String(spec.built_in.to_string()));
-                (
-                    type_of(&parsed).to_string(),
-                    serde_json::to_value(&parsed).unwrap_or(serde_json::Value::Null),
-                    None,
-                )
-            });
+            // Registry default wins over the typed struct's zero value
+            // (server.port deserializes to 0; the real default is 18789).
+            let parsed: Value = toml::from_str(&format!("v = {}", spec.built_in))
+                .ok()
+                .and_then(|d: Value| d.get("v").cloned())
+                .unwrap_or_else(|| Value::String(spec.built_in.to_string()));
+            let entry = known
+                .entry(spec.key.to_string())
+                .or_insert_with(|| (type_of(&parsed).to_string(), serde_json::Value::Null, None));
+            entry.0 = type_of(&parsed).to_string();
+            entry.1 = serde_json::to_value(&parsed).unwrap_or(serde_json::Value::Null);
             entry.2 = Some(spec.description.to_string());
         }
         let mut current = BTreeMap::new();
