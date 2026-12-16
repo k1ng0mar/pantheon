@@ -2010,6 +2010,15 @@ pub mod models {
             out.push(serde_json::json!({
                 "id": row.meta.id,
                 "label": row.meta.label,
+                "base_url": row.meta.base_url,
+                "api_mode": match row.meta.api_mode {
+                    pantheon_providers::catalog::ApiMode::OpenAi => "openai",
+                    pantheon_providers::catalog::ApiMode::Anthropic => "anthropic",
+                    pantheon_providers::catalog::ApiMode::Gemini => "gemini",
+                },
+                "recommended": row.meta.recommended,
+                "prominent": row.meta.prominent,
+                "tag": row.meta.tag,
                 "key_env": row.key_env,
                 "has_key": row.key_count > 0,
                 "key_count": row.key_count,
