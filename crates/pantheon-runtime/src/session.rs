@@ -8464,10 +8464,8 @@ Extracted:
                     }
                     let mut parts = new_scope.splitn(3, ':');
                     if let (Some(call_id), Some(_tool)) = (parts.next(), parts.next()) {
-                        edited_args.insert(
-                            call_id.to_string(),
-                            parts.next().unwrap_or("").to_string(),
-                        );
+                        edited_args
+                            .insert(call_id.to_string(), parts.next().unwrap_or("").to_string());
                     }
                 }
                 _ => {}

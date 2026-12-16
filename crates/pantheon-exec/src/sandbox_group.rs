@@ -5727,12 +5727,7 @@ pub mod safewrite {
             let (current, current_exists) = match std::fs::read(path) {
                 Ok(bytes) => (bytes, true),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
-                Err(e) => {
-                    return Err(serr(
-                        "SAFE_READ",
-                        format!("read {}: {e}", path.display()),
-                    ))
-                }
+                Err(e) => return Err(serr("SAFE_READ", format!("read {}: {e}", path.display()))),
             };
             let binary = [&before, &current]
                 .iter()
@@ -6023,6 +6018,27 @@ pub mod safewrite {
                 .unwrap()
                 .collect();
             assert_eq!(objects.len(), 1);
+        }
+
+        #[test]
+        fn checkpoint_diff_shows_pre_image_against_current() {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("a.txt");
+            std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+            let w = writer(tmp.path());
+            let cp = w.checkpoint(std::slice::from_ref(&file), 1).unwrap();
+            let d = w.checkpoint_file_diff(&cp.id, &file).unwrap();
+            assert!(d.diff.is_empty() && !d.binary && d.existed && d.current_exists);
+            std::fs::write(&file, "one\nTWO\nthree\nfour\n").unwrap();
+            let d = w.checkpoint_file_diff(&cp.id, &file).unwrap();
+            assert!(d.diff.contains("-two"), "{}", d.diff);
+            assert!(d.diff.contains("+TWO"), "{}", d.diff);
+            assert!(d.diff.contains("+four"), "{}", d.diff);
+            assert!(d.diff.contains("@@"), "{}", d.diff);
+            let err = w
+                .checkpoint_file_diff(&cp.id, &tmp.path().join("nope.txt"))
+                .unwrap_err();
+            assert_eq!(err.code, "SAFE_NO_CHECKPOINT_FILE");
         }
 
         #[test]

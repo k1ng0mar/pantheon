@@ -2857,6 +2857,52 @@ mod fork_tests {
     }
 
     #[test]
+    fn edit_approval_moves_the_pending_scope_to_the_edited_bytes() {
+        let (sup, _dir) = fork_supervisor();
+        let run = new_run_id();
+        sup.start_run(&run).unwrap();
+        let scope = r#"call-1:shell:{"cmd":"rm -rf /tmp/x"}"#;
+        sup.emit(Event::ApprovalRequested {
+            run_id: run.clone(),
+            scope: scope.into(),
+        })
+        .unwrap();
+        let new_scope = sup
+            .edit_approval(&run, scope, r#"{"cmd":"ls /tmp/x"}"#)
+            .unwrap();
+        assert_eq!(new_scope, r#"call-1:shell:{"cmd":"ls /tmp/x"}"#);
+        assert_eq!(
+            sup.pending_approvals(&run).unwrap(),
+            vec![new_scope.clone()]
+        );
+        assert_eq!(
+            sup.ledger_status(&run).unwrap().as_deref(),
+            Some("awaiting_approval"),
+            "editing does not decide; the run stays parked"
+        );
+        assert!(sup.grant(&run, scope).is_err());
+        sup.grant(&run, &new_scope).unwrap();
+        assert_eq!(sup.ledger_status(&run).unwrap().as_deref(), Some("running"));
+        assert!(sup.pending_approvals(&run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pause_and_resume_round_trip_through_the_ledger() {
+        let (sup, _dir) = fork_supervisor();
+        let run = new_run_id();
+        sup.start_run(&run).unwrap();
+        assert_eq!(sup.pause_run(&run).unwrap(), "paused");
+        assert_eq!(sup.ledger_status(&run).unwrap().as_deref(), Some("paused"));
+        assert!(sup.pause_intent(&run).unwrap());
+        assert_eq!(sup.pause_run(&run).unwrap(), "paused");
+        assert!(sup.resume_run(&run).unwrap());
+        assert_eq!(sup.ledger_status(&run).unwrap().as_deref(), Some("running"));
+        assert!(!sup.pause_intent(&run).unwrap());
+        assert_eq!(sup.resume_run(&run).unwrap_err().code, "RT_NOT_PAUSED");
+        assert_eq!(sup.pause_run("nope").unwrap_err().code, "RT_NO_RUN");
+    }
+
+    #[test]
     fn ungated_fork_grant_and_cancel_are_unaffected() {
         let (sup, _dir) = fork_supervisor();
         let src = forkable_run(&sup);
