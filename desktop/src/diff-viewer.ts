@@ -204,7 +204,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
     try {
       const { FileDiff: Renderer, parsePatchFiles, preloadHighlighter, getFiletypeFromFileName } = await import('@pierre/diffs');
       if (disposed) return;
-      files = parsePatchFiles(input.patch, undefined, true).flatMap(patch => patch.files);
+      files = parsePatchFiles(input.patch, { throwOnError: true }).flatMap(patch => patch.files);
       if (!files.length) { showFallback('No line changes in this patch.'); return; }
       if (files.length > MAX_FILES) { showFallback('Large diff — showing a limited plain text preview.'); return; }
       // Load only the two matching themes and languages present in this patch.

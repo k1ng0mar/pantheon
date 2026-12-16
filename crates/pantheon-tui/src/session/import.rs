@@ -637,7 +637,7 @@ pub fn stamp(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .ok()
         .map(|ts| {
-            ts.to_zoned(jiff::tz::TimeZone::system())
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         })

@@ -217,7 +217,7 @@ fn civil_today() -> String {
 fn civil_days_before(today: &str, days: i64) -> String {
     let parsed = jiff::civil::Date::strptime("%Y-%m-%d", today).unwrap_or_else(|_| {
         jiff::Timestamp::now()
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .date()
     });
     parsed

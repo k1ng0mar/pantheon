@@ -198,7 +198,7 @@ pub fn time_ms(id: &str) -> Option<i64> {
     if p.stamp.len() == 14 {
         return jiff::civil::DateTime::strptime("%Y%m%d%H%M%S", p.stamp)
             .ok()
-            .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC).ok())
+            .and_then(|d| d.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok())
             .map(|z| z.timestamp().as_millisecond());
     }
     p.stamp.parse::<i64>().ok()

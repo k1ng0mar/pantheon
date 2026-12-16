@@ -26,7 +26,7 @@ fn utc() -> TimeZone {
 fn lagos_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
     jiff::civil::date(y as i16, mo as i8, d as i8)
         .at(h as i8, mi as i8, 0, 0)
-        .to_zoned(lagos())
+        .to_zoned_datetime(lagos())
         .unwrap()
         .timestamp()
         .as_millisecond()
@@ -61,7 +61,7 @@ fn gap_below_threshold_stays_silent() {
     // legitimately fires for a 1h gap. Deterministic by construction.
     let now = jiff::civil::date(2026, 9, 29)
         .at(12, 0, 0, 0)
-        .to_zoned(utc())
+        .to_zoned_datetime(utc())
         .unwrap()
         .timestamp()
         .as_millisecond();

@@ -475,7 +475,7 @@ async function cleanCustom(html: string): Promise<DocumentFragment> {
     // The view's declarative layer lives in data-ui-* attributes; allow those through
     // DOMPurify, then drop every other data-* attribute below.
     ALLOW_DATA_ATTR: true, RETURN_DOM_FRAGMENT: true,
-  });
+  }) ?? document.createDocumentFragment();
   for (const element of clean.querySelectorAll('*')) {
     for (const attribute of [...element.attributes]) {
       const name = attribute.name.toLowerCase(), value = attribute.value.trim();

@@ -2778,10 +2778,10 @@ pub mod temporal {
         if cfg.notify_date_change {
             let last_day = jiff::Timestamp::from_millisecond(last_ms)
                 .ok()
-                .map(|ts| ts.to_zoned(tz.clone()).date());
+                .map(|ts| ts.to_zoned_datetime(tz.clone()).date());
             let now_day = jiff::Timestamp::from_millisecond(now_ms)
                 .ok()
-                .map(|ts| ts.to_zoned(tz.clone()).date());
+                .map(|ts| ts.to_zoned_datetime(tz.clone()).date());
             if let (Some(a), Some(b)) = (last_day, now_day) {
                 if a != b {
                     return Some("[temporal: the previous exchange was yesterday]".to_string());

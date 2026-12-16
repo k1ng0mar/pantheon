@@ -10551,7 +10551,7 @@ fn fmt_age(ms: i64) -> String {
 fn fmt_day(ms: i64) -> String {
     jiff::Timestamp::from_second(ms / 1000)
         .map(|ts| {
-            ts.to_zoned(jiff::tz::TimeZone::system())
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%a %b %e %Y")
                 .to_string()
                 .replace("  ", " ")
