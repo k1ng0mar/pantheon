@@ -1185,6 +1185,12 @@ pub mod runs {
             .unwrap_or(serde_json::Value::Null);
         v["queued_message"] = queued_message;
         v["mode"] = serde_json::Value::String(mode);
+        v["agent"] = ledger
+            .run_agent(run_id)
+            .ok()
+            .flatten()
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null);
         v["context_tokens"] = serde_json::json!({
             "input": r.input_tokens,
             "output": r.output_tokens,
@@ -1195,7 +1201,9 @@ pub mod runs {
 
     /// `POST /api/runs`: start a new run (new chat) with the first user message.
     ///
-    /// Body: `{"message": "...", "title": "..."}` (`title` optional). The run
+    /// Body: `{"message": "...", "title": "...", "agent": "profile"}`
+    /// (`title` and `agent` optional; agent must be a declared
+    /// `[agents.<name>]` profile). The run
     /// is admitted durably (RunStarted, plus SessionTitled when a title is
     /// given) before the turn is handed to the real CLI path
     /// `pantheon run --taskID <id> --say <message> --deliver session`
@@ -1220,6 +1228,25 @@ pub mod runs {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|t| !t.is_empty());
+        let agent = body
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(name) = agent {
+            let declared = std::fs::read_to_string(app.data_dir.join("config.toml"))
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .and_then(|doc| {
+                    doc.get("agents")
+                        .and_then(|a| a.as_table())
+                        .map(|agents| agents.contains_key(name))
+                })
+                .unwrap_or(false);
+            if !declared {
+                return bad_json(&format!("agent profile {name:?} is not declared in config"));
+            }
+        }
         let run_id = new_run_id();
         // Admit the run durably before the turn starts, so the 201 below and
         // any immediate GET see it. The Supervisor is dropped before spawning:
@@ -1260,20 +1287,22 @@ pub mod runs {
         // can hard-stop it; its PID is recorded for the kill endpoint.
         // A spawn failure fails loudly: the run stays admitted in the ledger (visible,
         // retryable via message), but the caller learns the turn never started.
-        match spawn_turn_child_with_stdin(
-            &[
-                "run",
-                "--taskID",
-                run_id.as_str(),
-                "--say",
-                "-",
-                "--deliver",
-                "session",
-                "--mode",
-                mode.as_str(),
-            ],
-            message.as_bytes(),
-        ) {
+        let mut args = vec![
+            "run",
+            "--taskID",
+            run_id.as_str(),
+            "--say",
+            "-",
+            "--deliver",
+            "session",
+            "--mode",
+            mode.as_str(),
+        ];
+        if let Some(name) = agent {
+            args.push("--agent");
+            args.push(name);
+        }
+        match spawn_turn_child_with_stdin(&args, message.as_bytes()) {
             Ok(pid) => app.register_turn_child(&run_id, pid),
             Err(e) => {
                 return err_json(500, "SPAWN", &format!("failed to start turn: {e}"));
