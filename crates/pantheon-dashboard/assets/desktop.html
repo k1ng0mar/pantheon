@@ -329,6 +329,7 @@
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="m10 15 5-3-5-3v6z"/></svg>
       Take over
     </button>
+    <button id="btnApprove" hidden>Approve driver</button>
     <button id="btnRelease" disabled>
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 9h6v6H9z"/></svg>
       Release
@@ -404,9 +405,66 @@ function api(path, body) {
 }
 
 function setStatus(text, live) {
-  statusEl.innerHTML = '<span class="status-dot' + (live ? " active" : "") + '"></span>' +
-    (live ? '<span class="live">' + text + "</span>" : '<span>' + text + '</span>');
+  // Driver error text lands here: build nodes, never innerHTML it.
+  statusEl.textContent = "";
+  const dot = document.createElement("span");
+  dot.className = "status-dot" + (live ? " active" : "");
+  const label = document.createElement("span");
+  if (live) label.className = "live";
+  label.textContent = text;
+  statusEl.append(dot, label);
 }
+
+function errText(body, status) {
+  return (body && body.error && body.error.message) || (body && body.message) || status;
+}
+
+/* Approval rung first: only an approved (or already streaming) driver
+   gets a stream connection. Anything else shows the backend's detail
+   and next step instead of retrying a refused socket forever, and an
+   installed-but-unapproved driver gets the same approve action the
+   mobile Bot Screen offers. */
+let driverLaunch = "";
+async function refreshDriverState() {
+  let st;
+  try {
+    const r = await fetch("/api/desktop/status", {
+      headers: { "X-Pantheon-Token": token },
+    });
+    st = await r.json();
+  } catch (e) {
+    setStatus("could not load desktop status", false);
+    return;
+  }
+  driverLaunch = st.launch || st.driver || "";
+  $("btnApprove").hidden = st.state !== "unapproved";
+  if (st.state === "approved" || st.state === "streaming") {
+    if (!leaseId) $("btnTake").disabled = false;
+    leaseEl.textContent = "";
+    connect();
+    return;
+  }
+  if (ws) { ws.close(); ws = null; }
+  $("btnTake").disabled = true;
+  setStatus(st.state || "unavailable", false);
+  leaseEl.textContent = [st.detail, st.next_step].filter(Boolean).join(" ");
+}
+
+$("btnApprove").addEventListener("click", () => {
+  const ok = confirm(
+    "Approve this driver?\n\nPantheon will launch:\n" + driverLaunch +
+    "\n\nApproving lets Pantheon launch this third-party driver and " +
+    "hand it desktop control. Only approve a driver you trust; a " +
+    "changed binary asks again.");
+  if (!ok) return;
+  api("/api/desktop/approve", { confirm: true }).then(({ status, body }) => {
+    if (status !== 200) {
+      leaseEl.textContent = "approval failed: " + errText(body, status);
+      return;
+    }
+    refreshDriverState();
+  });
+});
 
 function connect() {
   if (ws) ws.close();
@@ -454,7 +512,7 @@ function input(body) {
   api("/api/desktop/input", Object.assign({ lease_id: leaseId }, body))
     .then(({ status, body }) => {
       if (status !== 200) {
-        leaseEl.textContent = "input rejected: " + (body.message || body.code || status);
+        leaseEl.textContent = "input rejected: " + (errText(body, status));
         if (status === 409) { leaseId = null; setHeld(false); }
       }
     });
@@ -479,7 +537,7 @@ $("btnTake").addEventListener("click", () => {
         });
       }, 10000);
     } else {
-      leaseEl.textContent = "takeover rejected: " + (body.message || body.code || status);
+      leaseEl.textContent = "takeover rejected: " + (errText(body, status));
     }
   });
 });
@@ -511,7 +569,7 @@ $("pressKey").addEventListener("keydown", ev => {
   if (ev.key === "Enter") { ev.preventDefault(); sendPressKey(); }
 });
 
-$("btnFps").addEventListener("click", connect);
+$("btnFps").addEventListener("click", refreshDriverState);
 
 $("btnFullscreen").addEventListener("click", () => {
   if (!document.fullscreenElement) {
@@ -531,11 +589,11 @@ if (!token) {
     sessionStorage.setItem("pantheon_token", token);
     await mintSession();
     $("gate").hidden = true;
-    connect();
+    refreshDriverState();
   });
   $("gate-token").focus();
 } else {
-  mintSession().then(connect);
+  mintSession().then(refreshDriverState);
 }
 </script>
 </body>

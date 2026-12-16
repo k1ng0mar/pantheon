@@ -12,7 +12,19 @@
 //!
 //! Endpoints, all under `/api/` so dashboard token auth applies:
 //!
-//! * `GET /api/desktop/status` → config-only, never fails.
+//! * `GET /api/desktop/status` → never fails, never spawns the driver.
+//!   `state` is one of `disabled`, `unavailable`, `not_installed`,
+//!   `unapproved`, `approved`, `streaming`, with `detail` / `next_step`
+//!   naming the honest next move and `launch` showing exactly what
+//!   approval would run. Approval is read through the same hash gate
+//!   registration uses (`McpManager::pending_approval`), so a changed
+//!   binary reads `unapproved` again, never stale-approved.
+//! * `POST /api/desktop/approve` `{confirm: true}` → record consent for
+//!   the configured driver only (no client-supplied name or command;
+//!   token auth + the confirm gate + the approval card showing `launch`
+//!   are the consent surface, mirroring `pantheon mcp approve`). The
+//!   handshake spawns the driver once, like the CLI; a failed handshake
+//!   records nothing. Already-approved is a no-op 200.
 //! * `GET /api/desktop/stream?fps=<1-10>` → WebSocket: one
 //!   `{"type":"ready",...}` text frame, then binary PNG/JPEG at that rate
 //!   (default 2). Capture failures come as `{"type":"error",...}` and don't
@@ -46,7 +58,6 @@ use std::time::Duration;
 
 const DEFAULT_FPS: u32 = 2;
 const MAX_FPS: u32 = 10;
-const DRIVER_SERVER: &str = pantheon_runtime::computer::CUA_DRIVER_SERVER;
 
 /// Raw driver tool names, discovered from the projected registry at startup.
 /// `mcp_cua-driver_` is stripped.
@@ -63,33 +74,231 @@ pub(crate) struct DesktopTools {
 
 /// One MCP manager (one driver process) per dashboard, shared by every viewer.
 pub struct DesktopDriver {
+    /// MCP server name from the spec (`cua-driver`, or `tapp` for the
+    /// tapp driver) - never assume the cua name, or a configured tapp
+    /// driver registers nothing and every call misses its server.
+    server: String,
     manager: Arc<pantheon_mcp::manager::McpManager>,
     tools: DesktopTools,
     screen: Mutex<Option<(u32, u32)>>,
     viewers: Mutex<HashSet<String>>,
 }
 
-/// `[computer_use]` resolution: the ComputerUse toggle decides, then the
-/// section's driver/binary pins.
-fn computer_section(app: &App) -> Result<pantheon_api::config::ComputerUseSection, Response> {
-    let cfg = crate::session_factory::load_config(&app.data_dir)
-        .map_err(|e| err_json(500, "DESKTOP", &format!("load config: {e}")))?;
+/// What the configured desktop driver is doing right now, resolved
+/// without spawning it. `spec` is present only when a driver binary was
+/// found; `approved` is the hash-bound consent check, not a name lookup.
+struct DriverProbe {
+    enabled: bool,
+    driver: String,
+    server: String,
+    state: &'static str,
+    installed: bool,
+    approved: bool,
+    detail: String,
+    next_step: String,
+    launch: Option<String>,
+    spec: Option<pantheon_mcp::manager::McpServerSpec>,
+    /// Error code/status for the actions that need a live driver
+    /// (stream, takeover, approve) when this probe blocks them.
+    block: Option<(u16, &'static str)>,
+}
+
+impl DriverProbe {
+    fn blocked(
+        driver: String,
+        state: &'static str,
+        detail: String,
+        next_step: String,
+        block: (u16, &'static str),
+    ) -> Self {
+        Self {
+            enabled: false,
+            server: driver.clone(),
+            driver,
+            state,
+            installed: false,
+            approved: false,
+            detail,
+            next_step,
+            launch: None,
+            spec: None,
+            block: Some(block),
+        }
+    }
+
+    fn block_response(&self) -> Response {
+        let (status, code) = self.block.unwrap_or((503, "DESKTOP"));
+        err_json(status, code, &format!("{} {}", self.detail, self.next_step))
+    }
+}
+
+/// Installed + approved + someone watching is `streaming`; the viewer
+/// count is the only difference between that and plain `approved`.
+fn driver_state(viewers: usize, approved: bool) -> &'static str {
+    if viewers > 0 {
+        "streaming"
+    } else if approved {
+        "approved"
+    } else {
+        "unapproved"
+    }
+}
+
+fn launch_line(spec: &pantheon_mcp::manager::McpServerSpec) -> String {
+    let mut line = spec.command.clone().unwrap_or_default();
+    for arg in &spec.args {
+        line.push(' ');
+        line.push_str(arg);
+    }
+    line
+}
+
+/// Resolve config -> spec -> approval, in that order, spawning nothing.
+/// Hashing the installed binary is the price of an honest `approved`:
+/// the same fingerprint the registration gate checks, so consent for
+/// different bytes never reads as consent for these.
+fn probe_driver(app: &App, viewers: usize) -> DriverProbe {
+    let cfg = match crate::session_factory::load_config(&app.data_dir) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return DriverProbe::blocked(
+                "cua-driver".to_string(),
+                "unavailable",
+                format!("could not load config: {e}."),
+                "Fix config.toml on the host, then refresh.".to_string(),
+                (500, "DESKTOP"),
+            )
+        }
+    };
+    let section = cfg
+        .as_ref()
+        .and_then(|c| c.computer_use.clone())
+        .unwrap_or_default();
+    let driver = section
+        .driver
+        .clone()
+        .unwrap_or_else(|| "cua-driver".to_string());
     let enablement = cfg
         .as_ref()
         .and_then(|c| c.tools.as_ref())
         .map(pantheon_runtime::tool_config::ToolEnablement::from_section)
         .unwrap_or_default();
     if !enablement.is_enabled(pantheon_api::config::ToolGroup::ComputerUse) {
-        return Err(err_json(
-            503,
-            "COMPUTER_USE_DISABLED",
-            "desktop control is disabled ([tools] computer_use = false)",
-        ));
+        return DriverProbe::blocked(
+            driver,
+            "disabled",
+            "Desktop control is disabled ([tools] computer_use = false).".to_string(),
+            "Enable computer use on the host to use Bot Screen.".to_string(),
+            (503, "COMPUTER_USE_DISABLED"),
+        );
     }
-    Ok(cfg
-        .as_ref()
-        .and_then(|c| c.computer_use.clone())
-        .unwrap_or_default())
+    // The driver is an MCP server, so [mcp] off means no launching it
+    // behind the session's back.
+    let mcp_off = std::env::var("PANTHEON_MCP_ENABLED")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+        || cfg
+            .as_ref()
+            .and_then(|c| c.mcp.as_ref())
+            .and_then(|m| m.enabled)
+            == Some(false);
+    if mcp_off {
+        return DriverProbe::blocked(
+            driver,
+            "disabled",
+            "Desktop control is disabled ([mcp] master switch off).".to_string(),
+            "Enable MCP on the host to use Bot Screen.".to_string(),
+            (503, "MCP_DISABLED"),
+        );
+    }
+    let spec = pantheon_runtime::computer::cua_driver_spec(
+        section.driver.as_deref(),
+        section.binary.as_deref(),
+    );
+    let Some(spec) = spec else {
+        let known = driver.eq_ignore_ascii_case(pantheon_runtime::computer::CUA_DRIVER_ID)
+            || driver.eq_ignore_ascii_case(pantheon_runtime::computer::TAPP_DRIVER_ID);
+        let (detail, next_step) = if !known {
+            (
+                format!("Unknown desktop driver '{driver}' in [computer_use]."),
+                "Set [computer_use] driver to 'cua-driver' or 'tapp' on the host.".to_string(),
+            )
+        } else if section.binary.is_some() {
+            (
+                format!("The configured [computer_use] binary for '{driver}' was not found."),
+                "Fix [computer_use] binary on the host, or remove it to resolve from PATH."
+                    .to_string(),
+            )
+        } else if driver.eq_ignore_ascii_case(pantheon_runtime::computer::TAPP_DRIVER_ID) {
+            (
+                "The tapp driver (tapp-mcp) is not installed on the host.".to_string(),
+                "Install tapp-mcp on the host and put it on PATH, or set [computer_use] binary to its path.".to_string(),
+            )
+        } else {
+            (
+                "cua-driver is not installed on the host.".to_string(),
+                "Install it on the host: /bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\" then refresh. On Linux it also needs X11/XWayland and a running `cua-driver serve` daemon in the graphical session.".to_string(),
+            )
+        };
+        let mut probe = DriverProbe::blocked(
+            driver,
+            "not_installed",
+            detail,
+            next_step,
+            (503, "DRIVER_NOT_FOUND"),
+        );
+        probe.enabled = true;
+        return probe;
+    };
+    let server = spec.name.clone();
+    let launch = launch_line(&spec);
+    let manager = pantheon_mcp::manager::McpManager::new(app.data_dir.clone());
+    manager.configure(vec![spec.clone()]);
+    let pending = manager
+        .pending_approval()
+        .into_iter()
+        .find(|p| p.name == server);
+    let approved = pending.is_none();
+    let state = driver_state(viewers, approved);
+    let (detail, next_step, block) = match state {
+        "streaming" => (
+            format!("{driver} is approved and streaming to {viewers} viewer(s)."),
+            "Watch live, or take over when you need control.".to_string(),
+            None,
+        ),
+        "approved" => (
+            format!("{driver} is installed and approved."),
+            "Watch live to start the stream.".to_string(),
+            None,
+        ),
+        _ => {
+            let hash_note = pending
+                .as_ref()
+                .and_then(|p| p.hash_error.as_ref())
+                .map(|e| format!(" Its binary could not be fingerprinted: {e}."))
+                .unwrap_or_default();
+            (
+                format!(
+                    "{driver} is installed but not approved, so Pantheon will not launch it.{hash_note}"
+                ),
+                format!("Approve it here, or run `pantheon mcp approve {server}` on the host."),
+                Some((503, "DRIVER_UNAPPROVED")),
+            )
+        }
+    };
+    DriverProbe {
+        enabled: true,
+        driver,
+        server,
+        state,
+        installed: true,
+        approved,
+        detail,
+        next_step,
+        launch: Some(launch),
+        spec: Some(spec),
+        block,
+    }
 }
 
 /// Lazy shared driver handle. The slow path (spawn + MCP handshake) can run
@@ -111,69 +320,47 @@ fn driver_for(app: &App) -> Result<Arc<DesktopDriver>, Response> {
 }
 
 fn init_driver(app: &App) -> Result<DesktopDriver, Response> {
-    // the driver is an MCP server, so [mcp] off means no launching it behind
-    // the session's back.
-    //
     // Like the CLI manager, this one installs no capability policy or
     // secrets/env resolver beyond the default process env. The dashboard
     // operator consents, the driver is a first-party bundled recipe, and
     // approval still gates the connect. Session policy means nothing here.
-    if std::env::var("PANTHEON_MCP_ENABLED")
-        .map(|v| v == "0")
-        .unwrap_or(false)
-    {
-        return Err(err_json(
-            503,
-            "MCP_DISABLED",
-            "desktop control is disabled ([mcp] master switch off)",
-        ));
+    let probe = probe_driver(app, 0);
+    if !probe.approved {
+        return Err(probe.block_response());
     }
-    if let Ok(cfg) = crate::session_factory::load_config(&app.data_dir) {
-        if cfg
-            .as_ref()
-            .and_then(|c| c.mcp.as_ref())
-            .and_then(|m| m.enabled)
-            == Some(false)
-        {
-            return Err(err_json(
-                503,
-                "MCP_DISABLED",
-                "desktop control is disabled ([mcp] master switch off)",
-            ));
-        }
-    }
-    let section = computer_section(app)?;
-    let spec = pantheon_runtime::computer::cua_driver_spec(
-        section.driver.as_deref(),
-        section.binary.as_deref(),
-    )
-    .ok_or_else(|| {
-        err_json(
-            503,
-            "DRIVER_NOT_FOUND",
-            "cua-driver not found on PATH; install it or set [computer_use] binary",
-        )
-    })?;
+    let spec = probe.spec.expect("approved probe carries a spec");
+    let server = spec.name.clone();
     let manager = Arc::new(pantheon_mcp::manager::McpManager::new(app.data_dir.clone()));
     manager.configure(vec![spec]);
     let mut reg = pantheon_tools::tools::ToolRegistry::new();
-    let report = manager.register_server_tools(&mut reg, DRIVER_SERVER, None);
-    if report.pending_approval.iter().any(|n| n == DRIVER_SERVER) {
+    let report = manager.register_server_tools(
+        &mut reg,
+        &server,
+        Some(pantheon_api::capability::Capability::ComputerUse),
+    );
+    if report.pending_approval.iter().any(|n| n == &server) {
+        // Consent lapsed between the probe and registration (the binary
+        // changed under us): same answer as a plain unapproved probe.
         return Err(err_json(
             503,
             "DRIVER_UNAPPROVED",
-            "cua-driver needs approval: pantheon mcp approve cua-driver",
+            &format!(
+                "{} needs approval: approve it from Bot Screen or run pantheon mcp approve {server}",
+                probe.driver
+            ),
         ));
     }
     if let Some((_, reason)) = report.skipped.first() {
         return Err(err_json(
             502,
             "DRIVER_FAILED",
-            &format!("cua-driver unavailable: {reason}"),
+            &format!("{} unavailable: {reason}", probe.driver),
         ));
     }
-    let tools = resolve_tools(&reg.names()).map_err(|e| err_json(502, "DRIVER_TOOLS", &e))?;
+    let tools =
+        resolve_tools(&reg.names(), &server).map_err(|e| err_json(502, "DRIVER_TOOLS", &e))?;
     let driver = DesktopDriver {
+        server,
         manager,
         tools,
         screen: Mutex::new(None),
@@ -183,10 +370,71 @@ fn init_driver(app: &App) -> Result<DesktopDriver, Response> {
     Ok(driver)
 }
 
-/// Strip `mcp_cua-driver_*` back to raw tool names. Screenshot is mandatory;
+/// `POST /api/desktop/approve` `{confirm: true}`. Consent for the
+/// configured driver and nothing else: the client names no server and
+/// no command, it only confirms what `status` already showed in
+/// `launch`. The handshake is the CLI's (`approve_server`): connect
+/// once, bind name + version + content hash. A driver that cannot
+/// start here (no display, no daemon, a sandbox that cannot mount
+/// /proc) fails the handshake and records nothing - that failure is
+/// reported as-is, never papered over as approved.
+pub fn approve(app: &App, req: &Request) -> Response {
+    let body = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !body
+        .get("confirm")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return bad_json("approve requires confirm: true");
+    }
+    let probe = probe_driver(app, 0);
+    if probe.approved {
+        return json_ok(serde_json::json!({
+            "ok": true,
+            "approved": true,
+            "already_approved": true,
+            "driver": probe.driver,
+            "server": probe.server,
+            "state": probe.state,
+        }));
+    }
+    let Some(spec) = probe.spec.clone() else {
+        return probe.block_response();
+    };
+    let manager = pantheon_mcp::manager::McpManager::new(app.data_dir.clone());
+    manager.configure(vec![spec]);
+    let rec = match manager.approve_server(&probe.server) {
+        Ok(rec) => rec,
+        Err(e) => {
+            manager.shutdown();
+            return err_json(
+                502,
+                "DRIVER_APPROVE_FAILED",
+                &format!(
+                    "approval handshake failed, nothing was approved: {e}. Check the driver runs on the host (graphical session, daemon up), then try again."
+                ),
+            );
+        }
+    };
+    manager.shutdown();
+    json_ok(serde_json::json!({
+        "ok": true,
+        "approved": true,
+        "already_approved": false,
+        "driver": probe.driver,
+        "server": probe.server,
+        "state": "approved",
+        "version": rec.version,
+    }))
+}
+
+/// Strip `mcp_<server>_*` back to raw tool names. Screenshot is mandatory;
 /// the rest are optional and checked per action.
-fn resolve_tools(names: &[String]) -> Result<DesktopTools, String> {
-    let prefix = format!("mcp_{DRIVER_SERVER}_");
+fn resolve_tools(names: &[String], server: &str) -> Result<DesktopTools, String> {
+    let prefix = format!("mcp_{server}_");
     let bare: Vec<&str> = names
         .iter()
         .filter_map(|n| n.strip_prefix(&prefix))
@@ -228,7 +476,7 @@ fn seed_screen_size(driver: &DesktopDriver) {
     };
     let Ok(value) = driver
         .manager
-        .call_tool(DRIVER_SERVER, tool, &serde_json::json!({}))
+        .call_tool(&driver.server, tool, &serde_json::json!({}))
     else {
         return;
     };
@@ -387,7 +635,7 @@ fn capture_png(driver: &DesktopDriver) -> Result<Vec<u8>, String> {
     let value = driver
         .manager
         .call_tool(
-            DRIVER_SERVER,
+            &driver.server,
             &driver.tools.screenshot,
             &serde_json::json!({}),
         )
@@ -507,12 +755,18 @@ pub(crate) fn input_plan(
     }
 }
 
-/// `GET /api/desktop/status`. Config-only, so it never fails.
+/// `GET /api/desktop/status`. Never fails and never spawns the driver:
+/// config, the installed binary's fingerprint, and the approval store
+/// decide `state` (see the module docs for the state set).
 pub fn status(app: &App, _req: &Request) -> Response {
-    let (enabled, driver) = match computer_section(app) {
-        Ok(s) => (true, s.driver.unwrap_or_else(|| "cua-driver".to_string())),
-        Err(_) => (false, "cua-driver".to_string()),
-    };
+    let viewers = app
+        .desktop
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|d| d.viewers.lock().unwrap_or_else(|e| e.into_inner()).len())
+        .unwrap_or(0);
+    let probe = probe_driver(app, viewers);
     let (controller, taken_since, last_activity) =
         match std::fs::read_to_string(takeover::lease_path(&app.data_dir)) {
             Ok(raw) => match serde_json::from_str::<takeover::TakeoverFile>(&raw) {
@@ -550,16 +804,17 @@ pub fn status(app: &App, _req: &Request) -> Response {
             },
             Err(_) => (None, None, serde_json::Value::Null),
         };
-    let viewers = app
-        .desktop
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|d| d.viewers.lock().unwrap_or_else(|e| e.into_inner()).len())
-        .unwrap_or(0);
     json_ok(serde_json::json!({
-        "enabled": enabled,
-        "driver": driver,
+        "enabled": probe.enabled,
+        "driver": probe.driver,
+        "server": probe.server,
+        "state": probe.state,
+        "installed": probe.installed,
+        "approved": probe.approved,
+        "streaming": viewers > 0,
+        "detail": probe.detail,
+        "next_step": probe.next_step,
+        "launch": probe.launch,
         "controller": controller,
         "viewers": viewers,
         "taken_since": taken_since,
@@ -570,8 +825,12 @@ pub fn status(app: &App, _req: &Request) -> Response {
 /// `POST /api/desktop/takeover`. 409 while a live, heartbeating lease is
 /// held; a lease that's been silent >30s is claimable.
 pub fn takeover(app: &App, _req: &Request) -> Response {
-    if let Err(r) = computer_section(app) {
-        return r;
+    // A lease over a driver that cannot run is fake control: the human
+    // would hold a desktop they cannot see or touch. Same gate as the
+    // stream - installed and approved, or the probe's honest refusal.
+    let probe = probe_driver(app, 0);
+    if !probe.approved {
+        return probe.block_response();
     }
     let now = takeover::now_ms();
     let res = takeover::with_takeover_locked(&app.data_dir, |file| {
@@ -719,7 +978,7 @@ pub fn input(app: &App, req: &Request) -> Response {
         Ok(t) => t,
         Err(e) => return bad_json(&e),
     };
-    let result = match driver.manager.call_tool(DRIVER_SERVER, &tool, &args) {
+    let result = match driver.manager.call_tool(&driver.server, &tool, &args) {
         Ok(v) => pantheon_mcp::result_text(&v),
         Err(e) => return err_json(502, "DESKTOP_INPUT", &format!("driver input failed: {e}")),
     };
@@ -950,6 +1209,30 @@ mod tests {
     }
 
     #[test]
+    fn driver_state_names_each_rung() {
+        assert_eq!(driver_state(0, false), "unapproved");
+        assert_eq!(driver_state(0, true), "approved");
+        assert_eq!(driver_state(2, true), "streaming");
+        // A viewer on a since-lapsed approval is still a live stream;
+        // the state says what is happening, `approved` says the consent.
+        assert_eq!(driver_state(1, false), "streaming");
+    }
+
+    #[test]
+    fn resolve_tools_uses_the_configured_server_name() {
+        // The tapp driver projects as mcp_tapp_*; resolving against the
+        // cua name found nothing and Bot Screen could never stream it.
+        let names = vec![
+            "mcp_tapp_screenshot".to_string(),
+            "mcp_tapp_click".to_string(),
+        ];
+        let tools = resolve_tools(&names, "tapp").expect("resolve tapp tools");
+        assert_eq!(tools.screenshot, "screenshot");
+        assert_eq!(tools.click.as_deref(), Some("click"));
+        resolve_tools(&names, "cua-driver").expect_err("wrong server finds nothing");
+    }
+
+    #[test]
     fn unknown_action_rejected_with_valid_set() {
         let err = input_plan("rm", &serde_json::json!({}), None, &test_tools())
             .expect_err("unknown action");
@@ -1038,7 +1321,7 @@ mod tests {
     #[test]
     fn resolve_tools_requires_screenshot() {
         let names = vec!["mcp_cua-driver_click".to_string()];
-        let err = resolve_tools(&names).expect_err("no screenshot tool");
+        let err = resolve_tools(&names, "cua-driver").expect_err("no screenshot tool");
         assert!(err.contains("no screenshot tool"), "{err}");
     }
 
@@ -1049,7 +1332,7 @@ mod tests {
             "mcp_cua-driver_computer_click".to_string(),
             "mcp_cua-driver_type_text".to_string(),
         ];
-        let tools = resolve_tools(&names).expect("resolve");
+        let tools = resolve_tools(&names, "cua-driver").expect("resolve");
         assert_eq!(tools.screenshot, "screenshot");
         assert_eq!(tools.click.as_deref(), Some("computer_click"));
         assert_eq!(tools.type_text.as_deref(), Some("type_text"));

@@ -594,6 +594,7 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("POST", "browser", "stop", "", "") => browser::stop(app, req),
         // Bot Screen: desktop watch + takeover
         ("GET", "desktop", "status", "", "") => desktop::status(app, req),
+        ("POST", "desktop", "approve", "", "") => desktop::approve(app, req),
         ("GET", "desktop", "stream", "", "") => desktop::stream(app, req),
         ("POST", "desktop", "takeover", "", "") => desktop::takeover(app, req),
         ("POST", "desktop", "heartbeat", "", "") => desktop::heartbeat(app, req),
@@ -2029,6 +2030,206 @@ mod route_tests {
         req.query
             .insert("surface".to_string(), "terminal".to_string());
         assert_eq!(status_of(&dispatch(&app, &req)), 400);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bot Screen approval flow: status names each rung (disabled, not
+    /// installed, installed-unapproved, approved) without spawning the
+    /// driver, and approve is confirm-gated and scoped to the
+    /// configured driver. The fake binary is never executed: status
+    /// only fingerprints it, and the already-approved approve is a
+    /// no-op, so this runs on hosts with no graphical session.
+    #[test]
+    fn desktop_status_and_approve_walk_the_approval_rungs() {
+        let (app, dir) = test_app();
+        let write_config = |text: &str| {
+            std::fs::write(dir.join("config.toml"), text).expect("write config");
+        };
+        let status = |app: &App| {
+            let resp = dispatch(app, &plain_req("GET", "/api/desktop/status"));
+            assert_eq!(status_of(&resp), 200);
+            json_of(&resp)
+        };
+
+        write_config("[tools]\ncomputer_use = false\n");
+        let v = status(&app);
+        assert_eq!(v["state"], "disabled");
+        assert_eq!(v["enabled"], false);
+
+        write_config(
+            "[computer_use]\ndriver = \"cua-driver\"\nbinary = \"/definitely/not/a/driver\"\n",
+        );
+        let v = status(&app);
+        assert_eq!(v["state"], "not_installed");
+        assert_eq!(v["installed"], false);
+        assert_eq!(v["approved"], false);
+        assert!(v["next_step"].as_str().unwrap_or("").contains("binary"));
+        // No confirm, no consent; confirm with nothing installed is a
+        // coded refusal, never a recorded approval.
+        let resp = dispatch(&app, &json_req("POST", "/api/desktop/approve", "{}"));
+        assert_eq!(status_of(&resp), 400);
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/desktop/approve", "{\"confirm\":true}"),
+        );
+        assert_eq!(status_of(&resp), 503);
+        assert_eq!(json_of(&resp)["error"]["code"], "DRIVER_NOT_FOUND");
+        // Takeover over a missing driver is fake control: refused too.
+        let resp = dispatch(&app, &plain_req("POST", "/api/desktop/takeover"));
+        assert_eq!(status_of(&resp), 503);
+
+        let fake = dir.join("fake-cua-driver");
+        std::fs::write(&fake, b"not a real driver").expect("write fake driver");
+        write_config(&format!(
+            "[computer_use]\ndriver = \"cua-driver\"\nbinary = {:?}\n",
+            fake.to_string_lossy()
+        ));
+        let v = status(&app);
+        assert_eq!(v["state"], "unapproved");
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["approved"], false);
+        assert_eq!(v["server"], "cua-driver");
+        let launch = v["launch"].as_str().expect("launch line");
+        assert!(launch.ends_with(" mcp"), "launch shows argv: {launch}");
+
+        // Record consent for exactly these bytes, the way
+        // `pantheon mcp approve` would, then status flips and a
+        // second approve is a no-op that spawns nothing.
+        let spec = pantheon_runtime::computer::cua_driver_spec(
+            Some("cua-driver"),
+            Some(&fake.to_string_lossy()),
+        )
+        .expect("fake spec");
+        let manager = pantheon_mcp::manager::McpManager::new(dir.clone());
+        manager.configure(vec![spec]);
+        let hash = manager
+            .pending_approval()
+            .into_iter()
+            .find(|p| p.name == "cua-driver")
+            .and_then(|p| p.content_hash)
+            .expect("pending hash");
+        pantheon_api::approval::ApprovalStore::open(&dir.join("mcp"))
+            .record(pantheon_api::approval::ApprovalRecord {
+                plugin: "cua-driver".to_string(),
+                version: "test".to_string(),
+                dir_hash: hash,
+                approved_at_ms: 1,
+            })
+            .expect("record approval");
+        let v = status(&app);
+        assert_eq!(v["state"], "approved");
+        assert_eq!(v["approved"], true);
+        assert_eq!(v["streaming"], false);
+        let resp = dispatch(
+            &app,
+            &json_req("POST", "/api/desktop/approve", "{\"confirm\":true}"),
+        );
+        assert_eq!(status_of(&resp), 200);
+        assert_eq!(json_of(&resp)["already_approved"], true);
+
+        // Changed bytes lapse consent: status must not stay approved.
+        std::fs::write(&fake, b"different driver bytes").expect("swap fake driver");
+        let v = status(&app);
+        assert_eq!(v["state"], "unapproved");
+        assert_eq!(v["approved"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The approve handshake itself: a driver that cannot start records
+    /// nothing and stays unapproved; a driver that answers flips status
+    /// to approved and lets the stream and takeover through. The fake
+    /// driver is a script pinned via [computer_use] binary, so this
+    /// exercises the exact spec the dashboard would launch for cua.
+    /// Spawning needs the bwrap boundary; hosts that cannot build it
+    /// (this VM cannot mount /proc in the namespace) skip the success
+    /// half and say so, rather than faking a stream.
+    #[test]
+    fn desktop_approve_handshake_records_only_on_success() {
+        let (app, dir) = test_app();
+        let write_config = |binary: &Path| {
+            std::fs::write(
+                dir.join("config.toml"),
+                format!(
+                    "[computer_use]\ndriver = \"cua-driver\"\nbinary = {:?}\n",
+                    binary.to_string_lossy()
+                ),
+            )
+            .expect("write config");
+        };
+        let state = |app: &App| {
+            let resp = dispatch(app, &plain_req("GET", "/api/desktop/status"));
+            json_of(&resp)["state"].as_str().unwrap_or("?").to_string()
+        };
+        let approve = |app: &App| {
+            dispatch(
+                app,
+                &json_req("POST", "/api/desktop/approve", "{\"confirm\":true}"),
+            )
+        };
+
+        // A binary that exits at once: handshake fails, nothing recorded.
+        write_config(Path::new("/bin/false"));
+        assert_eq!(state(&app), "unapproved");
+        let resp = approve(&app);
+        assert_eq!(status_of(&resp), 502);
+        assert_eq!(json_of(&resp)["error"]["code"], "DRIVER_APPROVE_FAILED");
+        assert_eq!(state(&app), "unapproved");
+
+        if !pantheon_exec::sandbox::boundary_available(
+            pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
+        ) {
+            eprintln!(
+                "SKIP: host cannot build the StrictNamespaces boundary (bwrap userns/proc); approve success half not run"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let script = [
+            "#!/usr/bin/env python3",
+            "import sys, json",
+            "PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='",
+            "for line in sys.stdin:",
+            "    line = line.strip()",
+            "    if not line:",
+            "        continue",
+            "    msg = json.loads(line)",
+            "    method = msg.get('method')",
+            "    result = None",
+            "    if method == 'initialize':",
+            "        result = {'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'fake-cua', 'version': 'fake-1'}}",
+            "    elif method == 'tools/list':",
+            "        result = {'tools': [{'name': 'screenshot', 'inputSchema': {'type': 'object'}}, {'name': 'click', 'inputSchema': {'type': 'object'}}]}",
+            "    elif method == 'tools/call':",
+            "        result = {'content': [{'type': 'image', 'data': PNG, 'mimeType': 'image/png'}]}",
+            "    if result is not None and 'id' in msg:",
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}) + '\\n')",
+            "        sys.stdout.flush()",
+        ]
+        .join("\n");
+        let fake = dir.join("fake-cua-driver");
+        std::fs::write(&fake, script).expect("write fake driver");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake driver");
+        }
+        write_config(&fake);
+        assert_eq!(state(&app), "unapproved");
+        let resp = approve(&app);
+        assert_eq!(status_of(&resp), 200, "approve: {}", json_of(&resp));
+        assert_eq!(json_of(&resp)["version"], "fake-1");
+        assert_eq!(state(&app), "approved");
+        // Stream init succeeds against the approved fake driver: the
+        // endpoint hands the socket to the WS loop instead of refusing.
+        let resp = dispatch(&app, &plain_req("GET", "/api/desktop/stream"));
+        assert!(
+            matches!(resp, Response::Takeover { .. }),
+            "approved driver stream should take over the socket"
+        );
+        let resp = dispatch(&app, &plain_req("POST", "/api/desktop/takeover"));
+        assert_eq!(status_of(&resp), 200);
+        assert!(json_of(&resp)["lease_id"].is_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
