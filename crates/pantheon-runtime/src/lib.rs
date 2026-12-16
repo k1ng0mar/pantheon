@@ -1140,18 +1140,15 @@ impl Supervisor {
         // the edit chain back to the first ApprovalRequested so
         // editing cannot refresh the TTL.
         let mut origin = scope;
-        loop {
-            match entries.iter().find_map(|e| match &e.event {
-                Event::ApprovalEdited {
-                    scope: s,
-                    new_scope,
-                    ..
-                } if new_scope == origin => Some(s.as_str()),
-                _ => None,
-            }) {
-                Some(prev) => origin = prev,
-                None => break,
-            }
+        while let Some(prev) = entries.iter().find_map(|e| match &e.event {
+            Event::ApprovalEdited {
+                scope: s,
+                new_scope,
+                ..
+            } if new_scope == origin => Some(s.as_str()),
+            _ => None,
+        }) {
+            origin = prev;
         }
         let requested_ts = entries.iter().find_map(|e| match &e.event {
             Event::ApprovalRequested { scope: s, .. } if s == origin => Some(e.ts_ms),
