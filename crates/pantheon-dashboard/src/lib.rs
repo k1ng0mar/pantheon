@@ -293,35 +293,13 @@ pub fn conflict(code: &str, msg: &str) -> Response {
 pub fn err_json(status: u16, code: &str, msg: &str) -> Response {
     let body = serde_json::json!({"ok": false, "error": {"code": code, "message": msg}});
     let text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
-    match status {
-        400 => Response::bad_request(&text),
-        401 => Response::unauthorized(),
-        403 => Response::forbidden(&text),
-        404 => Response::Buffered {
-            status: 404,
-            content_type: "application/json",
-            body: text.into_bytes(),
-            extra_headers: Vec::new(),
-        },
-        409 => Response::Buffered {
-            status: 409,
-            content_type: "application/json",
-            body: text.into_bytes(),
-            extra_headers: Vec::new(),
-        },
-        422 => Response::Buffered {
-            status: 422,
-            content_type: "application/json",
-            body: text.into_bytes(),
-            extra_headers: Vec::new(),
-        },
-        413 => Response::Buffered {
-            status: 413,
-            content_type: "application/json",
-            body: text.into_bytes(),
-            extra_headers: Vec::new(),
-        },
-        _ => Response::internal(text),
+    // Pass the status through: collapsing 502/503 driver errors to a bare
+    // 500 hid the real cause from clients (desktop stream, 2026-12-16).
+    Response::Buffered {
+        status,
+        content_type: "application/json",
+        body: text.into_bytes(),
+        extra_headers: Vec::new(),
     }
 }
 

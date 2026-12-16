@@ -668,23 +668,169 @@ pub mod config {
         }))
     }
 
-    /// `GET /api/config/schema`: auto-discovered fields.
+    /// `GET /api/config/schema`: the full config surface, not just the
+    /// keys the operator already set. Three sources merge, in order:
+    /// the typed `Config` defaults (serde fills every absent key),
+    /// the defaults registry (descriptions, plus keys like
+    /// `server.port` that live outside the typed struct), and the
+    /// current `config.toml` values on top (`set: true`).
     pub fn schema(app: &App) -> Response {
         let (doc, _) = match read_doc(&app.data_dir) {
             Ok(d) => d,
             Err(r) => return r,
         };
-        let mut flat = BTreeMap::new();
-        flatten("", &doc, &mut flat);
-        let fields: Vec<serde_json::Value> = flat
+        // path -> (type, default, description)
+        let mut known: BTreeMap<String, (String, serde_json::Value, Option<String>)> =
+            BTreeMap::new();
+        // Every `[section]` in `Config`, seeded empty so serde defaults
+        // materialize: an absent section serializes to nothing, which is
+        // how the old schema ended up listing only keys already set.
+        const SECTIONS: &[&str] = &[
+            "model",
+            "judge",
+            "embeddings",
+            "search_synthesis",
+            "vision",
+            "image",
+            "video",
+            "scheduled",
+            "mcp_synthesis",
+            "extraction",
+            "rerank",
+            "planner",
+            "repair",
+            "verify",
+            "swarm",
+            "runtime",
+            "sandbox",
+            "delegation",
+            "compression",
+            "title_gen",
+            "reflect",
+            "consolidation",
+            "nightly",
+            "stt",
+            "tts",
+            "voice",
+            "limits",
+            "auth",
+            "memory",
+            "server",
+            "secrets",
+            "retention",
+            "temporal",
+            "budget",
+            "loops",
+            "goal",
+            "browser",
+            "gateway",
+            "computer_use",
+            "egress",
+            "admin",
+            "routing",
+            "websearch",
+            "tools",
+            "formatters",
+            "skill_deps",
+            "mcp",
+            "tui",
+        ];
+        // Per section: one section with a required field must not sink
+        // the whole surface.
+        for section in SECTIONS {
+            let mut seed = toml::map::Map::new();
+            seed.insert(section.to_string(), Value::Table(toml::map::Map::new()));
+            let Ok(typed) = <pantheon_api::config::Config as serde::Deserialize>::deserialize(
+                Value::Table(seed),
+            ) else {
+                continue;
+            };
+            if let Ok(serialized) = serde_json::to_value(&typed) {
+                // Flatten the JSON directly: converting back to TOML
+                // fails on the nulls unset Option fields serialize to.
+                fn flatten_json(
+                    prefix: &str,
+                    v: &serde_json::Value,
+                    out: &mut BTreeMap<String, serde_json::Value>,
+                ) {
+                    match v {
+                        serde_json::Value::Object(map) if !map.is_empty() => {
+                            for (k, child) in map {
+                                let path = if prefix.is_empty() {
+                                    k.clone()
+                                } else {
+                                    format!("{prefix}.{k}")
+                                };
+                                flatten_json(&path, child, out);
+                            }
+                        }
+                        serde_json::Value::Null => {}
+                        _ => {
+                            out.insert(prefix.to_string(), v.clone());
+                        }
+                    }
+                }
+                let mut flat = BTreeMap::new();
+                flatten_json("", &serialized, &mut flat);
+                for (path, v) in flat {
+                    if path.is_empty() || !path.contains('.') {
+                        continue;
+                    }
+                    let ty = match &v {
+                        serde_json::Value::String(_) => "string",
+                        serde_json::Value::Bool(_) => "bool",
+                        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                        serde_json::Value::Number(_) => "float",
+                        serde_json::Value::Array(_) => "array",
+                        _ => "table",
+                    };
+                    known.insert(path, (ty.to_string(), v, None));
+                }
+            }
+        }
+        for spec in pantheon_api::defaults::REGISTRY {
+            let entry = known.entry(spec.key.to_string()).or_insert_with(|| {
+                let parsed: Value = toml::from_str(&format!("v = {}", spec.built_in))
+                    .ok()
+                    .and_then(|d: Value| d.get("v").cloned())
+                    .unwrap_or_else(|| Value::String(spec.built_in.to_string()));
+                (
+                    type_of(&parsed).to_string(),
+                    serde_json::to_value(&parsed).unwrap_or(serde_json::Value::Null),
+                    None,
+                )
+            });
+            entry.2 = Some(spec.description.to_string());
+        }
+        let mut current = BTreeMap::new();
+        flatten("", &doc, &mut current);
+        for (path, v) in &current {
+            known.entry(path.clone()).or_insert_with(|| {
+                (
+                    if is_secret_ref(path, v) {
+                        "secret_ref".to_string()
+                    } else {
+                        type_of(v).to_string()
+                    },
+                    serde_json::Value::Null,
+                    None,
+                )
+            });
+        }
+        let fields: Vec<serde_json::Value> = known
             .iter()
-            .map(|(path, v)| {
-                let f = serde_json::json!({
+            .map(|(path, (ty, default, description))| {
+                let set_value = current.get(path);
+                serde_json::json!({
                     "path": path,
-                    "type": if is_secret_ref(path, v) { "secret_ref" } else { type_of(v) },
-                    "value": serde_json::to_value(v).unwrap_or(serde_json::Value::Null),
-                });
-                f
+                    "type": ty,
+                    "value": set_value
+                        .map(|v| serde_json::to_value(v).unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_else(|| default.clone()),
+                    "default": default,
+                    "description": description,
+                    "set": set_value.is_some(),
+                })
             })
             .collect();
         json_ok(serde_json::json!({"fields": fields}))
@@ -1104,6 +1250,27 @@ pub mod config {
             let mut v = Value::Boolean(false);
             coerce_lax(&schema, "nightly.enabled", &mut v);
             assert_eq!(v, Value::Boolean(false));
+        }
+
+        /// Schema is the full config surface, not only keys already set:
+        /// a fresh install still lists model/provider and registry keys.
+        #[test]
+        fn schema_lists_full_surface_on_fresh_install() {
+            let (app, dir) = test_app();
+            let (status, body) = resp_json(schema(&app));
+            assert_eq!(status, 200);
+            let fields = body["fields"].as_array().expect("fields array");
+            assert!(fields.len() > 50, "only {} fields", fields.len());
+            let paths: Vec<&str> = fields.iter().filter_map(|f| f["path"].as_str()).collect();
+            assert!(paths.contains(&"model.provider"), "{paths:?}");
+            assert!(paths.contains(&"server.port"), "{paths:?}");
+            let port = fields
+                .iter()
+                .find(|f| f["path"] == "server.port")
+                .expect("server.port field");
+            assert_eq!(port["set"], false);
+            assert!(port["description"].is_string());
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// D-1: ISO-8601 strings coerce for datetime schema leaves;
