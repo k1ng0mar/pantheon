@@ -58,6 +58,11 @@ libc.workspace = true
 # Outbound HTTPS for the link-preview endpoint (sync, rustls). No
 # proxy-from-env: a proxy would tunnel past the endpoint's SSRF guard.
 ureq.workspace = true
+# Push relay: ring signs the FCM (RS256) and APNs (ES256) JWTs;
+# reqwest is here only because APNs requires HTTP/2 and ureq is
+# HTTP/1.1. Both already sit in the workspace lockfile.
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "rustls-tls-webpki-roots", "json"] }
 url.workspace = true
 # Plugin import pipeline: gzip/deflate decoding for GitHub tarballs
 # (tar entries are parsed by hand - no new native deps beyond flate2).

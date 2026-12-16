@@ -629,6 +629,11 @@ pub fn sharing_put(app: &App, req: &Request) -> Response {
                 state[cat]["precision"] = serde_json::json!(p);
             }
             if let Some(r) = update["retention"].as_str() {
+                if !matches!(r, "until_deleted" | "30_days" | "90_days" | "session_only") {
+                    return bad_json(
+                        "retention is until_deleted, 30_days, 90_days, or session_only",
+                    );
+                }
                 state[cat]["retention"] = serde_json::json!(r);
             }
         }
@@ -643,7 +648,10 @@ pub fn device_data_post(app: &App, category: &str, req: &Request) -> Response {
     if !CATEGORIES.contains(&category) {
         return err_json(404, "NOT_FOUND", "unknown sharing category");
     }
-    if sharing_state(app)[category]["enabled"].as_bool() != Some(true) {
+    let sharing = sharing_state(app);
+    if sharing[category]["enabled"].as_bool() != Some(true)
+        || sharing[category]["precision"].as_str() == Some("off")
+    {
         return err_json(
             403,
             "SHARING_OFF",
@@ -658,17 +666,25 @@ pub fn device_data_post(app: &App, category: &str, req: &Request) -> Response {
     if !data.is_object() {
         data = serde_json::json!({});
     }
-    data[category] = serde_json::json!({"received_ms": now_ms(), "payload": body});
+    let received_ms = now_ms();
+    data[category] = serde_json::json!({"received_ms": received_ms, "payload": body});
     if let Err(r) = store_write(app, DEVICE_DATA, &data) {
         return r;
     }
-    json_ok(serde_json::json!({"ok": true, "category": category}))
+    json_ok(serde_json::json!({
+        "ok": true,
+        "category": category,
+        "received_ms": received_ms,
+        "retention": sharing[category]["retention"],
+    }))
 }
 
 pub fn device_data_get(app: &App, category: &str) -> Response {
     if !CATEGORIES.contains(&category) {
         return err_json(404, "NOT_FOUND", "unknown sharing category");
     }
+    // Expired data is never served between the daily retention passes.
+    let _ = pantheon_scheduler::retention::purge_device_data(&app.data_dir, now_ms());
     let data = store_read(app, DEVICE_DATA);
     json_ok(serde_json::json!({
         "category": category,
@@ -677,15 +693,41 @@ pub fn device_data_get(app: &App, category: &str) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// Devices: push registration and notification preferences. Registration
-// is real and stored; delivery through a relay does not exist yet, and
-// the record says `delivery: "registered_only"` rather than pretending.
+// Devices: push registration and notification preferences. Delivery
+// goes through the push relay (`push_group`) when credentials and a
+// real token exist; until then the record says
+// `delivery: "registered_only"` rather than pretending.
 // ---------------------------------------------------------------------------
 
 const DEVICES: &str = "devices.json";
 
+/// Stored device records, raw. The push relay reads these.
+pub fn device_records(app: &App) -> Vec<serde_json::Value> {
+    store_list(app, DEVICES)
+}
+
+/// What delivery this record can honestly claim right now.
+fn delivery_state(app: &App, device: &serde_json::Value) -> &'static str {
+    let kind = device["token_kind"].as_str().unwrap_or("local");
+    if crate::push_group::load_state(app).ready_for(kind) {
+        match kind {
+            "fcm" => "fcm_ready",
+            _ => "apns_ready",
+        }
+    } else {
+        "registered_only"
+    }
+}
+
 pub fn devices_list(app: &App) -> Response {
-    json_ok(serde_json::json!({"devices": store_list(app, DEVICES)}))
+    let devices: Vec<_> = device_records(app)
+        .into_iter()
+        .map(|mut d| {
+            d["delivery"] = serde_json::json!(delivery_state(app, &d));
+            d
+        })
+        .collect();
+    json_ok(serde_json::json!({"devices": devices}))
 }
 
 pub fn devices_register(app: &App, req: &Request) -> Response {
@@ -697,29 +739,44 @@ pub fn devices_register(app: &App, req: &Request) -> Response {
     if push_token.is_empty() {
         return bad_json("a device registration needs a push_token");
     }
+    // A local install id is not a push token and must never be sent
+    // to FCM/APNs; the kind is recorded so dispatch can say so.
+    let token_kind = match body["token_kind"].as_str() {
+        Some(kind @ ("fcm" | "apns" | "local")) => kind.to_string(),
+        _ if push_token.starts_with("local:") => "local".to_string(),
+        _ => match body["platform"].as_str().unwrap_or("") {
+            "ios" => "apns".to_string(),
+            "android" => "fcm".to_string(),
+            _ => "local".to_string(),
+        },
+    };
     let mut all = store_list(app, DEVICES);
     // Re-registering the same token updates the one record.
     if let Some(existing) = all.iter_mut().find(|d| d["push_token"] == push_token) {
         existing["name"] = serde_json::json!(body["name"].as_str().unwrap_or("phone"));
         existing["platform"] = serde_json::json!(body["platform"].as_str().unwrap_or(""));
+        existing["token_kind"] = serde_json::json!(token_kind);
         existing["preferences"] = body["preferences"].clone();
         existing["updated_ms"] = serde_json::json!(now_ms());
-        let out = existing.clone();
+        let mut out = existing.clone();
+        out["delivery"] = serde_json::json!(delivery_state(app, &out));
         if let Err(r) = store_write(app, DEVICES, &serde_json::json!(all)) {
             return r;
         }
         return json_ok(out);
     }
-    let record = serde_json::json!({
+    let mut record = serde_json::json!({
         "id": new_id("device"),
         "name": body["name"].as_str().unwrap_or("phone"),
         "platform": body["platform"].as_str().unwrap_or(""),
         "push_token": push_token,
+        "token_kind": token_kind,
         "preferences": body["preferences"].clone(),
         "delivery": "registered_only",
         "created_ms": now_ms(),
         "updated_ms": now_ms(),
     });
+    record["delivery"] = serde_json::json!(delivery_state(app, &record));
     all.push(record.clone());
     if let Err(r) = store_write(app, DEVICES, &serde_json::json!(all)) {
         return r;
@@ -915,6 +972,50 @@ mod tests {
             &req(serde_json::json!({"health": {"enabled": false}})),
         );
         assert!(body_of(&device_data_get(&app, "health"))["data"].is_null());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expired_device_data_is_not_served() {
+        let (app, dir) = app();
+        sharing_put(
+            &app,
+            &req(serde_json::json!({"health": {"enabled": true, "retention": "30_days"}})),
+        );
+        device_data_post(&app, "health", &req(serde_json::json!({"steps": 10})));
+        // Backdate past the recorded retention.
+        let mut data = store_read(&app, DEVICE_DATA);
+        data["health"]["received_ms"] = serde_json::json!(now_ms() - 31 * 86_400_000);
+        assert!(store_write(&app, DEVICE_DATA, &data).is_ok());
+        assert!(body_of(&device_data_get(&app, "health"))["data"].is_null());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bad_retention_is_refused() {
+        let (app, dir) = app();
+        let resp = sharing_put(
+            &app,
+            &req(serde_json::json!({"health": {"retention": "forever-ish"}})),
+        );
+        assert!(matches!(resp, Response::Buffered { status: 400, .. }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_install_id_registers_as_no_push_token() {
+        let (app, dir) = app();
+        let created = devices_register(
+            &app,
+            &req(serde_json::json!({
+                "push_token": "local:abc", "platform": "android",
+            })),
+        );
+        let body = body_of(&created);
+        assert_eq!(body["token_kind"], "local");
+        assert_eq!(body["delivery"], "registered_only");
+        let sent = crate::push_group::dispatch(&app, "T", "B", &serde_json::json!({}), None);
+        assert_eq!(sent[0]["status"], "no_push_token");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

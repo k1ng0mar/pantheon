@@ -38,7 +38,7 @@ Consistency rulings where screens disagreed:
 | Gateways: Discord, Telegram, webhook health | Exists: gateway status, channel health route. |
 | Scheduled list, new task in words, next runs, run history, delete | Exists: schedule jobs/templates routes, scheduler store. |
 | Global search, command palette | Exists: runs search filter, memory search, in-session search built below. |
-| Push approval banner, morning brief banner | Not closed: device registration built (`/api/devices`, `delivery: registered_only`); no push relay exists yet, so nothing claims delivery. |
+| Push approval banner, morning brief banner | Relay built (`/api/push/status`, `POST /api/push/send`, FCM + APNs from `[push]` credentials); delivery unproven until real credentials and a real push token exist, and records say `registered_only` until then. |
 | Empty, offline, queued sends | Exists: queue routes hold messages; client renders the states. |
 | Payment hold style decision cards | Exists as approvals and input answers; no payment backend is claimed. |
 | Context window breakdown, compact now, keep in focus | Exists: compress route, context accounting in run detail. |
@@ -65,7 +65,7 @@ Consistency rulings where screens disagreed:
 | Browser take-over, live page preview, reference table | Exists: browser status/stream/input routes. |
 | Notifications preferences, quiet hours, live progress | Built: stored per device in `/api/devices`. Delivery not closed, see push row. |
 | Appearance: theme, text size/style, live preview | Exists in TUI themes with live preview and Esc restore; text size/style are client rendering. |
-| Privacy and this device: app lock, sharing categories, retention | Built: `/api/device-sharing` and `/api/device-data/:category`; turning a category off deletes its data. App lock is client-side. |
+| Privacy and this device: app lock, sharing categories, retention | Built: `/api/device-sharing` and `/api/device-data/:category`; turning a category off deletes its data, retention is enforced by the daily pass. App lock is client-side. |
 | Commitments: goals, habits, streaks | Built: `/api/commitments` CRUD plus check-in streaks. |
 | Group room: purpose, who answers, mentions | Built: `/api/rooms` with mention and lead routing. Agent replies are normal runs, never invented by the room store. |
 | Approval mode: ask first, smart, full access | Exists: approval policy and trust scopes (once, session, project, global). |

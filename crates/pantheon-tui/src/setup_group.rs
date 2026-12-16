@@ -481,6 +481,7 @@ pub mod setup {
             agents: Default::default(),
             secrets: None,
             retention: None,
+            push: None,
             tui: None,
             reflect: None,
             extraction: None,

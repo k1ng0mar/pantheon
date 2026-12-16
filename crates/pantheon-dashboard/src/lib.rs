@@ -9,6 +9,7 @@ mod design_group;
 mod mobile_group;
 mod ops_group;
 mod plugins_group;
+mod push_group;
 mod settings_group;
 mod web_group;
 mod workspace_group;
@@ -671,6 +672,8 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         ("GET", "devices", "", "", "") => mobile_group::devices_list(app),
         ("POST", "devices", "", "", "") => mobile_group::devices_register(app, req),
         ("DELETE", "devices", id, "", "") => mobile_group::devices_delete(app, id),
+        ("GET", "push", "status", "", "") => push_group::push_status(app),
+        ("POST", "push", "send", "", "") => push_group::push_send(app, req),
         ("GET", "checkpoints", "", "", "") => mobile_group::checkpoints_list(app),
         ("POST", "checkpoints", id, "revert-file", "") => {
             mobile_group::checkpoint_revert_file(app, id, req)

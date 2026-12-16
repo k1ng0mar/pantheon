@@ -374,6 +374,32 @@ Check status with `/voice` in the TUI. There is no microphone capture or
 speaker playback in the TUI - these backends move bytes for callers that
 already have audio (files, other surfaces), they don't record or play it.
 
+## Push notifications
+
+Registered phones (`/api/devices`) receive pushes through FCM or APNs
+once credentials exist. Secrets are named, never inlined: each
+`*_env` names a variable read from the process env or
+`<data_dir>/.env`, holding the material itself or a path to the file.
+
+```toml
+[push]
+# fcm_service_account_env = "PANTHEON_FCM_SERVICE_ACCOUNT" # service-account JSON (one line) or path to it
+# apns_key_env = "PANTHEON_APNS_KEY"                       # .p8 PEM (\n-escaped) or path to it
+# apns_key_id = "ABC123DEFG"
+# apns_team_id = "TEAM123456"
+# apns_topic = "dev.pantheon.app"                          # iOS bundle id
+# apns_sandbox = false                                     # true for development builds
+```
+
+Without credentials, or for a device registered with a local install
+id instead of a push token, delivery stays `registered_only` and
+`GET /api/push/status` names what is missing. `POST /api/push/send`
+dispatches and reports each device's real outcome.
+
+Device-sharing retention (`30_days`, `90_days`, `session_only`,
+`until_deleted`) is enforced by the daily retention pass;
+`session_only` expires a day after receipt.
+
 ## Gateway
 
 Chat app tokens live in `<data_dir>/.env`, never in this file: `PANTHEON_DISCORD_TOKEN`, `PANTHEON_TELEGRAM_BOT_TOKEN`, plus the required `PANTHEON_GATEWAY_ALLOW` (who may talk to it). See [Channels](../user-guide/channels.md).

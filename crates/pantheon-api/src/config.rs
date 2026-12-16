@@ -989,6 +989,52 @@ pub struct RetentionSection {
     pub keep_days: u32,
 }
 
+/// `[push]`: FCM / APNs relay credentials for registered phones.
+/// Secrets are named, never inlined (the `api_key_env` convention):
+/// each `*_env` names a variable read from the process env or
+/// `<data_dir>/.env`. Absent section or absent secret = push is
+/// registered-only and the status endpoint says so; nothing pretends
+/// a notification was delivered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PushSection {
+    /// env var holding the Firebase service-account JSON (one line),
+    /// or a path to that JSON file. default
+    /// `PANTHEON_FCM_SERVICE_ACCOUNT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcm_service_account_env: Option<String>,
+    /// env var holding the APNs auth key (.p8 PEM, `\n`-escaped or a
+    /// path to the .p8 file). default `PANTHEON_APNS_KEY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns_key_env: Option<String>,
+    /// APNs key id (the 10-char id Apple shows for the .p8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns_key_id: Option<String>,
+    /// Apple developer team id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns_team_id: Option<String>,
+    /// APNs topic: the iOS app's bundle id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns_topic: Option<String>,
+    /// true = api.sandbox.push.apple.com (development builds).
+    #[serde(default)]
+    pub apns_sandbox: bool,
+}
+
+impl PushSection {
+    pub fn fcm_env(&self) -> &str {
+        self.fcm_service_account_env
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("PANTHEON_FCM_SERVICE_ACCOUNT")
+    }
+    pub fn apns_env(&self) -> &str {
+        self.apns_key_env
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("PANTHEON_APNS_KEY")
+    }
+}
+
 /// run budgets (`[budget]` in config.toml). every key optional, overridable
 /// per-session via `/set` (and `/tokens` for the token cap). `0` = unset - a
 /// zero cap would end every run before it starts, so it falls back to the
@@ -2684,6 +2730,9 @@ pub struct Config {
     /// `keep_days = 0` disables pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<RetentionSection>,
+    /// push relay credentials (`[push]`). absent = registered-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushSection>,
     /// tacit temporal awareness (`[temporal]`). absent = enabled with defaults
     /// (2h gap, date-rollover hints, system local timezone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2839,6 +2888,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "server",
     "secrets",
     "retention",
+    "push",
     "temporal",
     "budget",
     "loops",
@@ -4832,6 +4882,7 @@ mod fix_pass4_leaf1_tests {
             server: Some(ServerSection::default()),
             secrets: Some(SecretsSection::default()),
             retention: Some(RetentionSection::default()),
+            push: Some(PushSection::default()),
             temporal: Some(TemporalSection::default()),
             budget: Some(BudgetSection::default()),
             loops: Some(LoopsSection::default()),
