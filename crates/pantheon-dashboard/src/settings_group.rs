@@ -27,8 +27,20 @@ pub mod config {
 
     fn read_doc(data_dir: &Path) -> Result<(Value, String), Response> {
         let path = config_path(data_dir);
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| err_json(404, "CONFIG", &format!("read {}: {e}", path.display())))?;
+        // A fresh install has no config.toml yet. That is an empty
+        // document, not an error: the first save (e.g. picking a
+        // provider in the mobile app) creates the file.
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(err_json(
+                    404,
+                    "CONFIG",
+                    &format!("read {}: {e}", path.display()),
+                ))
+            }
+        };
         let doc: Value = toml::from_str(&raw)
             .map_err(|e| err_json(400, "CONFIG", &format!("config.toml does not parse: {e}")))?;
         Ok((doc, raw))
@@ -1387,6 +1399,41 @@ pub mod config {
             assert!(out.contains("# keep this limit"), "{out}");
             assert!(out.contains("enabled = true"), "{out}");
             assert!(out.contains("max_turns = 10"), "{out}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Fresh install: no config.toml on disk. Reading is an empty
+        /// document and the first save creates the file, so provider
+        /// setup from the mobile app works without `pantheon setup`.
+        #[test]
+        fn first_save_creates_missing_config() {
+            let (app, dir) = test_app();
+            let (doc, raw) = match read_doc(&dir) {
+                Ok(d) => d,
+                Err(_) => panic!("missing config reads empty"),
+            };
+            assert_eq!(doc, Value::Table(Default::default()));
+            assert!(raw.is_empty());
+            let mut changes = BTreeMap::new();
+            changes.insert(
+                "model.provider".to_string(),
+                Value::String("anthropic".to_string()),
+            );
+            changes.insert(
+                "model.model".to_string(),
+                Value::String("claude-sonnet-4-6".to_string()),
+            );
+            let resp = apply_changes(&app, &changes, true);
+            let (status, body) = match &resp {
+                pantheon_gateway::http::Response::Buffered { status, body, .. } => {
+                    (*status, String::from_utf8_lossy(body).to_string())
+                }
+                _ => panic!("expected a buffered response"),
+            };
+            assert_eq!(status, 200, "{body}");
+            let out = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+            assert!(out.contains("[model]"), "{out}");
+            assert!(out.contains("anthropic"), "{out}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
