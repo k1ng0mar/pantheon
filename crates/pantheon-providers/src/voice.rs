@@ -3058,6 +3058,439 @@ pub fn tts_from_config(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Voice listing (the pick-a-voice surface)
+// ---------------------------------------------------------------------------
+
+/// One pickable TTS voice. `id` is exactly what goes into
+/// `[tts].options.voice`; `name`/`detail` are display only.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VoiceInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Where a voice list came from, so clients never present a built-in
+/// list as the provider's live catalog (or vice versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceListSource {
+    /// Fetched from the provider just now with the configured key.
+    Live,
+    /// The provider has no voice-list API; these are its documented
+    /// fixed voice ids, shipped with Pantheon.
+    Fixed,
+    /// No list exists to fetch or ship (local model names, custom
+    /// commands): the voice id is typed by hand.
+    Unsupported,
+}
+
+/// A provider's voices plus how they were obtained. `note` is the
+/// honest one-liner clients show next to the list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VoiceList {
+    pub provider: String,
+    pub source: VoiceListSource,
+    pub voices: Vec<VoiceInfo>,
+    pub note: String,
+}
+
+/// How a TTS backend's voices can be listed, without fetching anything.
+/// Clients use this to decide between a fetch button, a fixed picker,
+/// and manual entry before any key exists.
+pub fn voice_list_source(provider: &str) -> VoiceListSource {
+    match provider {
+        // Real list APIs: ElevenLabs GET /v1/voices, Deepgram
+        // GET /v1/models (tts array), FishAudio GET /model.
+        "elevenlabs" | "deepgram" | "fishaudio" => VoiceListSource::Live,
+        // No list API; documented fixed voice ids.
+        "openai" | "gemini" => VoiceListSource::Fixed,
+        _ => VoiceListSource::Unsupported,
+    }
+}
+
+/// OpenAI TTS voice slugs. No list API exists, so this is the
+/// documented set from the registry prompt.
+pub const OPENAI_TTS_VOICES: &[&str] = &[
+    "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer",
+];
+
+/// Gemini TTS prebuilt voice names. No list API exists; these are the
+/// documented fixed set.
+pub const GEMINI_TTS_VOICES: &[&str] = &[
+    "Zephyr",
+    "Puck",
+    "Charon",
+    "Kore",
+    "Fenrir",
+    "Leda",
+    "Orus",
+    "Aoede",
+    "Callirene",
+    "Autonoe",
+    "Enceladus",
+    "Iapetus",
+    "Umbriel",
+    "Algieba",
+    "Despina",
+    "Erinome",
+    "Algenib",
+    "Rasalgethi",
+    "Laomedeia",
+    "Achernar",
+    "Alnilam",
+    "Schedar",
+    "Gacrux",
+    "Pulcherrima",
+    "Achird",
+    "Zubenelgenubi",
+    "Vindemiatrix",
+    "Sadachbia",
+    "Sadaltager",
+    "Sulafat",
+];
+
+fn fixed_voices(provider: &str) -> VoiceList {
+    let (ids, note): (&[&str], &str) = match provider {
+        "openai" => (
+            OPENAI_TTS_VOICES,
+            "OpenAI has no voice-list API; these are its documented fixed voices.",
+        ),
+        _ => (
+            GEMINI_TTS_VOICES,
+            "Gemini has no voice-list API; these are its documented fixed voices.",
+        ),
+    };
+    VoiceList {
+        provider: provider.to_string(),
+        source: VoiceListSource::Fixed,
+        voices: ids
+            .iter()
+            .map(|id| VoiceInfo {
+                id: id.to_string(),
+                name: id.to_string(),
+                detail: None,
+            })
+            .collect(),
+        note: note.to_string(),
+    }
+}
+
+/// GET a JSON document; same timeout/error mapping as [`post_bytes`].
+/// Error causes carry the vendor's snippet, never the key (keys ride
+/// in headers, which are not echoed).
+fn get_json(url: &str, headers: &[(&str, &str)]) -> Result<serde_json::Value, PantheonError> {
+    let mut request = crate::http::http_agent()
+        .get(url)
+        .header("accept", "application/json");
+    for (k, v) in headers {
+        request = request.header(*k, *v);
+    }
+    let resp = request.call().map_err(|e| {
+        verr(
+            "VOICES_HTTP",
+            format!("voice list endpoint: {e}"),
+            true,
+            "check network reachability of the provider",
+        )
+    })?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let detail = error_snippet(resp);
+        let cause = if detail.is_empty() {
+            format!("voice list endpoint: HTTP {status}")
+        } else {
+            format!("voice list endpoint: HTTP {status}: {detail}")
+        };
+        return Err(verr(
+            "VOICES_HTTP",
+            cause,
+            !(400..500).contains(&status),
+            "check the API key for this provider",
+        ));
+    }
+    let mut bytes = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            verr(
+                "VOICES_HTTP_READ",
+                format!("response read: {e}"),
+                true,
+                "retry",
+            )
+        })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        verr(
+            "VOICES_PARSE",
+            format!("voice list is not JSON: {e}"),
+            false,
+            "the provider changed its voice-list shape; enter a voice id manually",
+        )
+    })
+}
+
+fn str_field<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| v.get(k).and_then(|x| x.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// ElevenLabs `GET /v1/voices`: `{voices: [{voice_id, name, category,
+/// labels: {accent, gender, ...}}]}`.
+pub fn parse_elevenlabs_voices(body: &serde_json::Value) -> Vec<VoiceInfo> {
+    body.get("voices")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = str_field(item, &["voice_id"])?;
+                    let name = str_field(item, &["name"]).unwrap_or(id);
+                    let labels = item.get("labels");
+                    let detail = ["accent", "gender", "age", "use_case"]
+                        .iter()
+                        .filter_map(|k| {
+                            labels
+                                .and_then(|l| l.get(k))
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let detail = if detail.is_empty() {
+                        str_field(item, &["category"]).map(str::to_string)
+                    } else {
+                        Some(detail)
+                    };
+                    Some(VoiceInfo {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        detail,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Deepgram `GET /v1/models`: `{tts: [{name, canonical_name,
+/// architecture, languages, metadata: {tags, accent}}]}`. Only Aura
+/// rows are kept: the speak wire here is `/v1/speak` (Aura), so a
+/// Flux id would save fine and fail at synthesis time.
+pub fn parse_deepgram_voices(body: &serde_json::Value) -> Vec<VoiceInfo> {
+    body.get("tts")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    str_field(item, &["architecture"])
+                        .map(|a| a.starts_with("aura"))
+                        .unwrap_or(false)
+                })
+                .filter_map(|item| {
+                    let id = str_field(item, &["canonical_name", "name"])?;
+                    let detail = item
+                        .get("metadata")
+                        .and_then(|m| str_field(m, &["accent"]))
+                        .map(str::to_string)
+                        .or_else(|| {
+                            item.get("languages")
+                                .and_then(|l| l.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|x| x.as_str())
+                                .map(str::to_string)
+                        });
+                    Some(VoiceInfo {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        detail,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// FishAudio `GET /model`: `{total, items: [{_id, title, languages,
+/// tags}]}`. The `_id` is the `reference_id` synthesis takes.
+pub fn parse_fishaudio_voices(body: &serde_json::Value) -> Vec<VoiceInfo> {
+    body.get("items")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = str_field(item, &["_id", "id"])?;
+                    let name = str_field(item, &["title", "name"]).unwrap_or(id);
+                    let detail = item
+                        .get("languages")
+                        .and_then(|l| l.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|s| !s.is_empty());
+                    Some(VoiceInfo {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        detail,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// List a TTS provider's voices. Live providers fetch with `api_key`
+/// (required; missing key is `VOICE_CONFIG` naming the env var, never
+/// a value). `base_url` overrides the vendor base exactly like the
+/// `[tts].options.base_url` synthesis option, so a proxied/self-hosted
+/// endpoint lists from the same place it synthesizes. Fixed providers
+/// ignore the key; unsupported ones return an empty list with the
+/// manual-entry note instead of an error, so the UI flow is one path.
+pub fn list_voices(
+    provider: &str,
+    api_key: Option<&SecretValue>,
+    base_url: Option<&str>,
+) -> Result<VoiceList, PantheonError> {
+    let base = |default: &str| {
+        base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default)
+            .trim_end_matches('/')
+            .to_string()
+    };
+    match provider {
+        "elevenlabs" => {
+            let key = require_key(&api_key.cloned(), "elevenlabs", "ELEVENLABS_API_KEY")?;
+            let url = format!("{}/voices", base("https://api.elevenlabs.io/v1"));
+            let body = get_json(&url, &[(ELEVENLABS_API_KEY_HEADER, key.as_str())])?;
+            Ok(VoiceList {
+                provider: provider.to_string(),
+                source: VoiceListSource::Live,
+                voices: parse_elevenlabs_voices(&body),
+                note: "Voices on your ElevenLabs account, fetched live.".to_string(),
+            })
+        }
+        "deepgram" => {
+            let key = require_key(&api_key.cloned(), "deepgram", "DEEPGRAM_API_KEY")?;
+            let url = format!("{}/models", base("https://api.deepgram.com/v1"));
+            let auth = format!("{DEEPGRAM_AUTH_SCHEME} {key}");
+            let body = get_json(&url, &[("authorization", auth.as_str())])?;
+            Ok(VoiceList {
+                provider: provider.to_string(),
+                source: VoiceListSource::Live,
+                voices: parse_deepgram_voices(&body),
+                note: "Aura voices from Deepgram's model catalog, fetched live.".to_string(),
+            })
+        }
+        "fishaudio" => {
+            let key = require_key(&api_key.cloned(), "fishaudio", "FISH_API_KEY")?;
+            // The model library lives at the API root, not under /v1
+            // (synthesis posts {base}/tts with base .../v1).
+            let root = base("https://api.fish.audio/v1");
+            let root = root.strip_suffix("/v1").unwrap_or(&root);
+            let url = format!("{root}/model?page_size=100&page_number=1");
+            let auth = format!("Bearer {key}");
+            let body = get_json(&url, &[("authorization", auth.as_str())])?;
+            Ok(VoiceList {
+                provider: provider.to_string(),
+                source: VoiceListSource::Live,
+                voices: parse_fishaudio_voices(&body),
+                note: "Top Fish Audio library voices, fetched live. Your own voice models work too: paste the model id below.".to_string(),
+            })
+        }
+        "openai" | "gemini" => Ok(fixed_voices(provider)),
+        other => Ok(VoiceList {
+            provider: other.to_string(),
+            source: VoiceListSource::Unsupported,
+            voices: Vec::new(),
+            note: format!(
+                "{other} has no voice list to fetch; enter the voice id or model name manually."
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod voice_list_tests {
+    use super::*;
+
+    #[test]
+    fn elevenlabs_shape_parses_with_labels() {
+        let body = serde_json::json!({"voices": [
+            {"voice_id": "21m00Tcm4TlvDq8ikWAM", "name": "Rachel", "category": "premade",
+             "labels": {"accent": "american", "gender": "female", "use_case": "narration"}},
+            {"name": "no id, skipped"},
+        ]});
+        let voices = parse_elevenlabs_voices(&body);
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].id, "21m00Tcm4TlvDq8ikWAM");
+        assert_eq!(voices[0].name, "Rachel");
+        assert_eq!(
+            voices[0].detail.as_deref(),
+            Some("american, female, narration")
+        );
+    }
+
+    #[test]
+    fn deepgram_keeps_only_aura_rows() {
+        let body = serde_json::json!({"tts": [
+            {"name": "aura-2-thalia-en", "canonical_name": "aura-2-thalia-en",
+             "architecture": "aura-2", "languages": ["en"],
+             "metadata": {"accent": "American"}},
+            {"name": "flux-alexis-en", "canonical_name": "flux-alexis-en",
+             "architecture": "flux", "languages": ["en"]},
+        ]});
+        let voices = parse_deepgram_voices(&body);
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].id, "aura-2-thalia-en");
+        assert_eq!(voices[0].detail.as_deref(), Some("American"));
+    }
+
+    #[test]
+    fn fishaudio_shape_parses() {
+        let body = serde_json::json!({"total": 1, "items": [
+            {"_id": "abc123", "title": "Warm narrator", "languages": ["en", "es"]},
+        ]});
+        let voices = parse_fishaudio_voices(&body);
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].id, "abc123");
+        assert_eq!(voices[0].name, "Warm narrator");
+        assert_eq!(voices[0].detail.as_deref(), Some("en, es"));
+    }
+
+    #[test]
+    fn fixed_and_unsupported_never_need_a_key() {
+        let openai = list_voices("openai", None, None).expect("fixed list");
+        assert_eq!(openai.source, VoiceListSource::Fixed);
+        assert!(openai.voices.iter().any(|v| v.id == "alloy"));
+        let gemini = list_voices("gemini", None, None).expect("fixed list");
+        assert!(gemini.voices.iter().any(|v| v.id == "Kore"));
+        let piper = list_voices("piper-local", None, None).expect("unsupported is not an error");
+        assert_eq!(piper.source, VoiceListSource::Unsupported);
+        assert!(piper.voices.is_empty());
+        assert!(piper.note.contains("manually"));
+    }
+
+    #[test]
+    fn live_without_key_names_the_env_var_not_a_value() {
+        let err = list_voices("elevenlabs", None, None).expect_err("key required");
+        assert_eq!(err.code, "VOICE_CONFIG");
+        assert!(err.cause.contains("ELEVENLABS_API_KEY"), "{}", err.cause);
+    }
+}
+
 #[cfg(test)]
 mod base_url_tests {
     use super::*;

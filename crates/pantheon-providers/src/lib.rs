@@ -101,9 +101,10 @@ pub use crate::video::{
     VIDEO_TIMEOUT_SECS,
 };
 pub use crate::voice::{
-    open_stt, open_tts, stt_backends, stt_from_config, stt_providers, tts_backends,
-    tts_from_config, tts_providers, voice_api_key, voice_key_env, AuthRequirement, SttProvider,
-    SttRequest, SttResult, TtsProvider, TtsRequest, TtsResult, VoiceBackendInfo, VoiceBackendKind,
+    list_voices, open_stt, open_tts, stt_backends, stt_from_config, stt_providers, tts_backends,
+    tts_from_config, tts_providers, voice_api_key, voice_key_env, voice_list_source,
+    AuthRequirement, SttProvider, SttRequest, SttResult, TtsProvider, TtsRequest, TtsResult,
+    VoiceBackendInfo, VoiceBackendKind, VoiceInfo, VoiceList, VoiceListSource,
 };
 
 /// After a retryable default failure at `failed_index`, the next fallback.
