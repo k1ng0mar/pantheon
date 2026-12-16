@@ -329,6 +329,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y minisign
       - name: run installer against latest release
         env:
+          # Latest release (v1.1.2) predates release signing; drop this
+          # once a signed release is latest again.
+          PANTHEON_ALLOW_UNVERIFIED: "1"
           PANTHEON_NO_INIT: "1"
           PANTHEON_NO_PYTHON_DEPS: "1"
           PANTHEON_INSTALL_DIR: ${{ runner.temp }}/pantheon-bin
