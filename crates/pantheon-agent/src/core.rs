@@ -430,6 +430,9 @@ pub mod engine {
         Canceled { reason: String },
         /// A sub-agent was spawned and completed.
         Delegated { agent: String },
+        /// The operator paused the run; the loop parked at a turn
+        /// boundary. Resumable, not terminal.
+        Paused,
     }
 
     /// Handle-based sub-agent spawner: `spawn_handle` returns immediately and

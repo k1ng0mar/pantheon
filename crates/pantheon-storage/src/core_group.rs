@@ -245,6 +245,9 @@ pub mod ledger {
             | Event::RunFailed { run_id, .. }
             | Event::RunCanceled { run_id, .. }
             | Event::RunRecovered { run_id }
+            | Event::RunPaused { run_id }
+            | Event::RunResumed { run_id }
+            | Event::ApprovalEdited { run_id, .. }
             | Event::AgentBound { run_id, .. }
             | Event::TurnStarted { run_id, .. }
             | Event::UserMessage { run_id, .. }
@@ -302,6 +305,7 @@ pub mod ledger {
       agent_id TEXT,
       project TEXT,
       cancel_intent INTEGER NOT NULL DEFAULT 0,
+      pause_intent INTEGER NOT NULL DEFAULT 0,
       pinned INTEGER NOT NULL DEFAULT 0,
       archived INTEGER NOT NULL DEFAULT 0,
       restart_count INTEGER NOT NULL DEFAULT 0,
@@ -503,6 +507,10 @@ pub mod ledger {
         // 1 = wind down. `reopen_run` clears it so a continued run never
         // inherits a stale flag.
         add("ALTER TABLE runs ADD COLUMN cancel_intent INTEGER NOT NULL DEFAULT 0")?;
+        // Cooperative pause flag, same channel as cancel_intent: set by
+        // the pause endpoint, polled by the drive loop at turn
+        // boundaries, cleared on resume/reopen.
+        add("ALTER TABLE runs ADD COLUMN pause_intent INTEGER NOT NULL DEFAULT 0")?;
         // Operator session metadata: `pinned` keeps a run visually pinned
         // in the session picker; `archived` hides it from the run list
         // unless explicitly included. Direct writes like `project`: operator
@@ -562,6 +570,12 @@ pub mod ledger {
                 }
                 Event::ApprovalGranted { scope, .. } | Event::ApprovalDenied { scope, .. } => {
                     resolved.insert(scope);
+                }
+                Event::ApprovalEdited {
+                    scope, new_scope, ..
+                } => {
+                    resolved.insert(scope);
+                    requested.insert(new_scope);
                 }
                 _ => {}
             }
@@ -1042,6 +1056,20 @@ pub mod ledger {
                 conn.execute(
                     "UPDATE runs SET status = ?2 WHERE run_id = ?1 AND status NOT IN ('completed','failed','canceled')",
                     params![run_id, status],
+                )
+                .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
+            }
+            if matches!(event, Event::RunPaused { .. }) {
+                conn.execute(
+                    "UPDATE runs SET status = 'paused' WHERE run_id = ?1 AND status NOT IN ('completed','failed','canceled')",
+                    params![run_id],
+                )
+                .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
+            }
+            if matches!(event, Event::RunResumed { .. }) {
+                conn.execute(
+                    "UPDATE runs SET status = 'running', pause_intent = 0 WHERE run_id = ?1 AND status NOT IN ('completed','failed','canceled')",
+                    params![run_id],
                 )
                 .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
             }
@@ -2660,7 +2688,7 @@ pub mod ledger {
                 .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
             let n = conn
                 .execute(
-                    "UPDATE runs SET status='running', cancel_intent=0 WHERE run_id=?1
+                    "UPDATE runs SET status='running', cancel_intent=0, pause_intent=0 WHERE run_id=?1
                      AND status IN ('completed','failed','canceled')",
                     params![run_id],
                 )
@@ -2708,6 +2736,37 @@ pub mod ledger {
                 .map_err(|e| err("LEDGER_QUERY", e.to_string()))?;
             Ok(v.unwrap_or(0) != 0)
         }
+        /// Record cooperative-pause intent; mirrors `set_cancel_intent`.
+        pub fn set_pause_intent(&self, run_id: &str, intent: bool) -> Result<(), PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            conn.execute(
+                "UPDATE runs SET pause_intent=?2 WHERE run_id=?1",
+                params![run_id, intent as i64],
+            )
+            .map_err(|e| err("LEDGER_UPDATE", e.to_string()))?;
+            Ok(())
+        }
+
+        /// Whether cooperative pause has been requested for this run.
+        pub fn pause_intent(&self, run_id: &str) -> Result<bool, PantheonError> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let v: Option<i64> = conn
+                .query_row(
+                    "SELECT pause_intent FROM runs WHERE run_id=?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| err("LEDGER_QUERY", e.to_string()))?;
+            Ok(v.unwrap_or(0) != 0)
+        }
+
         /// Highest global ledger sequence (== highest event id). Checkpoints
         /// anchor to this, so `rollback --seq N` maps to a real position.
         pub fn max_seq(&self) -> Result<i64, PantheonError> {
@@ -3622,6 +3681,11 @@ pub mod ledger {
             }
             Event::ApprovalGranted { scope, .. } => format!("approval granted: {scope}"),
             Event::ApprovalDenied { scope, .. } => format!("approval denied: {scope}"),
+            Event::ApprovalEdited { new_scope, .. } => {
+                format!("approval edited: {new_scope}")
+            }
+            Event::RunPaused { .. } => "paused by operator".to_string(),
+            Event::RunResumed { .. } => "resumed by operator".to_string(),
             Event::PreStateRecorded { path, sha256, .. } => {
                 format!("pre-state recorded: {path} ({sha256})")
             }

@@ -3646,6 +3646,7 @@ pub mod acp {
                     next_text.clear();
                 }
                 pantheon_agent::LoopOutcome::Delegated { .. } => return Ok("end_turn"),
+                pantheon_agent::LoopOutcome::Paused => return Ok("end_turn"),
             }
         }
         Err("turn parked too many times without resolving".into())

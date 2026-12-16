@@ -5571,6 +5571,9 @@ fn event_run_id(ev: &RuntimeErrorEvent) -> Option<&str> {
         | E::RunFailed { run_id, .. }
         | E::RunCanceled { run_id, .. }
         | E::RunRecovered { run_id }
+        | E::RunPaused { run_id }
+        | E::RunResumed { run_id }
+        | E::ApprovalEdited { run_id, .. }
         | E::AgentBound { run_id, .. }
         | E::TurnStarted { run_id, .. }
         | E::UserMessage { run_id, .. }
@@ -14121,6 +14124,7 @@ fn spawn_bg_task(
                 "parked on a UI decision for '{ui_id}' on run {run_id}; decide it from the session UI"
             )),
             Ok(pantheon_agent::LoopOutcome::Canceled { .. }) => Err("canceled".to_string()),
+            Ok(pantheon_agent::LoopOutcome::Paused) => Err("paused".to_string()),
             Ok(pantheon_agent::LoopOutcome::Denied { capability }) => {
                 Err(format!("capability denied: {capability:?}"))
             }

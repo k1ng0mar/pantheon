@@ -202,6 +202,10 @@ struct Approvals {
     /// Scopes already carrying an `ApprovalRequested` row: resume
     /// must not re-emit them (a re-emit used to refresh the TTL).
     requested: Vec<String>,
+    /// Operator-edited arguments by call id (latest edit wins): a
+    /// parked call the operator edited resumes with these bytes, not
+    /// the model's original ones.
+    edited: std::collections::HashMap<String, String>,
 }
 
 impl MemoryToolSink for LedgerMemorySink {
@@ -3287,6 +3291,17 @@ fn map_child_outcome(
                 "",
             ))
         }
+        pantheon_agent::LoopOutcome::Paused => Err(PantheonError::new(
+            "SWARM_CHILD_PAUSED",
+            Layer::Agent,
+            false,
+            format!(
+                "child agent {agent} was paused by the operator (child run {child_run}); \
+                 resume it, then delegate the same task again"
+            ),
+            "resume the child run, then re-delegate",
+            "",
+        )),
         pantheon_agent::LoopOutcome::Delegated { agent: sub } => Err(PantheonError::new(
             "SWARM_CHILD_DELEGATED",
             Layer::Agent,
@@ -8428,6 +8443,8 @@ Extracted:
         let mut grants: Vec<String> = Vec::new();
         let mut granted_at: Vec<(String, i64)> = Vec::new();
         let mut requested_scopes: Vec<String> = Vec::new();
+        let mut edited_args: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for e in &entries {
             match &e.event {
                 Event::RunCanceled { .. } => {
@@ -8440,6 +8457,18 @@ Extracted:
                 }
                 Event::ApprovalRequested { scope, .. } if !requested_scopes.contains(scope) => {
                     requested_scopes.push(scope.clone());
+                }
+                Event::ApprovalEdited { new_scope, .. } => {
+                    if !requested_scopes.contains(new_scope) {
+                        requested_scopes.push(new_scope.clone());
+                    }
+                    let mut parts = new_scope.splitn(3, ':');
+                    if let (Some(call_id), Some(_tool)) = (parts.next(), parts.next()) {
+                        edited_args.insert(
+                            call_id.to_string(),
+                            parts.next().unwrap_or("").to_string(),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -8492,6 +8521,7 @@ Extracted:
                 denied: denied_scopes.clone(),
                 granted_at: granted_at.clone(),
                 requested: requested_scopes.clone(),
+                edited: edited_args.clone(),
             },
             &mut tool_calls_used,
             &mut cost_used_cents,
@@ -8632,6 +8662,14 @@ Extracted:
                     detail: format!("run {run_id} is awaiting a UI decision on {ui_id}"),
                 })?;
                 // Parked, not failed.
+            }
+            LoopOutcome::Paused => {
+                // Parked by the operator; RunPaused already flipped
+                // the status. Not completed, not failed.
+                self.supervisor.emit(Event::RunProgress {
+                    run_id: run_id.into(),
+                    detail: "paused by operator".to_string(),
+                })?;
             }
             LoopOutcome::Delegated { agent } => {
                 // Engine-announced delegation: no child run id or tool
@@ -9064,6 +9102,7 @@ Extracted:
             denied: denied_scopes,
             granted_at,
             requested: requested_scopes,
+            edited: edited_args,
         } = approvals;
         if turn >= loop_.budget.max_turns {
             return Err(PantheonError::new(
@@ -9082,6 +9121,15 @@ Extracted:
             return Ok(LoopOutcome::Canceled {
                 reason: reason.to_string(),
             });
+        }
+        // Cooperative pause, same boundary: park instead of starting
+        // the next model/tool step. Resume clears the intent and
+        // re-enters here, where pending calls settle as usual.
+        if self.supervisor.pause_intent(run_id).unwrap_or(false) {
+            self.supervisor.emit(Event::RunPaused {
+                run_id: run_id.into(),
+            })?;
+            return Ok(LoopOutcome::Paused);
         }
         // Mid-turn steering: operator guidance pushed via `Session::steer`
         // while the turn ran. Each steers becomes a durable
@@ -9178,6 +9226,13 @@ Extracted:
             let not_done: Vec<ToolCallRef> = not_done
                 .into_iter()
                 .map(|mut tc| {
+                    // An operator edit replaces the model's bytes
+                    // before anything classifies or executes the
+                    // call; the raw scope is the edited scope the
+                    // grant binds.
+                    if let Some(edited) = edited_args.get(&tc.id) {
+                        tc.arguments = edited.clone();
+                    }
                     raw_scopes.insert(
                         tc.id.clone(),
                         approval_scope(&tc.id, &tc.name, &tc.arguments),
@@ -9943,6 +9998,7 @@ Extracted:
                         denied: denied_scopes.clone(),
                         granted_at: granted_at.clone(),
                         requested: requested_scopes.clone(),
+                        edited: edited_args.clone(),
                     },
                     tool_calls_used,
                     cost_used_cents,

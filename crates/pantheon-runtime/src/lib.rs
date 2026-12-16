@@ -1076,6 +1076,14 @@ impl Supervisor {
                 Event::ApprovalGranted { scope, .. } | Event::ApprovalDenied { scope, .. } => {
                     resolved.insert(scope);
                 }
+                Event::ApprovalEdited {
+                    scope, new_scope, ..
+                } => {
+                    resolved.insert(scope);
+                    if !requested.contains(&new_scope.as_str()) {
+                        requested.push(new_scope);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1128,8 +1136,25 @@ impl Supervisor {
         // FIRST request wins: a resume that re-emits ApprovalRequested
         // for the same scope must not refresh the TTL, or a parked
         // approval could be kept alive forever by resuming it.
+        // An edited scope inherits the original request's age: trace
+        // the edit chain back to the first ApprovalRequested so
+        // editing cannot refresh the TTL.
+        let mut origin = scope;
+        loop {
+            match entries.iter().find_map(|e| match &e.event {
+                Event::ApprovalEdited {
+                    scope: s,
+                    new_scope,
+                    ..
+                } if new_scope == origin => Some(s.as_str()),
+                _ => None,
+            }) {
+                Some(prev) => origin = prev,
+                None => break,
+            }
+        }
         let requested_ts = entries.iter().find_map(|e| match &e.event {
-            Event::ApprovalRequested { scope: s, .. } if s == scope => Some(e.ts_ms),
+            Event::ApprovalRequested { scope: s, .. } if s == origin => Some(e.ts_ms),
             _ => None,
         });
         let now = pantheon_api::logging::now_ms();
@@ -1222,6 +1247,113 @@ impl Supervisor {
             .filter(|s| !resolved.contains(s))
             .map(str::to_string)
             .collect())
+    }
+
+    /// Edit a parked call's arguments before it is decided. The
+    /// pending approval moves to the edited scope; the caller must
+    /// have canonicalised and classified `new_args` already, and
+    /// resume re-gates the edited bytes before executing. Returns
+    /// the new scope.
+    pub fn edit_approval(
+        &self,
+        run_id: &str,
+        scope: &str,
+        new_args: &str,
+    ) -> Result<String, PantheonError> {
+        self.require_parked(run_id)?;
+        let entries = self.ledger().replay(run_id)?;
+        let (requested, resolved) = Self::approval_scan(&entries);
+        if !requested.contains(&scope) || resolved.contains(scope) {
+            return Err(rerr(
+                "RT_APPROVAL_UNKNOWN",
+                format!("run {run_id} has no pending approval for scope {scope}"),
+            ));
+        }
+        Self::require_approval_fresh(run_id, scope, &entries)?;
+        let mut parts = scope.splitn(3, ':');
+        let (call_id, tool, old_args) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        if call_id.is_empty() || tool.is_empty() {
+            return Err(rerr(
+                "RT_APPROVAL_SCOPE",
+                format!("approval scope {scope} is malformed"),
+            ));
+        }
+        if old_args == new_args {
+            return Err(rerr(
+                "RT_APPROVAL_UNCHANGED",
+                "edited arguments are identical to the parked call".into(),
+            ));
+        }
+        let new_scope = format!("{call_id}:{tool}:{new_args}");
+        self.ledger().append(&Event::ApprovalEdited {
+            run_id: run_id.into(),
+            scope: scope.into(),
+            new_scope: new_scope.clone(),
+        })?;
+        self.ledger().append(&Event::RunProgress {
+            run_id: run_id.into(),
+            detail: format!("approval edited for {tool}, awaiting decision on edited call"),
+        })?;
+        Ok(new_scope)
+    }
+
+    /// Pause a run cooperatively. With a turn in flight this records
+    /// intent and the drive loop parks at its next boundary (returns
+    /// `"running"` until then); with nothing in flight it parks now
+    /// (returns `"paused"`).
+    pub fn pause_run(&self, run_id: &str) -> Result<String, PantheonError> {
+        match self.ledger().status(run_id)?.as_deref() {
+            Some("paused") => return Ok("paused".into()),
+            Some("completed") | Some("failed") | Some("canceled") => {
+                return Err(rerr(
+                    "RT_TERMINAL",
+                    format!("run {run_id} is already terminal"),
+                ));
+            }
+            Some(_) => {}
+            None => return Err(rerr("RT_NO_RUN", format!("no run {run_id} in ledger"))),
+        }
+        self.ledger().set_pause_intent(run_id, true)?;
+        if self.has_active_lease(run_id).unwrap_or(false) {
+            return Ok("running".into());
+        }
+        self.emit(Event::RunPaused {
+            run_id: run_id.into(),
+        })?;
+        Ok("paused".into())
+    }
+
+    /// Resume a paused run. Returns whether it was actually parked
+    /// (the caller then spawns the resume turn); a run that only had
+    /// pause intent pending just has the intent cleared.
+    pub fn resume_run(&self, run_id: &str) -> Result<bool, PantheonError> {
+        let status = match self.ledger().status(run_id)? {
+            Some(s) => s,
+            None => return Err(rerr("RT_NO_RUN", format!("no run {run_id} in ledger"))),
+        };
+        let intent = self.ledger().pause_intent(run_id)?;
+        if status != "paused" && !intent {
+            return Err(rerr(
+                "RT_NOT_PAUSED",
+                format!("run {run_id} is {status}, not paused"),
+            ));
+        }
+        self.ledger().set_pause_intent(run_id, false)?;
+        if status == "paused" {
+            self.emit(Event::RunResumed {
+                run_id: run_id.into(),
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn pause_intent(&self, run_id: &str) -> Result<bool, PantheonError> {
+        self.ledger().pause_intent(run_id)
     }
 
     /// Deny one approval scope and leave the run alive.  This is intentionally
@@ -2159,6 +2291,7 @@ impl Supervisor {
                     | Event::ApprovalRequested { .. }
                     | Event::ApprovalGranted { .. }
                     | Event::ApprovalDenied { .. }
+                    | Event::ApprovalEdited { .. }
             ) {
                 continue;
             }

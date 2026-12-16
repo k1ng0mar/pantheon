@@ -78,6 +78,16 @@ pub mod events {
         RunRecovered {
             run_id: String,
         },
+        /// The operator paused the run. Cooperative: the drive loop
+        /// parks at the next turn boundary instead of starting another
+        /// model/tool step. Not terminal; `RunResumed` continues it.
+        RunPaused {
+            run_id: String,
+        },
+        /// The operator resumed a paused run.
+        RunResumed {
+            run_id: String,
+        },
         /// A run is bound to an agent profile identity.
         ///
         /// Separate from `RunStarted` on purpose: a run row can be created
@@ -354,6 +364,16 @@ pub mod events {
         ApprovalDenied {
             run_id: String,
             scope: String,
+        },
+        /// The operator edited a parked call's arguments before
+        /// deciding. The pending approval moves from `scope` to
+        /// `new_scope` (same call id and tool, edited args); a grant
+        /// binds the edited bytes, and resume re-classifies and
+        /// re-gates them exactly like a fresh call.
+        ApprovalEdited {
+            run_id: String,
+            scope: String,
+            new_scope: String,
         },
         /// Pre-state snapshot recorded when a file-writing tool call parks for
         /// approval. The scope matches the ApprovalRequested scope. On resume,
@@ -799,6 +819,21 @@ pub mod events {
                 Event::ApprovalDenied { run_id: _, scope } => Event::ApprovalDenied {
                     run_id: run_id.to_string(),
                     scope,
+                },
+                Event::ApprovalEdited {
+                    run_id: _,
+                    scope,
+                    new_scope,
+                } => Event::ApprovalEdited {
+                    run_id: run_id.to_string(),
+                    scope,
+                    new_scope,
+                },
+                Event::RunPaused { run_id: _ } => Event::RunPaused {
+                    run_id: run_id.to_string(),
+                },
+                Event::RunResumed { run_id: _ } => Event::RunResumed {
+                    run_id: run_id.to_string(),
                 },
                 Event::PreStateRecorded {
                     run_id: _,
