@@ -4795,9 +4795,9 @@ pub mod ui_render {
     //! anything reaches here.
 
     use pantheon_api::ui::{
-        ActionKind, Align, ApprovalCard, Chart, ChartType, Code, Component, Details, Diff, Form,
-        Layout, LayoutKind, List, Markdown, Metrics, Progress, Refs, Suggestions, Table, TaskList,
-        TaskState, UiNode,
+        ActionKind, Align, ApprovalCard, Chart, ChartType, Checklist, Code, Component, Details,
+        Diff, Form, Layout, LayoutKind, List, Markdown, Metrics, Progress, Refs, Suggestions, Table,
+        TaskList, TaskState, UiNode,
     };
     use ratatui::{
         style::{Modifier, Style},
@@ -4831,6 +4831,7 @@ pub mod ui_render {
             Component::Code(c) => render_code(c, th, width, &pad, out),
             Component::Refs(r) => render_refs(r, th, width, &pad, out),
             Component::Suggestions(s) => render_suggestions(s, th, width, &pad, out),
+            Component::Checklist(c) => render_checklist(c, th, width, &pad, out),
             Component::Form(f) => render_form(f, th, width, &pad, out),
             Component::TaskList(t) => render_task_list(t, th, width, &pad, out),
             Component::Progress(p) => render_progress(p, th, width, &pad, out),
@@ -5245,6 +5246,47 @@ pub mod ui_render {
         }
     }
 
+    /// The operator's own list, ticked off as they go. A ticked item dims
+    /// so the remaining work reads at a glance.
+    fn render_checklist(
+        c: &Checklist,
+        th: &Theme,
+        width: usize,
+        pad: &str,
+        out: &mut Vec<Line<'static>>,
+    ) {
+        if let Some(t) = &c.title {
+            title_line(t, th, pad, out);
+        }
+        let mut group: Option<&str> = None;
+        for item in &c.items {
+            if item.group.as_deref() != group {
+                group = item.group.as_deref();
+                if let Some(g) = group {
+                    out.push(Line::from(Span::styled(
+                        format!("{pad}{g}"),
+                        Style::default().fg(th.heading),
+                    )));
+                }
+            }
+            let (glyph, mark) = if item.done {
+                ("\u{2611}", th.success)
+            } else {
+                ("\u{2610}", th.dim)
+            };
+            out.push(Line::from(vec![
+                Span::styled(format!("{pad}{glyph} "), Style::default().fg(mark)),
+                Span::styled(
+                    fit(
+                        &item.text,
+                        width.saturating_sub(pad.len() + 3).max(8),
+                    ),
+                    Style::default().fg(if item.done { th.dim } else { th.body }),
+                ),
+            ]));
+        }
+    }
+
     fn render_form(f: &Form, th: &Theme, width: usize, pad: &str, out: &mut Vec<Line<'static>>) {
         let title = f.title.as_deref().unwrap_or("Form");
         out.push(Line::from(Span::styled(
@@ -5591,7 +5633,8 @@ pub mod ui_render {
     mod tests {
         use super::*;
         use pantheon_api::ui::{
-            ActionRef, DiffLineKind, FieldType, FormField, Metric, Series, Table, TaskItem,
+            ActionRef, CheckItem, DiffLineKind, FieldType, FormField, Metric, Series, Table,
+            TaskItem,
         };
         use ratatui::text::Line;
 
@@ -5631,6 +5674,7 @@ pub mod ui_render {
                 ("code", serde_json::json!({"type":"code","code":"x","language":"rust"})),
                 ("refs", serde_json::json!({"type":"refs","items":[{"title":"t","url":"https://example.com"}]})),
                 ("suggestions", serde_json::json!({"type":"suggestions","items":["next one"]})),
+                ("checklist", serde_json::json!({"type":"checklist","items":[{"id":"i1","text":"pack"}]})),
                 ("form", serde_json::json!({"type":"form","fields":[{"name":"n","label":"l","field_type":{"type":"text"},"required":false}],"submit":local.clone()})),
                 ("task_list", serde_json::json!({"type":"task_list","items":[{"id":"1","label":"l","state":"pending"}]})),
                 ("progress", serde_json::json!({"type":"progress","label":"l","done":1,"total":2})),
@@ -5640,13 +5684,44 @@ pub mod ui_render {
                 ("layout", serde_json::json!({"type":"layout","kind":"stack","children":[{"id":"c","type":"markdown","text":"x"}]})),
                 ("custom", serde_json::json!({"type":"custom","name":"n","version":1,"payload":{},"fallback":{"id":"f","type":"markdown","text":"x"}})),
             ];
-            assert_eq!(cases.len(), 16, "one case per Component variant");
+            assert_eq!(cases.len(), 17, "one case per Component variant");
             for (tag, payload) in cases {
                 let c: Component = serde_json::from_value(payload.clone())
                     .unwrap_or_else(|e| panic!("{tag} does not parse from a minimal payload: {e}"));
                 let out = text(&render_ui_node(&node(c), &Theme::dark(), 80));
                 assert!(!out.trim().is_empty(), "component {tag} rendered nothing: {out:?}");
             }
+        }
+
+        #[test]
+        fn checklist_marks_ticks_and_keeps_groups() {
+            let c = Checklist {
+                title: Some("Packing".to_string()),
+                items: vec![
+                    CheckItem {
+                        id: "i1".to_string(),
+                        text: "passport".to_string(),
+                        group: None,
+                        done: true,
+                    },
+                    CheckItem {
+                        id: "i2".to_string(),
+                        text: "jacket".to_string(),
+                        group: Some("Clothes".to_string()),
+                        done: false,
+                    },
+                ],
+                on_change: None,
+            };
+            let out = text(&render_ui_node(
+                &node(Component::Checklist(c)),
+                &Theme::dark(),
+                80,
+            ));
+            assert!(out.contains("Packing"), "missing title: {out}");
+            assert!(out.contains("Clothes"), "missing group: {out}");
+            assert!(out.contains("\u{2611}"), "missing tick: {out}");
+            assert!(out.contains("\u{2610}"), "missing unticked box: {out}");
         }
 
         #[test]

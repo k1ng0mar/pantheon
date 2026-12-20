@@ -94,6 +94,11 @@ pub const MAX_FIELD_OPTIONS: usize = 20;
 pub const MAX_LIST_ITEMS: usize = 100;
 /// Maximum follow-up suggestions on one document (matches Conduit's `next`).
 pub const MAX_FOLLOWUPS: usize = 4;
+/// Maximum checklist items (matches Conduit's checklist bound).
+pub const MAX_CHECKLIST_ITEMS: usize = 40;
+/// Maximum checklist item text, and its group heading (chars).
+pub const MAX_CHECK_TEXT: usize = 120;
+pub const MAX_CHECK_GROUP: usize = 40;
 /// Maximum diff files and total diff lines.
 pub const MAX_DIFF_FILES: usize = 5;
 pub const MAX_DIFF_LINES: usize = 200;
@@ -234,6 +239,7 @@ pub enum Component {
     Code(Code),
     Refs(Refs),
     Suggestions(Suggestions),
+    Checklist(Checklist),
     Form(Form),
     TaskList(TaskList),
     Progress(Progress),
@@ -256,6 +262,7 @@ impl Component {
             Component::Code(_) => "code",
             Component::Refs(_) => "refs",
             Component::Suggestions(_) => "suggestions",
+            Component::Checklist(_) => "checklist",
             Component::Form(_) => "form",
             Component::TaskList(_) => "task_list",
             Component::Progress(_) => "progress",
@@ -438,6 +445,38 @@ impl Component {
                         });
                     }
                     check_len("suggestions.item", item, MAX_SHORT_LEN)?;
+                }
+            }
+            Component::Checklist(c) => {
+                if c.items.len() > MAX_CHECKLIST_ITEMS {
+                    return Err(UiError::TooMany {
+                        field: "checklist.items",
+                        max: MAX_CHECKLIST_ITEMS,
+                    });
+                }
+                for item in &c.items {
+                    // The id is what a tick addresses, so it must be unique
+                    // in practice; the document walk checks that globally.
+                    check_id("checklist.item", &item.id)?;
+                    check_len("checklist.text", &item.text, MAX_CHECK_TEXT)?;
+                    if let Some(g) = &item.group {
+                        check_len("checklist.group", g, MAX_CHECK_GROUP)?;
+                    }
+                }
+                if let Some(t) = &c.title {
+                    check_len("checklist.title", t, MAX_SHORT_LEN)?;
+                }
+                if let Some(a) = &c.on_change {
+                    check_id("checklist.action", &a.action_id)?;
+                    // A tick has to reach the agent to mean anything, and
+                    // only a tool action carries it there. `Submit` needs a
+                    // form node and `Local` never leaves the client.
+                    if !matches!(a.kind, ActionKind::Tool { .. }) {
+                        return Err(UiError::BadField {
+                            name: "checklist.on_change".to_string(),
+                            reason: "must be a tool action",
+                        });
+                    }
                 }
             }
             Component::Layout(l) => {
@@ -629,6 +668,31 @@ pub struct RefItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Suggestions {
     pub items: Vec<String>,
+}
+
+/// A checklist the operator ticks off. Unlike `task_list`, which tracks the
+/// agent's own plan, this is the operator's list: a packing or moving list
+/// they work through. Each tick runs the declared `on_change` action so the
+/// agent hears about it; with no action the list is display only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checklist {
+    pub items: Vec<CheckItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_change: Option<ActionRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckItem {
+    /// Slug a tick addresses. Stable across revisions so a tick can be
+    /// matched to the item the operator saw.
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub done: bool,
 }
 
 // --- Tier 2: interactive output --------------------------------------------
@@ -1170,6 +1234,11 @@ impl UiDocument {
 fn collect_actions<'a>(node: &'a UiNode, out: &mut Vec<(&'a str, &'a ActionRef)>) {
     match &node.component {
         Component::Form(f) => out.push((node.id.as_str(), &f.submit)),
+        Component::Checklist(c) => {
+            if let Some(a) = &c.on_change {
+                out.push((node.id.as_str(), a));
+            }
+        }
         Component::Approval(a) => {
             out.push((node.id.as_str(), &a.approve));
             out.push((node.id.as_str(), &a.deny));
@@ -1296,9 +1365,14 @@ impl UiActionSubmission {
                 // form's values: validate them against the form schema
                 // before they merge into tool args. Standalone tool
                 // buttons have no form schema; the tool validates its
-                // own args.
+                // own args. A checklist tick is the exception: the
+                // document is the action registry, so the tick is checked
+                // against the items it actually declared.
                 if let Component::Form(f) = &node.component {
                     validate_form_params(f, &self.params)?;
+                }
+                if let Component::Checklist(c) = &node.component {
+                    validate_check_params(c, &self.params)?;
                 }
                 Ok(())
             }
@@ -1315,6 +1389,10 @@ impl UiActionSubmission {
 fn find_action<'a>(node: &'a UiNode, action_id: &str) -> Option<&'a ActionRef> {
     match &node.component {
         Component::Form(f) if f.submit.action_id == action_id => Some(&f.submit),
+        Component::Checklist(c) => c
+            .on_change
+            .as_ref()
+            .filter(|a| a.action_id == action_id),
         Component::Approval(a) => {
             if a.approve.action_id == action_id {
                 Some(&a.approve)
@@ -1326,6 +1404,29 @@ fn find_action<'a>(node: &'a UiNode, action_id: &str) -> Option<&'a ActionRef> {
         }
         _ => None,
     }
+}
+
+/// A checklist tick names one item the document declared and its new state.
+/// Anything else would let a client claim a tick the operator never saw.
+fn validate_check_params(
+    c: &Checklist,
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), UiError> {
+    let bad = |reason: String| UiError::BadParams { reason };
+    if params.len() != 2 {
+        return Err(bad("a tick sends exactly {item, done}".to_string()));
+    }
+    let item = params
+        .get("item")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| bad("tick needs an item id".to_string()))?;
+    if !c.items.iter().any(|i| i.id == item) {
+        return Err(bad(format!("unknown checklist item {item:?}")));
+    }
+    if !params.get("done").and_then(|v| v.as_bool()).is_some() {
+        return Err(bad("tick needs done as a boolean".to_string()));
+    }
+    Ok(())
 }
 
 fn validate_form_params(
@@ -1415,6 +1516,7 @@ impl ClientCaps {
                 "code".to_string(),
                 "refs".to_string(),
                 "suggestions".to_string(),
+                "checklist".to_string(),
                 "form".to_string(),
                 "task_list".to_string(),
                 "progress".to_string(),
@@ -1560,6 +1662,17 @@ fn degrade_node(node: &mut UiNode, caps: &ClientCaps) {
                 })
                 .collect(),
         }),
+        Component::Checklist(c) => Component::List(List {
+            title: c.title.clone(),
+            items: c
+                .items
+                .iter()
+                .map(|i| ListItem {
+                    text: format!("[{}] {}", if i.done { "x" } else { " " }, i.text),
+                    status: None,
+                })
+                .collect(),
+        }),
         Component::Progress(p) => {
             let pct = p
                 .done
@@ -1696,6 +1809,130 @@ mod tests {
         assert_eq!(d, back);
     }
 
+
+    fn checklist_doc() -> UiDocument {
+        doc(Component::Checklist(Checklist {
+            title: None,
+            items: vec![CheckItem {
+                id: "i1".to_string(),
+                text: "passport".to_string(),
+                group: None,
+                done: false,
+            }],
+            on_change: Some(ActionRef {
+                action_id: "tick".to_string(),
+                label: "Tick".to_string(),
+                kind: ActionKind::Tool {
+                    tool: "todo".to_string(),
+                    fixed_params: serde_json::Map::new(),
+                },
+            }),
+        }))
+    }
+
+    fn tick(params: serde_json::Value) -> UiActionSubmission {
+        UiActionSubmission {
+            ui_id: "turn1-ui_0".to_string(),
+            revision: 0,
+            node_id: "root".to_string(),
+            action_id: "tick".to_string(),
+            params: params.as_object().cloned().unwrap_or_default(),
+            nonce: "n1".to_string(),
+        }
+    }
+
+    #[test]
+    fn checklist_tick_must_name_a_declared_item() {
+        let d = checklist_doc();
+        assert!(d.validate().is_ok());
+
+        // The shape a client actually sends.
+        let ok = tick(serde_json::json!({"item": "i1", "done": true}));
+        assert!(ok.validate_against(&d).is_ok());
+
+        // An item the document never showed.
+        let ghost = tick(serde_json::json!({"item": "i9", "done": true}));
+        assert!(matches!(
+            ghost.validate_against(&d),
+            Err(UiError::BadParams { .. })
+        ));
+
+        // Missing or non-boolean done.
+        assert!(matches!(
+            tick(serde_json::json!({"item": "i1"})).validate_against(&d),
+            Err(UiError::BadParams { .. })
+        ));
+        assert!(matches!(
+            tick(serde_json::json!({"item": "i1", "done": "yes"}))
+                .validate_against(&d),
+            Err(UiError::BadParams { .. })
+        ));
+
+        // A third key would smuggle params the document never declared.
+        assert!(matches!(
+            tick(serde_json::json!({"item": "i1", "done": true, "evil": 1}))
+                .validate_against(&d),
+            Err(UiError::BadParams { .. })
+        ));
+    }
+
+    #[test]
+    fn checklist_on_change_must_reach_the_agent() {
+        // A local action never leaves the client, so a tick would be lost.
+        let mut d = checklist_doc();
+        if let Component::Checklist(c) = &mut d.root.component {
+            c.on_change = Some(ActionRef {
+                action_id: "tick".to_string(),
+                label: "Tick".to_string(),
+                kind: ActionKind::Local,
+            });
+        }
+        assert!(matches!(
+            d.validate(),
+            Err(UiError::BadField { name, .. }) if name == "checklist.on_change"
+        ));
+    }
+
+    #[test]
+    fn checklist_bounds_are_enforced() {
+        let many = doc(Component::Checklist(Checklist {
+            title: None,
+            items: (0..MAX_CHECKLIST_ITEMS + 1)
+                .map(|i| CheckItem {
+                    id: format!("i{i}"),
+                    text: "x".to_string(),
+                    group: None,
+                    done: false,
+                })
+                .collect(),
+            on_change: None,
+        }));
+        assert!(matches!(
+            many.validate(),
+            Err(UiError::TooMany {
+                field: "checklist.items",
+                ..
+            })
+        ));
+
+        let long = doc(Component::Checklist(Checklist {
+            title: None,
+            items: vec![CheckItem {
+                id: "i1".to_string(),
+                text: "x".repeat(MAX_CHECK_TEXT + 1),
+                group: None,
+                done: false,
+            }],
+            on_change: None,
+        }));
+        assert!(matches!(
+            long.validate(),
+            Err(UiError::TooLong {
+                field: "checklist.text",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn suggestions_are_bounded_and_never_blank() {
