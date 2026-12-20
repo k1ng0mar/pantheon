@@ -5590,6 +5590,39 @@ pub mod ui_render {
             }
         }
 
+        /// Every component type must draw something from a minimal payload.
+        /// A renderer that emits no lines leaves an unexplained hole in the
+        /// transcript. One case per `Component` variant: when a type is
+        /// added, add it here.
+        #[test]
+        fn every_component_type_renders_from_a_minimal_payload() {
+            let local = serde_json::json!({"action_id": "a", "label": "go", "kind": {"kind": "local"}});
+            let cases: &[(&str, serde_json::Value)] = &[
+                ("markdown", serde_json::json!({"type":"markdown","text":"x"})),
+                ("table", serde_json::json!({"type":"table","headers":["a"],"rows":[["b"]]})),
+                ("chart", serde_json::json!({"type":"chart","chart_type":"bar","labels":["a"],"series":[{"name":"s","values":[1.0]}]})),
+                ("metrics", serde_json::json!({"type":"metrics","items":[{"label":"l","value":"v"}]})),
+                ("list", serde_json::json!({"type":"list","items":[{"text":"x"}]})),
+                ("code", serde_json::json!({"type":"code","code":"x","language":"rust"})),
+                ("refs", serde_json::json!({"type":"refs","items":[{"title":"t","url":"https://example.com"}]})),
+                ("form", serde_json::json!({"type":"form","fields":[{"name":"n","label":"l","field_type":{"type":"text"},"required":false}],"submit":local.clone()})),
+                ("task_list", serde_json::json!({"type":"task_list","items":[{"id":"1","label":"l","state":"pending"}]})),
+                ("progress", serde_json::json!({"type":"progress","label":"l","done":1,"total":2})),
+                ("details", serde_json::json!({"type":"details","summary":"s","body":{"id":"b","type":"markdown","text":"x"}})),
+                ("diff", serde_json::json!({"type":"diff","files":[{"path":"f","hunks":[{"header":"@@","lines":[{"kind":"add","text":"x"}]}]}]})),
+                ("approval", serde_json::json!({"type":"approval","title":"t","detail":"d","approve":local.clone(),"deny":local.clone(),"scope_hint":"s"})),
+                ("layout", serde_json::json!({"type":"layout","kind":"stack","children":[{"id":"c","type":"markdown","text":"x"}]})),
+                ("custom", serde_json::json!({"type":"custom","name":"n","version":1,"payload":{},"fallback":{"id":"f","type":"markdown","text":"x"}})),
+            ];
+            assert_eq!(cases.len(), 15, "one case per Component variant");
+            for (tag, payload) in cases {
+                let c: Component = serde_json::from_value(payload.clone())
+                    .unwrap_or_else(|e| panic!("{tag} does not parse from a minimal payload: {e}"));
+                let out = text(&render_ui_node(&node(c), &Theme::dark(), 80));
+                assert!(!out.trim().is_empty(), "component {tag} rendered nothing: {out:?}");
+            }
+        }
+
         #[test]
         fn table_renders_headers_and_rows() {
             let t = Table {

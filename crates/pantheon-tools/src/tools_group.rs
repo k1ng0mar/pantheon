@@ -7299,6 +7299,9 @@ pub mod ui_tool {
                 Use when a richer presentation materially improves the response: tables, \
                 charts, validated forms, task lists, progress, diffs, approval cards. \
                 Ordinary text stays Markdown - do NOT wrap every answer in UI. \
+                Publish the structure as soon as you have decided it, then pass ui_id to \
+                revise in the content: the operator sees each revision land, so never hold \
+                a document back until it is complete. \
                 Arguments: {{\"document\": {{<component>}}, \"ui_id\": \"optional id of a published document to revise\"}}. \
                 A document is {{\"version\": 1, \"id\": \"<slug>\", \"root\": {{\"id\": \"<slug>\", \"type\": \"<table|chart|form|...>\", ...}}}}. \
                 Component types: markdown, table, chart (line|bar|pie), metrics, list, code, refs, \
@@ -7317,7 +7320,7 @@ pub mod ui_tool {
                     },
                     "ui_id": {
                         "type": "string",
-                        "description": "Id of a previously published document to revise (emits UiUpdated instead of UiContent)."
+                        "description": "Id of a previously published document to revise (emits UiUpdated instead of UiContent). Pass it to publish a skeleton first and fill in content with later calls."
                     }
                 },
                 "required": ["document"]
