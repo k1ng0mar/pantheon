@@ -4796,8 +4796,8 @@ pub mod ui_render {
 
     use pantheon_api::ui::{
         ActionKind, Align, ApprovalCard, Chart, ChartType, Code, Component, Details, Diff, Form,
-        Layout, LayoutKind, List, Markdown, Metrics, Progress, Refs, Table, TaskList, TaskState,
-        UiNode,
+        Layout, LayoutKind, List, Markdown, Metrics, Progress, Refs, Suggestions, Table, TaskList,
+        TaskState, UiNode,
     };
     use ratatui::{
         style::{Modifier, Style},
@@ -4830,6 +4830,7 @@ pub mod ui_render {
             Component::List(l) => render_list(l, th, width, &pad, out),
             Component::Code(c) => render_code(c, th, width, &pad, out),
             Component::Refs(r) => render_refs(r, th, width, &pad, out),
+            Component::Suggestions(s) => render_suggestions(s, th, width, &pad, out),
             Component::Form(f) => render_form(f, th, width, &pad, out),
             Component::TaskList(t) => render_task_list(t, th, width, &pad, out),
             Component::Progress(p) => render_progress(p, th, width, &pad, out),
@@ -5220,6 +5221,30 @@ pub mod ui_render {
         }
     }
 
+    /// Follow-ups the operator is likely to ask next. Rendered under the
+    /// content they belong to; the client turns a tap into the next message.
+    fn render_suggestions(
+        s: &Suggestions,
+        th: &Theme,
+        width: usize,
+        pad: &str,
+        out: &mut Vec<Line<'static>>,
+    ) {
+        out.push(Line::from(Span::styled(
+            format!("{pad}Next:"),
+            Style::default().fg(th.heading).add_modifier(Modifier::BOLD),
+        )));
+        for item in &s.items {
+            out.push(Line::from(vec![
+                Span::styled(format!("{pad}  \u{203a} "), Style::default().fg(th.dim)),
+                Span::styled(
+                    fit(item, width.saturating_sub(pad.len() + 6).max(8)),
+                    Style::default().fg(th.emphasis),
+                ),
+            ]));
+        }
+    }
+
     fn render_form(f: &Form, th: &Theme, width: usize, pad: &str, out: &mut Vec<Line<'static>>) {
         let title = f.title.as_deref().unwrap_or("Form");
         out.push(Line::from(Span::styled(
@@ -5605,6 +5630,7 @@ pub mod ui_render {
                 ("list", serde_json::json!({"type":"list","items":[{"text":"x"}]})),
                 ("code", serde_json::json!({"type":"code","code":"x","language":"rust"})),
                 ("refs", serde_json::json!({"type":"refs","items":[{"title":"t","url":"https://example.com"}]})),
+                ("suggestions", serde_json::json!({"type":"suggestions","items":["next one"]})),
                 ("form", serde_json::json!({"type":"form","fields":[{"name":"n","label":"l","field_type":{"type":"text"},"required":false}],"submit":local.clone()})),
                 ("task_list", serde_json::json!({"type":"task_list","items":[{"id":"1","label":"l","state":"pending"}]})),
                 ("progress", serde_json::json!({"type":"progress","label":"l","done":1,"total":2})),
@@ -5614,13 +5640,28 @@ pub mod ui_render {
                 ("layout", serde_json::json!({"type":"layout","kind":"stack","children":[{"id":"c","type":"markdown","text":"x"}]})),
                 ("custom", serde_json::json!({"type":"custom","name":"n","version":1,"payload":{},"fallback":{"id":"f","type":"markdown","text":"x"}})),
             ];
-            assert_eq!(cases.len(), 15, "one case per Component variant");
+            assert_eq!(cases.len(), 16, "one case per Component variant");
             for (tag, payload) in cases {
                 let c: Component = serde_json::from_value(payload.clone())
                     .unwrap_or_else(|e| panic!("{tag} does not parse from a minimal payload: {e}"));
                 let out = text(&render_ui_node(&node(c), &Theme::dark(), 80));
                 assert!(!out.trim().is_empty(), "component {tag} rendered nothing: {out:?}");
             }
+        }
+
+        #[test]
+        fn suggestions_render_header_and_every_item() {
+            let s = Suggestions {
+                items: vec!["Make it $1,500".to_string(), "Add a day in Sequoia".to_string()],
+            };
+            let out = text(&render_ui_node(
+                &node(Component::Suggestions(s)),
+                &Theme::dark(),
+                80,
+            ));
+            assert!(out.contains("Next:"), "missing header: {out}");
+            assert!(out.contains("Make it $1,500"), "missing item 1: {out}");
+            assert!(out.contains("Add a day in Sequoia"), "missing item 2: {out}");
         }
 
         #[test]

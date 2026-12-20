@@ -7305,8 +7305,9 @@ pub mod ui_tool {
                 Arguments: {{\"document\": {{<component>}}, \"ui_id\": \"optional id of a published document to revise\"}}. \
                 A document is {{\"version\": 1, \"id\": \"<slug>\", \"root\": {{\"id\": \"<slug>\", \"type\": \"<table|chart|form|...>\", ...}}}}. \
                 Component types: markdown, table, chart (line|bar|pie), metrics, list, code, refs, \
-                form (validated fields + submit action), task_list, progress, details, diff, approval, \
-                layout (stack|columns|tabs), custom (with fallback). \
+                suggestions (up to 4 follow-ups in the user's words; a tap fills their composer), \
+                form (validated fields + submit action), task_list, progress, details, diff, \
+                approval, layout (stack|columns|tabs), custom (with fallback). \
                 Interactive actions declare an action_id + label; the runtime executes them through \
                 the normal permission gate. Publishing an \"approval\" card parks your turn until \
                 the operator approves or denies."

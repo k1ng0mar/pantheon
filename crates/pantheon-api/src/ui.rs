@@ -92,6 +92,8 @@ pub const MAX_FORM_FIELDS: usize = 30;
 pub const MAX_FIELD_OPTIONS: usize = 20;
 /// Maximum list / task-list items.
 pub const MAX_LIST_ITEMS: usize = 100;
+/// Maximum follow-up suggestions on one document (matches Conduit's `next`).
+pub const MAX_FOLLOWUPS: usize = 4;
 /// Maximum diff files and total diff lines.
 pub const MAX_DIFF_FILES: usize = 5;
 pub const MAX_DIFF_LINES: usize = 200;
@@ -231,6 +233,7 @@ pub enum Component {
     List(List),
     Code(Code),
     Refs(Refs),
+    Suggestions(Suggestions),
     Form(Form),
     TaskList(TaskList),
     Progress(Progress),
@@ -252,6 +255,7 @@ impl Component {
             Component::List(_) => "list",
             Component::Code(_) => "code",
             Component::Refs(_) => "refs",
+            Component::Suggestions(_) => "suggestions",
             Component::Form(_) => "form",
             Component::TaskList(_) => "task_list",
             Component::Progress(_) => "progress",
@@ -416,6 +420,24 @@ impl Component {
                                  and their action ids must differ"
                             .to_string(),
                     });
+                }
+            }
+            Component::Suggestions(s) => {
+                if s.items.len() > MAX_FOLLOWUPS {
+                    return Err(UiError::TooMany {
+                        field: "suggestions.items",
+                        max: MAX_FOLLOWUPS,
+                    });
+                }
+                for (i, item) in s.items.iter().enumerate() {
+                    // A blank chip is a dead tap, so it never reaches a client.
+                    if item.trim().is_empty() {
+                        return Err(UiError::BadField {
+                            name: format!("suggestions.items[{i}]"),
+                            reason: "blank follow-up",
+                        });
+                    }
+                    check_len("suggestions.item", item, MAX_SHORT_LEN)?;
                 }
             }
             Component::Layout(l) => {
@@ -599,6 +621,14 @@ pub struct RefItem {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Follow-ups the operator is likely to ask next, written in their words.
+/// A tap puts the text in the composer; nothing reaches the runtime as an
+/// action. Leave it out when nothing obvious comes next.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Suggestions {
+    pub items: Vec<String>,
 }
 
 // --- Tier 2: interactive output --------------------------------------------
@@ -1384,6 +1414,7 @@ impl ClientCaps {
                 "list".to_string(),
                 "code".to_string(),
                 "refs".to_string(),
+                "suggestions".to_string(),
                 "form".to_string(),
                 "task_list".to_string(),
                 "progress".to_string(),
@@ -1663,6 +1694,42 @@ mod tests {
         let json = serde_json::to_value(&d).unwrap();
         let back: UiDocument = serde_json::from_value(json).unwrap();
         assert_eq!(d, back);
+    }
+
+
+    #[test]
+    fn suggestions_are_bounded_and_never_blank() {
+        let many = doc(Component::Suggestions(Suggestions {
+            items: (0..MAX_FOLLOWUPS + 1).map(|i| format!("s{i}")).collect(),
+        }));
+        assert!(matches!(
+            many.validate(),
+            Err(UiError::TooMany {
+                field: "suggestions.items",
+                ..
+            })
+        ));
+
+        let blank = doc(Component::Suggestions(Suggestions {
+            items: vec!["   ".to_string()],
+        }));
+        assert!(matches!(blank.validate(), Err(UiError::BadField { .. })));
+
+        let long = doc(Component::Suggestions(Suggestions {
+            items: vec!["x".repeat(MAX_SHORT_LEN + 1)],
+        }));
+        assert!(matches!(
+            long.validate(),
+            Err(UiError::TooLong {
+                field: "suggestions.item",
+                ..
+            })
+        ));
+
+        let ok = doc(Component::Suggestions(Suggestions {
+            items: vec!["next one".to_string()],
+        }));
+        assert!(ok.validate().is_ok());
     }
 
     #[test]
