@@ -5,6 +5,15 @@
 #
 # The port is published on loopback only. Put a reverse proxy with real
 # authentication in front before exposing this to a network.
+#
+# Shell commands are refused in this configuration. The hardening below
+# (`cap_drop: ALL` plus `no-new-privileges`) stops bubblewrap from creating the
+# user namespace its sandbox needs, so the agent's shell, skill and plugin
+# calls fail closed with SANDBOX_UNAVAILABLE. The dashboard, sessions and
+# approval flows are unaffected. To run shell commands, either drop the two
+# `security_opt`/`cap_drop` blocks (which removes that isolation layer for the
+# whole container) or run the agent on the host instead. Do not set
+# PANTHEON_SANDBOX_FALLBACK=allow here: it runs model commands with no sandbox.
 
 services:
   pantheon:

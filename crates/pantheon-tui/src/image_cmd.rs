@@ -57,7 +57,7 @@ pub fn start(args: &[String]) {
 }
 
 fn data_dir() -> std::path::PathBuf {
-    // Matches every other CLI path: PANTHEON_HOME when set, else ~/.pantheon.
+    // Matches every other CLI path: PANTHEON_DATA_DIR when set, else ~/.pantheon.
     crate::terminal::data_dir()
 }
 

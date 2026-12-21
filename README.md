@@ -82,7 +82,7 @@ Type `/help` inside the app. For scripts, run one task and exit:
 pantheon run --taskID t1 --say "summarize these logs" --deliver session
 ```
 
-`pantheon doctor` checks the config, the key, storage and memory, then tells you how to fix what is wrong. Build from source with `cargo build --release` if you prefer. Rust is the only dependency.
+`pantheon doctor` checks the config, the key, storage and memory, then tells you how to fix what is wrong. Build from source with `cargo build --release` if you prefer. Rust is the only runtime language dependency; source builds also need a C toolchain, clang/libclang, cmake and perl for `rquickjs` bindgen.
 
 In a container (the dashboard + AG-UI surface on one port, data in a volume):
 
@@ -102,7 +102,7 @@ The image runs as a non-root user, keeps everything under `/data`, and probes `/
 
 ## How it behaves
 
-**Sessions survive restarts.** Every turn, tool call and approval is appended to a SQLite event ledger in your data dir. Close the app, reopen it, and the run picks up from the ledger rather than from a hoped-for transcript. Ledger writes are redacted as they land, so pasted secrets do not stay in the history.
+**Sessions survive restarts.** Every turn, tool call and approval is appended to a SQLite event ledger in your data dir. Close the app, reopen it, and the run picks up from the ledger rather than from a hoped-for transcript. Ledger writes are redacted as they land, so pasted secrets do not stay in the history. Finished history is pruned after 90 days by default; set `[retention] keep_days = 0` to keep it forever.
 
 **The model never sets policy.** Tools declare the capability they need. The runtime decides whether to allow it, deny it or pause for a human. A clever prompt cannot talk its way past the gate, because the gate is not in the prompt.
 

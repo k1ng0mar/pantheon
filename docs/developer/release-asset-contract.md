@@ -40,5 +40,5 @@ cheap enough for the default CI `test` job.
 
 It does not download a release or execute either installer. Actually running
 `install.sh` against a published tag needs network access and a real release,
-so that stays a manual pre-release step (see the checklist in
-`docs/release-signing.md`).
+so that stays a manual pre-release step. Follow the checklist in
+`docs/release-signing.md`.

@@ -15,8 +15,9 @@
 FROM rust:1.99.1-bookworm AS build
 
 # rquickjs (Code Mode) shells out to clang for its bindgen step; the rest is
-# plain C. No OpenSSL: the HTTP client is rustls, which keeps the runtime stage
-# free of libssl.
+# plain C.
+# The binary does link OpenSSL: steel-rs pulls reqwest with default (native-tls)
+# features. The runtime stage installs libssl3 explicitly for that reason.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         pkg-config clang libclang-dev cmake perl \
@@ -43,7 +44,7 @@ RUN apt-get update \
     # bubblewrap is the sandbox the shell tool runs commands under; without it
     # every shell call is refused (fail-closed) unless the operator opts into
     # the unsandboxed fallback.
-    && apt-get install -y --no-install-recommends ca-certificates curl tini bubblewrap git nodejs python3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl tini bubblewrap git nodejs python3 libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin pantheon \
     && mkdir -p /data \

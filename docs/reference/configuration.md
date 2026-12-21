@@ -188,6 +188,15 @@ Every key is optional. Environment overrides win over the file: `PANTHEON_LIMIT_
 
 Critical tunables (serve port/host, `[runtime]` capacity, `[swarm]` caps, `[budget] max_delegations`, the `[limits]` caps above, retention, loop ticks) are registered defaults, not hardcoded literals. Each one resolves with the same precedence, highest first: CLI flag, then environment variable, then `config.toml`, then the built-in value. `pantheon doctor --verbose` (or `--json`) prints every registered default with its effective value and source, for example `server.port = 18789 (built-in)` or `limits.images_per_message = 3 (config)`. A key absent from the file reports `built-in`, even when its section exists.
 
+## Retention
+
+```toml
+[retention]
+keep_days = 90 # default; 0 = keep forever
+```
+
+Finished run history, its full-text search index, and scheduler claim records are pruned once per day after this many days. Active or otherwise non-terminal runs are never pruned. The default is 90 days; set `keep_days = 0` to disable pruning and retain history indefinitely. Device-sharing payloads have their own per-category retention settings, described under [Push and device sharing](#push-and-device-sharing).
+
 ## Time awareness
 
 ```toml
