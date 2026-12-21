@@ -834,7 +834,7 @@ pub mod builtins {
             reg.register(
         ToolSchema {
             name: "device_write".into(),
-            description: "Queue something for the operator's phone to do, such as adding a calendar event. This does NOT apply it: the phone is closed most of the time, so the command waits until the app next opens and the phone executes it. Always tell the operator it is queued, never that it was added. Supported today: calendar/add_event. Other combinations are refused rather than queued and forgotten."
+            description: "Queue something for the operator's phone to do: add a calendar event, or open a live voice call with them. This does NOT do it now: the phone is closed most of the time, so the command waits until the app next opens. Always say queued, never done. Supported: calendar/add_event {title, begin_ms, end_ms?, location?, all_day?} and voice/request_call {reason}. Calls interrupt someone, so use voice only when they would genuinely want to hear this now; a routine update is a normal reply instead. Other combinations are refused rather than queued and forgotten."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -843,7 +843,7 @@ pub mod builtins {
                     "action": { "type": "string", "description": "What to do. Only 'add_event' today." },
                     "params": {
                         "type": "object",
-                        "description": "add_event: {title, begin_ms, end_ms?, location?, all_all_day?}. begin_ms/end_ms are epoch milliseconds.",
+                        "description": "add_event: {title, begin_ms, end_ms?, location?, all_day?}, begin_ms/end_ms epoch milliseconds. request_call: {reason} - one short sentence for why you are calling.",
                         "additionalProperties": true
                     }
                 },
@@ -857,55 +857,86 @@ pub mod builtins {
             let category = crate::tools::arg_str(&v, "category")?;
             let action = crate::tools::arg_str(&v, "action")?;
             let params = v.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
-            if category != "calendar" || action != "add_event" {
+            let supported = (category == "calendar" && action == "add_event")
+                || (category == "voice" && action == "request_call");
+            if !supported {
                 return Err(crate::tools::tool_err(
                     "DEVICE_ACTION_UNSUPPORTED",
                     Layer::Execution,
                     false,
                     format!(
-                        "the phone can only do calendar/add_event right now, not {category}/{action}"
+                        "the phone can only do calendar/add_event or voice/request_call, not {category}/{action}"
                     ),
-                    "use calendar/add_event, or ask the operator to do it by hand",
+                    "use calendar/add_event or voice/request_call, or ask the operator to do it by hand",
                 ));
             }
-            let p = params.as_object().ok_or_else(|| {
-                crate::tools::tool_err(
-                    "TOOL_BAD_ARGS",
-                    Layer::Execution,
-                    false,
-                    "params must be an object".to_string(),
-                    "pass an object of event fields",
-                )
-            })?;
-            let title = p.get("title").and_then(|t| t.as_str()).unwrap_or("");
-            if title.trim().is_empty() {
-                return Err(crate::tools::tool_err(
-                    "TOOL_BAD_ARGS",
-                    Layer::Execution,
-                    false,
-                    "an event needs a title".to_string(),
-                    "give the event a title",
-                ));
-            }
-            let begin = p.get("begin_ms").and_then(|b| b.as_i64()).ok_or_else(|| {
-                crate::tools::tool_err(
-                    "TOOL_BAD_ARGS",
-                    Layer::Execution,
-                    false,
-                    "an event needs begin_ms (epoch milliseconds)".to_string(),
-                    "give the start time as epoch milliseconds",
-                )
-            })?;
-            let end = p.get("end_ms").and_then(|e| e.as_i64()).unwrap_or(begin + 3_600_000);
-            if end < begin {
-                return Err(crate::tools::tool_err(
-                    "TOOL_BAD_ARGS",
-                    Layer::Execution,
-                    false,
-                    "end_ms is before begin_ms".to_string(),
-                    "check the event times",
-                ));
-            }
+            // Each action validates its own shape and hands back what the
+            // phone will be told to do; the queue write below is shared.
+            let queued_params = if category == "voice" {
+                let reason = params
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if reason.is_empty() {
+                    return Err(crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "a call needs a reason: the operator sees it when the phone rings"
+                            .to_string(),
+                        "give a one-sentence reason for the call",
+                    ));
+                }
+                serde_json::json!({ "reason": reason })
+            } else {
+                let p = params.as_object().ok_or_else(|| {
+                    crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "params must be an object".to_string(),
+                        "pass an object of event fields",
+                    )
+                })?;
+                let title = p.get("title").and_then(|t| t.as_str()).unwrap_or("");
+                if title.trim().is_empty() {
+                    return Err(crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "an event needs a title".to_string(),
+                        "give the event a title",
+                    ));
+                }
+                let begin =
+                    p.get("begin_ms").and_then(|b| b.as_i64()).ok_or_else(|| {
+                        crate::tools::tool_err(
+                            "TOOL_BAD_ARGS",
+                            Layer::Execution,
+                            false,
+                            "an event needs begin_ms (epoch milliseconds)".to_string(),
+                            "give the start time as epoch milliseconds",
+                        )
+                    })?;
+                let end = p.get("end_ms").and_then(|e| e.as_i64()).unwrap_or(begin + 3_600_000);
+                if end < begin {
+                    return Err(crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "end_ms is before begin_ms".to_string(),
+                        "check the event times",
+                    ));
+                }
+                serde_json::json!({
+                    "title": title,
+                    "begin_ms": begin,
+                    "end_ms": end,
+                    "location": p.get("location").cloned().unwrap_or(serde_json::json!("")),
+                    "all_day": p.get("all_day").cloned().unwrap_or(serde_json::json!(false)),
+                })
+            };
 
             let path = dd.join("device-commands.json");
             let parsed: serde_json::Value = std::fs::read_to_string(&path)
@@ -923,9 +954,7 @@ pub mod builtins {
                 "id": id,
                 "category": category,
                 "action": action,
-                "params": {"title": title, "begin_ms": begin, "end_ms": end,
-                           "location": p.get("location").cloned().unwrap_or(serde_json::json!("")),
-                           "all_day": p.get("all_day").cloned().unwrap_or(serde_json::json!(false))},
+                "params": queued_params,
                 "created_ms": created,
                 "status": "pending",
             });
@@ -1572,6 +1601,65 @@ pub mod builtins {
                 )
                 .expect_err("backwards times must refuse");
             assert!(err.cause.contains("before begin_ms"), "{}", err.cause);
+        }
+
+        #[test]
+        fn device_write_queues_a_call_with_its_reason() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg = enable_mcp_registry(dir.path());
+            let out = reg
+                .execute(
+                    "device_write",
+                    &write_args(serde_json::json!({
+                        "category": "voice",
+                        "action": "request_call",
+                        "params": {"reason": "the build finished"}
+                    })),
+                )
+                .expect("queues");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["queued"], true);
+            // A queued call is not a ringing phone either.
+            assert_eq!(v["applied"], false, "{out}");
+
+            let stored: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("device-commands.json")).unwrap(),
+            )
+            .unwrap();
+            let cmd = stored.as_object().unwrap().values().next().unwrap();
+            assert_eq!(cmd["category"], "voice");
+            assert_eq!(cmd["action"], "request_call");
+            assert_eq!(cmd["params"]["reason"], "the build finished");
+            // A call has no event times; they must not be invented.
+            assert!(cmd["params"].get("begin_ms").is_none(), "{cmd}");
+        }
+
+        #[test]
+        fn device_write_refuses_a_call_with_no_reason() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg = enable_mcp_registry(dir.path());
+            for params in [
+                serde_json::json!({}),
+                serde_json::json!({"reason": "   "}),
+            ] {
+                let err = reg
+                    .execute(
+                        "device_write",
+                        &write_args(serde_json::json!({
+                            "category": "voice",
+                            "action": "request_call",
+                            "params": params
+                        })),
+                    )
+                    .expect_err("a reasonless call must refuse");
+                assert_eq!(err.code, "TOOL_BAD_ARGS");
+            }
+            // The operator sees the reason when the phone rings, so an empty
+            // one would be a call they cannot explain.
+            assert!(
+                !dir.path().join("device-commands.json").exists(),
+                "a refusal must not leave a command behind"
+            );
         }
 
         #[test]
