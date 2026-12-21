@@ -134,15 +134,20 @@ fn read_config(data_dir: &Path) -> toml::Value {
 }
 
 fn expect_recommended_setup(value: &toml::Value) {
+    expect_recommended_setup_with_answers(value, &recommended_answers());
+}
+
+fn expect_recommended_setup_with_answers(value: &toml::Value, answers: &SetupAnswers) {
     let websearch_id = recommended_row(&setup_providers::websearch_providers()).id;
     let browser_id = recommended_row(&setup_providers::browser_providers()).id;
     let computer_id = recommended_row(&setup_providers::computer_providers()).id;
 
     // A recommended local backend whose binary is missing is skipped
     // and writes no section (honest setup, complaints 54/55); when it
-    // is present the section records the recommended provider.
-    let websearch_answer =
-        default_answer(&recommended_row(&setup_providers::websearch_providers()));
+    // is present the section records the recommended provider. Use the
+    // answers captured in the same environment as run_setup: detection is
+    // PATH-dependent, so recomputing them later can disagree with the run.
+    let websearch_answer = answers.websearch.as_ref().expect("websearch answer");
     if websearch_answer.skipped {
         assert!(
             value.get("websearch").is_none(),
@@ -155,7 +160,7 @@ fn expect_recommended_setup(value: &toml::Value) {
             "[websearch] must record the recommended provider"
         );
     }
-    let browser_answer = default_answer(&recommended_row(&setup_providers::browser_providers()));
+    let browser_answer = answers.browser.as_ref().expect("browser answer");
     if browser_answer.skipped {
         assert!(
             value.get("browser").is_none(),
@@ -172,7 +177,7 @@ fn expect_recommended_setup(value: &toml::Value) {
         value.get("memory").is_none(),
         "native is the runtime default: no [memory] section"
     );
-    let computer_answer = default_answer(&recommended_row(&setup_providers::computer_providers()));
+    let computer_answer = answers.computer.as_ref().expect("computer answer");
     if computer_answer.skipped {
         assert!(
             value.get("computer_use").is_none(),
@@ -301,21 +306,31 @@ fn assume_defaults_resolves_recommended_without_installs() {
     let old_path = std::env::var_os("PATH");
     std::env::set_var("PATH", &bindir);
 
-    let mut answers = recommended_answers();
-    answers.websearch = None;
-    answers.browser = None;
-    answers.memory = None;
-    answers.computer = None;
-    run_setup(dir.path(), answers);
+    // Compute expectations in the same environment setup sees. Restoring
+    // PATH first made this test host-dependent: a machine with gsd-browser
+    // installed expected a [browser] section that setup had correctly
+    // omitted while the tripwire PATH hid it.
+    let expected = recommended_answers();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut answers = recommended_answers();
+        answers.websearch = None;
+        answers.browser = None;
+        answers.memory = None;
+        answers.computer = None;
+        run_setup(dir.path(), answers);
+    }));
 
     match old_path {
         Some(p) => std::env::set_var("PATH", p),
         None => std::env::remove_var("PATH"),
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
     }
 
     assert!(
         !marker.exists(),
         "assume-defaults must resolve local providers by detection only, never by installing"
     );
-    expect_recommended_setup(&read_config(dir.path()));
+    expect_recommended_setup_with_answers(&read_config(dir.path()), &expected);
 }

@@ -757,6 +757,16 @@ mod tests {
                 };
                 let _ = hold(&d, "s4", "gsd", Duration::from_secs(60), &invoke, &stop);
             });
+            // The placeholder must outlive the first poll: ensure_holder
+            // treats an exited child as failure, and `true` exits at once,
+            // so returning before the holder publishes races thread startup.
+            // CI loses that race; a local run usually wins it.
+            for _ in 0..400 {
+                if read_state(&holder_dir, "s4").is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             std::process::Command::new("true").spawn()
         };
         let state = ensure_holder(&dir, "s4", "gsd", &spawn).unwrap();

@@ -28593,34 +28593,68 @@ mod slash_dispatch_tests {
 
     #[test]
     fn queue_round_trip_while_busy() {
-        let (mut s, sess, tx) = fixture("queue-roundtrip");
-        s.ready = false;
-        let lines = run(&mut s, &sess, &tx, "/queue first prompt");
-        assert!(lines.join("\n").contains("queued #1"), "{lines:?}");
-        run(&mut s, &sess, &tx, "/queue second prompt");
-        run(&mut s, &sess, &tx, "/queue");
-        let all = all_lines(&s).join("\n");
-        assert!(all.contains("queued (2):"), "{all}");
-        assert!(all.contains("1. first prompt"), "{all}");
-        assert!(all.contains("2. second prompt"), "{all}");
-        let lines = run(&mut s, &sess, &tx, "/queue edit 2 rewritten");
-        assert!(lines.join("\n").contains("queued 2 updated"), "{lines:?}");
-        let lines = run(&mut s, &sess, &tx, "/queue move 2 1");
-        assert!(
-            lines
-                .join("\n")
-                .contains("moved queued prompt 2 to position 1"),
-            "{lines:?}"
-        );
-        let lines = run(&mut s, &sess, &tx, "/queue rm 2");
-        assert!(
-            lines.join("\n").contains("dropped queued prompt 2"),
-            "{lines:?}"
-        );
-        let lines = run(&mut s, &sess, &tx, "/queue clear");
-        assert!(lines.join("\n").contains("queue cleared"), "{lines:?}");
-        run(&mut s, &sess, &tx, "/queue");
-        assert!(all_lines(&s).join("\n").contains("queue is empty"));
+        // `/queue move` intentionally refuses to reorder while the real
+        // gateway service is active. Point service discovery at an empty
+        // scratch config dir so this test exercises the local-queue behavior
+        // rather than the operator's running service.
+        let scratch =
+            std::env::temp_dir().join(format!("pantheon-queue-test-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("scratch config dir");
+        let old_systemd = std::env::var_os("SYSTEMD_USER_CONFIG_DIR");
+        let old_launchd = std::env::var_os("PANTHEON_LAUNCHD_DIR");
+        // An empty PATH also hides crontab and schtasks, so a real cron entry
+        // for the gateway on this host cannot make `/queue move` refuse.
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("SYSTEMD_USER_CONFIG_DIR", &scratch);
+        std::env::set_var("PANTHEON_LAUNCHD_DIR", &scratch);
+        std::env::set_var("PATH", &scratch);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (mut s, sess, tx) = fixture("queue-roundtrip");
+            s.ready = false;
+            let lines = run(&mut s, &sess, &tx, "/queue first prompt");
+            assert!(lines.join("\n").contains("queued #1"), "{lines:?}");
+            run(&mut s, &sess, &tx, "/queue second prompt");
+            run(&mut s, &sess, &tx, "/queue");
+            let all = all_lines(&s).join("\n");
+            assert!(all.contains("queued (2):"), "{all}");
+            assert!(all.contains("1. first prompt"), "{all}");
+            assert!(all.contains("2. second prompt"), "{all}");
+            let lines = run(&mut s, &sess, &tx, "/queue edit 2 rewritten");
+            assert!(lines.join("\n").contains("queued 2 updated"), "{lines:?}");
+            let lines = run(&mut s, &sess, &tx, "/queue move 2 1");
+            assert!(
+                lines
+                    .join("\n")
+                    .contains("moved queued prompt 2 to position 1"),
+                "{lines:?}"
+            );
+            let lines = run(&mut s, &sess, &tx, "/queue rm 2");
+            assert!(
+                lines.join("\n").contains("dropped queued prompt 2"),
+                "{lines:?}"
+            );
+            let lines = run(&mut s, &sess, &tx, "/queue clear");
+            assert!(lines.join("\n").contains("queue cleared"), "{lines:?}");
+            run(&mut s, &sess, &tx, "/queue");
+            assert!(all_lines(&s).join("\n").contains("queue is empty"));
+        }));
+        match old_systemd {
+            Some(v) => std::env::set_var("SYSTEMD_USER_CONFIG_DIR", v),
+            None => std::env::remove_var("SYSTEMD_USER_CONFIG_DIR"),
+        }
+        match old_launchd {
+            Some(v) => std::env::set_var("PANTHEON_LAUNCHD_DIR", v),
+            None => std::env::remove_var("PANTHEON_LAUNCHD_DIR"),
+        }
+        match old_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     #[test]
