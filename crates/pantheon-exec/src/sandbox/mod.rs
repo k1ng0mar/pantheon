@@ -169,6 +169,25 @@ pub const SENSITIVE_HOME_PATHS: &[&str] = &[
     ".git-credentials",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    // Other agent CLIs keep reusable OAuth tokens and API keys here. Pantheon
+    // reads some of these dirs for session import, but a model-run command must
+    // not be able to read their credentials through the read-only root bind.
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".config/github-copilot",
+    // Headless Linux has no keyring, so Copilot CLI falls back to a plaintext
+    // OAuth token in ~/.copilot/config.json.
+    ".copilot",
+    ".config/opencode",
+    // OpenCode keeps auth.json and its credential db under its data root,
+    // not the config dir.
+    ".local/share/opencode",
+    // Database and package-registry credentials are just as reusable as cloud
+    // tokens when a sandboxed command can read them.
+    ".pgpass",
+    ".my.cnf",
+    ".gem/credentials",
     ".bash_history",
     ".zsh_history",
     ".python_history",
@@ -242,5 +261,48 @@ impl SandboxLevel {
             SandboxLevel::High => "high",
             SandboxLevel::VeryHigh => "very-high",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn agent_and_database_credential_stores_are_masked() {
+        let home = Path::new("/home/operator");
+        let paths = home_secret_paths(Some(home));
+        for relative in [
+            ".claude",
+            ".codex",
+            ".cursor",
+            ".config/github-copilot",
+            ".copilot",
+            ".config/opencode",
+            ".local/share/opencode",
+            ".pgpass",
+            ".my.cnf",
+            ".gem/credentials",
+            ".ssh",
+            ".aws",
+            ".npmrc",
+        ] {
+            assert!(
+                paths.contains(&home.join(relative)),
+                "{relative} must be hidden from model-run processes"
+            );
+        }
+    }
+
+    #[test]
+    fn sensitive_paths_include_data_dir_and_home_credentials() {
+        let data = Path::new("/tmp/pantheon-data");
+        let home = Path::new("/home/operator");
+        let paths = sensitive_paths(data, Some(home));
+        assert!(paths.contains(&data.to_path_buf()));
+        assert!(paths.contains(&data.join(".env")));
+        assert!(paths.contains(&home.join(".claude")));
+        assert!(paths.contains(&home.join(".codex")));
     }
 }

@@ -385,6 +385,36 @@ pub mod confine {
         }
         Ok(canon)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn agent_credential_paths_are_denied_before_workspace_containment() {
+            let workspace = std::env::temp_dir().join(format!(
+                "pantheon-confine-credential-test-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&workspace).unwrap();
+            for relative in [
+                "~/.claude/credentials.json",
+                "~/.codex/auth.json",
+                "~/.cursor/auth.json",
+                "~/.config/opencode/auth.json",
+                "~/.pgpass",
+                "~/.my.cnf",
+                "~/.gem/credentials",
+            ] {
+                let err = confine(Path::new(relative), &workspace).unwrap_err();
+                assert_eq!(
+                    err.code, "CONFINE_DENIED",
+                    "{relative} must be denied, got {err:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(workspace);
+        }
+    }
 }
 pub mod danger {
     //! Dangerous-pattern pre-gate for shell commands.
