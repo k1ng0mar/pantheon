@@ -319,6 +319,12 @@ planner_steps        = 20
 <p class="my-3 leading-relaxed">Every key is optional. Environment overrides win over the file: <code>PANTHEON_LIMIT_VOICE_AUDIO_BYTES=52428800</code> and so on, one per field, uppercased with underscores.</p>
 <h2 id="defaults-and-where-they-came-from" class="text-xl font-bold tracking-tight mt-10 mb-3">Defaults and where they came from</h2>
 <p class="my-3 leading-relaxed">Critical tunables (serve port/host, <code>[runtime]</code> capacity, <code>[swarm]</code> caps, <code>[budget] max_delegations</code>, the <code>[limits]</code> caps above, retention, loop ticks) are registered defaults, not hardcoded literals. Each one resolves with the same precedence, highest first: CLI flag, then environment variable, then <code>config.toml</code>, then the built-in value. <code>pantheon doctor --verbose</code> (or <code>--json</code>) prints every registered default with its effective value and source, for example <code>server.port = 18789 (built-in)</code> or <code>limits.images_per_message = 3 (config)</code>. A key absent from the file reports <code>built-in</code>, even when its section exists.</p>
+<h2 id="retention" class="text-xl font-bold tracking-tight mt-10 mb-3">Retention</h2>
+<pre><code>
+[retention]
+keep_days = 90 # default; 0 = keep forever
+</code></pre>
+<p class="my-3 leading-relaxed">Finished run history, its full-text search index, and scheduler claim records are pruned once per day after this many days. Active or otherwise non-terminal runs are never pruned. The default is 90 days; set <code>keep_days = 0</code> to disable pruning and retain history indefinitely. Device-sharing payloads have their own per-category retention settings, described under <a href="#push-and-device-sharing">Push and device sharing</a>.</p>
 <h2 id="time-awareness" class="text-xl font-bold tracking-tight mt-10 mb-3">Time awareness</h2>
 <pre><code>
 [temporal]
