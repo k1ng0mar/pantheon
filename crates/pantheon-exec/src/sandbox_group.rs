@@ -178,6 +178,13 @@ pub mod confine {
     }
 
     fn pattern_matches(candidate: &str, pattern: &str) -> bool {
+        // Compare with one separator. Windows builds the deny pattern with `\`
+        // (PathBuf::join) while a `~`-expanded candidate keeps the `/` the user
+        // typed, so the same directory can be spelled `C:\h\.ssh` and `C:\h/.ssh`.
+        let candidate = candidate.replace('\\', "/");
+        let pattern = pattern.replace('\\', "/");
+        let candidate = candidate.as_str();
+        let pattern = pattern.as_str();
         let cand = candidate.trim_end_matches('/');
         let pattern = pattern.trim_end_matches('/');
         // `/**` means "the directory and everything under it". A leading
@@ -386,6 +393,42 @@ pub mod confine {
             ));
         }
         Ok(canon)
+    }
+
+    #[cfg(test)]
+    mod pattern_tests {
+        use super::*;
+
+        #[test]
+        fn a_denied_directory_matches_whichever_separator_the_candidate_uses() {
+            // On Windows the deny pattern is built with `\` (PathBuf::join) while
+            // the `~`-expanded candidate keeps the `/` the user typed
+            // (`C:\Users\me/.ssh/id`), so both shapes must match.
+            let dir = r"C:\Users\me\.ssh";
+            let under = r"C:\Users\me\.ssh\**";
+            // The directory itself, in any spelling.
+            assert!(pattern_matches(dir, dir), "dir, native");
+            assert!(pattern_matches("C:\\Users\\me/.ssh", dir), "dir, mixed");
+            assert!(pattern_matches("C:/Users\\me/.ssh", dir), "dir, forward");
+            // A file inside it, against the recursive pattern, in any spelling.
+            assert!(
+                pattern_matches(r"C:\Users\me\.ssh\id_x", under),
+                "child, native"
+            );
+            assert!(
+                pattern_matches("C:\\Users\\me/.ssh/id_x", under),
+                "child, mixed"
+            );
+            assert!(
+                pattern_matches("C:/Users\\me/.ssh/id_x", under),
+                "child, forward"
+            );
+            // A sibling that only shares the prefix is not inside the directory.
+            assert!(
+                !pattern_matches(r"C:\Users\me\.ssh_backup\id_x", under),
+                "prefix only"
+            );
+        }
     }
 
     #[cfg(test)]
