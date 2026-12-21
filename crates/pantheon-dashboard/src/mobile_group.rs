@@ -727,10 +727,16 @@ pub fn device_commands_list(app: &App) -> Response {
     // The phone executes `commands` and nothing else. `failed` rides along
     // so a write that did not land is visible instead of silently leaving
     // the queue - the phone must not retry it, the agent must see it.
-    let mut pending: Vec<serde_json::Value> =
-        all.iter().filter(|c| c["status"] == "pending").cloned().collect();
-    let mut failed: Vec<serde_json::Value> =
-        all.iter().filter(|c| c["status"] == "failed").cloned().collect();
+    let mut pending: Vec<serde_json::Value> = all
+        .iter()
+        .filter(|c| c["status"] == "pending")
+        .cloned()
+        .collect();
+    let mut failed: Vec<serde_json::Value> = all
+        .iter()
+        .filter(|c| c["status"] == "failed")
+        .cloned()
+        .collect();
     pending.sort_by_key(|c| c["created_ms"].as_i64().unwrap_or(0));
     failed.sort_by_key(|c| c["done_ms"].as_i64().unwrap_or(0));
     json_ok(serde_json::json!({
@@ -761,9 +767,9 @@ pub fn device_commands_ack(app: &App, id: &str, req: &Request) -> Response {
         cmd["done_ms"] = serde_json::json!(now_ms());
     } else {
         cmd["status"] = serde_json::json!("failed");
-        cmd["error"] = serde_json::json!(
-            body["error"].as_str().unwrap_or("the phone did not say why")
-        );
+        cmd["error"] = serde_json::json!(body["error"]
+            .as_str()
+            .unwrap_or("the phone did not say why"));
         cmd["done_ms"] = serde_json::json!(now_ms());
     }
     // Clone the outcome out before the immutable borrow below.
@@ -782,7 +788,9 @@ pub fn device_commands_ack(app: &App, id: &str, req: &Request) -> Response {
 /// the read path, the same way expired device data is purged on read.
 pub fn device_commands_prune(app: &App) {
     let mut store = store_read(app, DEVICE_COMMANDS);
-    let Some(obj) = store.as_object_mut() else { return };
+    let Some(obj) = store.as_object_mut() else {
+        return;
+    };
     let cutoff = now_ms() - 7 * 86_400_000;
     obj.retain(|_, c| {
         let finished = c["status"] != "pending";
@@ -1111,8 +1119,7 @@ mod tests {
         // write did not land.
         assert_eq!(after["failed"].as_array().unwrap().len(), 1, "{after}");
         assert_eq!(
-            after["failed"][0]["error"],
-            "calendar permission denied",
+            after["failed"][0]["error"], "calendar permission denied",
             "{after}"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -1145,7 +1152,11 @@ mod tests {
             .iter()
             .map(|c| c["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, vec!["live"], "old finished command is dropped: {after}");
+        assert_eq!(
+            ids,
+            vec!["live"],
+            "old finished command is dropped: {after}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1155,7 +1166,10 @@ mod tests {
         seed(&app, serde_json::json!({"q": cmd("q", 100)}));
         let listed = body_of(&device_commands_list(&app));
         assert!(
-            listed["note"].as_str().unwrap().contains("the phone applies"),
+            listed["note"]
+                .as_str()
+                .unwrap()
+                .contains("the phone applies"),
             "the list must say who does the work: {listed}"
         );
         let _ = std::fs::remove_dir_all(dir);

@@ -4796,8 +4796,8 @@ pub mod ui_render {
 
     use pantheon_api::ui::{
         ActionKind, Align, ApprovalCard, Chart, ChartType, Checklist, Code, Component, Details,
-        Diff, Form, Layout, LayoutKind, List, Markdown, Metrics, Progress, Refs, Suggestions, Table,
-        TaskList, TaskState, UiNode,
+        Diff, Form, Layout, LayoutKind, List, Markdown, Metrics, Progress, Refs, Suggestions,
+        Table, TaskList, TaskState, UiNode,
     };
     use ratatui::{
         style::{Modifier, Style},
@@ -5277,10 +5277,7 @@ pub mod ui_render {
             out.push(Line::from(vec![
                 Span::styled(format!("{pad}{glyph} "), Style::default().fg(mark)),
                 Span::styled(
-                    fit(
-                        &item.text,
-                        width.saturating_sub(pad.len() + 3).max(8),
-                    ),
+                    fit(&item.text, width.saturating_sub(pad.len() + 3).max(8)),
                     Style::default().fg(if item.done { th.dim } else { th.body }),
                 ),
             ]));
@@ -5664,32 +5661,87 @@ pub mod ui_render {
         /// added, add it here.
         #[test]
         fn every_component_type_renders_from_a_minimal_payload() {
-            let local = serde_json::json!({"action_id": "a", "label": "go", "kind": {"kind": "local"}});
+            let local =
+                serde_json::json!({"action_id": "a", "label": "go", "kind": {"kind": "local"}});
             let cases: &[(&str, serde_json::Value)] = &[
-                ("markdown", serde_json::json!({"type":"markdown","text":"x"})),
-                ("table", serde_json::json!({"type":"table","headers":["a"],"rows":[["b"]]})),
-                ("chart", serde_json::json!({"type":"chart","chart_type":"bar","labels":["a"],"series":[{"name":"s","values":[1.0]}]})),
-                ("metrics", serde_json::json!({"type":"metrics","items":[{"label":"l","value":"v"}]})),
-                ("list", serde_json::json!({"type":"list","items":[{"text":"x"}]})),
-                ("code", serde_json::json!({"type":"code","code":"x","language":"rust"})),
-                ("refs", serde_json::json!({"type":"refs","items":[{"title":"t","url":"https://example.com"}]})),
-                ("suggestions", serde_json::json!({"type":"suggestions","items":["next one"]})),
-                ("checklist", serde_json::json!({"type":"checklist","items":[{"id":"i1","text":"pack"}]})),
-                ("form", serde_json::json!({"type":"form","fields":[{"name":"n","label":"l","field_type":{"type":"text"},"required":false}],"submit":local.clone()})),
-                ("task_list", serde_json::json!({"type":"task_list","items":[{"id":"1","label":"l","state":"pending"}]})),
-                ("progress", serde_json::json!({"type":"progress","label":"l","done":1,"total":2})),
-                ("details", serde_json::json!({"type":"details","summary":"s","body":{"id":"b","type":"markdown","text":"x"}})),
-                ("diff", serde_json::json!({"type":"diff","files":[{"path":"f","hunks":[{"header":"@@","lines":[{"kind":"add","text":"x"}]}]}]})),
-                ("approval", serde_json::json!({"type":"approval","title":"t","detail":"d","approve":local.clone(),"deny":local.clone(),"scope_hint":"s"})),
-                ("layout", serde_json::json!({"type":"layout","kind":"stack","children":[{"id":"c","type":"markdown","text":"x"}]})),
-                ("custom", serde_json::json!({"type":"custom","name":"n","version":1,"payload":{},"fallback":{"id":"f","type":"markdown","text":"x"}})),
+                (
+                    "markdown",
+                    serde_json::json!({"type":"markdown","text":"x"}),
+                ),
+                (
+                    "table",
+                    serde_json::json!({"type":"table","headers":["a"],"rows":[["b"]]}),
+                ),
+                (
+                    "chart",
+                    serde_json::json!({"type":"chart","chart_type":"bar","labels":["a"],"series":[{"name":"s","values":[1.0]}]}),
+                ),
+                (
+                    "metrics",
+                    serde_json::json!({"type":"metrics","items":[{"label":"l","value":"v"}]}),
+                ),
+                (
+                    "list",
+                    serde_json::json!({"type":"list","items":[{"text":"x"}]}),
+                ),
+                (
+                    "code",
+                    serde_json::json!({"type":"code","code":"x","language":"rust"}),
+                ),
+                (
+                    "refs",
+                    serde_json::json!({"type":"refs","items":[{"title":"t","url":"https://example.com"}]}),
+                ),
+                (
+                    "suggestions",
+                    serde_json::json!({"type":"suggestions","items":["next one"]}),
+                ),
+                (
+                    "checklist",
+                    serde_json::json!({"type":"checklist","items":[{"id":"i1","text":"pack"}]}),
+                ),
+                (
+                    "form",
+                    serde_json::json!({"type":"form","fields":[{"name":"n","label":"l","field_type":{"type":"text"},"required":false}],"submit":local.clone()}),
+                ),
+                (
+                    "task_list",
+                    serde_json::json!({"type":"task_list","items":[{"id":"1","label":"l","state":"pending"}]}),
+                ),
+                (
+                    "progress",
+                    serde_json::json!({"type":"progress","label":"l","done":1,"total":2}),
+                ),
+                (
+                    "details",
+                    serde_json::json!({"type":"details","summary":"s","body":{"id":"b","type":"markdown","text":"x"}}),
+                ),
+                (
+                    "diff",
+                    serde_json::json!({"type":"diff","files":[{"path":"f","hunks":[{"header":"@@","lines":[{"kind":"add","text":"x"}]}]}]}),
+                ),
+                (
+                    "approval",
+                    serde_json::json!({"type":"approval","title":"t","detail":"d","approve":local.clone(),"deny":local.clone(),"scope_hint":"s"}),
+                ),
+                (
+                    "layout",
+                    serde_json::json!({"type":"layout","kind":"stack","children":[{"id":"c","type":"markdown","text":"x"}]}),
+                ),
+                (
+                    "custom",
+                    serde_json::json!({"type":"custom","name":"n","version":1,"payload":{},"fallback":{"id":"f","type":"markdown","text":"x"}}),
+                ),
             ];
             assert_eq!(cases.len(), 17, "one case per Component variant");
             for (tag, payload) in cases {
                 let c: Component = serde_json::from_value(payload.clone())
                     .unwrap_or_else(|e| panic!("{tag} does not parse from a minimal payload: {e}"));
                 let out = text(&render_ui_node(&node(c), &Theme::dark(), 80));
-                assert!(!out.trim().is_empty(), "component {tag} rendered nothing: {out:?}");
+                assert!(
+                    !out.trim().is_empty(),
+                    "component {tag} rendered nothing: {out:?}"
+                );
             }
         }
 
@@ -5727,7 +5779,10 @@ pub mod ui_render {
         #[test]
         fn suggestions_render_header_and_every_item() {
             let s = Suggestions {
-                items: vec!["Make it $1,500".to_string(), "Add a day in Sequoia".to_string()],
+                items: vec![
+                    "Make it $1,500".to_string(),
+                    "Add a day in Sequoia".to_string(),
+                ],
             };
             let out = text(&render_ui_node(
                 &node(Component::Suggestions(s)),
@@ -5736,7 +5791,10 @@ pub mod ui_render {
             ));
             assert!(out.contains("Next:"), "missing header: {out}");
             assert!(out.contains("Make it $1,500"), "missing item 1: {out}");
-            assert!(out.contains("Add a day in Sequoia"), "missing item 2: {out}");
+            assert!(
+                out.contains("Add a day in Sequoia"),
+                "missing item 2: {out}"
+            );
         }
 
         #[test]

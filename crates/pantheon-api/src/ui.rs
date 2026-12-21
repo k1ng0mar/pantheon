@@ -1389,10 +1389,7 @@ impl UiActionSubmission {
 fn find_action<'a>(node: &'a UiNode, action_id: &str) -> Option<&'a ActionRef> {
     match &node.component {
         Component::Form(f) if f.submit.action_id == action_id => Some(&f.submit),
-        Component::Checklist(c) => c
-            .on_change
-            .as_ref()
-            .filter(|a| a.action_id == action_id),
+        Component::Checklist(c) => c.on_change.as_ref().filter(|a| a.action_id == action_id),
         Component::Approval(a) => {
             if a.approve.action_id == action_id {
                 Some(&a.approve)
@@ -1809,7 +1806,6 @@ mod tests {
         assert_eq!(d, back);
     }
 
-
     fn checklist_doc() -> UiDocument {
         doc(Component::Checklist(Checklist {
             title: None,
@@ -1863,15 +1859,13 @@ mod tests {
             Err(UiError::BadParams { .. })
         ));
         assert!(matches!(
-            tick(serde_json::json!({"item": "i1", "done": "yes"}))
-                .validate_against(&d),
+            tick(serde_json::json!({"item": "i1", "done": "yes"})).validate_against(&d),
             Err(UiError::BadParams { .. })
         ));
 
         // A third key would smuggle params the document never declared.
         assert!(matches!(
-            tick(serde_json::json!({"item": "i1", "done": true, "evil": 1}))
-                .validate_against(&d),
+            tick(serde_json::json!({"item": "i1", "done": true, "evil": 1})).validate_against(&d),
             Err(UiError::BadParams { .. })
         ));
     }

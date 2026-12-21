@@ -1638,10 +1638,7 @@ pub mod builtins {
         fn device_write_refuses_a_call_with_no_reason() {
             let dir = tempfile::tempdir().expect("tempdir");
             let reg = enable_mcp_registry(dir.path());
-            for params in [
-                serde_json::json!({}),
-                serde_json::json!({"reason": "   "}),
-            ] {
+            for params in [serde_json::json!({}), serde_json::json!({"reason": "   "})] {
                 let err = reg
                     .execute(
                         "device_write",
@@ -1691,10 +1688,7 @@ pub mod builtins {
 
         #[test]
         fn device_data_says_so_before_the_first_sync() {
-            let dir = device_dir(
-                sharing(true, "until_deleted"),
-                serde_json::json!({}),
-            );
+            let dir = device_dir(sharing(true, "until_deleted"), serde_json::json!({}));
             let reg = enable_mcp_registry(dir.path());
             let err = reg
                 .execute("device_data", r#"{"category":"calendar"}"#)
@@ -1704,8 +1698,7 @@ pub mod builtins {
 
         #[test]
         fn device_data_refuses_past_retention() {
-            let eight_days_ago =
-                pantheon_api::logging::now_ms() - 8 * 86_400_000;
+            let eight_days_ago = pantheon_api::logging::now_ms() - 8 * 86_400_000;
             let dir = device_dir(sharing(true, "7_days"), data_at(eight_days_ago));
             let reg = enable_mcp_registry(dir.path());
             let err = reg
