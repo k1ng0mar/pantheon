@@ -1,7 +1,7 @@
 {
   "name": "pantheon-desktop",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.1.3",
   "description": "Pantheon Desktop - a native workspace for the Pantheon agent runtime.",
   "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://github.com/k1ng0mar/pantheon#readme",
