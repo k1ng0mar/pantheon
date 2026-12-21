@@ -715,6 +715,115 @@ pub mod builtins {
         },
     );
         }
+        // `device_data`: read what the phone has already uploaded. registered
+        // only with a data dir, because the uploads and the sharing consent both
+        // live there. read-only - no http hop, no write - and a payload past its
+        // retention is refused rather than served, using the same rule as the
+        // purge pass, or a read would surface data the next purge drops.
+        // shortcut: registered whenever a data dir exists, so it can be listed
+        // and then denied when Files, Skills and Design are all off (they are
+        // what allow FilesystemRead); upgrade to its own ToolGroup the day an
+        // operator needs device data with file reading switched off.
+        if let Some(dd) = opts.data_dir.clone() {
+            reg.register(
+        ToolSchema {
+            name: "device_data".into(),
+            description: "Read the device data the phone has uploaded - calendar events, contacts, or location - according to what the operator turned on in Device Sharing. Read-only. This is a snapshot from the phone's last sync, never a live view: every answer says how old it is, so quote that age whenever you use the data. Returns a refusal rather than empty data when sharing is off, the phone has not synced yet, or retention has expired."
+                .into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "description": "calendar, contacts or location." }
+                },
+                "required": ["category"],
+                "additionalProperties": false
+            }),
+        },
+        Capability::FilesystemRead,
+        move |args| {
+            // readers exist for these three only; health has no reader in
+            // this build, so it is refused instead of always reporting a
+            // sync that can never come.
+            const READABLE: &[&str] = &["calendar", "contacts", "location"];
+            let v = parse_args(args)?;
+            let cat = crate::tools::arg_str(&v, "category")?;
+            if !READABLE.contains(&cat.as_str()) {
+                return Err(crate::tools::tool_err(
+                    "TOOL_BAD_CATEGORY",
+                    Layer::Execution,
+                    false,
+                    format!(
+                        "unknown category {cat:?}; expected one of {}",
+                        READABLE.join(", ")
+                    ),
+                    "use one of the listed categories",
+                ));
+            }
+            let read_json = |name: &str| -> serde_json::Value {
+                std::fs::read_to_string(dd.join(name))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_else(|| serde_json::json!({}))
+            };
+            let sharing = read_json("device-sharing.json");
+            let entry = &sharing[&cat];
+            if entry["enabled"].as_bool() != Some(true)
+                || entry["precision"].as_str() == Some("off")
+            {
+                return Err(crate::tools::tool_err(
+                    "DEVICE_SHARING_OFF",
+                    Layer::Execution,
+                    false,
+                    format!("sharing for {cat} is off on the phone, so nothing was read"),
+                    "the operator turns categories on in Device Sharing",
+                ));
+            }
+            let data = read_json("device-data.json");
+            let Some(payload) = data.get(&cat) else {
+                return Err(crate::tools::tool_err(
+                    "DEVICE_NOT_SYNCED",
+                    Layer::Execution,
+                    false,
+                    format!("the phone has not uploaded {cat} yet; this is its last sync, not a live view"),
+                    "wait for the phone's next sync, or ask the operator to sync now",
+                ));
+            };
+            let received = payload["received_ms"].as_i64().unwrap_or(0);
+            let now = pantheon_api::logging::now_ms();
+            let age_ms = (now - received).max(0);
+            let expired = pantheon_scheduler::retention::device_retention_ms(
+                entry["retention"].as_str().unwrap_or("until_deleted"),
+            )
+            .is_some_and(|keep| age_ms >= keep);
+            if expired {
+                return Err(crate::tools::tool_err(
+                    "DEVICE_EXPIRED",
+                    Layer::Execution,
+                    false,
+                    format!("{cat} data is past its retention window and is no longer served"),
+                    "the phone will upload it again on its next sync",
+                ));
+            }
+            // age is spelled out because a snapshot read as a live view is
+            // the one way this tool can mislead.
+            let staleness = match age_ms {
+                a if a < 15 * 60_000 => "fresh",
+                a if a < 6 * 3_600_000 => "recent",
+                _ => "stale",
+            };
+            Ok(serde_json::json!({
+                "category": cat,
+                "precision": entry["precision"],
+                "received_ms": received,
+                "age_seconds": age_ms / 1000,
+                "staleness": staleness,
+                "note": "snapshot from the phone's last sync, not a live view",
+                "data": payload["payload"],
+            })
+            .to_string())
+        },
+    );
+        }
         // `enable_plugin` lets the agent propose enabling a bundled plugin.
         // cap gate runs first: default policies mark `plugin.enable` Approval,
         // so the run parks, an `ApprovalRequested` event is audit-logged, and
@@ -1200,6 +1309,103 @@ pub mod builtins {
                 },
             );
             reg
+        }
+
+        fn device_dir(sharing: serde_json::Value, data: serde_json::Value) -> tempfile::TempDir {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("device-sharing.json"),
+                serde_json::to_string(&sharing).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("device-data.json"),
+                serde_json::to_string(&data).unwrap(),
+            )
+            .unwrap();
+            dir
+        }
+
+        fn sharing(on: bool, retention: &str) -> serde_json::Value {
+            serde_json::json!({
+                "calendar": {
+                    "enabled": on,
+                    "precision": if on { "area" } else { "off" },
+                    "retention": retention,
+                }
+            })
+        }
+
+        fn data_at(received_ms: i64) -> serde_json::Value {
+            serde_json::json!({
+                "calendar": {
+                    "received_ms": received_ms,
+                    "payload": { "events": [{ "title": "standup" }] }
+                }
+            })
+        }
+
+        #[test]
+        fn device_data_refuses_when_sharing_is_off() {
+            let dir = device_dir(sharing(false, "until_deleted"), data_at(0));
+            let reg = enable_mcp_registry(dir.path());
+            let err = reg
+                .execute("device_data", r#"{"category":"calendar"}"#)
+                .expect_err("off sharing must refuse");
+            assert_eq!(err.code, "DEVICE_SHARING_OFF");
+        }
+
+        #[test]
+        fn device_data_says_so_before_the_first_sync() {
+            let dir = device_dir(
+                sharing(true, "until_deleted"),
+                serde_json::json!({}),
+            );
+            let reg = enable_mcp_registry(dir.path());
+            let err = reg
+                .execute("device_data", r#"{"category":"calendar"}"#)
+                .expect_err("no upload must not read as empty data");
+            assert_eq!(err.code, "DEVICE_NOT_SYNCED");
+        }
+
+        #[test]
+        fn device_data_refuses_past_retention() {
+            let eight_days_ago =
+                pantheon_api::logging::now_ms() - 8 * 86_400_000;
+            let dir = device_dir(sharing(true, "7_days"), data_at(eight_days_ago));
+            let reg = enable_mcp_registry(dir.path());
+            let err = reg
+                .execute("device_data", r#"{"category":"calendar"}"#)
+                .expect_err("expired payload must not be served");
+            assert_eq!(err.code, "DEVICE_EXPIRED");
+        }
+
+        #[test]
+        fn device_data_reports_age_alongside_the_payload() {
+            let a_minute_ago = pantheon_api::logging::now_ms() - 60_000;
+            let dir = device_dir(sharing(true, "until_deleted"), data_at(a_minute_ago));
+            let reg = enable_mcp_registry(dir.path());
+            let out = reg
+                .execute("device_data", r#"{"category":"calendar"}"#)
+                .expect("fresh data reads");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["category"], "calendar");
+            assert_eq!(v["staleness"], "fresh");
+            assert!(v["age_seconds"].as_i64().unwrap() >= 60, "{out}");
+            assert_eq!(v["data"]["events"][0]["title"], "standup");
+            // the snapshot caveat rides with the data, so it cannot be
+            // quoted without the age next to it.
+            assert!(v["note"].as_str().unwrap().contains("last sync"));
+        }
+
+        #[test]
+        fn device_data_rejects_an_unknown_category() {
+            let dir = device_dir(sharing(true, "until_deleted"), data_at(0));
+            let reg = enable_mcp_registry(dir.path());
+            let err = reg
+                .execute("device_data", r#"{"category":"health"}"#)
+                .expect_err("health has no reader in this build");
+            assert_eq!(err.code, "TOOL_BAD_CATEGORY");
         }
 
         fn call_enable_mcp(

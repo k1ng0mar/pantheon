@@ -815,7 +815,10 @@ pub mod retention {
     /// from the retention string the phone recorded. `None` = keep until
     /// deleted. `session_only` has no server session to end, so it
     /// expires a day after receipt: the next daily pass collects it.
-    fn device_retention_ms(retention: &str) -> Option<i64> {
+    /// How long a payload survives, in ms. `None` = until deleted. Public
+    /// because a read has to apply the same rule the purge does, or a tool
+    /// would serve data the retention pass is about to drop.
+    pub fn device_retention_ms(retention: &str) -> Option<i64> {
         match retention {
             "7_days" => Some(7 * 86_400_000),
             "30_days" => Some(30 * 86_400_000),
