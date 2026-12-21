@@ -187,6 +187,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: test the platform-branching crates
         run: cargo test -p pantheon-helper -p pantheon-exec -p pantheon-api
+      # The test above covers three crates. The release binary is built from
+      # all of them, so a platform-only compile error anywhere else (the
+      # dashboard's Windows process check sat unfixed for two months) only
+      # surfaced when a release tag failed. Type-check the real binaries here.
+      - name: type-check the release binaries on this platform
+        run: cargo check --locked --bin pantheon --bin pantheon-helper
 
   cross-platform-expiry:
     name: cross-platform advisory expiry

@@ -283,7 +283,8 @@ fn pid_alive(pid: u32) -> bool {
     // only reads it; the handle is always closed.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle != 0 {
+        // HANDLE is a raw pointer in windows-sys 0.61, so null is the failure.
+        if !handle.is_null() {
             let mut code = 0u32;
             let ok = GetExitCodeProcess(handle, &mut code);
             CloseHandle(handle);
