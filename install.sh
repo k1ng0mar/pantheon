@@ -98,7 +98,9 @@ ASSET="pantheon-${VERSION}-${OS_ID}-${ARCH_ID}.tar.gz"
 URL="https://github.com/$REPO/releases/download/${VERSION}/${ASSET}"
 
 # I-13: re-running the installer for the version already on disk is a
-# no-op - skip the download instead of fetching it again.
+# no-op - skip the download instead of fetching it again. A missing helper
+# (pre-helper releases) does not force a reinstall: the update path
+# bootstraps it on first use.
 if [ -x "$BIN_DIR/pantheon" ]; then
   INSTALLED_BEFORE="$("$BIN_DIR/pantheon" --version 2>/dev/null | awk '{print $NF}')"
   norm_ver() { printf '%s' "$1" | sed 's/^v//'; }
@@ -210,17 +212,29 @@ else
   fi
 fi
 
-run "Installing binary"
+run "Installing binaries"
 tar -xzf "$TMPDIR/$ASSET" -C "$TMPDIR"
-# Release tarballs contain a single `pantheon` binary.
+# Current release archives contain pantheon and pantheon-helper. Older
+# releases contain only pantheon; keep those installs working, but do not
+# claim the helper is installed when it is absent.
 BIN_SRC="$(find "$TMPDIR" -maxdepth 2 -name pantheon -type f | head -n 1)"
 [ -n "${BIN_SRC:-}" ] || fail "archive did not contain a pantheon binary"
+HELPER_SRC="$(find "$TMPDIR" -maxdepth 2 -name pantheon-helper -type f | head -n 1)"
 mkdir -p "$BIN_DIR"
 cp "$BIN_SRC" "$BIN_DIR/pantheon"
 chmod +x "$BIN_DIR/pantheon"
+if [ -n "${HELPER_SRC:-}" ]; then
+  cp "$HELPER_SRC" "$BIN_DIR/pantheon-helper"
+  chmod +x "$BIN_DIR/pantheon-helper"
+fi
 
 ok "Pantheon installed"
 ok "Binary linked at $BIN_DIR/pantheon"
+if [ -n "${HELPER_SRC:-}" ]; then
+  ok "Update helper linked at $BIN_DIR/pantheon-helper"
+else
+  warn "archive did not contain pantheon-helper; self-update will bootstrap it on first use"
+fi
 
 # Adds BIN_DIR to PATH by default (PANTHEON_NO_PATH=1 to skip). Detects the
 # user's login shell and appends to the right rc file: bash -> ~/.bashrc,

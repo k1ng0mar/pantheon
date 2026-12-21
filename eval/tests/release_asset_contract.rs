@@ -242,4 +242,94 @@ fn updater_asset_format_matches_the_release_names() {
             "the updater must know the {needle} archive kind the release publishes"
         );
     }
+    assert!(
+        src.contains("if name == \"pantheon\""),
+        "the main archive must keep the installer-compatible pantheon-<tag>-<os>-<arch> name"
+    );
+    assert!(
+        src.contains("format!(\"{name}-{tag}-{os}-{arch}.{ext}\")"),
+        "the helper archive must be pantheon-helper-<tag>-<os>-<arch>, without a duplicated pantheon- prefix"
+    );
+}
+
+#[test]
+fn release_publishes_the_helper_archive_the_updater_requests() {
+    let workflow = read(".github/workflows/release.yml");
+    assert!(
+        workflow.contains("helper_asset=\"pantheon-helper-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz\""),
+        "unix releases must publish the helper archive constructed by pantheon-helper"
+    );
+    assert!(
+        workflow.contains("$helperAsset = \"pantheon-helper-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.zip\""),
+        "windows releases must publish the helper archive constructed by pantheon-helper"
+    );
+    assert!(
+        workflow.contains("minisign -S -s \"$key\" -m \"$RUNNER_TEMP/$HELPER_ASSET\""),
+        "the helper archive must be signed too, or the updater will refuse it"
+    );
+    assert!(
+        workflow
+            .contains("& $minisign -S -s $key -m (Join-Path $env:RUNNER_TEMP $env:HELPER_ASSET)"),
+        "the windows helper archive must be signed too"
+    );
+    assert!(
+        workflow.contains("sha256sum \"$asset\" > \"$asset.sha256\"")
+            && workflow.contains("sha256sum \"$helper_asset\" > \"$helper_asset.sha256\""),
+        "each unix archive needs its own single-digest checksum file; combining both makes verification ambiguous"
+    );
+    assert!(
+        !workflow.contains("sha256sum \"$asset\" \"$helper_asset\""),
+        "one checksum file must not contain both archive digests"
+    );
+}
+
+#[test]
+fn cli_release_gate_checks_version_notes_and_signing_status() {
+    let workflow = read(".github/workflows/release.yml");
+    assert!(
+        workflow.contains("manifest_version=$(sed -n 's/^version = "),
+        "the CLI lane must read the workspace version before publishing"
+    );
+    assert!(
+        workflow.contains("[ \"$version\" != \"$manifest_version\" ]"),
+        "a CLI tag that disagrees with Cargo.toml must fail the release"
+    );
+    assert!(
+        workflow.contains("releases/$version.md is missing or empty"),
+        "the curated CLI release notes must exist before tagging"
+    );
+    assert!(
+        workflow.contains("cat \"releases/$VERSION.md\""),
+        "the release body must include the curated notes"
+    );
+    assert!(
+        workflow.contains("SIGNING_STATUS: ${{ steps.signing.outputs.status }}"),
+        "the signing warning must remain visible alongside the curated notes"
+    );
+    assert!(
+        workflow.contains("body_path: ${{ runner.temp }}/release-notes.md"),
+        "the release action must publish the assembled notes"
+    );
+}
+
+#[test]
+fn installers_install_the_helper_from_the_combined_archive() {
+    let sh = read("install.sh");
+    assert!(
+        sh.contains("HELPER_SRC="),
+        "install.sh must look for pantheon-helper"
+    );
+    assert!(
+        sh.contains("cp \"$HELPER_SRC\" \"$BIN_DIR/pantheon-helper\""),
+        "install.sh must install the helper beside pantheon"
+    );
+    let ps1 = read("install.ps1");
+    assert!(
+        ps1.contains("Filter \"pantheon-helper.exe\""),
+        "install.ps1 must look for pantheon-helper.exe"
+    );
+    assert!(
+        ps1.contains("Copy-Item $helper.FullName \"$InstallDir/pantheon-helper.exe\" -Force"),
+        "install.ps1 must install the helper beside pantheon.exe"
+    );
 }

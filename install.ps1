@@ -127,15 +127,19 @@ if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
     Fail "no authenticated release verification was possible"
 }
 
-Run "Installing binary"
+Run "Installing binaries"
 Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
 $bin = Get-ChildItem -Path $tmp -Recurse -Filter "pantheon.exe" | Select-Object -First 1
 if (-not $bin) { Fail "archive did not contain a pantheon.exe binary" }
+$helper = Get-ChildItem -Path $tmp -Recurse -Filter "pantheon-helper.exe" | Select-Object -First 1
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item $bin.FullName "$InstallDir/pantheon.exe" -Force
+if ($helper) { Copy-Item $helper.FullName "$InstallDir/pantheon-helper.exe" -Force }
 
 Ok "Pantheon installed"
 Ok "Binary linked at $InstallDir/pantheon.exe"
+if ($helper) { Ok "Update helper linked at $InstallDir/pantheon-helper.exe" }
+else { Warn "archive did not contain pantheon-helper.exe; self-update will bootstrap it on first use" }
 if (-not ($env:PATH -split ';' | Where-Object { $_ -eq $InstallDir })) {
     Write-Host "`nAdd to your PATH:`n  $InstallDir"
 }

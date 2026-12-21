@@ -263,7 +263,7 @@ fn cmd_update(args: &[String]) {
     // recorded, never ignored: the main binary is already swapped at this point, so
     // the update continues through the unit restarts and then exits nonzero with the
     // failure named.
-    let helper_exe = current_exe.with_file_name("pantheon-helper");
+    let helper_exe = helper_exe_path(&current_exe);
     let mut helper_failed: Option<String> = None;
     if helper_exe.is_file() {
         if let Err(e) = std::fs::copy(&helper_exe, helper_exe.with_extension("prev")) {
@@ -378,7 +378,7 @@ fn cmd_rollback(args: &[String]) {
     // only the main binary leaves a new helper driving an old main.
     // No helper backup (a helper that was never installed) is a note, not a
     // failure.
-    let helper_exe = current_exe.with_file_name("pantheon-helper");
+    let helper_exe = helper_exe_path(&current_exe);
     let helper_backup = helper_exe.with_extension("prev");
     let mut helper_failed = false;
     if helper_backup.is_file() {
@@ -434,6 +434,17 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
     None
 }
 
+/// Sibling helper path for a running `pantheon` binary. Windows needs the
+/// `.exe` suffix: the installer and updater install `pantheon-helper.exe`,
+/// so an extensionless lookup finds nothing and the real file never updates.
+fn helper_exe_path(current_exe: &Path) -> PathBuf {
+    current_exe.with_file_name(if cfg!(windows) {
+        "pantheon-helper.exe"
+    } else {
+        "pantheon-helper"
+    })
+}
+
 fn release_asset(repo: &str, tag: &str, name: &str) -> (String, String) {
     let os = match std::env::consts::OS {
         "linux" => "linux",
@@ -447,7 +458,11 @@ fn release_asset(repo: &str, tag: &str, name: &str) -> (String, String) {
         _ => "x86_64",
     };
     let ext = if os == "windows" { "zip" } else { "tar.gz" };
-    let asset = format!("pantheon-{name}-{tag}-{os}-{arch}.{ext}");
+    let asset = if name == "pantheon" {
+        format!("pantheon-{tag}-{os}-{arch}.{ext}")
+    } else {
+        format!("{name}-{tag}-{os}-{arch}.{ext}")
+    };
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     (url, asset)
 }
@@ -1191,6 +1206,26 @@ mod tests {
         // can write to, and the test must not depend on the umask.
         create_private_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn release_asset_names_match_the_published_archives() {
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "windows",
+            _ => "linux",
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "aarch64",
+            _ => "x86_64",
+        };
+        let ext = if os == "windows" { "zip" } else { "tar.gz" };
+        let (_, main) = release_asset("k1ng0mar/pantheon", "v1.1.3", "pantheon");
+        let (_, helper) = release_asset("k1ng0mar/pantheon", "v1.1.3", "pantheon-helper");
+        assert_eq!(main, format!("pantheon-v1.1.3-{os}-{arch}.{ext}"));
+        assert_eq!(helper, format!("pantheon-helper-v1.1.3-{os}-{arch}.{ext}"));
+        assert!(!main.contains("pantheon-pantheon-"));
+        assert!(!helper.contains("pantheon-pantheon-"));
     }
 
     #[test]

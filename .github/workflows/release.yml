@@ -83,6 +83,19 @@ jobs:
             fi
           else
             version=${GITHUB_REF_NAME#v}
+            manifest_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+            if [ -z "$manifest_version" ]; then
+              echo "::error::Could not read workspace.package.version from Cargo.toml."
+              exit 1
+            fi
+            if [ "$version" != "$manifest_version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml workspace version $manifest_version. Update the version before tagging v$manifest_version."
+              exit 1
+            fi
+            if [ ! -s "releases/$version.md" ]; then
+              echo "::error::releases/$version.md is missing or empty; the CLI release notes must exist before tagging."
+              exit 1
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "track=$track version=$version"
@@ -150,9 +163,13 @@ jobs:
           cp "target/${{ matrix.target }}/release/pantheon-helper" "$staged/pantheon-helper"
           chmod +x "$staged/pantheon" "$staged/pantheon-helper"
           asset="pantheon-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
+          helper_asset="pantheon-helper-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
           tar -czf "$RUNNER_TEMP/$asset" -C "$staged" pantheon pantheon-helper
+          tar -czf "$RUNNER_TEMP/$helper_asset" -C "$staged" pantheon-helper
           (cd "$RUNNER_TEMP" && sha256sum "$asset" > "$asset.sha256")
+          (cd "$RUNNER_TEMP" && sha256sum "$helper_asset" > "$helper_asset.sha256")
           echo "ASSET=$asset" >> "$GITHUB_ENV"
+          echo "HELPER_ASSET=$helper_asset" >> "$GITHUB_ENV"
 
       - name: package (windows)
         if: matrix.os == 'windows'
@@ -163,10 +180,15 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/pantheon.exe" (Join-Path $staged "pantheon.exe")
           Copy-Item "target/${{ matrix.target }}/release/pantheon-helper.exe" (Join-Path $staged "pantheon-helper.exe")
           $asset = "pantheon-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.zip"
+          $helperAsset = "pantheon-helper-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.zip"
           Compress-Archive -Path (Join-Path $staged "pantheon.exe"),(Join-Path $staged "pantheon-helper.exe") -DestinationPath (Join-Path $env:RUNNER_TEMP $asset)
+          Compress-Archive -Path (Join-Path $staged "pantheon-helper.exe") -DestinationPath (Join-Path $env:RUNNER_TEMP $helperAsset)
           $hash = (Get-FileHash (Join-Path $env:RUNNER_TEMP $asset) -Algorithm SHA256).Hash.ToLower()
           "$hash  $asset" | Out-File -FilePath (Join-Path $env:RUNNER_TEMP "$asset.sha256") -Encoding ascii
+          $helperHash = (Get-FileHash (Join-Path $env:RUNNER_TEMP $helperAsset) -Algorithm SHA256).Hash.ToLower()
+          "$helperHash  $helperAsset" | Out-File -FilePath (Join-Path $env:RUNNER_TEMP "$helperAsset.sha256") -Encoding ascii
           "ASSET=$asset" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HELPER_ASSET=$helperAsset" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: sign asset (minisign)
         # Guarded, not required: until MINISIGN_SECRET_KEY is provisioned
@@ -192,8 +214,9 @@ jobs:
           printf '%s' "$MINISIGN_SECRET_KEY" > "$key"
           chmod 600 "$key"
           minisign -S -s "$key" -m "$RUNNER_TEMP/$ASSET"
+          minisign -S -s "$key" -m "$RUNNER_TEMP/$HELPER_ASSET"
           rm -f "$key"
-          ls -la "$RUNNER_TEMP/$ASSET.minisig"
+          ls -la "$RUNNER_TEMP/$ASSET.minisig" "$RUNNER_TEMP/$HELPER_ASSET.minisig"
 
       - name: sign asset (minisign, windows)
         if: matrix.os == 'windows'
@@ -219,6 +242,9 @@ jobs:
           $key = Join-Path $env:RUNNER_TEMP "minisign.key"
           $env:MINISIGN_SECRET_KEY | Out-File -FilePath $key -Encoding ascii -NoNewline
           & $minisign -S -s $key -m (Join-Path $env:RUNNER_TEMP $env:ASSET)
+          if ($LASTEXITCODE -ne 0) { throw "minisign failed for $env:ASSET (exit $LASTEXITCODE)" }
+          & $minisign -S -s $key -m (Join-Path $env:RUNNER_TEMP $env:HELPER_ASSET)
+          if ($LASTEXITCODE -ne 0) { throw "minisign failed for $env:HELPER_ASSET (exit $LASTEXITCODE)" }
           Remove-Item $key -Force
 
       - name: smoke test the packaged binary
@@ -255,6 +281,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -278,6 +305,17 @@ jobs:
             echo "::warning::This release is UNSIGNED (MINISIGN_SECRET_KEY is not provisioned). pantheon update refuses it; users must install by hand."
             echo 'status=**UNSIGNED** - no minisign signature is attached because the signing key is not provisioned. `pantheon update` refuses unsigned releases by design; install this release by hand (see docs/release-signing.md).' >> "$GITHUB_OUTPUT"
           fi
+      - name: assemble curated release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.route.outputs.version }}
+          SIGNING_STATUS: ${{ steps.signing.outputs.status }}
+        run: |
+          set -euo pipefail
+          {
+            printf '%s\n\n' "$SIGNING_STATUS"
+            cat "releases/$VERSION.md"
+          } > "$RUNNER_TEMP/release-notes.md"
       # The CLI assets used to ship without an SBOM while the desktop build
       # published one, so a consumer had no dependency inventory for the
       # binary the installer actually fetches (audit F8). Same pinned syft and
@@ -307,7 +345,7 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
-          body: "${{ steps.signing.outputs.status }}"
+          body_path: ${{ runner.temp }}/release-notes.md
 
   desktop-build:
     needs: route

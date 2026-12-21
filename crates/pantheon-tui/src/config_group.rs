@@ -3495,6 +3495,17 @@ pub mod update {
         env!("CARGO_PKG_VERSION").to_string()
     }
 
+    /// Sibling helper path for a running `pantheon` binary. Windows needs the
+    /// `.exe` suffix: the installer and updater install `pantheon-helper.exe`,
+    /// so an extensionless lookup finds nothing and the real file never updates.
+    fn helper_exe_path(current_exe: &std::path::Path) -> PathBuf {
+        current_exe.with_file_name(if cfg!(windows) {
+            "pantheon-helper.exe"
+        } else {
+            "pantheon-helper"
+        })
+    }
+
     /// Asset OS id for this build.
     fn os_id() -> Option<&'static str> {
         match std::env::consts::OS {
@@ -3603,12 +3614,13 @@ pub mod update {
         Ok(buf)
     }
 
-    /// Extract the `pantheon` binary from `archive` into `dest_dir` using the
+    /// Extract one named binary from `archive` into `dest_dir` using the
     /// system `tar` (the installer guarantees it; Windows 10+ ships one that
     /// handles zip). Returns the extracted binary path.
     fn extract_with_tar(
         archive: &std::path::Path,
         dest_dir: &std::path::Path,
+        binary_name: &str,
     ) -> Result<PathBuf, String> {
         // List first and reject traversal before extracting: a hostile archive must
         // not carry absolute paths or `..` members out of the temp dir. Then extract
@@ -3625,10 +3637,10 @@ pub mod update {
         if !list.status.success() {
             return Err("install failed: `tar` could not list the release archive".into());
         }
-        let names: &[&str] = if cfg!(windows) {
-            &["pantheon.exe"]
+        let expected = if cfg!(windows) {
+            format!("{binary_name}.exe")
         } else {
-            &["pantheon"]
+            binary_name.to_string()
         };
         let mut candidates: Vec<String> = Vec::new();
         for line in String::from_utf8_lossy(&list.stdout).lines() {
@@ -3645,12 +3657,14 @@ pub mod update {
                 ));
             }
             let base = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
-            if names.contains(&base) {
+            if base == expected {
                 candidates.push(entry.to_string());
             }
         }
         if candidates.is_empty() {
-            return Err("install failed: archive did not contain a pantheon binary".into());
+            return Err(format!(
+                "install failed: archive did not contain {expected}"
+            ));
         }
         if candidates.len() > 1 {
             return Err(format!(
@@ -3897,7 +3911,7 @@ pub mod update {
         // leaves a new helper driving an old main. No helper backup is a note, not a
         // failure; a failed helper restore is a warning, since the main binary runs
         // and the helper self-heals on the next update.
-        let helper_exe = current_exe.with_file_name("pantheon-helper");
+        let helper_exe = helper_exe_path(&current_exe);
         let helper_backup = helper_exe.with_extension("prev");
         if helper_backup.is_file() {
             match std::fs::copy(&helper_backup, &helper_exe) {
@@ -4050,13 +4064,15 @@ pub mod update {
             eprintln!("update: install failed: cannot locate the running binary ({e})");
             std::process::exit(1);
         });
-        let helper_exe = current_exe.with_file_name("pantheon-helper");
+        // Windows needs the .exe suffix or the helper is never found and is
+        // re-downloaded on every update.
+        let helper_exe = helper_exe_path(&current_exe);
 
         // Download the helper binary if it's missing or outdated.
         if !helper_exe.is_file() {
             println!("· Downloading pantheon-helper");
-            let helper_asset = asset_name(&tag, os, arch).replace("pantheon-", "pantheon-helper-");
-            let helper_url = download_url(&repo, &tag, &helper_asset);
+            let asset = asset_name(&tag, os, arch);
+            let helper_url = download_url(&repo, &tag, &asset);
             let helper_bytes = match download_bytes(&helper_url) {
                 Ok(b) => b,
                 Err(e) => {
@@ -4075,10 +4091,10 @@ pub mod update {
             }
             println!("✓ Signature verified (minisign, pinned release key)");
             let tmp = std::env::temp_dir().join(format!("pantheon-helper-{}", std::process::id()));
-            let helper_archive = tmp.join(&helper_asset);
+            let helper_archive = tmp.join(&asset);
             let _ = std::fs::create_dir_all(&tmp);
             let _ = std::fs::write(&helper_archive, &helper_bytes);
-            let extracted = match extract_with_tar(&helper_archive, &tmp) {
+            let extracted = match extract_with_tar(&helper_archive, &tmp, "pantheon-helper") {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("update: {e}");
