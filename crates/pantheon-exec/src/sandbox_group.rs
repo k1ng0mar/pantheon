@@ -90,7 +90,9 @@ pub mod confine {
     /// directory. Workspace containment is still the backstop for paths
     /// outside the workspace, but the deny list must work on its own.
     fn effective_home() -> Option<String> {
+        // USERPROFILE is the home on Windows, where HOME is normally unset.
         let from_env = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
             .ok()
             .map(|h| h.trim_end_matches('/').to_string())
             .filter(|h| !h.is_empty());
@@ -397,22 +399,43 @@ pub mod confine {
                 std::process::id()
             ));
             std::fs::create_dir_all(&workspace).unwrap();
-            for relative in [
-                "~/.claude/credentials.json",
-                "~/.codex/auth.json",
-                "~/.cursor/auth.json",
-                "~/.config/opencode/auth.json",
-                "~/.pgpass",
-                "~/.my.cnf",
-                "~/.gem/credentials",
-            ] {
-                let err = confine(Path::new(relative), &workspace).unwrap_err();
-                assert_eq!(
-                    err.code, "CONFINE_DENIED",
-                    "{relative} must be denied, got {err:?}"
-                );
+            // Set the home ourselves: the test must prove the deny works on
+            // any platform, not depend on which variables the runner exports.
+            let home = std::env::temp_dir().join(format!(
+                "pantheon-confine-credential-home-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&home);
+            let old_home = std::env::var_os("HOME");
+            std::env::set_var("HOME", &home);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for relative in [
+                    "~/.claude/credentials.json",
+                    "~/.codex/auth.json",
+                    "~/.cursor/auth.json",
+                    "~/.config/opencode/auth.json",
+                    "~/.local/share/opencode/auth.json",
+                    "~/.copilot/config.json",
+                    "~/.pgpass",
+                    "~/.my.cnf",
+                    "~/.gem/credentials",
+                ] {
+                    let err = confine(Path::new(relative), &workspace).unwrap_err();
+                    assert_eq!(
+                        err.code, "CONFINE_DENIED",
+                        "{relative} must be denied, got {err:?}"
+                    );
+                }
+            }));
+            match old_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
             }
-            let _ = std::fs::remove_dir_all(workspace);
+            let _ = std::fs::remove_dir_all(&workspace);
+            let _ = std::fs::remove_dir_all(&home);
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 }
