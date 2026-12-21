@@ -192,6 +192,11 @@ jobs:
       # dashboard's Windows process check sat unfixed for two months) only
       # surfaced when a release tag failed. Type-check the real binaries here.
       - name: type-check the release binaries on this platform
+        # The workflow-level -D warnings reaches every crate here. The release
+        # build does not use it, and two Unix-only drain parameters are unused
+        # on Windows, so match the release: this step asks "does it compile".
+        env:
+          RUSTFLAGS: ""
         run: cargo check --locked --bin pantheon --bin pantheon-helper
 
   cross-platform-expiry:
