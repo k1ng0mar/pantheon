@@ -57,6 +57,27 @@ The tool refuses rather than returning empty data, and the code says which:
   phone will upload again on its next sync.
 - `TOOL_BAD_CATEGORY` - not one of the three readable categories.
 
+## Asking the phone to do something
+
+`device_write` queues work for the phone: `category`, `action`, `params`.
+Today the only supported pair is `calendar` / `add_event` with
+`{title, begin_ms, end_ms?, location?, all_day?}`; anything else is refused
+rather than queued and forgotten.
+
+It **queues, it does not apply**. The phone is closed most of the time, so
+the command waits for the app to open, then the phone runs it and reports
+back. Say "queued, your phone will add it when you next open Pantheon" -
+never "added". A queued event that has not been applied is not a calendar
+entry.
+
+The call is approval-gated: writing to someone's calendar is a real-world
+side effect, so the run parks for the operator before it queues.
+
+Results come back on the same read path. A command the phone could not run
+appears in `failed` with the reason (no calendar permission, no writable
+calendar) instead of silently leaving the queue. If you see one, tell the
+operator plainly that it did not happen and why.
+
 ## Privacy
 
 Contacts are other people's details. Use them to resolve who the operator

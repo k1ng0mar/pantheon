@@ -824,6 +824,136 @@ pub mod builtins {
         },
     );
         }
+        // `device_write`: queue work for the phone to do. The agent runs on
+        // this server and the phone is usually closed, so nothing here is
+        // applied by this call - it enqueues and says so. The queue file is
+        // ordinary data, not an authority file, and the capability parks for
+        // approval because the side effect is real and happens on the
+        // operator's own device.
+        if let Some(dd) = opts.data_dir.clone() {
+            reg.register(
+        ToolSchema {
+            name: "device_write".into(),
+            description: "Queue something for the operator's phone to do, such as adding a calendar event. This does NOT apply it: the phone is closed most of the time, so the command waits until the app next opens and the phone executes it. Always tell the operator it is queued, never that it was added. Supported today: calendar/add_event. Other combinations are refused rather than queued and forgotten."
+                .into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "description": "Which part of the phone. Only 'calendar' today." },
+                    "action": { "type": "string", "description": "What to do. Only 'add_event' today." },
+                    "params": {
+                        "type": "object",
+                        "description": "add_event: {title, begin_ms, end_ms?, location?, all_all_day?}. begin_ms/end_ms are epoch milliseconds.",
+                        "additionalProperties": true
+                    }
+                },
+                "required": ["category", "action", "params"],
+                "additionalProperties": false
+            }),
+        },
+        Capability::Other("device.write".into()),
+        move |args| {
+            let v = parse_args(args)?;
+            let category = crate::tools::arg_str(&v, "category")?;
+            let action = crate::tools::arg_str(&v, "action")?;
+            let params = v.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+            if category != "calendar" || action != "add_event" {
+                return Err(crate::tools::tool_err(
+                    "DEVICE_ACTION_UNSUPPORTED",
+                    Layer::Execution,
+                    false,
+                    format!(
+                        "the phone can only do calendar/add_event right now, not {category}/{action}"
+                    ),
+                    "use calendar/add_event, or ask the operator to do it by hand",
+                ));
+            }
+            let p = params.as_object().ok_or_else(|| {
+                crate::tools::tool_err(
+                    "TOOL_BAD_ARGS",
+                    Layer::Execution,
+                    false,
+                    "params must be an object".to_string(),
+                    "pass an object of event fields",
+                )
+            })?;
+            let title = p.get("title").and_then(|t| t.as_str()).unwrap_or("");
+            if title.trim().is_empty() {
+                return Err(crate::tools::tool_err(
+                    "TOOL_BAD_ARGS",
+                    Layer::Execution,
+                    false,
+                    "an event needs a title".to_string(),
+                    "give the event a title",
+                ));
+            }
+            let begin = p.get("begin_ms").and_then(|b| b.as_i64()).ok_or_else(|| {
+                crate::tools::tool_err(
+                    "TOOL_BAD_ARGS",
+                    Layer::Execution,
+                    false,
+                    "an event needs begin_ms (epoch milliseconds)".to_string(),
+                    "give the start time as epoch milliseconds",
+                )
+            })?;
+            let end = p.get("end_ms").and_then(|e| e.as_i64()).unwrap_or(begin + 3_600_000);
+            if end < begin {
+                return Err(crate::tools::tool_err(
+                    "TOOL_BAD_ARGS",
+                    Layer::Execution,
+                    false,
+                    "end_ms is before begin_ms".to_string(),
+                    "check the event times",
+                ));
+            }
+
+            let path = dd.join("device-commands.json");
+            let parsed: serde_json::Value = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let mut store = if parsed.is_object() {
+                parsed
+            } else {
+                serde_json::json!({})
+            };
+            let created = pantheon_api::logging::now_ms();
+            let id = format!("dc-{}-{:08x}", created, rand::random::<u32>());
+            store[&id] = serde_json::json!({
+                "id": id,
+                "category": category,
+                "action": action,
+                "params": {"title": title, "begin_ms": begin, "end_ms": end,
+                           "location": p.get("location").cloned().unwrap_or(serde_json::json!("")),
+                           "all_day": p.get("all_day").cloned().unwrap_or(serde_json::json!(false))},
+                "created_ms": created,
+                "status": "pending",
+            });
+            // Same tmp+rename the dashboard uses: both sides write this file.
+            let tmp = dd.join(".device-commands.json.tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(&store).unwrap_or_default())
+                .and_then(|()| std::fs::rename(&tmp, &path))
+                .map_err(|e| {
+                    crate::tools::tool_err(
+                        "DEVICE_QUEUE_WRITE",
+                        Layer::Execution,
+                        false,
+                        format!("could not queue the command: {e}"),
+                        "check the data dir is writable",
+                    )
+                })?;
+            Ok(serde_json::json!({
+                "queued": true,
+                "applied": false,
+                "id": id,
+                "category": category,
+                "action": action,
+                "note": "waiting for the phone to open; it has not been added yet",
+            })
+            .to_string())
+        },
+    );
+        }
         // `enable_plugin` lets the agent propose enabling a bundled plugin.
         // cap gate runs first: default policies mark `plugin.enable` Approval,
         // so the run parks, an `ApprovalRequested` event is audit-logged, and
@@ -1343,6 +1473,122 @@ pub mod builtins {
                     "payload": { "events": [{ "title": "standup" }] }
                 }
             })
+        }
+
+        fn write_args(json: serde_json::Value) -> String {
+            json.to_string()
+        }
+
+        #[test]
+        fn device_write_queues_and_never_claims_it_applied() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg = enable_mcp_registry(dir.path());
+            let out = reg
+                .execute(
+                    "device_write",
+                    &write_args(serde_json::json!({
+                        "category": "calendar",
+                        "action": "add_event",
+                        "params": {"title": "standup", "begin_ms": 1_700_000_000_000i64}
+                    })),
+                )
+                .expect("queues");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["queued"], true);
+            // The whole point: the phone has not run it.
+            assert_eq!(v["applied"], false, "{out}");
+            assert!(v["note"].as_str().unwrap().contains("not been added yet"));
+
+            let stored: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("device-commands.json")).unwrap(),
+            )
+            .unwrap();
+            let cmd = stored.as_object().unwrap().values().next().unwrap();
+            assert_eq!(cmd["status"], "pending");
+            assert_eq!(cmd["params"]["title"], "standup");
+        }
+
+        #[test]
+        fn device_write_refuses_anything_but_calendar_add_event() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg = enable_mcp_registry(dir.path());
+            let err = reg
+                .execute(
+                    "device_write",
+                    &write_args(serde_json::json!({
+                        "category": "contacts",
+                        "action": "add_contact",
+                        "params": {"name": "Sam"}
+                    })),
+                )
+                .expect_err("unsupported must refuse, not queue and forget");
+            assert_eq!(err.code, "DEVICE_ACTION_UNSUPPORTED");
+            assert!(
+                !dir.path().join("device-commands.json").exists(),
+                "a refusal must not leave a command behind"
+            );
+        }
+
+        #[test]
+        fn device_write_needs_a_title_and_a_start() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg = enable_mcp_registry(dir.path());
+            let no_title = reg.execute(
+                "device_write",
+                &write_args(serde_json::json!({
+                    "category": "calendar",
+                    "action": "add_event",
+                    "params": {"begin_ms": 1_700_000_000_000i64}
+                })),
+            );
+            assert!(no_title.is_err(), "titleless event must not queue");
+            let no_begin = reg.execute(
+                "device_write",
+                &write_args(serde_json::json!({
+                    "category": "calendar",
+                    "action": "add_event",
+                    "params": {"title": "standup"}
+                })),
+            );
+            assert!(no_begin.is_err(), "event with no start must not queue");
+        }
+
+        #[test]
+        fn device_write_rejects_an_event_that_ends_before_it_starts() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg = enable_mcp_registry(dir.path());
+            let err = reg
+                .execute(
+                    "device_write",
+                    &write_args(serde_json::json!({
+                        "category": "calendar",
+                        "action": "add_event",
+                        "params": {
+                            "title": "backwards",
+                            "begin_ms": 2_000_000_000_000i64,
+                            "end_ms": 1_000_000_000_000i64
+                        }
+                    })),
+                )
+                .expect_err("backwards times must refuse");
+            assert!(err.cause.contains("before begin_ms"), "{}", err.cause);
+        }
+
+        #[test]
+        fn device_write_declares_the_approval_capability() {
+            // The side effect lands on the operator's own device, so the
+            // default policy has to park it rather than let a tool group
+            // switch it on.
+            use pantheon_api::capability::Capability;
+            let cap = Capability::Other("device.write".into());
+            let policy = pantheon_api::capability::Policy::from_tool_selection(
+                &pantheon_api::config::ToolGroup::all(),
+            );
+            assert_eq!(
+                policy.check(&cap),
+                pantheon_api::capability::Decision::Approval,
+                "device.write must stay approval-gated with every group on"
+            );
         }
 
         #[test]

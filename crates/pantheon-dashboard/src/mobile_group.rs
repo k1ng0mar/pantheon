@@ -703,6 +703,95 @@ pub fn device_data_get(app: &App, category: &str) -> Response {
 }
 
 // ---------------------------------------------------------------------------
+// Device commands: work the agent asked the phone to do. The agent runs on
+// this server and the phone is a client that is usually closed, so a write
+// cannot be synchronous. It is queued here and the phone drains it on its
+// next foreground pass, then acks each one. Nothing claims a command ran
+// until the phone says so.
+// ---------------------------------------------------------------------------
+
+const DEVICE_COMMANDS: &str = "device-commands.json";
+
+/// Commands the phone has not finished, oldest first. A command the phone
+/// is mid-way through stays in the list until it acks, so a crash retries
+/// rather than losing the write.
+pub fn device_commands_list(app: &App) -> Response {
+    // Finished commands are dropped on read, so the queue cannot grow
+    // between passes - the same rule expired device data follows.
+    device_commands_prune(app);
+    let store = store_read(app, DEVICE_COMMANDS);
+    let all: Vec<serde_json::Value> = store
+        .as_object()
+        .map(|o| o.values().cloned().collect())
+        .unwrap_or_default();
+    // The phone executes `commands` and nothing else. `failed` rides along
+    // so a write that did not land is visible instead of silently leaving
+    // the queue - the phone must not retry it, the agent must see it.
+    let mut pending: Vec<serde_json::Value> =
+        all.iter().filter(|c| c["status"] == "pending").cloned().collect();
+    let mut failed: Vec<serde_json::Value> =
+        all.iter().filter(|c| c["status"] == "failed").cloned().collect();
+    pending.sort_by_key(|c| c["created_ms"].as_i64().unwrap_or(0));
+    failed.sort_by_key(|c| c["done_ms"].as_i64().unwrap_or(0));
+    json_ok(serde_json::json!({
+        "commands": pending,
+        "count": pending.len(),
+        "failed": failed,
+        "note": "queued by the agent; the phone applies these, this server does not",
+    }))
+}
+
+/// The phone reports what happened to one command. A success drops it from
+/// the queue; a failure is recorded so the agent can see it failed instead
+/// of the command silently vanishing.
+pub fn device_commands_ack(app: &App, id: &str, req: &Request) -> Response {
+    let body = match body_json(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut store = store_read(app, DEVICE_COMMANDS);
+    if !store.is_object() {
+        store = serde_json::json!({});
+    }
+    let Some(cmd) = store.as_object_mut().and_then(|o| o.get_mut(id)) else {
+        return err_json(404, "NOT_FOUND", "no such device command");
+    };
+    if body["ok"].as_bool().unwrap_or(false) {
+        cmd["status"] = serde_json::json!("done");
+        cmd["done_ms"] = serde_json::json!(now_ms());
+    } else {
+        cmd["status"] = serde_json::json!("failed");
+        cmd["error"] = serde_json::json!(
+            body["error"].as_str().unwrap_or("the phone did not say why")
+        );
+        cmd["done_ms"] = serde_json::json!(now_ms());
+    }
+    // Clone the outcome out before the immutable borrow below.
+    let status = cmd["status"].clone();
+    if let Err(r) = store_write(app, DEVICE_COMMANDS, &store) {
+        return r;
+    }
+    json_ok(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "status": status,
+    }))
+}
+
+/// Drop finished commands so the queue cannot grow without bound. Called on
+/// the read path, the same way expired device data is purged on read.
+pub fn device_commands_prune(app: &App) {
+    let mut store = store_read(app, DEVICE_COMMANDS);
+    let Some(obj) = store.as_object_mut() else { return };
+    let cutoff = now_ms() - 7 * 86_400_000;
+    obj.retain(|_, c| {
+        let finished = c["status"] != "pending";
+        !finished || c["done_ms"].as_i64().unwrap_or(0) >= cutoff
+    });
+    let _ = store_write(app, DEVICE_COMMANDS, &store);
+}
+
+// ---------------------------------------------------------------------------
 // Devices: push registration and notification preferences. Delivery
 // goes through the push relay (`push_group`) when credentials and a
 // real token exist; until then the record says
@@ -957,6 +1046,119 @@ mod tests {
             Response::Buffered { body, .. } => serde_json::from_slice(body).unwrap(),
             _ => panic!("expected buffered response"),
         }
+    }
+
+    /// Seed the queue the way the agent's `device_write` tool leaves it.
+    fn seed(app: &App, cmds: serde_json::Value) {
+        // Response is not Debug, so unwrap() cannot print a failure here.
+        store_write(app, DEVICE_COMMANDS, &cmds).ok().expect("seed");
+    }
+
+    fn cmd(id: &str, created_ms: i64) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "category": "calendar",
+            "action": "add_event",
+            "params": {"title": "standup", "begin_ms": 1_700_000_000_000i64},
+            "created_ms": created_ms,
+            "status": "pending",
+        })
+    }
+
+    #[test]
+    fn queue_lists_pending_oldest_first_and_acks_clears_it() {
+        let (app, dir) = app();
+        seed(
+            &app,
+            serde_json::json!({"b": cmd("b", 200), "a": cmd("a", 100)}),
+        );
+        let listed = body_of(&device_commands_list(&app));
+        let ids: Vec<&str> = listed["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["a", "b"], "oldest first: {listed}");
+        assert_eq!(listed["count"], 2);
+
+        let acked = body_of(&device_commands_ack(
+            &app,
+            "a",
+            &req(serde_json::json!({"ok": true})),
+        ));
+        assert_eq!(acked["status"], "done");
+
+        let after = body_of(&device_commands_list(&app));
+        assert_eq!(after["count"], 1, "acked command leaves the queue: {after}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ack_records_why_the_phone_failed() {
+        let (app, dir) = app();
+        seed(&app, serde_json::json!({"x": cmd("x", 100)}));
+        let acked = body_of(&device_commands_ack(
+            &app,
+            "x",
+            &req(serde_json::json!({"ok": false, "error": "calendar permission denied"})),
+        ));
+        assert_eq!(acked["status"], "failed");
+        let after = body_of(&device_commands_list(&app));
+        // The phone must not retry it...
+        assert_eq!(after["count"], 0, "failed work leaves the queue: {after}");
+        // ...but it must not vanish either, or the agent never learns the
+        // write did not land.
+        assert_eq!(after["failed"].as_array().unwrap().len(), 1, "{after}");
+        assert_eq!(
+            after["failed"][0]["error"],
+            "calendar permission denied",
+            "{after}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ack_of_an_unknown_command_is_a_404() {
+        let (app, dir) = app();
+        seed(&app, serde_json::json!({}));
+        let resp = device_commands_ack(&app, "nope", &req(serde_json::json!({"ok": true})));
+        assert!(matches!(&resp, Response::Buffered { status, .. } if *status == 404));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finished_commands_are_pruned_on_read() {
+        let (app, dir) = app();
+        let old = now_ms() - 30 * 86_400_000;
+        let mut done = cmd("done", 100);
+        done["status"] = serde_json::json!("done");
+        done["done_ms"] = serde_json::json!(old);
+        seed(
+            &app,
+            serde_json::json!({"done": done, "live": cmd("live", 200)}),
+        );
+        let after = body_of(&device_commands_list(&app));
+        let ids: Vec<&str> = after["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["live"], "old finished command is dropped: {after}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_command_never_claims_the_server_ran_it() {
+        let (app, dir) = app();
+        seed(&app, serde_json::json!({"q": cmd("q", 100)}));
+        let listed = body_of(&device_commands_list(&app));
+        assert!(
+            listed["note"].as_str().unwrap().contains("the phone applies"),
+            "the list must say who does the work: {listed}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

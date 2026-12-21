@@ -682,6 +682,14 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
             mobile_group::device_data_post(app, category, req)
         }
         ("GET", "device-data", category, "", "") => mobile_group::device_data_get(app, category),
+        // Device commands: queued writes the phone drains on its next
+        // foreground pass. The server never applies these itself.
+        ("GET", "device-commands", "", "", "") => {
+            mobile_group::device_commands_list(app)
+        }
+        ("POST", "device-commands", id, "ack", "") => {
+            mobile_group::device_commands_ack(app, id, req)
+        }
         ("GET", "devices", "", "", "") => mobile_group::devices_list(app),
         ("POST", "devices", "", "", "") => mobile_group::devices_register(app, req),
         ("DELETE", "devices", id, "", "") => mobile_group::devices_delete(app, id),

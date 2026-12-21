@@ -1603,6 +1603,14 @@ pub mod capability {
                 Capability::Other("schedule.write".into()),
                 Decision::Approval,
             );
+            // Writing to the operator's phone (a calendar event, a contact)
+            // is a real-world side effect their device executes later, and
+            // no tool group should be able to switch it on. Park it like the
+            // other dangerous operations.
+            policy.rules.insert(
+                Capability::Other("device.write".into()),
+                Decision::Approval,
+            );
             // Args that stay unparseable after repair cannot be
             // classified; park them for the operator, never run them
             // on the tool's static capability alone.
