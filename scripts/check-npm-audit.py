@@ -28,6 +28,11 @@ LOCKFILE_DIRS = [
 # merge instead of forced overrides that break the Expo CLI. They only
 # matter while the Expo tree is kept and built.
 EXCEPTIONS = {
+    ("desktop/mobile", "GHSA-rwwr-mcmf-whxp"): (
+        "2027-02-28",
+        "plist 3.1.1 via simple-plist 1.3.1 (xcode, an Expo config plugin); "
+        "fix is plist 5.0.1, simple-plist pins ^3",
+    ),
     ("desktop/mobile", "GHSA-c6wh-w8c3-cv3g"): (
         "2027-02-28",
         "glob 13.0.7; fix is glob 14.0.6, Expo pins ^13",
