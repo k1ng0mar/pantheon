@@ -424,9 +424,15 @@ pub mod oauth {
             .send_form(params.iter().copied())
             .map_err(|e| SecretsError::Backend(format!("{prov_id} token request failed: {e}")))?;
         if resp.status().as_u16() >= 400 {
+            use std::io::Read as _;
             let code = resp.status().as_u16();
-            let detail = resp.body_mut().read_to_string().unwrap_or_default();
-            let detail: String = detail.chars().take(300).collect();
+            let mut raw = String::new();
+            let _ = resp
+                .body_mut()
+                .as_reader()
+                .take(4096)
+                .read_to_string(&mut raw);
+            let detail: String = raw.chars().take(300).collect();
             return Err(SecretsError::Backend(format!(
                 "{prov_id} token endpoint error {code}: {detail}"
             )));
@@ -1426,10 +1432,19 @@ pub mod logins {
             )
         }
 
-        /// Missing or empty is an empty list. Unparseable is an error - treated
-        /// as empty, the next write would wipe the file.
+        /// Missing or empty is an empty list. Unreadable or unparseable is an
+        /// error - treated as empty, the next write would wipe the file.
         fn read_meta(&self) -> Result<Vec<LoginCredential>, SecretsError> {
-            let text = std::fs::read_to_string(&self.meta_path).unwrap_or_default();
+            let text = match std::fs::read_to_string(&self.meta_path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => {
+                    return Err(SecretsError::Invalid(format!(
+                        "cannot read {}: {e} (not overwritten; repair or restore the file)",
+                        LOGINS_META_FILE
+                    )))
+                }
+            };
             if text.trim().is_empty() {
                 return Ok(Vec::new());
             }
@@ -1625,7 +1640,9 @@ pub mod logins {
                     // Caller was told the update failed, so the row can't
                     // claim the new values. The password itself can't come back
                     // (write-only), but a retry with the same one converges.
-                    let mut rollback = self.read_meta().unwrap_or_default();
+                    // Restore from the in-memory list, not a re-read: a
+                    // re-read failure would otherwise write an empty file.
+                    let mut rollback = creds;
                     if let Some(rpos) = rollback.iter().position(|c| c.id == id) {
                         rollback[rpos] = original;
                         let _ = self.write_meta(&rollback);
@@ -1649,10 +1666,10 @@ pub mod logins {
             self.write_meta(&creds)?;
             if let Err(e) = self.broker.delete(&cred.secret_name) {
                 // Restore the row: the delete was reported failed, so the
-                // login must still be whole.
-                let mut rollback = self.read_meta().unwrap_or_default();
-                rollback.push(cred);
-                let _ = self.write_meta(&rollback);
+                // login must still be whole. Use the in-memory list rather
+                // than re-reading (a re-read failure would drop every row).
+                creds.push(cred);
+                let _ = self.write_meta(&creds);
                 return Err(e);
             }
             Ok(true)
@@ -1929,14 +1946,15 @@ pub mod secure_forms {
             {
                 Ok(resp) if (200..300).contains(&resp.status().as_u16()) => VerifyOutcome::Verified,
                 Ok(mut resp) => {
+                    use std::io::Read as _;
                     let code = resp.status().as_u16();
-                    let body: String = resp
+                    let mut raw = String::new();
+                    let _ = resp
                         .body_mut()
-                        .read_to_string()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(300)
-                        .collect();
+                        .as_reader()
+                        .take(4096)
+                        .read_to_string(&mut raw);
+                    let body: String = raw.chars().take(300).collect();
                     let mut message = format!("provider returned HTTP {code}");
                     if let Some(d) = credential_diagnosis(code, &body) {
                         message.push_str(&format!(" [credential: {d}]"));
@@ -1956,9 +1974,13 @@ pub mod secure_forms {
     impl Verifier for BotTokenVerifier {
         fn verify(&self, value: &SecretValue) -> VerifyOutcome {
             let url = format!("https://api.telegram.org/bot{}/getMe", value.expose());
+            // No redirects: the token is in the URL path, and a redirect
+            // would resend it to a host the caller never validated (same
+            // rule as ProviderModelsVerifier, audit SEC-04).
             let agent = ureq::Agent::config_builder()
                 .timeout_global(Some(std::time::Duration::from_secs(15)))
                 .http_status_as_error(false)
+                .max_redirects(0)
                 .build()
                 .new_agent();
             match agent
@@ -2057,14 +2079,31 @@ pub mod secure_forms {
             .unwrap_or(0)
     }
 
-    fn load_metadata(path: &Path) -> MetadataFile {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return MetadataFile::default();
+    fn load_metadata(path: &Path) -> Result<MetadataFile, SecretsError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(MetadataFile::default())
+            }
+            Err(e) => {
+                return Err(SecretsError::Backend(format!(
+                    "secure-forms metadata could not be read: {e}"
+                )))
+            }
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        if text.trim().is_empty() {
+            return Ok(MetadataFile::default());
+        }
+        serde_json::from_str(&text).map_err(|e| {
+            SecretsError::Backend(format!(
+                "corrupt secure-forms metadata ({e}); not overwritten - repair or remove it by hand"
+            ))
+        })
     }
 
     fn store_metadata(path: &Path, meta: &MetadataFile) -> Result<(), SecretsError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 SecretsError::Backend(format!(
@@ -2077,10 +2116,18 @@ pub mod secure_forms {
                 "secure-forms metadata could not be serialised: {e}"
             ))
         })?;
-        // Owner-only from creation. `fs::write` used the umask and dropped the
-        // chmod error, so the file could stay world-readable (audit REL-02).
-        let tmp = path.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
+        // Owner-only from creation and a unique temp name, so two processes
+        // saving at once never share `secure-forms.json.tmp`.
+        let mut name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = path.with_file_name(name);
         {
             use std::io::Write;
             let mut opts = std::fs::OpenOptions::new();
@@ -2154,7 +2201,7 @@ pub mod secure_forms {
             // Register for redaction so any later echo is scrubbed. Best
             // effort: a registration failure must not un-save the secret.
             let _ = self.broker.inject(name);
-            let mut meta = load_metadata(&self.metadata_path);
+            let mut meta = load_metadata(&self.metadata_path)?;
             meta.entries.insert(
                 name.to_string(),
                 MetadataEntry {
@@ -2189,7 +2236,7 @@ pub mod secure_forms {
         ) -> Result<SaveOutcome, SecretsError> {
             caller.check()?;
             let exists = self.broker.resolve(name)?.is_some()
-                || load_metadata(&self.metadata_path)
+                || load_metadata(&self.metadata_path)?
                     .entries
                     .contains_key(name);
             if !exists {
@@ -2197,7 +2244,7 @@ pub mod secure_forms {
                     "no secret named {name}; save it first"
                 )));
             }
-            let scope = load_metadata(&self.metadata_path)
+            let scope = load_metadata(&self.metadata_path)?
                 .entries
                 .get(name)
                 .map(|e| e.scope)
@@ -2209,7 +2256,7 @@ pub mod secure_forms {
         pub fn delete(&self, caller: SecretCaller, name: &str) -> Result<(), SecretsError> {
             caller.check()?;
             self.broker.delete(name)?;
-            let mut meta = load_metadata(&self.metadata_path);
+            let mut meta = load_metadata(&self.metadata_path)?;
             if meta.entries.remove(name).is_some() {
                 store_metadata(&self.metadata_path, &meta)?;
             }
@@ -2220,7 +2267,9 @@ pub mod secure_forms {
         /// never saw (saved before secure forms, or by another path) come back
         /// as scope `custom` with no update time.
         pub fn list(&self) -> Vec<SecretEntry> {
-            let meta = load_metadata(&self.metadata_path);
+            // Read-only listing degrades to broker-only entries when the
+            // sidecar is unreadable; save/rotate/delete fail closed instead.
+            let meta = load_metadata(&self.metadata_path).unwrap_or_default();
             let mut entries: BTreeMap<String, SecretEntry> = BTreeMap::new();
             for (name, m) in &meta.entries {
                 let present = self.broker.resolve(name).ok().flatten().is_some();
@@ -2648,11 +2697,16 @@ pub mod migration {
         pub file: String,
         pub migrated: usize,
         pub verified: bool,
+        /// Plaintext backup of the source file written before migration, if
+        /// any. It holds the same secrets as the source; remove it once the
+        /// vault is verified and the source is retired.
+        pub backup: Option<String>,
     }
 
     /// Migrate one dotenv file into the encrypted vault at `vault_path`
     /// sealed by the key at `key_path`. Backup of the source file is written
-    /// to `<data_dir>/backups/<file>.<timestamp>.bak` when possible.
+    /// to `<data_dir>/backups/<file>.<timestamp>.bak` when possible; the
+    /// backup path is reported so the caller can surface or remove it.
     pub fn migrate_dotenv_to_filevault(
         data_dir: &Path,
         file_name: &str,
@@ -2662,6 +2716,7 @@ pub mod migration {
         let src = data_dir.join(file_name);
         let text = std::fs::read_to_string(&src).map_err(|e| format!("read {file_name}: {e}"))?;
         let entries = pantheon_api::dotenv::parse_dotenv(&text);
+        let mut backup_path: Option<String> = None;
         if !entries.is_empty() {
             let backup_dir = data_dir.join("backups");
             std::fs::create_dir_all(&backup_dir).map_err(|e| format!("create backup dir: {e}"))?;
@@ -2694,6 +2749,7 @@ pub mod migration {
                     .set_permissions(std::fs::Permissions::from_mode(0o600))
                     .map_err(|e| format!("backup perms: {e}"))?;
             }
+            backup_path = Some(backup.display().to_string());
         }
         let vault = EncryptedFileVault::open(vault_path, key_path)
             .map_err(|e| format!("open vault: {e}"))?;
@@ -2720,6 +2776,7 @@ pub mod migration {
             file: file_name.to_string(),
             migrated,
             verified: true,
+            backup: backup_path,
         })
     }
 
@@ -2941,7 +2998,7 @@ pub mod env {
     impl Clone for EnvVault {
         fn clone(&self) -> Self {
             Self {
-                vars: Mutex::new(self.vars.lock().expect("EnvVault mutex poisoned").clone()),
+                vars: Mutex::new(self.vars.lock().unwrap_or_else(|e| e.into_inner()).clone()),
                 system: self.system,
                 env_allowlist: self.env_allowlist.clone(),
             }
@@ -2981,7 +3038,7 @@ pub mod env {
         }
 
         fn state(&self) -> MutexGuard<'_, HashMap<String, SecretValue>> {
-            self.vars.lock().expect("EnvVault mutex poisoned")
+            self.vars.lock().unwrap_or_else(|e| e.into_inner())
         }
 
         /// Restrict the `env:` literal form to the given allowlist. Entries are

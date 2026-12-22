@@ -23,7 +23,7 @@ pub struct ModelSection {
     /// ordered fallback chain: [{provider, model}]
     #[serde(default)]
     pub fallbacks: Vec<FallbackEntry>,
-    /// reasoning effort for chat turns: off|minimal|low|medium|high.
+    /// reasoning effort for chat turns: off|minimal|low|medium|high|xhigh|max.
     /// absent (or `PANTHEON_REASONING` unset) = off - no effort param sent,
     /// every provider behaves exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,7 +293,7 @@ pub struct LiveVoiceSection {
     /// detection); absent keeps the local STT -> agent -> TTS path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime_backend: Option<String>,
-    /// realtime model id. absent = `gpt-4o-realtime-preview`.
+    /// realtime model id. absent = `gpt-realtime`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime_model: Option<String>,
     /// realtime input-transcription model id. absent =
@@ -1200,20 +1200,22 @@ pub fn check_context_window(
     }
 }
 
-/// `/goal` behavior (`[goal]` in config.toml).
+/// legacy `/goal` section (`[goal]` in config.toml). Superseded by
+/// `[budget].max_goal_turns` (default 50); this key is kept so older configs
+/// still parse and is not consulted by `Config::goal_iterations`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GoalSection {
-    /// max iterations on one `/goal` before the TUI stops the session's
-    /// turns and asks. default 10. overridable per session via
-    /// `/goal iterations <n>`.
+    /// superseded by `[budget].max_goal_turns`; retained for config
+    /// compatibility and ignored by the goal loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iterations: Option<u32>,
 }
 
-/// browser automation (`[browser]` in config.toml). drives the `browser_*`
-/// tools through one of the six browser backends (see `pantheon-web`'s
-/// lineup; default gsd-browser). the model uses these to *do things on a
-/// live site*; looking things up is `web_search` (`[websearch]`).
+/// desktop computer use (`[computer_use]` in config.toml). drives the
+/// `computer_*` tools through a desktop driver (the CUA driver by default);
+/// the model uses these to see and control the operator's desktop. Install
+/// the driver following its own documentation and keep the driver daemon
+/// running in the graphical session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ComputerUseSection {
     /// driver id: `cua-driver` (trycua/cua, MIT, default) or `tapp`
@@ -1222,10 +1224,8 @@ pub struct ComputerUseSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
     /// path to the driver binary. absent = resolved from PATH.
-    /// install: `/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"`
-    /// (linux/macOS/windows; no admin). it's a background desktop driver: on
-    /// linux it needs X11/XWayland + a running `cua-driver serve` daemon in
-    /// your graphical session.
+    /// it's a background desktop driver: on linux it needs X11/XWayland + a
+    /// running `cua-driver serve` daemon in your graphical session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<String>,
 }
@@ -1438,10 +1438,13 @@ impl WebsearchSection {
     /// per-provider resolution.
     pub fn base_url_for(&self, provider: &str) -> Option<&str> {
         let want = provider.trim().to_ascii_lowercase();
-        self.base_urls
-            .iter()
-            .find(|(k, _)| k.trim().to_ascii_lowercase() == want)
-            .map(|(_, v)| v.as_str())
+        // Sorted key order: a config carrying both `exa` and `EXA` must not
+        // resolve differently from run to run.
+        let mut keys: Vec<&String> = self.base_urls.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .find(|k| k.trim().to_ascii_lowercase() == want)
+            .map(|k| self.base_urls[k].as_str())
             .filter(|v| !v.trim().is_empty())
     }
 }
@@ -1729,7 +1732,7 @@ pub struct SkillDepsSection {
 /// TUI chrome (`[tui]` in config.toml).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TuiSection {
-    /// active theme (`pantheon`, `dark`, `light`). absent = default.
+    /// active theme (`pantheon`, `dark`, `light`, `sepia`, `slate`). absent = default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     /// context-warning threshold in percent: one threshold the composer's
@@ -2408,17 +2411,19 @@ static ADMIN: std::sync::RwLock<Option<AdminSection>> = std::sync::RwLock::new(N
 /// Install the admin policy at startup; `None` clears it (config reload
 /// removing `[admin]` must not leave the old policy installed).
 pub fn set_admin_policy(policy: Option<AdminSection>) {
-    if let Ok(mut guard) = ADMIN.write() {
-        *guard = policy;
-    }
+    let mut guard = ADMIN.write().unwrap_or_else(|e| e.into_inner());
+    *guard = policy;
 }
 
 /// whether a provider/model pair is permitted. no policy = allow.
+///
+/// A poisoned lock is recovered rather than treated as "no policy": the
+/// stored `Option<AdminSection>` is still a valid value after a panic, and
+/// falling through to `true` would silently disable the admin allowlist.
 pub fn admin_allows(provider: &str, model: &str) -> bool {
-    if let Ok(guard) = ADMIN.read() {
-        if let Some(ref policy) = *guard {
-            return policy.provider_allowed(provider) && policy.model_allowed(provider, model);
-        }
+    let guard = ADMIN.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref policy) = *guard {
+        return policy.provider_allowed(provider) && policy.model_allowed(provider, model);
     }
     true
 }
@@ -3213,25 +3218,25 @@ impl Config {
                 "",
             )
         })?;
-        // atomic write: tmp then rename, matching the rest of the codebase.
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .map_err(|e| {
-                PantheonError::new(
-                    "CONFIG_WRITE",
-                    Layer::Runtime,
-                    false,
-                    format!("write {}: {e}", path.display()),
-                    "check directory permissions",
-                    "",
-                )
-            })
+        // atomic write: unique tmp + fsync + rename, matching the rest of
+        // the codebase. A fixed `config.toml.tmp` let concurrent writers
+        // (TUI, dashboard, gateway) clobber each other's temp file.
+        crate::data_dir::atomic_write_text(&path, &text).map_err(|e| {
+            PantheonError::new(
+                "CONFIG_WRITE",
+                Layer::Runtime,
+                false,
+                format!("write {}: {e}", path.display()),
+                "check directory permissions",
+                "",
+            )
+        })
     }
     /// validate the config for doctor. one error per problem.
     ///
-    /// pure: reads only the config document, never the data dir, secrets
-    /// broker, or network. that's why channel token EXISTENCE isn't checked
+    /// reads only the config document and the process environment (for
+    /// `api_key_env` existence), never the data dir, secrets broker, or
+    /// network. that's why channel token EXISTENCE isn't checked
     /// here: `token_secret` can only be resolved through the broker (process
     /// env, then `<data_dir>/gateway.env`, then vault), which validate has no
     /// access to. shape is checked (empty vs absent); existence is a doctor

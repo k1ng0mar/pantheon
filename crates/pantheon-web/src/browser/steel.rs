@@ -111,13 +111,40 @@ fn sdk_err(e: steel::Error) -> BrowserError {
         steel::Error::Authentication(_) => {
             "steel: API key rejected (401) - check the configured key".to_string()
         }
-        _ => format!("steel session API error: {e}"),
+        _ => format!(
+            "steel session API error: {}",
+            strip_url_query(&pantheon_api::logging::redact(&e.to_string()))
+        ),
     };
     BrowserError::Failed {
         argv: Vec::new(),
         exit: None,
         stderr,
     }
+}
+
+/// Drop query strings from any URL-like tokens in an error string. The Steel
+/// SDK formats request URLs into some errors, and the websocket URL carries
+/// the API key as an `apiKey` query parameter.
+fn strip_url_query(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ','))
+            .unwrap_or(after.len());
+        let (scheme_and_rest, tail) = rest.split_at(pos + 3 + end);
+        if let Some(q) = scheme_and_rest.find('?') {
+            out.push_str(&scheme_and_rest[..q]);
+            out.push_str("?[redacted]");
+        } else {
+            out.push_str(scheme_and_rest);
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Percent-encode one query value: unreserved ASCII passes through,

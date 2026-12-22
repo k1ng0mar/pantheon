@@ -385,15 +385,106 @@ impl CdpDriver {
             return Err(self.unsupported("(empty command)"));
         }
         let timeout = Duration::from_secs(self.op_timeout_secs);
+        // render/capture load a trusted local file:// document for the design
+        // gate; every browser-tool command is guarded before and after so a
+        // redirect or page script cannot leave a blocked URL readable.
+        let guard = !matches!(cmd, "render" | "capture");
         shared_runtime().block_on(async {
             let page = self.session_page(session, argv).await?;
-            tokio::time::timeout(timeout, self.dispatch(&page, session, argv))
-                .await
-                .map_err(|_| BrowserError::Timeout {
-                    argv: argv.to_vec(),
-                    secs: self.op_timeout_secs,
-                })?
+            tokio::time::timeout(timeout, async {
+                if guard && cmd != "navigate" {
+                    self.guard_current_url(&page, session, argv).await?;
+                }
+                match self.dispatch(&page, session, argv).await {
+                    Ok(value) => {
+                        if guard && cmd != "navigate" {
+                            self.guard_current_url(&page, session, argv).await?;
+                        }
+                        Ok(value)
+                    }
+                    Err(e) => {
+                        if guard && super::backend::may_navigate(cmd) {
+                            if let Ok(actual) = self.read_current_url(&page, argv).await {
+                                if !super::backend::is_browser_error_page(&actual) {
+                                    if let Err(blocked) = super::tools::guard_navigate_url(&actual)
+                                    {
+                                        self.close_blocked_session(&page, session).await;
+                                        return Err(BrowserError::BlockedUrl {
+                                            message: blocked.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Err(e)
+                    }
+                }
+            })
+            .await
+            .map_err(|_| BrowserError::Timeout {
+                argv: argv.to_vec(),
+                secs: self.op_timeout_secs,
+            })?
         })
+    }
+
+    /// Close the page and drop its session so a blocked response can never be
+    /// read through a later command.
+    async fn close_blocked_session(&self, page: &Page, session: &str) {
+        self.inner.lock().await.sessions.remove(session);
+        let _ = page.clone().close().await;
+    }
+
+    /// Read `location.href`, retrying briefly while a navigation is swapping
+    /// execution contexts. A closed page or non-transient error fails at once.
+    async fn read_current_url(&self, page: &Page, argv: &[String]) -> Result<String, BrowserError> {
+        let mut last_err = None;
+        for attempt in 0..50 {
+            match self.eval_js::<String>(page, argv, "location.href").await {
+                Ok(url) => return Ok(url),
+                Err(e) => {
+                    let transient = {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        msg.contains("context")
+                            || msg.contains("navigat")
+                            || msg.contains("destroyed")
+                    };
+                    last_err = Some(e);
+                    if !transient || attempt == 49 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        Err(last_err.expect("at least one attempt"))
+    }
+
+    /// Read the page's actual URL and refuse it if the guard rejects it. An
+    /// unreadable URL fails closed: the session is torn down and the command
+    /// errors instead of trusting the requested URL.
+    async fn guard_current_url(
+        &self,
+        page: &Page,
+        session: &str,
+        argv: &[String],
+    ) -> Result<String, BrowserError> {
+        let actual: String = match self.read_current_url(page, argv).await {
+            Ok(url) => url,
+            Err(e) => {
+                self.close_blocked_session(page, session).await;
+                return Err(BrowserError::BlockedUrl {
+                    message: format!("could not verify post-navigation URL: {e}"),
+                });
+            }
+        };
+        if let Err(e) = super::tools::guard_navigate_url(&actual) {
+            self.close_blocked_session(page, session).await;
+            return Err(BrowserError::BlockedUrl {
+                message: e.to_string(),
+            });
+        }
+        Ok(actual)
     }
 
     /// Drop the browser when its connection has gone, so the next command
@@ -440,12 +531,12 @@ impl CdpDriver {
                     .build()
                     .map_err(|e| self.cdp_err(argv, e))?;
                 page.goto(params).await.map_err(err)?;
-                // Report the actual post-redirect URL, never the
-                // requested one: credential fill verifies against it.
-                let actual: String = self
-                    .eval_js(page, argv, "location.href")
-                    .await
-                    .unwrap_or_else(|_| url.clone());
+                // Report the actual post-redirect URL, never the requested
+                // one: credential fill verifies against it. A redirect can
+                // land on a link-local/metadata host or a non-http(s) scheme
+                // even when the requested URL passed the guard; an unreadable
+                // URL also fails closed and drops the session.
+                let actual = self.guard_current_url(page, session, argv).await?;
                 Ok(serde_json::json!({"ok": true, "url": actual}))
             }
             "back" => {
@@ -795,7 +886,7 @@ impl CdpDriver {
             builder = builder.quality(quality);
         }
         let bytes = page.screenshot(builder.build()).await.map_err(err)?;
-        std::fs::write(&path, &bytes).map_err(|e| BrowserError::Failed {
+        write_output_atomic(&path, &bytes).map_err(|e| BrowserError::Failed {
             argv: argv.to_vec(),
             exit: None,
             stderr: format!("failed writing screenshot to {path}: {e}"),
@@ -946,7 +1037,7 @@ impl CdpDriver {
             .screenshot(params)
             .await
             .map_err(|e| self.cdp_err(argv, e))?;
-        std::fs::write(&output, &bytes).map_err(|e| BrowserError::Failed {
+        write_output_atomic(&output, &bytes).map_err(|e| BrowserError::Failed {
             argv: argv.to_vec(),
             exit: None,
             stderr: format!("failed writing the capture to {output}: {e}"),
@@ -1019,14 +1110,63 @@ impl CdpDriver {
     }
 }
 
+/// Write a screenshot/capture to `path` atomically via a unique sibling temp
+/// created with `create_new`, fsynced, then renamed. The rename replaces a
+/// symlink at the destination instead of following it, and a crash never
+/// leaves a half-written image. Callers still own directory confinement.
+fn write_output_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dest = std::path::Path::new(path);
+    let dir = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// A local path as a `file:` URL. Windows paths get the extra slash the URL
-/// grammar wants; separators are normalised either way.
+/// grammar wants; separators are normalised either way. Reserved characters
+/// and non-ASCII bytes are percent-encoded so spaces, `#`, `?`, `%`, and
+/// non-ASCII names survive as a single path.
 fn file_url(path: &str) -> String {
     let normalised = path.trim().replace('\\', "/");
-    if normalised.starts_with('/') {
-        format!("file://{normalised}")
+    let mut encoded = String::with_capacity(normalised.len());
+    for b in normalised.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{normalised}")
+        format!("file:///{encoded}")
     }
 }
 

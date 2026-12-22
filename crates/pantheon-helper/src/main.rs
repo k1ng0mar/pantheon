@@ -22,6 +22,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 const POST_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on one downloaded release asset. The real archives are tens
+/// of megabytes; a hostile or misconfigured endpoint must not be able to
+/// make the helper allocate without limit.
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound on a `.sha256` / `.minisig` sidecar text.
+const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -176,13 +182,17 @@ fn cmd_update(args: &[String]) {
         }
     };
 
-    // Extract both binaries to a temp dir.
-    let tmp = std::env::temp_dir().join(format!("pantheon-helper-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    if std::fs::create_dir_all(&tmp).is_err() {
-        eprintln!("update: cannot create temp dir");
-        std::process::exit(1);
-    }
+    // Extract both binaries to a private temp dir. The name is unique and
+    // the directory is created owner-only with create-new semantics: a
+    // pre-created directory (another local user, or a stale run) makes the
+    // update fail instead of handing the extracted binaries to someone else.
+    let tmp = match create_private_temp_dir("pantheon-helper-update") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("update: cannot create temp dir ({e})");
+            std::process::exit(1);
+        }
+    };
 
     println!("· Extracting");
     let helper_bin = match extract_tar(&bytes, &asset, &tmp, "pantheon-helper") {
@@ -222,19 +232,19 @@ fn cmd_update(args: &[String]) {
     }
 
     // Stop running pantheon processes.
-    let running = find_running_pantheon_processes();
+    let running = find_running_pantheon_processes(&current_exe);
     let mut stopped_units: Vec<String> = Vec::new();
     let mut stopped_interactive = false;
     if !running.is_empty() {
         println!("· Stopping {} running process(es)", running.len());
         (stopped_units, stopped_interactive) = stop_pantheon_processes(&running);
         for _ in 0..20 {
-            if find_running_pantheon_processes().is_empty() {
+            if find_running_pantheon_processes(&current_exe).is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        if !find_running_pantheon_processes().is_empty() {
+        if !find_running_pantheon_processes(&current_exe).is_empty() {
             // Units were already stopped above: leaving without
             // restarting them would take the user's services down
             // with no update to show for it.
@@ -479,8 +489,15 @@ fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     resp.body_mut()
         .as_reader()
+        .take(MAX_DOWNLOAD_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("download failed: {e}"))?;
+    if buf.len() as u64 > MAX_DOWNLOAD_BYTES {
+        return Err(format!(
+            "download failed: asset is larger than {} MiB",
+            MAX_DOWNLOAD_BYTES / (1024 * 1024)
+        ));
+    }
     Ok(buf)
 }
 
@@ -548,9 +565,11 @@ fn verify_checksum(url: &str, bytes: &[u8]) -> Result<String, String> {
         .get(&sha_url)
         .call()
         .map_err(|e| format!("verify failed: {e}"))?;
-    let text = resp
-        .body_mut()
-        .read_to_string()
+    let mut text = String::new();
+    resp.body_mut()
+        .as_reader()
+        .take(MAX_SIDECAR_BYTES)
+        .read_to_string(&mut text)
         .map_err(|_| "verify failed: cannot read checksum".to_string())?;
     let asset = url.rsplit('/').next().unwrap_or("");
     let expected = parse_sha256_digest(&text, asset)
@@ -574,11 +593,11 @@ fn fetch_signature_text(url: &str) -> Result<String, String> {
         .map_err(|_| "signature verification failed: .minisig is not valid UTF-8".to_string())
 }
 
-/// Run a short-output command with a deadline. Returns the output on
-/// completion (callers check `status.success()`); on timeout the child
-/// is killed and an error naming the timeout is returned. Only for
-/// commands whose output is small (`--version`, unit restarts): a
-/// chatty child could fill its pipes before the deadline.
+/// Run a command with a deadline, draining stdout and stderr on reader
+/// threads so a child that writes more than the pipe buffer cannot block
+/// before it exits. Returns the output on completion (callers check
+/// `status.success()`); on timeout the child is killed and an error naming
+/// the timeout is returned.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, String> {
     use std::io::Read as _;
     let mut child = cmd
@@ -586,37 +605,51 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not run command ({e})"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let outcome = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                // Exited: collect whatever output remains in the pipes.
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut stdout);
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = err.read_to_end(&mut stderr);
-                }
-                let status = child.wait().map_err(|e| format!("could not wait ({e})"))?;
-                return Ok(std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("timed out after {timeout:?}"));
+                    break Err(format!("timed out after {timeout:?}"));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("could not wait ({e})")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("could not wait ({e})"));
+            }
         }
-    }
+    };
+    // The pipes close once the child exits or is killed, so the readers
+    // always finish here.
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let status = outcome?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Stable staging dir for one release tag. Tag characters outside
@@ -806,16 +839,16 @@ fn stage_verified_update(
     write_manifest(stage, repo, tag, helper.sha, main.sha)
 }
 
-/// True when the stage directory is not writable by anyone but its
-/// owner. A shared-writable stage would let another local user swap
-/// the staged archives under us; the signature check above is the
+/// True when the stage directory is a real directory with no group or
+/// other permissions. A shared-writable stage would let another local user
+/// swap the staged archives under us; the signature check above is the
 /// authoritative gate, this is defence in depth around it.
 fn stage_is_private(stage: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        match std::fs::metadata(stage) {
-            Ok(md) => md.is_dir() && md.permissions().mode() & 0o022 == 0,
+        match std::fs::symlink_metadata(stage) {
+            Ok(md) => md.file_type().is_dir() && md.permissions().mode() & 0o077 == 0,
             Err(_) => false,
         }
     }
@@ -828,18 +861,69 @@ fn stage_is_private(stage: &Path) -> bool {
 /// Create a directory only its owner can write to. The stage holds
 /// release archives before they are installed; it must not be a place
 /// another local user can write.
+///
+/// `recursive(true)` succeeds when the leaf already exists, so the leaf is
+/// re-checked afterwards: it must be a real directory with no group or
+/// other permissions. A pre-created directory owned by another user (or a
+/// symlink) fails here instead of receiving the verified archives.
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let mut b = std::fs::DirBuilder::new();
         b.recursive(true).mode(0o700);
-        b.create(path)
+        b.create(path)?;
+        let md = std::fs::symlink_metadata(path)?;
+        if !md.file_type().is_dir() || md.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a private directory", path.display()),
+            ));
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(path)
     }
+}
+
+/// Create a fresh owner-only directory under the system temp dir with a
+/// unique name and create-new semantics. Fails if the chosen path already
+/// exists, so a pre-created directory can never be reused.
+fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for attempt in 0..16u32 {
+        let path = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            match b.create(&path) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a private temp directory",
+    ))
 }
 
 /// Install a verified candidate over the current binary, atomically as far as the
@@ -891,32 +975,17 @@ fn parse_state_units(text: &str) -> Vec<String> {
     out
 }
 
+/// SHA-256 of a byte slice as lowercase hex, computed in-process. Spawning
+/// `sha256sum`/`shasum` from PATH put the integrity check behind whatever
+/// executable the environment resolved.
 fn hash_via_system(bytes: &[u8]) -> Result<String, String> {
-    use std::io::Write;
-    for (prog, args) in [
-        ("sha256sum", vec![] as Vec<&str>),
-        ("shasum", vec!["-a", "256"]),
-    ] {
-        if let Ok(mut child) = Command::new(prog)
-            .args(&args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(bytes);
-            }
-            if let Ok(out) = child.wait_with_output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if let Some(hex) = s.split_whitespace().next() {
-                        return Ok(hex.to_string());
-                    }
-                }
-            }
-        }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
     }
-    Err("verify failed: no sha256 tool".to_string())
+    Ok(out)
 }
 
 /// Extract exactly one binary out of a release tarball.
@@ -947,6 +1016,27 @@ fn extract_tar(
         .map_err(|e| format!("extract failed: {e}"))?;
     if !list.status.success() {
         return Err("extract failed: tar could not list the release archive".to_string());
+    }
+    // Inspect member types too: a release tarball only carries directories
+    // and regular files. Symlink and hardlink members are rejected before
+    // anything is extracted, so a later member cannot write through a link.
+    let detailed = Command::new("tar")
+        .arg("-tvf")
+        .arg(&archive_path)
+        .output()
+        .map_err(|e| format!("extract failed: {e}"))?;
+    if !detailed.status.success() {
+        return Err("extract failed: tar could not inspect the release archive".to_string());
+    }
+    for line in String::from_utf8_lossy(&detailed.stdout).lines() {
+        let Some(first) = line.chars().next() else {
+            continue;
+        };
+        if first != '-' && first != 'd' {
+            return Err(format!(
+                "extract failed: member is not a regular file (link or special member): {line}"
+            ));
+        }
     }
     let expected: String = if std::env::consts::OS == "windows" {
         format!("{binary_name}.exe")
@@ -1009,18 +1099,19 @@ fn extract_tar(
     }
 }
 
-fn find_running_pantheon_processes() -> Vec<u32> {
+fn find_running_pantheon_processes(target_exe: &Path) -> Vec<u32> {
     let current_pid = std::process::id();
-    let current_exe = std::env::current_exe().unwrap_or_default();
-    let exe_name = current_exe
+    let exe_name = target_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("pantheon-helper")
+        .unwrap_or("pantheon")
         .to_string();
+    #[cfg(target_os = "linux")]
+    let canonical_target = target_exe.canonicalize().ok();
     let mut pids = Vec::new();
     #[cfg(unix)]
     {
-        if let Ok(out) = Command::new("pgrep").arg("-x").arg("pantheon").output() {
+        if let Ok(out) = Command::new("pgrep").arg("-x").arg(&exe_name).output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
@@ -1032,11 +1123,29 @@ fn find_running_pantheon_processes() -> Vec<u32> {
                 }
             }
         }
+        // On Linux, confirm the pid's executable is the exact binary this
+        // update is replacing: another install (or an unrelated program
+        // that happens to share the name) must not be stopped.
+        #[cfg(target_os = "linux")]
+        if let Some(target) = canonical_target.as_ref() {
+            pids.retain(|pid| {
+                std::fs::read_link(format!("/proc/{pid}/exe"))
+                    .ok()
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|p| &p == target)
+            });
+        }
     }
     #[cfg(windows)]
     {
         if let Ok(out) = Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq pantheon.exe", "/NH", "/FO", "CSV"])
+            .args([
+                "/FI",
+                &format!("IMAGENAME eq {exe_name}"),
+                "/NH",
+                "/FO",
+                "CSV",
+            ])
             .output()
         {
             if out.status.success() {
@@ -1054,7 +1163,6 @@ fn find_running_pantheon_processes() -> Vec<u32> {
             }
         }
     }
-    let _ = exe_name;
     pids
 }
 

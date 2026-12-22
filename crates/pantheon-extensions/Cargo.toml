@@ -15,6 +15,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true
 toml.workspace = true
+fs2.workspace = true
 
 # killpg for the pipe-drain grace (unix only): a grandchild holding a
 # pipe open is reaped via the child's process group (setsid'd by

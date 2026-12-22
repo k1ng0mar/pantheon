@@ -17,6 +17,7 @@ pantheon-providers = { path = "../pantheon-providers" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 # Failure injection for the session-index tests: a second connection drops a

@@ -837,6 +837,10 @@ pub mod retention {
     /// served between daily passes.
     pub fn purge_device_data(data_dir: &Path, now: i64) -> Result<usize, String> {
         let data_path = data_dir.join("device-data.json");
+        // Serialize the read-modify-write against the dashboard's own writes
+        // and the daily pass; without the lock a concurrent update between
+        // our read and rename is lost.
+        let _lock = crate::lock_named(data_dir, "device-data.lock")?;
         let Ok(text) = std::fs::read_to_string(&data_path) else {
             return Ok(0);
         };
@@ -867,13 +871,9 @@ pub mod retention {
             keep
         });
         if pruned > 0 {
-            let tmp = data_dir.join(".device-data.json.tmp");
-            std::fs::write(
-                &tmp,
-                serde_json::to_string_pretty(&data).unwrap_or_default(),
-            )
-            .and_then(|()| std::fs::rename(&tmp, &data_path))
-            .map_err(|e| format!("retention: write device data: {e}"))?;
+            let text = serde_json::to_string_pretty(&data).unwrap_or_default();
+            crate::write_json_atomic(&data_path, text.as_bytes())
+                .map_err(|e| format!("retention: write device data: {e}"))?;
         }
         Ok(pruned)
     }
@@ -940,7 +940,10 @@ pub mod retention {
     /// routing its prune through [`run_retention`].
     pub fn record_retention_pass(data_dir: &Path) {
         let state = serde_json::json!({ "last_prune_ms": now_ms() });
-        let _ = std::fs::write(retention_state_path(data_dir), state.to_string());
+        let _ = crate::write_json_atomic(
+            &retention_state_path(data_dir),
+            state.to_string().as_bytes(),
+        );
     }
 
     /// The automatic pass, for the gateway daemon's tick loop. No-op
@@ -948,9 +951,19 @@ pub mod retention {
     /// ledger prune only; device-data retention still runs.
     /// Logs what was pruned.
     pub fn maybe_run_retention(data_dir: &Path) {
-        let keep_days = Config::load_or_report(data_dir)
-            .map(|c| c.retention_days())
-            .unwrap_or(DEFAULT_RETENTION_DAYS);
+        // Never `load_or_report` here: this runs inside the gateway tick loop,
+        // and a config parse error must not exit the daemon. Log and fall back
+        // to the default window.
+        let keep_days = match Config::load(data_dir) {
+            Ok(c) => c.retention_days(),
+            Err(e) => {
+                eprintln!(
+                    "retention: cannot load config ({}); using the {DEFAULT_RETENTION_DAYS}-day default",
+                    e.cause
+                );
+                DEFAULT_RETENTION_DAYS
+            }
+        };
         if !retention_due(data_dir) {
             return;
         }
@@ -1192,10 +1205,13 @@ pub mod run_history {
             target: &str,
             ok: bool,
         ) -> Result<(), String> {
-            let st = self.stats.entry(job_id.to_string()).or_default();
-            st.last_delivery = Some(target.to_string());
-            st.last_delivery_ok = Some(ok);
-            self.save()
+            let job_id = job_id.to_string();
+            let target = target.to_string();
+            self.mutate(move |stats| {
+                let st = stats.entry(job_id).or_default();
+                st.last_delivery = Some(target);
+                st.last_delivery_ok = Some(ok);
+            })
         }
 
         pub fn record(
@@ -1205,33 +1221,35 @@ pub mod run_history {
             error: Option<String>,
             at_ms: i64,
         ) -> Result<(), String> {
-            let st = self.stats.entry(job_id.to_string()).or_default();
-            st.total_runs += 1;
-            st.last_run_ms = at_ms;
-            match outcome {
-                RunOutcome::Completed => {
-                    st.consecutive_failures = 0;
-                    st.last_outcome = "completed".to_string();
-                    st.last_error = None;
-                }
-                RunOutcome::TimedOut | RunOutcome::Panicked | RunOutcome::Failed => {
-                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                    st.total_failures += 1;
-                    st.last_outcome = match outcome {
-                        RunOutcome::TimedOut => "timed_out",
-                        RunOutcome::Failed => "failed",
-                        _ => "panicked",
+            let job_id = job_id.to_string();
+            self.mutate(move |stats| {
+                let st = stats.entry(job_id).or_default();
+                st.total_runs += 1;
+                st.last_run_ms = at_ms;
+                match outcome {
+                    RunOutcome::Completed => {
+                        st.consecutive_failures = 0;
+                        st.last_outcome = "completed".to_string();
+                        st.last_error = None;
                     }
-                    .to_string();
-                    st.last_error = error;
+                    RunOutcome::TimedOut | RunOutcome::Panicked | RunOutcome::Failed => {
+                        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                        st.total_failures += 1;
+                        st.last_outcome = match outcome {
+                            RunOutcome::TimedOut => "timed_out",
+                            RunOutcome::Failed => "failed",
+                            _ => "panicked",
+                        }
+                        .to_string();
+                        st.last_error = error;
+                    }
+                    RunOutcome::Replaced => {
+                        // A superseded generation is not a failure: leave the
+                        // counters alone, record the outcome.
+                        st.last_outcome = "replaced".to_string();
+                    }
                 }
-                RunOutcome::Replaced => {
-                    // A superseded generation is not a failure: leave the
-                    // counters alone, record the outcome.
-                    st.last_outcome = "replaced".to_string();
-                }
-            }
-            self.save()
+            })
         }
 
         /// This job's counters, if it has any recorded runs.
@@ -1241,8 +1259,10 @@ pub mod run_history {
 
         /// Drop one job's history (job deleted or repaired). Persists.
         pub fn reset(&mut self, job_id: &str) -> Result<(), String> {
-            self.stats.remove(job_id);
-            self.save()
+            let job_id = job_id.to_string();
+            self.mutate(move |stats| {
+                stats.remove(&job_id);
+            })
         }
 
         /// Drop history for jobs no longer in the store, so deleted jobs
@@ -1251,8 +1271,34 @@ pub mod run_history {
             &mut self,
             active: impl IntoIterator<Item = &'a str>,
         ) -> Result<(), String> {
-            let keep: std::collections::HashSet<&str> = active.into_iter().collect();
-            self.stats.retain(|id, _| keep.contains(id.as_str()));
+            let keep: std::collections::HashSet<String> =
+                active.into_iter().map(|s| s.to_string()).collect();
+            self.mutate(move |stats| {
+                stats.retain(|id, _| keep.contains(id));
+            })
+        }
+
+        /// Load-modify-save under a cross-process lock: re-read the file under
+        /// the lock, apply `f`, write atomically. Two processes (gateway + TUI)
+        /// each holding a `RunHistory` no longer clobber each other's updates.
+        fn mutate(
+            &mut self,
+            f: impl FnOnce(&mut HashMap<String, JobRunStats>),
+        ) -> Result<(), String> {
+            let dir = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let _lock = crate::lock_named(dir, "schedule-run-history.lock")?;
+            let fresh = match std::fs::read_to_string(&self.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+                Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+                Ok(text) => serde_json::from_str(&text)
+                    .map_err(|e| format!("cannot parse {}: {e}", self.path.display()))?,
+            };
+            self.stats = fresh;
+            f(&mut self.stats);
             self.save()
         }
 
@@ -1682,9 +1728,10 @@ pub mod templates {
     }
 
     impl TemplateStore {
-        /// Open the store on `data_dir`. A missing or corrupt `templates.json`
-        /// means built-ins only; a corrupt file warns on stderr instead of
-        /// crashing.
+        /// Open the store on `data_dir`. A missing `templates.json` means
+        /// built-ins only. A corrupt file is renamed aside (`templates.json.corrupt-<ms>`)
+        /// before falling back to built-ins, so the next save cannot silently
+        /// overwrite the user's templates; a warning goes to stderr.
         pub fn open(data_dir: &Path) -> Self {
             let path = data_dir.join("templates.json");
             let user = match std::fs::read_to_string(&path) {
@@ -1713,9 +1760,13 @@ pub mod templates {
                         })
                         .collect(),
                     Err(e) => {
+                        let saved = quarantine_corrupt(&path);
                         eprintln!(
-                            "scheduler: ignoring corrupt {}: {e}; using built-in templates only",
-                            path.display()
+                            "scheduler: ignoring corrupt {}: {e}; using built-in templates only{}",
+                            path.display(),
+                            saved
+                                .map(|p| format!(" (saved as {})", p.display()))
+                                .unwrap_or_default()
                         );
                         Vec::new()
                     }
@@ -1756,12 +1807,14 @@ pub mod templates {
         /// name overrides that built-in.
         pub fn save(&mut self, t: ScheduleTemplate) -> Result<(), String> {
             validate_template(&t)?;
-            if let Some(slot) = self.user.iter_mut().find(|u| u.name == t.name) {
-                *slot = t;
-            } else {
-                self.user.push(t);
-            }
-            self.write_through()
+            self.mutate(move |user| {
+                if let Some(slot) = user.iter_mut().find(|u| u.name == t.name) {
+                    *slot = t;
+                } else {
+                    user.push(t);
+                }
+                Ok(())
+            })
         }
 
         /// Delete a user template. Deleting a user template that overrides a
@@ -1769,17 +1822,21 @@ pub mod templates {
         /// again; the built-in itself is never deleted. Deleting a built-in
         /// name with no user override is an error, as is an unknown name.
         pub fn delete(&mut self, name: &str) -> Result<(), String> {
-            let before = self.user.len();
-            self.user.retain(|u| u.name != name);
-            if self.user.len() == before {
-                if self.is_builtin(name) {
-                    return Err(format!(
-                    "cannot delete built-in template '{name}'; save a template with the same name to override it"
-                ));
+            let name = name.to_string();
+            let builtin = self.is_builtin(&name);
+            self.mutate(move |user| {
+                let before = user.len();
+                user.retain(|u| u.name != name);
+                if user.len() == before {
+                    if builtin {
+                        return Err(format!(
+                            "cannot delete built-in template '{name}'; save a template with the same name to override it"
+                        ));
+                    }
+                    return Err(format!("unknown template '{name}'"));
                 }
-                return Err(format!("unknown template '{name}'"));
-            }
-            self.write_through()
+                Ok(())
+            })
         }
 
         /// Is this the name of an embedded built-in template?
@@ -1787,16 +1844,58 @@ pub mod templates {
             self.templates.iter().any(|t| t.name == name)
         }
 
-        fn write_through(&self) -> Result<(), String> {
+        /// Load-modify-save under a cross-process lock: re-read the user
+        /// templates from disk under the lock, apply `f`, write atomically,
+        /// then refresh the in-memory view. Concurrent saves/deletes from
+        /// another process are merged instead of clobbered.
+        fn mutate(
+            &mut self,
+            f: impl FnOnce(&mut Vec<ScheduleTemplate>) -> Result<(), String>,
+        ) -> Result<(), String> {
             std::fs::create_dir_all(&self.data_dir)
                 .map_err(|e| format!("cannot create {}: {e}", self.data_dir.display()))?;
+            let _lock = crate::lock_named(&self.data_dir, "templates.lock")?;
             let path = self.data_dir.join("templates.json");
+            let mut user = match std::fs::read_to_string(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+                Ok(text) => match serde_json::from_str::<TemplateFile>(&text) {
+                    Ok(file) => file
+                        .templates
+                        .into_iter()
+                        .filter(|t| validate_template(t).is_ok())
+                        .collect(),
+                    Err(e) => {
+                        let saved = quarantine_corrupt(&path);
+                        eprintln!(
+                            "scheduler: ignoring corrupt {}: {e}{}",
+                            path.display(),
+                            saved
+                                .map(|p| format!(" (saved as {})", p.display()))
+                                .unwrap_or_default()
+                        );
+                        Vec::new()
+                    }
+                },
+            };
+            f(&mut user)?;
             let text = serde_json::to_string_pretty(&TemplateFile {
-                templates: self.user.clone(),
+                templates: user.clone(),
             })
             .map_err(|e| format!("cannot serialize templates: {e}"))?;
-            crate::write_json_atomic(&path, text.as_bytes())
+            crate::write_json_atomic(&path, text.as_bytes())?;
+            self.user = user;
+            Ok(())
         }
+    }
+
+    /// Move a corrupt `templates.json` aside so the next save does not
+    /// overwrite the user's only copy. Returns the new path when the rename
+    /// succeeded.
+    fn quarantine_corrupt(path: &Path) -> Option<PathBuf> {
+        let stamp = pantheon_api::logging::now_ms();
+        let side = path.with_extension(format!("json.corrupt-{stamp}"));
+        std::fs::rename(path, &side).ok().map(|()| side)
     }
 
     /// Loud validation, shared by [`TemplateStore::save`] and the lenient

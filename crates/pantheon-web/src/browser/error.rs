@@ -51,6 +51,9 @@ pub enum BrowserError {
     /// CDP, or any interactive command it can't do). not a page/session
     /// failure — pick a different command or backend
     UnsupportedCommand { command: String, backend: String },
+    /// a navigation/redirect target refused by the URL guard (non-http(s)
+    /// scheme, link-local or cloud-metadata host)
+    BlockedUrl { message: String },
 }
 
 impl std::fmt::Display for BrowserError {
@@ -83,6 +86,7 @@ impl std::fmt::Display for BrowserError {
                 f,
                 "browser backend '{backend}' does not implement command '{command}'"
             ),
+            BrowserError::BlockedUrl { message } => write!(f, "{message}"),
         }
     }
 }
@@ -99,12 +103,23 @@ impl From<BrowserError> for PantheonError {
             // gsd install block only applies to gsd's binary. other
             // backends (camofox's Python shim) carry their own guidance in
             // `detail` — gsd text would be actively misleading there.
-            BrowserError::BinaryMissing { binary, detail } if binary.contains("gsd") => perr(
-                "BROWSER_BINARY_MISSING",
-                format!("{detail}\n{INSTALL_INSTRUCTIONS}"),
-                false,
-                &format!("install gsd-browser or fix the configured binary path (was: {binary})"),
-            ),
+            // Match the executable's file name, not a substring of the full
+            // path: a path like `/opt/gsd-tools/other-browser` is not gsd.
+            BrowserError::BinaryMissing { binary, detail }
+                if std::path::Path::new(&binary)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("gsd")) =>
+            {
+                perr(
+                    "BROWSER_BINARY_MISSING",
+                    format!("{detail}\n{INSTALL_INSTRUCTIONS}"),
+                    false,
+                    &format!(
+                        "install gsd-browser or fix the configured binary path (was: {binary})"
+                    ),
+                )
+            }
             BrowserError::BinaryMissing { binary, detail } => perr(
                 "BROWSER_BINARY_MISSING",
                 detail,
@@ -148,6 +163,12 @@ impl From<BrowserError> for PantheonError {
                 format!("backend '{backend}' does not implement '{command}'"),
                 false,
                 "use a command the active backend supports, or switch [browser] backend",
+            ),
+            BrowserError::BlockedUrl { message } => perr(
+                "BROWSER_BAD_URL",
+                message,
+                false,
+                "navigate only to public http(s) URLs; link-local, metadata and non-http(s) targets are blocked",
             ),
         }
     }

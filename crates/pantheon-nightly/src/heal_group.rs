@@ -118,9 +118,15 @@ pub mod apply {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(queue) => Ok(queue),
                 Err(e) => {
+                    // Rename the torn file aside before treating it as empty:
+                    // the next save would otherwise overwrite the only copy.
+                    let saved = quarantine_corrupt(&pending_path(data_dir));
                     eprintln!(
-                        "nightly: pending queue {} is torn ({e}); treating as empty",
-                        pending_path(data_dir).display()
+                        "nightly: pending queue {} is torn ({e}); treating as empty{}",
+                        pending_path(data_dir).display(),
+                        saved
+                            .map(|p| format!(" (saved as {})", p.display()))
+                            .unwrap_or_default()
                     );
                     Ok(Vec::new())
                 }
@@ -167,6 +173,7 @@ pub mod apply {
         proposal: &Proposal,
         validation: Option<&ValidationBinding>,
     ) -> Result<bool, String> {
+        let _lock = lock_beside(&pending_path(data_dir))?;
         let mut queue = load_queue(data_dir)?;
         if queue.iter().any(|entry| entry.proposal.id == proposal.id) {
             return Ok(false);
@@ -219,6 +226,9 @@ pub mod apply {
         id: &str,
         approve: bool,
     ) -> Result<bool, String> {
+        // Hold the queue lock across load -> apply -> save so two operators (or
+        // a CLI and a nightly pass) cannot revert each other's decision.
+        let _lock = lock_beside(&pending_path(data_dir))?;
         let mut queue = load_queue(data_dir)?;
         let pos = queue.iter().position(|entry| entry.proposal.id == id);
         let Some(pos) = pos else { return Ok(false) };
@@ -478,13 +488,74 @@ pub mod apply {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     }
 
-    /// Write a file atomically: temp file + rename, so a crash never leaves
-    /// a half-written SKILL.md. Shared by the other nightly writers (state,
-    /// escalations, report) so every nightly file follows the same pattern.
+    /// Write a file atomically: a unique sibling temp created with
+    /// `create_new`, fsynced, then renamed, so a crash never leaves a
+    /// half-written file and concurrent writers do not share one fixed temp.
+    /// Shared by the other nightly writers (state, escalations, report) so
+    /// every nightly file follows the same pattern.
     pub(crate) fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, contents)?;
-        std::fs::rename(&tmp, path)
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        let tmp = dir.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(contents.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Exclusive cross-process lock beside `path` (`<path>.lock`), held while
+    /// the returned file lives.
+    pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File, String> {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".lock");
+        let lock_path = PathBuf::from(name);
+        if let Some(dir) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+        fs2::FileExt::lock_exclusive(&file)
+            .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+        Ok(file)
+    }
+
+    /// Move a corrupt JSON store aside (`<path>.corrupt-<ms>`) so the next
+    /// save cannot overwrite the operator's only copy. Returns the backup path
+    /// when the rename succeeded.
+    pub(crate) fn quarantine_corrupt(path: &Path) -> Option<PathBuf> {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".corrupt-{}", now_ms()));
+        let side = PathBuf::from(name);
+        std::fs::rename(path, &side).ok().map(|()| side)
     }
 
     // Small deterministic invariant tests only.
@@ -655,9 +726,14 @@ pub mod fixloop {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(all) => Ok(all),
                 Err(e) => {
+                    let saved =
+                        crate::heal_group::apply::quarantine_corrupt(&escalated_path(data_dir));
                     eprintln!(
-                        "nightly: escalations {} are torn ({e}); treating as empty",
-                        escalated_path(data_dir).display()
+                        "nightly: escalations {} are torn ({e}); treating as empty{}",
+                        escalated_path(data_dir).display(),
+                        saved
+                            .map(|p| format!(" (saved as {})", p.display()))
+                            .unwrap_or_default()
                     );
                     Ok(Vec::new())
                 }
@@ -668,6 +744,7 @@ pub mod fixloop {
     }
 
     pub(crate) fn record_escalation(data_dir: &Path, esc: &Escalation) -> Result<(), String> {
+        let _lock = crate::heal_group::apply::lock_beside(&escalated_path(data_dir))?;
         let mut all = load_escalated(data_dir)?;
         // One record per proposal: a re-escalation replaces the previous one.
         if let Some(pos) = all.iter().position(|e| e.id == esc.id) {
@@ -682,7 +759,7 @@ pub mod fixloop {
         }
         let text =
             serde_json::to_string_pretty(&all).map_err(|e| format!("encode escalations: {e}"))?;
-        crate::apply::atomic_write(&path, &text)
+        crate::heal_group::apply::atomic_write(&path, &text)
             .map_err(|e| format!("write {}: {e}", path.display()))
     }
 
@@ -794,16 +871,18 @@ pub mod fixloop {
                     // Infrastructure failures (no tasks, spawn/timeout/
                     // scoring errors) are not repairable by revision:
                     // escalate immediately, no attempts consumed.
-                    if !fair_measurement(&reason) {
-                        return escalate(
-                            &config.data_dir,
-                            proposal,
-                            format!("replay gate failed: {reason}"),
-                            attempts,
-                            events,
-                            at_ms,
-                        );
-                    }
+                    return escalate(
+                        &config.data_dir,
+                        proposal,
+                        format!("replay gate failed: {reason}"),
+                        attempts,
+                        events,
+                        at_ms,
+                    );
+                }
+                ReplayVerdict::FailFair { reason } => {
+                    // Clean measurement, no strict improvement: the one replay
+                    // failure a revision can address.
                     if attempts >= config.max_fix_attempts {
                         return escalate(
                             &config.data_dir,
@@ -832,13 +911,6 @@ pub mod fixloop {
                 }
             }
         }
-    }
-
-    /// A "fair measurement" failure is the one the fix loop can address:
-    /// the replay ran cleanly but the proposal didn't strictly improve.
-    /// Every other replay failure is infrastructure.
-    fn fair_measurement(reason: &str) -> bool {
-        reason.contains("no strict improvement")
     }
 
     /// Ask the repair aux model to revise `proposal` per `prompt`; the
@@ -1877,6 +1949,10 @@ pub mod replay {
         /// Missing or broken replay infrastructure NEVER degrades to a
         /// pass: "couldn't measure" is not "improved".
         Fail { reason: String },
+        /// Clean measurement whose score did not strictly improve on the
+        /// baseline: the one replay failure the fix loop may revise and retry.
+        /// Structured so the loop never pattern-matches on prose.
+        FailFair { reason: String },
     }
 
     /// JSON store for the held-out task set.
@@ -1934,7 +2010,7 @@ pub mod replay {
             }
             let text = serde_json::to_string_pretty(&self.tasks)
                 .map_err(|e| format!("encode replay tasks: {e}"))?;
-            std::fs::write(&self.path, text)
+            super::apply::atomic_write(&self.path, &text)
                 .map_err(|e| format!("write {}: {e}", self.path.display()))
         }
     }
@@ -2163,7 +2239,7 @@ pub mod replay {
                 ),
             }
         } else {
-            ReplayVerdict::Fail {
+            ReplayVerdict::FailFair {
                 reason: format!(
                     "proposal '{}': no strict improvement (with {with_total:.2} vs baseline {base_total:.2} across {scored} task(s))",
                     proposal.id
@@ -2263,6 +2339,105 @@ pub mod replay {
     /// overwrite) one directory.
     static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// Per-user private base for replay staging: `<temp>/pantheon-nightly-<uid>`,
+    /// created 0700 and rejected if it is a symlink or not ours. Shared `/tmp`
+    /// paths were predictable and attacker-plantable (audit NGT-01).
+    fn staging_base_dir() -> Result<std::path::PathBuf, String> {
+        #[cfg(unix)]
+        let user = format!("uid{}", unsafe { libc::getuid() });
+        #[cfg(not(unix))]
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+        let base = std::env::temp_dir().join(format!("pantheon-nightly-{user}"));
+        ensure_private_dir(&base)?;
+        Ok(base)
+    }
+
+    /// Create `dir` 0700 when absent; reject an existing symlink, non-dir,
+    /// loose permissions, or foreign owner instead of trusting it.
+    fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "staging base {} is not a real directory",
+                        dir.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                    if meta.uid() != unsafe { libc::getuid() } {
+                        return Err(format!(
+                            "staging base {} is owned by another user",
+                            dir.display()
+                        ));
+                    }
+                    if meta.permissions().mode() & 0o077 != 0 {
+                        return Err(format!(
+                            "staging base {} must be owner-only (0700)",
+                            dir.display()
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut b = std::fs::DirBuilder::new();
+                b.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    b.mode(0o700);
+                }
+                b.create(dir)
+                    .map_err(|e| format!("create staging base {}: {e}", dir.display()))
+            }
+            Err(e) => Err(format!("stat staging base {}: {e}", dir.display())),
+        }
+    }
+
+    /// Create a fresh private (0700) staging dir under the per-user base.
+    /// `create` fails on an existing path (no `create_dir_all` accepting a
+    /// pre-planted directory); the pid + sequence keeps names unique.
+    fn create_private_staging_dir(kind: &str, label: &str) -> Result<std::path::PathBuf, String> {
+        let base = staging_base_dir()?;
+        for _ in 0..8 {
+            let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = base.join(format!("{kind}-{label}-{}-{seq}", std::process::id()));
+            #[allow(unused_mut)]
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                b.mode(0o700);
+            }
+            match b.create(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create replay staging dir: {e}")),
+            }
+        }
+        Err("could not create a unique replay staging dir".to_string())
+    }
+
+    /// Write one overlay file with `create_new` + `O_NOFOLLOW`, 0600: never
+    /// follows a pre-planted symlink and never overwrites an existing file.
+    fn write_private_staging_file(path: &std::path::Path, contents: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts
+            .open(path)
+            .map_err(|e| format!("create {}: {e}", path.display()))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
     /// Stage a proposal as a skill/persona overlay for the replay runner.
     /// Returns the staging dir path. Memory lessons need no overlay - they
     /// are data, not behavior - so this is a no-op dir for them.
@@ -2272,21 +2447,14 @@ pub mod replay {
     /// dir entirely. The pid + sequence suffix keeps concurrent passes with
     /// the same proposal id on separate dirs.
     fn stage_proposal_overlay(p: &Proposal) -> Result<std::path::PathBuf, String> {
-        let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-replay-{}-{}-{}",
-            sanitize_id(&p.id),
-            std::process::id(),
-            seq
-        ));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("create replay staging dir: {e}"))?;
+        let dir = create_private_staging_dir("replay", &sanitize_id(&p.id))?;
         match &p.kind {
             crate::propose::ProposalKind::Skill { name, .. } => {
-                std::fs::write(dir.join(format!("{}.md", sanitize_id(name))), &p.body)
+                write_private_staging_file(&dir.join(format!("{}.md", sanitize_id(name))), &p.body)
                     .map_err(|e| format!("stage skill overlay: {e}"))?;
             }
             crate::propose::ProposalKind::Persona { .. } => {
-                std::fs::write(dir.join("persona.md"), &p.body)
+                write_private_staging_file(&dir.join("persona.md"), &p.body)
                     .map_err(|e| format!("stage persona overlay: {e}"))?;
             }
             crate::propose::ProposalKind::MemoryLesson { .. } => {}
@@ -2299,8 +2467,14 @@ pub mod replay {
     /// staging dir for at most one task run (bounded by the replay
     /// timeout) and removes it afterwards, so an old dir cannot belong to
     /// a live pass. Called at pass start (see `run_pass`).
+    ///
+    /// Only scans our own per-user base and only removes real (non-symlink)
+    /// directories created by this staging scheme.
     pub fn cleanup_stale_replay_staging(max_age: Duration) {
-        let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
+        let Ok(base) = staging_base_dir() else {
+            return;
+        };
+        let Ok(rd) = std::fs::read_dir(&base) else {
             return;
         };
         let cutoff = std::time::SystemTime::now()
@@ -2308,7 +2482,7 @@ pub mod replay {
             .unwrap_or(std::time::UNIX_EPOCH);
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("pantheon-replay-") {
+            if !(name.starts_with("replay-") || name.starts_with("run-")) {
                 continue;
             }
             let path = entry.path();
@@ -2421,13 +2595,7 @@ pub mod replay {
             // clean slate, but this is NOT a sandbox - it inherits our
             // environment and can still reach the filesystem. Task specs
             // are trusted code (see the struct docs).
-            let workdir = std::env::temp_dir().join(format!(
-                "pantheon-replay-run-{}-{}",
-                sanitize_id(&task.id),
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&workdir);
-            std::fs::create_dir_all(&workdir).map_err(|e| format!("create replay workdir: {e}"))?;
+            let workdir = create_private_staging_dir("run", &sanitize_id(&task.id))?;
 
             let mut cmd = Command::new(&spec.command);
             cmd.args(&spec.args)
@@ -2721,8 +2889,24 @@ pub mod gate {
         }
     }
 
+    /// Eval tags become the value of cargo's `--test` flag: only a plain
+    /// identifier (`[A-Za-z0-9_-]+`) is accepted so a tag can never be parsed
+    /// as another cargo flag.
+    pub fn eval_tag_ok(tag: &str) -> bool {
+        !tag.is_empty()
+            && tag.len() <= 128
+            && tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
     impl EvalRunner for SubprocessEvalRunner {
         fn run_eval(&self, target: &str, timeout: Duration) -> EvalOutcome {
+            if !eval_tag_ok(target) {
+                return EvalOutcome::Error(format!(
+                    "eval tag {target:?} is not a safe test target name"
+                ));
+            }
             let mut child = match std::process::Command::new(&self.cargo)
                 .args(["test", "-p", "pantheon-eval", "--test", target])
                 .stdout(std::process::Stdio::null())
@@ -2801,6 +2985,17 @@ pub mod gate {
             ));
         }
         let tags = required;
+        for tag in &tags {
+            // Cargo test targets are plain identifiers; `skill:<name>` tags
+            // route to SkillEvalRunner instead and are validated there.
+            let ok = eval_tag_ok(tag) || crate::skill_eval::skill_of_tag(tag).is_some();
+            if !ok {
+                return EvalVerdict::Reject(format!(
+                    "proposal '{}' rejected: eval tag '{tag}' is not a safe test target name",
+                    proposal.id
+                ));
+            }
+        }
         let mut passed = Vec::new();
         for tag in tags {
             match runner.run_eval(tag, config.eval_timeout) {

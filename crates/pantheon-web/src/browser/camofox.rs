@@ -4,7 +4,8 @@
 //! Camoufox (upstream spelling; `camofox` is Pantheon's stable config id)
 //! speaks the patched Juggler protocol, not CDP, so the chromiumoxide
 //! backends can't talk to it. Instead we spawn `python3` running the embedded
-//! shim ([`SHIM_SOURCE`], materialized to a temp file on first use), one shim
+//! shim ([`SHIM_SOURCE`], materialized into a private cache file on first
+//! use), one shim
 //! process per session, and exchange one JSON command per stdin line / one
 //! JSON response per stdout line.
 //!
@@ -243,31 +244,154 @@ fn opt_str(v: &Option<String>) -> serde_json::Value {
     }
 }
 
-/// write the embedded shim to a content-hashed temp path (once) and return it
-/// to spawn. an explicit `shim_path` override skips the embedded copy (shim dev).
+/// write the embedded shim to a private per-user directory (once per
+/// process) and return it to spawn. an explicit `shim_path` override skips
+/// the embedded copy (shim dev).
+///
+/// The directory is created owner-only with create-new semantics and the
+/// file is written with `create_new` (never following a symlink). A
+/// pre-existing directory is reused only when it is a real private
+/// directory holding byte-identical shim source; anything else fails closed
+/// instead of executing a planted script.
 fn materialize_shim(shim_path: Option<&Path>) -> Result<PathBuf, BrowserError> {
     if let Some(p) = shim_path {
         return Ok(p.to_path_buf());
     }
+    static SHIM: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    match SHIM.get_or_init(write_embedded_shim) {
+        Ok(p) => Ok(p.clone()),
+        Err(e) => Err(BrowserError::Failed {
+            argv: Vec::new(),
+            exit: None,
+            stderr: format!("camofox backend: cannot materialize shim: {e}"),
+        }),
+    }
+}
+
+fn shim_base_dir() -> Result<PathBuf, String> {
+    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(x).join("pantheon"));
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(h) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(h).join(".cache").join("pantheon"));
+        }
+    }
+    Err("no private cache directory: set XDG_CACHE_HOME or HOME".to_string())
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid is a side-effect-free libc call on every Unix target.
+    unsafe { getuid() }
+}
+
+#[cfg(unix)]
+fn owned_by_current_user(md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    md.uid() == current_uid()
+}
+
+fn shim_is_intact(dir: &Path, path: &Path) -> bool {
+    let Ok(dir_md) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !dir_md.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !owned_by_current_user(&dir_md) || dir_md.permissions().mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    let Ok(file_md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !file_md.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !owned_by_current_user(&file_md) || file_md.permissions().mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    std::fs::read(path).is_ok_and(|bytes| bytes == SHIM_SOURCE.as_bytes())
+}
+
+fn write_embedded_shim() -> Result<PathBuf, String> {
     let mut hasher = DefaultHasher::new();
     SHIM_SOURCE.hash(&mut hasher);
-    let dir = std::env::temp_dir().join(format!("pantheon-camofox-shim-{:016x}", hasher.finish()));
+    let tag = format!("{:016x}", hasher.finish());
+    let user: String = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let dir_name = if user.is_empty() {
+        format!("pantheon-camofox-shim-{tag}")
+    } else {
+        format!("pantheon-camofox-shim-{user}-{tag}")
+    };
+    let dir = shim_base_dir()?.join(dir_name);
     let path = dir.join("camofox_shim.py");
-    if !path.exists() {
-        std::fs::create_dir_all(&dir).map_err(|e| BrowserError::Failed {
-            argv: Vec::new(),
-            exit: None,
-            stderr: format!(
-                "camofox backend: cannot create shim dir {}: {e}",
-                dir.display()
-            ),
-        })?;
-        std::fs::write(&path, SHIM_SOURCE).map_err(|e| BrowserError::Failed {
-            argv: Vec::new(),
-            exit: None,
-            stderr: format!("camofox backend: cannot write shim {}: {e}", path.display()),
-        })?;
+    if shim_is_intact(&dir, &path) {
+        return Ok(path);
     }
+    // A stale or partial directory can be replaced; a symlink or non-directory
+    // is never removed or overwritten.
+    match std::fs::symlink_metadata(&dir) {
+        Ok(md) if md.file_type().is_dir() => {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to replace non-directory shim path {}",
+                dir.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(&dir)
+            .map_err(|e| format!("create {}: {e}", dir.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    f.write_all(SHIM_SOURCE.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -382,6 +506,69 @@ impl CamofoxBackend {
         }
     }
 
+    /// Apply the navigation guard to `url`, killing the session on a refused
+    /// URL. The shim also blocks requests via a Playwright route guard; this
+    /// Rust-side check covers old builds where routing could not be installed.
+    fn guard_url(&self, name: &str, url: &str) -> Result<String, BrowserError> {
+        match super::tools::guard_navigate_url(url) {
+            Ok(u) => Ok(u),
+            Err(e) => {
+                self.kill_session(name);
+                Err(BrowserError::BlockedUrl {
+                    message: e.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Read and guard the current URL. An unreadable or rejected URL kills
+    /// the session so no blocked response can be read later.
+    fn guard_current_url(&self, name: &str, argv: &[String]) -> Result<String, BrowserError> {
+        let eval_argv = vec!["eval".to_string(), "location.href".to_string()];
+        let mut last_err: Option<BrowserError> = None;
+        for attempt in 0..5 {
+            match self.invoke_shim(name, &eval_argv, argv) {
+                Ok(v) => {
+                    if let Some(url) = v.as_str() {
+                        return self.guard_url(name, url);
+                    }
+                    last_err = Some(BrowserError::BadOutput {
+                        argv: argv.to_vec(),
+                        detail: "eval location.href returned no URL".into(),
+                    });
+                }
+                Err(e) => {
+                    if matches!(&e, BrowserError::BinaryMissing { .. }) {
+                        return Err(e);
+                    }
+                    let transient = {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        msg.contains("context")
+                            || msg.contains("navigat")
+                            || msg.contains("destroyed")
+                    };
+                    if !transient {
+                        self.kill_session(name);
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.kill_session(name);
+        Err(BrowserError::BlockedUrl {
+            message: format!(
+                "could not verify post-navigation URL: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no URL returned".into())
+            ),
+        })
+    }
+
     fn spawn_error(&self, python: &Path, e: std::io::Error) -> BrowserError {
         match spawn_error(python, &[], e) {
             BrowserError::BinaryMissing { binary, detail } => BrowserError::BinaryMissing {
@@ -442,6 +629,11 @@ impl CamofoxBackend {
                 }
             }
         });
+        // Drain stderr on its own thread so a chatty shim cannot block on a
+        // full pipe while it waits for the next command.
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || for _ in BufReader::new(stderr).lines() {});
+        }
         let mut sess = ShimSession {
             stdin,
             lines: rx,
@@ -624,13 +816,42 @@ impl CamofoxBackend {
 
 impl BrowserBackend for CamofoxBackend {
     fn invoke(&self, argv: &[String], session: &str) -> Result<serde_json::Value, BrowserError> {
-        match invoke_kind(argv) {
+        let kind = invoke_kind(argv);
+        if let InvokeKind::Unsupported(command) = &kind {
+            return Err(BrowserError::UnsupportedCommand {
+                command: command.clone(),
+                backend: "camofox".to_string(),
+            });
+        }
+        let cmd = argv.first().map(String::as_str).unwrap_or("");
+        // Verify the current page before every command except navigate (which
+        // is about to replace it): a page that redirected asynchronously must
+        // not be read or acted on.
+        if cmd != "navigate" && !cmd.is_empty() {
+            self.guard_current_url(session, argv)?;
+        }
+        let result = match kind {
             InvokeKind::Shim(cmd) => self.invoke_shim(session, &cmd, argv),
             InvokeKind::WaitFor => self.wait_for(session, argv),
-            InvokeKind::Unsupported(cmd) => Err(BrowserError::UnsupportedCommand {
-                command: cmd,
+            InvokeKind::Unsupported(command) => Err(BrowserError::UnsupportedCommand {
+                command,
                 backend: "camofox".to_string(),
             }),
+        };
+        if !super::backend::may_navigate(cmd) {
+            return result;
+        }
+        match result {
+            Ok(mut v) => {
+                let actual = self.guard_current_url(session, argv)?;
+                if cmd == "navigate" {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("url".into(), serde_json::Value::String(actual));
+                    }
+                }
+                Ok(v)
+            }
+            Err(e) => Err(e),
         }
     }
 

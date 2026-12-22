@@ -252,7 +252,26 @@ pub fn host_matches_site(site: &str, host: &str) -> bool {
     if s.is_empty() || h.is_empty() {
         return false;
     }
-    s == h || h.ends_with(&format!(".{s}"))
+    if s == h {
+        return true;
+    }
+    // Subdomain matching only for a stored site that looks like a
+    // registrable domain: at least two labels, none empty, and not a bare
+    // public suffix such as `com` or `co.uk` (which would match every host
+    // under it).
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    if labels.len() == 2
+        && matches!(
+            labels[0],
+            "com" | "co" | "net" | "org" | "gov" | "ac" | "edu" | "or" | "ne"
+        )
+    {
+        return false;
+    }
+    h.ends_with(&format!(".{s}"))
 }
 
 #[cfg(test)]
@@ -281,5 +300,18 @@ mod host_match_tests {
     fn suffix_lookalikes_never_match() {
         assert!(!host_matches_site("github.com", "evilgithub.com"));
         assert!(!host_matches_site("github.com", "github.com.evil.com"));
+    }
+
+    #[test]
+    fn bare_public_suffixes_do_not_match_subdomains() {
+        assert!(!host_matches_site("com", "evil.com"));
+        assert!(!host_matches_site("co.uk", "evil.co.uk"));
+        assert!(host_matches_site("example.co.uk", "login.example.co.uk"));
+    }
+
+    #[test]
+    fn ipv6_hosts_keep_their_brackets() {
+        assert_eq!(super::super::tools::host_of("http://[::1]:8080/x"), "[::1]");
+        assert!(host_matches_site("http://[::1]:8080/", "[::1]"));
     }
 }
