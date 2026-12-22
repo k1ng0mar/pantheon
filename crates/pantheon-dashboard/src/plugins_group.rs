@@ -1897,10 +1897,10 @@ pub mod plugin_import {
             root,
             ConvertedMeta {
                 name: &name,
-                version: &version,
-                description: &description,
+                version,
+                description,
                 author: &author,
-                license: &license,
+                license,
                 provides_hooks: &[],
                 raw_hooks: &raw_hooks,
             },

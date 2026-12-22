@@ -430,7 +430,10 @@ pub(crate) fn drain_queued_turns(
         match session.chat_turn(run_id, &turn_id, &msg) {
             Ok(_) => println!("run {run_id} continued (queued follow-up)"),
             Err(e) => {
-                eprintln!("queue drain: turn failed: {e}");
+                eprintln!(
+                    "queue drain: turn failed: {}",
+                    crate::sanitize::strip_control(&e.to_string())
+                );
                 return;
             }
         }
@@ -679,7 +682,10 @@ fn run_delivered_task(
                     }),
                 );
             } else {
-                eprintln!("run {run_id}: {}", crate::sanitize::strip_control(&e.to_string()));
+                eprintln!(
+                    "run {run_id}: {}",
+                    crate::sanitize::strip_control(&e.to_string())
+                );
             }
             std::process::exit(1);
         }

@@ -11,7 +11,10 @@ pub fn data_dir() -> std::path::PathBuf {
 }
 
 fn env_key_name(provider: &str) -> String {
-    format!("PANTHEON_KEY_{}", provider.to_ascii_uppercase())
+    format!(
+        "PANTHEON_KEY_{}",
+        provider.to_ascii_uppercase().replace('-', "_")
+    )
 }
 
 fn mask(key: &str) -> String {
@@ -277,7 +280,35 @@ fn list_providers(dir: &Path, filter: Option<&str>) -> Vec<String> {
     out.sort();
     out.dedup();
     if let Some(f) = filter {
-        out.retain(|p| p == f);
+        let wanted = env_key_name(f);
+        out.retain(|p| p == f || env_key_name(p) == wanted);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenated_provider_maps_to_a_valid_env_key() {
+        assert!(valid_provider("nvidia-nim"));
+        assert_eq!(env_key_name("nvidia-nim"), "PANTHEON_KEY_NVIDIA_NIM");
+        assert_eq!(env_key_name("nvidia_nim"), "PANTHEON_KEY_NVIDIA_NIM");
+        assert!(pantheon_api::dotenv::valid_key(&env_key_name("nvidia-nim")));
+    }
+
+    #[test]
+    fn list_filter_matches_hyphenated_provider_ids() {
+        let dir = std::env::temp_dir().join(format!("pantheon-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        pantheon_api::dotenv::upsert_dotenv(&dir, "PANTHEON_KEY_NVIDIA_NIM", "secret")
+            .expect("seed dotenv");
+        assert_eq!(
+            list_providers(&dir, Some("nvidia-nim")),
+            vec!["nvidia_nim".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

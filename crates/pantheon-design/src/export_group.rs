@@ -156,9 +156,22 @@ fn index_html(title: &str, docs: &[ArtboardDoc]) -> String {
     out
 }
 
-/// Markdown inline text: collapse newlines so a field cannot open a new block.
+/// Markdown inline text: collapse newlines so a field cannot open a new block,
+/// and backslash-escape inline markdown punctuation so it cannot inject
+/// emphasis, links, code, HTML, or table cells.
 fn md_text(s: &str) -> String {
-    s.replace(['\r', '\n'], " ")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn handoff_md(title: &str, docs: &[ArtboardDoc], system: Option<&DesignSystem>) -> String {
@@ -179,7 +192,10 @@ fn handoff_md(title: &str, docs: &[ArtboardDoc], system: Option<&DesignSystem>) 
         ));
     }
     if let Some(system) = system {
-        out.push_str(&format!("\n## Design system: {}\n\n", md_text(&system.name)));
+        out.push_str(&format!(
+            "\n## Design system: {}\n\n",
+            md_text(&system.name)
+        ));
         out.push_str("| Role | Value | Pair | Contrast |\n| --- | --- | --- | --- |\n");
         for (foreground, background, target) in system.pairs() {
             let (Some(fg), Some(bg)) = (system.role(foreground), system.role(background)) else {

@@ -351,7 +351,10 @@ mod tests {
         let staged = stage_html(html);
         let meta = staged.find("Content-Security-Policy").unwrap();
         let header = staged.find("<header>").unwrap();
-        assert!(meta < header, "meta must precede the body fragment: {staged}");
+        assert!(
+            meta < header,
+            "meta must precede the body fragment: {staged}"
+        );
     }
 
     #[test]

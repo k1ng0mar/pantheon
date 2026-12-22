@@ -1848,9 +1848,7 @@ pub mod util {
     /// (tungstenite parses it itself). CR/LF in decoded query values or header
     /// values are stripped so a client cannot inject extra handshake headers.
     pub(crate) fn ws_head_bytes(req: &pantheon_gateway::http::Request) -> Vec<u8> {
-        let safe = |s: &str| -> String {
-            s.chars().filter(|c| *c != '\r' && *c != '\n').collect()
-        };
+        let safe = |s: &str| -> String { s.chars().filter(|c| *c != '\r' && *c != '\n').collect() };
         let qs: Vec<String> = req
             .query
             .iter()

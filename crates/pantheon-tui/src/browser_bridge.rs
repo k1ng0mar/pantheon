@@ -21,10 +21,19 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// Cap on one request line (canonical argv; `eval` scripts included).
 const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+/// Cap on concurrent bridge connections; excess clients are dropped
+/// immediately so a local flood cannot exhaust threads.
+const MAX_CONNECTIONS: usize = 32;
+/// Read slice for one request line: short enough that a closing holder
+/// notices a slow client quickly, long enough to avoid busy-waiting.
+const READ_SLICE: Duration = Duration::from_millis(200);
+/// Total time a connection may take to send its request line.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// Cap on one response line (snapshots and page source can be large).
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 /// How long a client waits for the spawn lock before giving up.
@@ -137,9 +146,9 @@ fn write_state(data_dir: &Path, session: &str, state: &HolderState) -> Result<()
         return Err(format!("write browser bridge state: {e}"));
     }
     let dest = state_path(data_dir, session);
-    // Windows rename does not replace an existing file.
-    #[cfg(windows)]
-    let _ = std::fs::remove_file(&dest);
+    // `rename` replaces the destination on both Unix and Windows
+    // (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`), so readers never
+    // observe a missing state file.
     std::fs::rename(&tmp, &dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("publish browser bridge state {}: {e}", dest.display())
@@ -410,6 +419,8 @@ fn serve(
         .map_err(|e| format!("browser session holder listener: {e}"))?;
     let mut last_activity = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel::<(bool, bool)>();
+    let stop = AtomicBool::new(false);
+    let active = std::sync::atomic::AtomicUsize::new(0);
     let mut close = false;
     std::thread::scope(|scope| -> Result<(), String> {
         loop {
@@ -422,21 +433,37 @@ fn serve(
                 }
             }
             if close {
+                stop.store(true, std::sync::atomic::Ordering::Release);
                 return Ok(());
             }
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if active.load(std::sync::atomic::Ordering::Acquire) >= MAX_CONNECTIONS {
+                        drop(stream);
+                        continue;
+                    }
+                    active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     // Each connection gets its own worker so a slow local
                     // client cannot stall the accept loop for everyone.
                     let tx = tx.clone();
+                    let stop = &stop;
+                    let active = &active;
                     scope.spawn(move || {
+                        struct Active<'a>(&'a std::sync::atomic::AtomicUsize);
+                        impl Drop for Active<'_> {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                        }
+                        let _active = Active(active);
                         let (authenticated, wants_close) =
-                            handle_conn(stream, token, invoke_fn, stop_fn);
+                            handle_conn(stream, token, invoke_fn, stop_fn, stop);
                         let _ = tx.send((authenticated, wants_close));
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if last_activity.elapsed() >= idle_timeout {
+                        stop.store(true, std::sync::atomic::Ordering::Release);
                         if let Err(e) = stop_fn() {
                             eprintln!("[pantheon] browser session idle expiry: stop failed: {e}");
                         }
@@ -444,7 +471,10 @@ fn serve(
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => return Err(format!("browser session holder accept: {e}")),
+                Err(e) => {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(format!("browser session holder accept: {e}"));
+                }
             }
         }
     })
@@ -458,18 +488,46 @@ fn handle_conn(
     token: &str,
     invoke_fn: &(dyn Fn(&[String]) -> Result<serde_json::Value, String> + Send + Sync),
     stop_fn: &(dyn Fn() -> Result<(), String> + Send + Sync),
+    stop: &AtomicBool,
 ) -> (bool, bool) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(&stream).take(MAX_REQUEST_BYTES);
+    let _ = stream.set_read_timeout(Some(READ_SLICE));
+    let mut reader = (&stream).take(MAX_REQUEST_BYTES);
     let mut buf = Vec::new();
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stop.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+                    return (false, false);
+                }
+            }
+            Err(_) => return (false, false),
+        }
+    }
+    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        buf.truncate(pos);
+    }
+    if buf.is_empty() {
+        return (false, false);
+    }
     let reply = |v: serde_json::Value| {
         let mut s = &stream;
         let _ = s.write_all(v.to_string().as_bytes());
         let _ = s.write_all(b"\n");
     };
-    if reader.read_until(b'\n', &mut buf).is_err() || buf.is_empty() {
-        return (false, false);
-    }
     let req: serde_json::Value = match serde_json::from_slice(&buf) {
         Ok(v) => v,
         Err(_) => {

@@ -1936,13 +1936,19 @@ pub mod models {
         let mut rows: Vec<Row> = Vec::new();
         for meta in pantheon_providers::catalog::selectable_providers() {
             let key_env = if meta.key_env.trim().is_empty() {
-                format!("PANTHEON_KEY_{}", meta.id.to_ascii_uppercase())
+                format!(
+                    "PANTHEON_KEY_{}",
+                    pantheon_providers::catalog::env_part(&meta.id)
+                )
             } else {
                 meta.key_env.clone()
             };
             // Both the vendor-native name (catalog key_env) and the
             // Pantheon pool name (PANTHEON_KEY_<ID>) count.
-            let pool_env = format!("PANTHEON_KEY_{}", meta.id.to_ascii_uppercase());
+            let pool_env = format!(
+                "PANTHEON_KEY_{}",
+                pantheon_providers::catalog::env_part(&meta.id)
+            );
             let raw = pantheon_api::dotenv::read_dotenv_value(&app.data_dir, &key_env)
                 .unwrap_or_default();
             let pool_raw = pantheon_api::dotenv::read_dotenv_value(&app.data_dir, &pool_env)
@@ -2153,7 +2159,10 @@ pub mod auth {
     use pantheon_gateway::http::{Request, Response};
 
     fn key_name(provider: &str) -> String {
-        format!("PANTHEON_KEY_{}", provider.to_ascii_uppercase())
+        format!(
+            "PANTHEON_KEY_{}",
+            pantheon_providers::catalog::env_part(provider)
+        )
     }
 
     /// Provider ids become the env key suffix `PANTHEON_KEY_<PROVIDER>`, so
@@ -2365,6 +2374,86 @@ pub mod auth {
             .map_err(|e| err_json(500, "AUTH", &format!("write policy: {e}")))
             .map(|_| json_ok(serde_json::json!({"rotation": policy})))
             .unwrap_or_else(|r| r)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::swarm;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        fn test_app() -> (App, PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-dashboard-auth-test-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp data dir");
+            let app = App {
+                data_dir: dir.clone(),
+                token: "test-token".to_string(),
+                bind: "127.0.0.1".to_string(),
+                bind_all: false,
+                on_approval: None,
+                send_locks: Default::default(),
+                ui_action_locks: Default::default(),
+                turn_children: Default::default(),
+                swarm: swarm::orchestrator_for(&dir),
+                desktop: Default::default(),
+            };
+            (app, dir)
+        }
+
+        fn body_of(resp: &Response) -> String {
+            match resp {
+                Response::Buffered { body, .. } => {
+                    String::from_utf8(body.clone()).expect("json body")
+                }
+                _ => panic!("expected a buffered response"),
+            }
+        }
+
+        fn post(body: &[u8]) -> Request {
+            Request {
+                method: "POST".to_string(),
+                path: "/api/auth/add".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: body.to_vec(),
+            }
+        }
+
+        #[test]
+        fn hyphenated_provider_uses_a_valid_env_key() {
+            let (app, _dir) = test_app();
+            let resp = add(
+                &app,
+                &post(br#"{"provider":"nvidia-nim","key":"nvapi-test-secret"}"#),
+            );
+            let body = body_of(&resp);
+            assert!(body.contains("\"added\":true"), "{body}");
+            let env = std::fs::read_to_string(app.data_dir.join(".env")).unwrap_or_default();
+            assert!(env.contains("PANTHEON_KEY_NVIDIA_NIM="), "{env}");
+            assert!(env.contains("nvapi-test-secret"), "{env}");
+            let listed = body_of(&list(&app));
+            assert!(listed.contains("\"provider\":\"nvidia_nim\""), "{listed}");
+        }
+
+        #[test]
+        fn provider_charset_is_still_validated() {
+            let (app, _dir) = test_app();
+            let resp = add(&app, &post(br#"{"provider":"bad name!","key":"k"}"#));
+            let status = match resp {
+                Response::Buffered { status, .. } => status,
+                _ => 0,
+            };
+            assert_eq!(status, 400);
+        }
     }
 }
 

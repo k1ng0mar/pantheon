@@ -252,10 +252,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     if let Err(e) = file.write_all(text.as_bytes()) {
         let _ = std::fs::remove_file(&temp);
-        return Err(invalid(
-            "DESIGN_WRITE",
-            format!("{}: {e}", temp.display()),
-        ));
+        return Err(invalid("DESIGN_WRITE", format!("{}: {e}", temp.display())));
     }
     drop(file);
     std::fs::rename(&temp, path).map_err(|e| {

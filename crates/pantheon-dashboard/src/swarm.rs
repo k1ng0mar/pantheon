@@ -821,10 +821,7 @@ mod tests {
 
     #[test]
     fn recorded_pid_survives_a_new_worker_instance() {
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-swarm-pids-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("pantheon-swarm-pids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let first = SubprocessWorker::new(dir.clone());

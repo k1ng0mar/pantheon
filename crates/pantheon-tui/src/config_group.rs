@@ -3852,19 +3852,24 @@ pub mod update {
                 .unwrap_or(0);
             let tmp = std::env::temp_dir()
                 .join(format!("pantheon-hash-{}-{nanos}.bin", std::process::id()));
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .map_err(|e| format!("verify failed: {e}"))?;
-            use std::io::Write;
-            f.write_all(bytes).map_err(|e| format!("verify failed: {e}"))?;
-            drop(f);
-            let out = std::process::Command::new("certutil")
+            let written = (|| -> std::io::Result<()> {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                use std::io::Write;
+                f.write_all(bytes)?;
+                f.sync_all()
+            })();
+            if let Err(e) = written {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("verify failed: {e}"));
+            }
+            let output = std::process::Command::new("certutil")
                 .args(["-hashfile", &tmp.to_string_lossy(), "SHA256"])
-                .output()
-                .map_err(|e| format!("verify failed: {e}"))?;
+                .output();
             let _ = std::fs::remove_file(&tmp);
+            let out = output.map_err(|e| format!("verify failed: {e}"))?;
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let t: String = line.chars().filter(|c| !c.is_whitespace()).collect();
                 if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -7742,20 +7747,26 @@ pub mod gateway {
         ));
         match std::fs::rename(&path, &draining) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return (Vec::new(), Vec::new())
-            }
-            Err(e) => {
-                return (
-                    Vec::new(),
-                    vec![format!("drain {}: {e}", path.display())],
-                )
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
+            Err(e) => return (Vec::new(), vec![format!("drain {}: {e}", path.display())]),
         }
         let raw = match std::fs::read_to_string(&draining) {
             Ok(raw) => raw,
             Err(e) => {
-                let _ = std::fs::rename(&draining, &path);
+                // Restore by appending into the live outbox rather than
+                // renaming back over it: a reply appended to a fresh outbox
+                // after the move must not be clobbered.
+                use std::io::Write;
+                let restored = std::fs::read(&draining).and_then(|bytes| {
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(&path)?;
+                    f.write_all(&bytes)
+                });
+                if restored.is_ok() {
+                    let _ = std::fs::remove_file(&draining);
+                }
                 return (
                     Vec::new(),
                     vec![format!("read {}: {e}", draining.display())],

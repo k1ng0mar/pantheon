@@ -1582,7 +1582,10 @@ pub mod model {
                 crate::model_catalog::merge_model_rows(&curated_rows, &live)
             }
             Err(e) => {
-                eprintln!("  fetch failed: {}", crate::sanitize::strip_control(&format!("{e:?}")));
+                eprintln!(
+                    "  fetch failed: {}",
+                    crate::sanitize::strip_control(&format!("{e:?}"))
+                );
                 if !curated_rows.is_empty() {
                     println!("  falling back to {} cataloged models", curated_rows.len());
                 }
@@ -4161,8 +4164,11 @@ pub mod setup_providers {
         Some(answer)
     }
 
-    /// Shell out to check a `detect_cmd`; exit 0 = present. The command
-    /// comes from provider metadata, not user input.
+    /// Evaluate a `detect_cmd` without a shell: `A || B` (any hold) and
+    /// `A && B` (all hold), where an atom is a `command -v <name>` PATH
+    /// lookup, a `test -x <path>` check, or a direct argv command run with
+    /// the shared deadline. The command comes from provider metadata, not
+    /// user input; avoiding `sh -c` keeps it working on Windows too.
     ///
     /// Bounded by `DETECT_TIMEOUT`: a probe that hangs must not stall
     /// `doctor` or the wizard. A `python3 -m pip --version` once took ~9.5s
@@ -4171,9 +4177,32 @@ pub mod setup_providers {
     const DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub(crate) fn detect_binary(detect_cmd: &str) -> bool {
-        let mut child = match std::process::Command::new("sh")
-            .arg("-c")
-            .arg(detect_cmd)
+        detect_cmd
+            .trim()
+            .split("&&")
+            .all(|part| part.split("||").any(|alt| probe_atom(alt.trim())))
+    }
+
+    fn probe_atom(atom: &str) -> bool {
+        if atom.is_empty() {
+            return false;
+        }
+        if let Some(rest) = atom.strip_prefix("command -v ") {
+            let bin = rest.trim().trim_matches('"').trim_matches('\'');
+            return detect_binary_name(bin);
+        }
+        if let Some(rest) = atom.strip_prefix("test -x ") {
+            let raw = rest.trim().trim_matches('"').trim_matches('\'');
+            return executable_file(&expand_home(raw));
+        }
+        let Some(argv) = split_argv(atom) else {
+            return false;
+        };
+        let Some((program, args)) = argv.split_first() else {
+            return false;
+        };
+        let mut child = match std::process::Command::new(program)
+            .args(args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -4195,6 +4224,98 @@ pub mod setup_providers {
                 }
                 Err(_) => return false,
             }
+        }
+    }
+
+    fn expand_home(raw: &str) -> String {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        raw.replace("${HOME}", &home).replace("$HOME", &home)
+    }
+
+    fn executable_file(path: &str) -> bool {
+        let p = std::path::Path::new(path);
+        let Ok(meta) = p.metadata() else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    fn split_argv(cmd: &str) -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut any = false;
+        for ch in cmd.chars() {
+            match quote {
+                Some(q) => {
+                    if ch == q {
+                        quote = None;
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                None => match ch {
+                    '\'' | '"' => {
+                        quote = Some(ch);
+                        any = true;
+                    }
+                    c if c.is_whitespace() => {
+                        if any || !cur.is_empty() {
+                            out.push(std::mem::take(&mut cur));
+                            any = false;
+                        }
+                    }
+                    c => {
+                        cur.push(c);
+                        any = true;
+                    }
+                },
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        if any || !cur.is_empty() {
+            out.push(cur);
+        }
+        Some(out)
+    }
+
+    fn run_install_cmd(install_cmd: &str) -> bool {
+        #[cfg(unix)]
+        {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(install_cmd)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", install_cmd])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = install_cmd;
+            false
         }
     }
 
@@ -4244,12 +4365,7 @@ pub mod setup_providers {
             return false;
         }
         println!("pantheon: running: {install_cmd}");
-        let ok = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(install_cmd)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = run_install_cmd(install_cmd);
         if ok && detect_binary(&local.detect_cmd) {
             println!("pantheon: {name} installed and detected");
             return true;
@@ -4698,6 +4814,32 @@ pub mod setup_providers {
             assert!(!detect_binary(
                 "command -v pantheon-definitely-not-a-binary-xyz"
             ));
+        }
+
+        #[test]
+        fn detect_binary_handles_test_x_and_direct_argv_without_shell() {
+            let dir = std::env::temp_dir().join(format!("pantheon-detect-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("probe-bin");
+            std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(detect_binary(&format!("test -x \"{}\"", exe.display())));
+            assert!(!detect_binary(&format!(
+                "test -x \"{}\"",
+                dir.join("missing").display()
+            )));
+            assert!(detect_binary(
+                "command -v sh || command -v definitely-missing-xyz"
+            ));
+            assert!(!detect_binary(
+                "command -v missing-a-xyz || command -v missing-b-xyz"
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

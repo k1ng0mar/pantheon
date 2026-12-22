@@ -902,9 +902,7 @@ pub mod checks {
                     if sec.backend == "command" {
                         if let Some(cmd) = sec.options.get("cmd") {
                             let bin = cmd.split_whitespace().next().unwrap_or("");
-                            if !bin.is_empty()
-                                && !detect_binary_name(bin, DETECT_TIMEOUT)
-                            {
+                            if !bin.is_empty() && !detect_binary_name(bin, DETECT_TIMEOUT) {
                                 findings.push(Finding::failed(
                                     "providers.media_binaries",
                                     Subsystem::Providers,
@@ -3203,7 +3201,10 @@ pub mod health {
         }) {
             return SubsystemStatus::Down;
         }
-        if findings.iter().any(|f| f.status == CheckStatus::Failed) {
+        if findings
+            .iter()
+            .any(|f| f.status == CheckStatus::Failed && !matches!(f.severity, Severity::Info))
+        {
             return SubsystemStatus::Review;
         }
         SubsystemStatus::Healthy
@@ -3406,6 +3407,22 @@ pub mod health {
             let v = serde_json::to_value(&resp).expect("serialize");
             assert_eq!(v["overall"], "unknown");
             assert_eq!(v["subsystems"][3]["status"], "unknown");
+        }
+
+        #[test]
+        fn failed_info_finding_does_not_mark_subsystem_review() {
+            let resp = build(&report_with(vec![Finding::failed(
+                "config.instruction_file",
+                Subsystem::Config,
+                Severity::Info,
+                "no AGENTS.md",
+                "context only",
+                "add one",
+            )]));
+            let v = serde_json::to_value(&resp).expect("serialize");
+            assert_eq!(v["overall"], "healthy");
+            assert_eq!(v["subsystems"][5]["status"], "healthy");
+            assert_eq!(v["issue_count"], 0);
         }
 
         #[test]
@@ -3694,10 +3711,8 @@ pub mod probe {
         #[test]
         fn detect_binary_name_treats_metacharacters_as_data() {
             assert!(detect_binary_name("sh", Duration::from_secs(5)));
-            let marker = std::env::temp_dir().join(format!(
-                "pantheon-doctor-inject-{}",
-                std::process::id()
-            ));
+            let marker =
+                std::env::temp_dir().join(format!("pantheon-doctor-inject-{}", std::process::id()));
             let _ = std::fs::remove_file(&marker);
             let hostile = format!("x; touch {}", marker.display());
             assert!(!detect_binary_name(&hostile, Duration::from_secs(5)));
@@ -3710,8 +3725,8 @@ pub mod probe {
         #[test]
         fn run_capture_does_not_wait_for_a_grandchild_holding_stderr() {
             let start = std::time::Instant::now();
-            let (ok, err) = run_capture("(sleep 5) & echo hi >&2", Duration::from_secs(5))
-                .expect("probe ran");
+            let (ok, err) =
+                run_capture("(sleep 5) & echo hi >&2", Duration::from_secs(5)).expect("probe ran");
             assert!(ok, "{err}");
             assert!(err.contains("hi"), "{err}");
             assert!(
