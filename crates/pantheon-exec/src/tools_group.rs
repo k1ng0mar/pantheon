@@ -259,20 +259,33 @@ fn is_real_dir(path: &std::path::Path) -> bool {
 /// A regular file with more than one link may be hardlinked to a file outside
 /// the workspace; git writes through the shared inode and modifies the outside
 /// file. Reject it just like a symlink.
-fn has_multiple_links(meta: &std::fs::Metadata) -> bool {
+fn has_multiple_links(path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         meta.nlink() > 1
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        meta.number_of_links().is_some_and(|n| n > 1)
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let _ = meta;
+        let Ok(file) = std::fs::File::open(path) else {
+            return true;
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return true;
+        }
+        info.nNumberOfLinks > 1
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = meta;
+        let _ = (path, meta);
         false
     }
 }
@@ -326,7 +339,7 @@ fn reject_symlinks_recursive(
                     format!("stat git metadata {}: {e}", path.display()),
                 )
             })?;
-            if ft.is_file() && has_multiple_links(&meta) {
+            if ft.is_file() && has_multiple_links(&path, &meta) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("git metadata hardlink {} is not allowed", path.display()),
@@ -399,7 +412,7 @@ fn validate_git_metadata_paths(
                     format!("git metadata symlink {} is not allowed", path.display()),
                 ));
             }
-            if meta.file_type().is_file() && has_multiple_links(&meta) {
+            if meta.file_type().is_file() && has_multiple_links(&path, &meta) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("git metadata hardlink {} is not allowed", path.display()),
