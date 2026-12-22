@@ -2986,7 +2986,10 @@ pub mod gate {
         }
         let tags = required;
         for tag in &tags {
-            if !eval_tag_ok(tag) {
+            // Cargo test targets are plain identifiers; `skill:<name>` tags
+            // route to SkillEvalRunner instead and are validated there.
+            let ok = eval_tag_ok(tag) || crate::skill_eval::skill_of_tag(tag).is_some();
+            if !ok {
                 return EvalVerdict::Reject(format!(
                     "proposal '{}' rejected: eval tag '{tag}' is not a safe test target name",
                     proposal.id
