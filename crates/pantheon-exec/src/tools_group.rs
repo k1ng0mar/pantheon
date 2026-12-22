@@ -4942,6 +4942,8 @@ pub mod gitundo {
                 "git clone --local: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            git(&clone, &["config", "user.name", "test"]);
+            git(&clone, &["config", "user.email", "test@example.com"]);
             let mut hardlinked = 0;
             let mut stack = vec![clone.join(".git/objects")];
             while let Some(dir) = stack.pop() {
