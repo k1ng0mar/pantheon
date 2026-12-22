@@ -2298,11 +2298,17 @@ fn package_runner_sensitive(command: &str, rest: &[&str], scan: &mut ShellWrites
                 index += 2;
                 continue;
             }
-            if let Some(value) = token.strip_prefix("--package=") {
+            if let Some(value) = token
+                .strip_prefix("--package=")
+                .or_else(|| token.strip_prefix("-p="))
+            {
                 if package_spec_is_sensitive(value) {
                     scan.sensitive = true;
                 }
-            } else if let Some(value) = token.strip_prefix("--call=") {
+            } else if let Some(value) = token
+                .strip_prefix("--call=")
+                .or_else(|| token.strip_prefix("-c="))
+            {
                 scan_command(value, scan, depth + 1);
             }
             index += if runner_option_takes_value(token) {
