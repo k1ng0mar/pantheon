@@ -148,13 +148,48 @@ impl Sandbox {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-skill-eval-{name}-{}-{nanos}",
-            std::process::id()
-        ));
+        // Private 0700 dir created with create_new (DirBuilder::create fails on
+        // an existing path), so a pre-planted dir/symlink in shared /tmp is
+        // never reused.
+        let mut dir = None;
+        let mut last_err = None;
+        for attempt in 0..8u32 {
+            let candidate = std::env::temp_dir().join(format!(
+                "pantheon-skill-eval-{name}-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            #[allow(unused_mut)]
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                b.mode(0o700);
+            }
+            match b.create(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(format!("create skill eval sandbox: {e}")),
+            }
+        }
+        let dir = dir.ok_or_else(|| {
+            format!(
+                "create skill eval sandbox: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no unique name".to_string())
+            )
+        })?;
         let dest = dir.join("skills").join(name);
-        copy_tree(&data_dir.join("skills").join(name), &dest)
-            .map_err(|e| format!("seed {name}: {e}"))?;
+        if let Err(e) = copy_tree(&data_dir.join("skills").join(name), &dest) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("seed {name}: {e}"));
+        }
         Ok(Self { dir })
     }
 
@@ -241,14 +276,26 @@ impl<'a> SkillEvalRunner<'a> {
             Ok(c) => c,
             Err(e) => return Rollout::Failed(format!("spawn {}: {e}", self.bin)),
         };
+        // Drain stdout on a reader thread from spawn: a rollout answer larger
+        // than the pipe buffer (~64 KiB) would otherwise block the child in
+        // write while we poll `try_wait`, and the deadline would misreport a
+        // valid answer as a timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(mut out) = child.stdout.take() {
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                let _ = out.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
         let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let out = child
-                        .wait_with_output()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                        .unwrap_or_default();
+                    let _ = child.wait();
+                    let out = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+                    let out = String::from_utf8_lossy(&out).to_string();
                     return if status.success() {
                         Rollout::Output(out)
                     } else {
@@ -266,7 +313,11 @@ impl<'a> SkillEvalRunner<'a> {
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => return Rollout::Failed(format!("wait on agent: {e}")),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Rollout::Failed(format!("wait on agent: {e}"));
+                }
             }
         }
     }

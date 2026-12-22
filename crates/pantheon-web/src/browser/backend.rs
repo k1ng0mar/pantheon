@@ -52,3 +52,68 @@ pub trait BrowserBackend: Send + Sync {
     /// gone, and callers treat failures as non-fatal.
     fn stop_daemon(&self, session: &str) -> Result<(), BrowserError>;
 }
+
+/// Canonical commands that can navigate the page (directly, via a redirect,
+/// or through page JavaScript/event handlers). Backends re-check the final URL
+/// after these commands so a redirect cannot land on a blocked host.
+pub(crate) fn may_navigate(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "navigate"
+            | "back"
+            | "forward"
+            | "reload"
+            | "click"
+            | "click-ref"
+            | "hover-ref"
+            | "fill-ref"
+            | "type"
+            | "press"
+            | "eval"
+            | "extract"
+            | "page-source"
+            | "wait-for"
+            | "act"
+            | "act-instruction"
+    )
+}
+
+/// Chromium's internal error page after a failed navigation. It is not a
+/// readable remote document, so error paths may keep the original navigation
+/// error instead of turning it into a blocked-URL error.
+pub(crate) fn is_browser_error_page(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("chrome-error://") || lower.starts_with("about:neterror")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_capable_commands_are_guarded() {
+        for cmd in [
+            "navigate",
+            "back",
+            "forward",
+            "reload",
+            "click",
+            "click-ref",
+            "press",
+            "eval",
+            "wait-for",
+        ] {
+            assert!(may_navigate(cmd), "{cmd} must be post-checked");
+        }
+        assert!(!may_navigate("snapshot"));
+        assert!(!may_navigate("screenshot"));
+        assert!(!may_navigate("viewport"));
+    }
+
+    #[test]
+    fn browser_error_pages_are_recognized() {
+        assert!(is_browser_error_page("chrome-error://chromewebdata/"));
+        assert!(is_browser_error_page("about:neterror?e=dnsNotFound"));
+        assert!(!is_browser_error_page("http://169.254.169.254/"));
+    }
+}

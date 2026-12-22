@@ -76,21 +76,43 @@ impl SessionManager {
     /// sessions idle longer than the timeout. Daemon stops are
     /// best-effort: failures are logged to stderr and the entry is kept
     /// so a later touch retries. Never panics, never propagates.
+    ///
+    /// The map lock is never held across `stop_daemon`: a slow stop (the
+    /// subprocess backend can wait up to its 120 s timeout) must not block
+    /// every other browser tool call.
     pub fn touch(&self, session: &str, backend: &dyn BrowserBackend) {
-        let mut map = self.last_use.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        map.insert(session.to_string(), now);
-        let idle: Vec<String> = map
-            .iter()
-            .filter(|(name, last)| {
-                name.as_str() != session && now.duration_since(**last) > self.idle_timeout
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
+        let mut idle: Vec<String> = Vec::new();
+        {
+            let mut map = self.last_use.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(session.to_string(), now);
+            for (name, last) in map.iter() {
+                if name.as_str() != session && now.duration_since(*last) > self.idle_timeout {
+                    idle.push(name.clone());
+                }
+            }
+        }
         for name in idle {
+            // Re-check under the lock right before stopping: a concurrent
+            // touch may have refreshed this session since we collected it.
+            {
+                let map = self.last_use.lock().unwrap_or_else(|e| e.into_inner());
+                match map.get(&name) {
+                    Some(last) if now.duration_since(*last) > self.idle_timeout => {}
+                    _ => continue,
+                }
+            }
             match backend.stop_daemon(&name) {
                 Ok(()) => {
-                    map.remove(&name);
+                    let mut map = self.last_use.lock().unwrap_or_else(|e| e.into_inner());
+                    // Keep the entry if the session was touched again while
+                    // its daemon was stopping.
+                    if map
+                        .get(&name)
+                        .is_some_and(|last| now.duration_since(*last) > self.idle_timeout)
+                    {
+                        map.remove(&name);
+                    }
                 }
                 Err(e) => {
                     // Best-effort: keep the entry so the next touch

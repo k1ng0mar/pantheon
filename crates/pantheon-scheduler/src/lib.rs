@@ -576,12 +576,9 @@ pub fn save_jobs(data_dir: &Path, jobs: &[ScheduledJob]) -> Result<(), String> {
     let path = job_store_path(data_dir);
     let text =
         serde_json::to_string_pretty(jobs).map_err(|e| format!("cannot serialize jobs: {e}"))?;
-    // Crash-safe landing: a crash mid-write leaves the previous intact
-    // file rather than a torn one. The pid suffix keeps a crashed
-    // writer's temp file from colliding with the next writer's.
-    let tmp = data_dir.join(format!("schedule.json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+    // Crash-safe landing: unique temp + fsync + rename, so a crash mid-write
+    // leaves the previous intact file rather than a torn or zero-length one.
+    write_json_atomic(&path, text.as_bytes())
 }
 
 /// Load the job store, apply `f` to it, and save the result, holding the
@@ -621,9 +618,7 @@ pub fn update_jobs<T>(
     let out = f(&mut jobs)?;
     let text =
         serde_json::to_string_pretty(&jobs).map_err(|e| format!("cannot serialize jobs: {e}"))?;
-    let tmp = data_dir.join(format!("schedule.json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    write_json_atomic(&path, text.as_bytes())?;
     Ok(out)
 }
 
