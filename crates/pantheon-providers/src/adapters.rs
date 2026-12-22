@@ -2297,6 +2297,64 @@ pub mod gemini {
             .cloned()
             .unwrap_or_default();
 
+        // Validate the full batch before emitting anything: a malformed
+        // later part must not leave earlier ToolCall events already streamed.
+        let mut prepared: Vec<(String, String, String)> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for part in &parts {
+            let Some(fc) = part.get("functionCall") else {
+                continue;
+            };
+            let name = fc
+                .get("name")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                return Err(perr(
+                    "PROVIDER_PARSE",
+                    "gemini functionCall missing name".into(),
+                    false,
+                ));
+            }
+            let args = match fc.get("args") {
+                None | Some(serde_json::Value::Null) => "{}".to_string(),
+                Some(a @ serde_json::Value::Object(_)) => a.to_string(),
+                Some(_) => {
+                    return Err(perr(
+                        "PROVIDER_PARSE",
+                        format!("gemini functionCall '{name}' args must be an object"),
+                        false,
+                    ));
+                }
+            };
+            if serde_json::from_str::<serde_json::Value>(&args).is_err() {
+                return Err(perr(
+                    "PROVIDER_PARSE",
+                    format!("gemini functionCall '{name}' has invalid args"),
+                    false,
+                ));
+            }
+            let id = match fc.get("id").and_then(|x| x.as_str()).map(str::trim) {
+                Some(id) if !id.is_empty() => {
+                    if !seen_ids.insert(id.to_string()) {
+                        return Err(perr(
+                            "PROVIDER_PARSE",
+                            format!("gemini functionCall duplicate id '{id}'"),
+                            false,
+                        ));
+                    }
+                    id.to_string()
+                }
+                _ => {
+                    let id = format!("gemini_call_{}", prepared.len());
+                    seen_ids.insert(id.clone());
+                    id
+                }
+            };
+            prepared.push((id, name.to_string(), args));
+        }
+        let mut prepared = prepared.into_iter();
         let mut text = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
         for part in &parts {
@@ -2308,28 +2366,17 @@ pub mod gemini {
                     });
                 }
             }
-            if let Some(fc) = part.get("functionCall") {
-                let name = fc
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if name.is_empty() {
-                    return Err(perr(
+            if part.get("functionCall").is_some() {
+                // Pre-validated above; ids are non-empty and unique.
+                let (id, name, args) = prepared.next().ok_or_else(|| {
+                    perr(
                         "PROVIDER_PARSE",
-                        "gemini functionCall missing name".into(),
+                        "gemini functionCall count changed during parse".into(),
                         false,
-                    ));
-                }
-                // Gemini returns a JSON object for args; the canonical tool
-                // call carries a JSON *string*, so serialize rather than
-                // stringify the Value (which would double-encode quotes).
-                let args = fc
-                    .get("args")
-                    .map(|a| a.to_string())
-                    .unwrap_or_else(|| "{}".to_string());
+                    )
+                })?;
                 sink.emit(ModelEvent::ToolCall {
-                    id: String::new(),
+                    id,
                     name: name.clone(),
                     arguments: args.clone(),
                 });
@@ -2500,10 +2547,17 @@ pub mod gemini {
                             false,
                         ));
                     }
-                    let args = fc
-                        .get("args")
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|| "{}".to_string());
+                    let args = match fc.get("args") {
+                        None | Some(serde_json::Value::Null) => "{}".to_string(),
+                        Some(a @ serde_json::Value::Object(_)) => a.to_string(),
+                        Some(_) => {
+                            return Err(perr(
+                                "PROVIDER_PARSE",
+                                format!("gemini functionCall '{name}' args must be an object"),
+                                false,
+                            ));
+                        }
+                    };
                     // Gemini can resend the same call across chunks; keep the
                     // last shape per (name, args) pair only.
                     if !self.calls.iter().any(|(n, a)| n == &name && a == &args) {
@@ -2530,9 +2584,9 @@ pub mod gemini {
                 });
             }
             let mut calls = Vec::with_capacity(self.calls.len());
-            for (name, args) in self.calls {
+            for (i, (name, args)) in self.calls.into_iter().enumerate() {
                 sink.emit(ModelEvent::ToolCall {
-                    id: String::new(),
+                    id: format!("gemini_call_{i}"),
                     name: name.clone(),
                     arguments: args.clone(),
                 });

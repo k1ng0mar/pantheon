@@ -312,7 +312,9 @@ pub fn models() -> Vec<&'static ModelMeta> {
 /// instead of guessing.
 pub fn canonical_provider_id(id: &str) -> String {
     let t = id.trim();
-    if t.len() > "custom:".len() && t[.."custom:".len()].eq_ignore_ascii_case("custom:") {
+    if t.get(.."custom:".len())
+        .is_some_and(|p| p.eq_ignore_ascii_case("custom:"))
+    {
         return t["custom:".len()..].trim().to_string();
     }
     if t.eq_ignore_ascii_case("custom") {
@@ -690,6 +692,12 @@ pub fn credential_for(
         if !p.oauth_apps.is_empty() {
             if let Some(b) = broker {
                 for app in &p.oauth_apps {
+                    // A provider may only use a token it issued itself as its
+                    // own API key. A GitHub/Google/... token sent to another
+                    // provider's endpoint is a cross-provider credential leak.
+                    if !app.eq_ignore_ascii_case(provider_id) {
+                        continue;
+                    }
                     if let Ok(token) =
                         pantheon_secrets::oauth::OAuthStore::new(b).ensure_valid_token(app)
                     {

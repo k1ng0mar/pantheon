@@ -36,8 +36,12 @@ bundled/edited in the plugin dir, not looked up from $HOME.
 import json
 import os
 import sys
-import fcntl
 import time
+
+try:
+    import fcntl
+except ImportError:  # Windows: no flock; the relay file is still 0600
+    fcntl = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -65,7 +69,8 @@ def _stash_warn(session_id, message):
     except OSError:
         return
     try:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             try:
                 entries = json.load(fh)
@@ -80,7 +85,8 @@ def _stash_warn(session_id, message):
             fh.truncate()
             json.dump(entries, fh)
         finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fh, fcntl.LOCK_UN)
             fh.close()
     except Exception:
         pass

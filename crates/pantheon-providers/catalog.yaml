@@ -135,9 +135,8 @@ providers:
     api_mode: openai
     base_env: PANTHEON_BASE_BEDROCK
     key_env: AWS_BEARER_TOKEN_BEDROCK
-    sigv4: true
     prominent: true
-    tag: Region template - SigV4 auth via AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY; model ids are inference-profile ids (us.anthropic.claude-sonnet-4-6, global.openai.gpt-5.6-terra)
+    tag: Region template - Bearer token auth via AWS_BEARER_TOKEN_BEDROCK; model ids are inference-profile ids (us.anthropic.claude-sonnet-4-6, global.openai.gpt-5.6-terra)
     models: []
 
   - id: azure
@@ -152,7 +151,7 @@ providers:
     key_header: api-key
     allowed_params: [model, messages, tools, max_tokens, temperature, top_p, stream, stream_options, tool_choice, response_format, reasoning_effort]
     prominent: true
-    tag: Resource template - set PANTHEON_BASE_AZURE; model id is the deployment name
+    tag: Resource template - set PANTHEON_AZURE_RESOURCE; model id is the deployment name
     models: []
 
   - id: huggingface
@@ -250,14 +249,6 @@ providers:
         reasoning: true
         streaming: true
         cost: { input_per_mtok_usd: 0.27, output_per_mtok_usd: 1.10 }
-      - model: deepseek-flash
-        context_limit: 1000000
-        max_output_tokens: 384000
-        tools: true
-        vision: true
-        reasoning: true
-        streaming: true
-        cost: { input_per_mtok_usd: 0.15, output_per_mtok_usd: 0.60 }
 
   - id: mistral
     reserved: true
@@ -509,7 +500,6 @@ providers:
     api_mode: openai
     base_env: PANTHEON_BASE_NOUS
     key_env: NOUS_API_KEY
-    oauth_apps: [github, google, notion, spotify]
     prominent: true
     recommended: true
     tag: Nous Portal API key (NOUS_API_KEY); evaluation tier available
@@ -517,8 +507,16 @@ providers:
       # Official Hermes 4 ids from Nous's own Portal docs
       # (hermes-agent.nousresearch.com/docs/integrations/nous-portal).
       - model: Hermes-4-70B
+        context_limit: 131072
+        max_output_tokens: 16384
+        tools: true
+        streaming: true
         reasoning: true
       - model: Hermes-4-405B
+        context_limit: 131072
+        max_output_tokens: 16384
+        tools: true
+        streaming: true
         reasoning: true
 
   - id: tokenrouter

@@ -422,7 +422,20 @@ impl Supervisor {
             std::process::id(),
             new_run_id()
         ));
-        std::fs::create_dir_all(&state_dir).map_err(|e| rerr("RT_MKDIR", e.to_string()))?;
+        // Owner-only directory under the shared temp dir: create it fresh
+        // with mode 0700 rather than inheriting the umask.
+        {
+            #[allow(unused_mut)]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&state_dir)
+                .map_err(|e| rerr("RT_MKDIR", e.to_string()))?;
+        }
         let ephemeral_state = Some(TempStateDir(state_dir.clone()));
         Ok(Self::from_stores(
             data_dir,
@@ -478,7 +491,7 @@ impl Supervisor {
             .filter(|v| !v.is_empty());
         match self.ledger().settle_expired_runs_except(own_run.as_deref()) {
             Ok(settled) if !settled.is_empty() => {
-                eprintln!(
+                log_warn!(
                     "startup recovery: parked {} crash-orphaned run(s) awaiting operator input: {}",
                     settled.len(),
                     settled.join(", ")
@@ -488,7 +501,7 @@ impl Supervisor {
                     .filter(|id| self.ledger().auto_suspended(id).unwrap_or(false))
                     .collect();
                 if !suspended.is_empty() {
-                    eprintln!(
+                    log_warn!(
                         "startup recovery: auto-suspended after repeated restarts: {}",
                         suspended
                             .iter()
@@ -499,7 +512,7 @@ impl Supervisor {
                 }
             }
             Err(e) => {
-                eprintln!("startup recovery: settle_expired_runs failed: {e}");
+                log_warn!("startup recovery: settle_expired_runs failed: {e}");
             }
             _ => {}
         }
@@ -509,7 +522,7 @@ impl Supervisor {
         let interrupted =
             crate::swarm_persist::reconcile_interrupted_manifests(&self.inner.data_dir);
         if !interrupted.is_empty() {
-            eprintln!(
+            log_warn!(
                 "startup recovery: {} interrupted swarm(s): {}",
                 interrupted.len(),
                 interrupted.join(", ")
@@ -519,13 +532,13 @@ impl Supervisor {
         // so a restarted tree cannot re-spend its full budget.
         match self.restore_delegate_budgets() {
             Ok(restored) if !restored.is_empty() => {
-                eprintln!(
+                log_warn!(
                     "startup recovery: restored {} delegation budget(s)",
                     restored.len()
                 );
             }
             Err(e) => {
-                eprintln!("startup recovery: restore_delegate_budgets failed: {e}");
+                log_warn!("startup recovery: restore_delegate_budgets failed: {e}");
             }
             _ => {}
         }
@@ -2263,6 +2276,11 @@ impl Supervisor {
         // The turn's events run from its user message up to (excluding)
         // the next turn's user message; the last turn owns the tail.
         let cut = user_at.get(n).copied().unwrap_or(entries.len());
+        let source_title = self
+            .ledger_title(src)
+            .ok()
+            .flatten()
+            .filter(|t| !t.is_empty());
         let new_id = new_run_id();
         self.start_run(&new_id)?;
         // Record lineage: this run was forked from `src`. Written once,
@@ -2289,6 +2307,9 @@ impl Supervisor {
                     | Event::ApprovalGranted { .. }
                     | Event::ApprovalDenied { .. }
                     | Event::ApprovalEdited { .. }
+                    // Only the fork's own title event is emitted below; a
+                    // copied source title would duplicate SessionTitled.
+                    | Event::SessionTitled { .. }
             ) {
                 continue;
             }
@@ -2309,12 +2330,7 @@ impl Supervisor {
         for msg in &queued {
             self.ledger().set_queued_message(&new_id, Some(msg))?;
         }
-        if let Some(title) = self
-            .ledger_title(&new_id)
-            .ok()
-            .flatten()
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(title) = source_title {
             self.emit(Event::SessionTitled {
                 run_id: new_id.clone(),
                 title: pantheon_api::model::bound_title(

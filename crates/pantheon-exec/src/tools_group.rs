@@ -1,3 +1,701 @@
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+/// Wall-clock bound for host-side git invocations.
+const HOST_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Run a command with piped output, a wall-clock bound, and a kill on timeout.
+fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Output> {
+    use std::io::Read;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {timeout:?}"),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Filter drivers configured in the repository (or inherited config), so
+/// host git can neutralize every one of them before touching the worktree.
+/// A repo-controlled `.gitattributes` can select any driver by name; the
+/// driver itself lives in `.git/config`, so enumerating the config and
+/// overriding each driver's clean/smudge/process commands is what stops a
+/// planted filter from executing outside the sandbox.
+fn configured_filter_drivers(repo: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo)
+        .args(["config", "--name-only", "--get-regexp", "^filter\\."])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    scrub_git_env(&mut cmd);
+    let out = output_with_timeout(cmd, Duration::from_secs(5))?;
+    if !out.status.success() {
+        if out.status.code() == Some(1) && out.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(std::io::Error::other(format!(
+            "git config: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let mut drivers: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(rest) = line
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("filter."))
+            .map(|_| &line[7..])
+        else {
+            continue;
+        };
+        let Some((driver, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if !driver.is_empty() && !drivers.iter().any(|d| d == driver) {
+            drivers.push(driver.to_string());
+        }
+    }
+    Ok(drivers)
+}
+
+/// Remove ambient git environment variables that could redirect a host git
+/// call to a different repository, work tree, index, object store or config.
+fn scrub_git_env(cmd: &mut Command) {
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(name);
+    }
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Build a host `git` command that cannot execute repo-controlled hooks,
+/// fsmonitor, pager, ssh, credential helpers, filters or gpg. The model can
+/// write `.git/config` and `.git/hooks` inside the workspace, and these tools
+/// run outside the shell sandbox, so every host git call pins these settings
+/// on the command line.
+fn host_git_command(
+    repo: &std::path::Path,
+    args: &[&str],
+    work_tree: Option<&std::path::Path>,
+) -> std::io::Result<Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+        "-c",
+        "gpg.program=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    for driver in configured_filter_drivers(repo)? {
+        cmd.arg("-c")
+            .arg(format!("filter.{driver}.clean="))
+            .arg("-c")
+            .arg(format!("filter.{driver}.smudge="))
+            .arg("-c")
+            .arg(format!("filter.{driver}.process="))
+            .arg("-c")
+            .arg(format!("filter.{driver}.required=false"));
+    }
+    cmd.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_ASKPASS", "false")
+        .env("SSH_ASKPASS", "false");
+    scrub_git_env(&mut cmd);
+    if let Some(work_tree) = work_tree {
+        cmd.env("GIT_WORK_TREE", work_tree);
+    }
+    output_with_timeout(cmd, HOST_GIT_TIMEOUT)
+}
+
+fn host_git(repo: &std::path::Path, args: &[&str]) -> std::io::Result<Output> {
+    host_git_command(repo, args, None)
+}
+
+/// Resolve the `.git` gitfile target, if `repo/.git` is a file or symlink.
+fn gitfile_target(repo: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dotgit = repo.join(".git");
+    let meta = std::fs::symlink_metadata(&dotgit).ok()?;
+    if meta.file_type().is_symlink() {
+        return std::fs::canonicalize(&dotgit).ok();
+    }
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dotgit).ok()?;
+    let rest = text.trim().strip_prefix("gitdir:")?.trim();
+    let target = std::path::PathBuf::from(rest);
+    Some(if target.is_absolute() {
+        target
+    } else {
+        repo.join(target)
+    })
+}
+
+fn path_within(parent: &std::path::Path, child: &std::path::Path) -> bool {
+    child == parent || child.starts_with(parent)
+}
+
+fn resolve_git_path(base: &std::path::Path, raw: &str) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        p
+    } else {
+        base.join(p)
+    }
+}
+
+/// Read `core.worktree` from a gitdir's own config files. Relative values are
+/// resolved against the gitdir, matching git's interpretation.
+fn gitdir_core_worktree(gitdir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut value = None;
+    for name in ["config", "config.worktree"] {
+        let Ok(text) = std::fs::read_to_string(gitdir.join(name)) else {
+            continue;
+        };
+        let mut in_core = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_core = line.eq_ignore_ascii_case("[core]");
+                continue;
+            }
+            if !in_core {
+                continue;
+            }
+            let Some((key, raw)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("worktree") {
+                let raw = raw.trim().trim_matches('"');
+                if !raw.is_empty() {
+                    value = Some(resolve_git_path(gitdir, raw));
+                }
+            }
+        }
+    }
+    value
+}
+
+fn is_regular_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+/// A regular file with more than one link may be hardlinked to a file outside
+/// the workspace; git writes through the shared inode and modifies the outside
+/// file. Reject it just like a symlink.
+fn has_multiple_links(path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        meta.nlink() > 1
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let _ = meta;
+        let Ok(file) = std::fs::File::open(path) else {
+            return true;
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return true;
+        }
+        info.nNumberOfLinks > 1
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        false
+    }
+}
+
+/// A real git common dir has the repository's HEAD, config, object store and
+/// refs. A worktree gitdir or a model-created directory with only a
+/// `commondir` file does not. Symlinked metadata is rejected here so a
+/// workspace-local fake repo cannot redirect writes to an outside repo.
+fn is_git_common_dir(dir: &std::path::Path) -> bool {
+    is_regular_file(&dir.join("HEAD"))
+        && is_regular_file(&dir.join("config"))
+        && is_real_dir(&dir.join("objects"))
+        && is_real_dir(&dir.join("refs"))
+}
+
+fn reject_symlinks_recursive(
+    root: &std::path::Path,
+    common: &std::path::Path,
+    reject_hardlinks: bool,
+) -> std::io::Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("read git metadata {}: {e}", dir.display()),
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("read git metadata {}: {e}", dir.display()),
+                )
+            })?;
+            let path = entry.path();
+            let ft = entry.file_type().map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("stat git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if ft.is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata symlink {} is not allowed", path.display()),
+                ));
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("stat git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if reject_hardlinks && ft.is_file() && has_multiple_links(&path, &meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata hardlink {} is not allowed", path.display()),
+                ));
+            }
+            let canon = std::fs::canonicalize(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("resolve git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if !path_within(common, &canon) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "git metadata {} resolves outside common dir {}",
+                        canon.display(),
+                        common.display()
+                    ),
+                ));
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate every git metadata path that host git may write or read as
+/// authority. All existing paths must be non-symlinks, non-hardlinks and
+/// resolve inside the real common dir; object/ref/log/worktree trees must not
+/// contain symlinked entries that redirect writes outside. Hardlinked loose
+/// objects and pack files are allowed: local clones share immutable objects
+/// with their source repo, and host git never rewrites existing objects.
+fn validate_git_metadata_paths(
+    gitdir: &std::path::Path,
+    common: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut bases = vec![common];
+    if gitdir != common {
+        bases.push(gitdir);
+    }
+    for base in bases {
+        for name in [
+            "objects",
+            "refs",
+            "logs",
+            "packed-refs",
+            "HEAD",
+            "index",
+            "config",
+            "config.worktree",
+            "hooks",
+            "commondir",
+            "gitdir",
+            "ORIG_HEAD",
+            "FETCH_HEAD",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "COMMIT_EDITMSG",
+            "worktrees",
+        ] {
+            let path = base.join(name);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata symlink {} is not allowed", path.display()),
+                ));
+            }
+            if meta.file_type().is_file() && has_multiple_links(&path, &meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata hardlink {} is not allowed", path.display()),
+                ));
+            }
+            let canon = std::fs::canonicalize(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("resolve git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if !path_within(common, &canon) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "git metadata {} resolves outside common dir {}",
+                        canon.display(),
+                        common.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let objects = common.join("objects");
+    if is_real_dir(&objects) {
+        reject_symlinks_recursive(&objects, common, false)?;
+    }
+    for name in ["refs", "logs", "worktrees"] {
+        let path = common.join(name);
+        if is_real_dir(&path) {
+            reject_symlinks_recursive(&path, common, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// A linked worktree's `.git` gitfile points at the main repository's
+/// `worktrees/<name>` gitdir, which lives outside the linked worktree. Accept
+/// that gitdir only when it is a direct child of the common dir's `worktrees`
+/// directory, points back at this worktree, and its `commondir` resolves to
+/// the common dir git reported.
+fn is_linked_worktree_gitdir(
+    toplevel: &std::path::Path,
+    gitdir: &std::path::Path,
+    common: &std::path::Path,
+) -> bool {
+    if !is_git_common_dir(common) {
+        return false;
+    }
+    let worktrees = common.join("worktrees");
+    let Ok(worktrees_canon) = std::fs::canonicalize(&worktrees) else {
+        return false;
+    };
+    if gitdir.parent() != Some(worktrees_canon.as_path()) {
+        return false;
+    }
+    if !is_regular_file(&gitdir.join("HEAD"))
+        || !is_regular_file(&gitdir.join("gitdir"))
+        || !is_regular_file(&gitdir.join("commondir"))
+    {
+        return false;
+    }
+    let dotgit = toplevel.join(".git");
+    let Some(target) = gitfile_target(toplevel) else {
+        return false;
+    };
+    let Ok(target_canon) = std::fs::canonicalize(&target) else {
+        return false;
+    };
+    if target_canon != gitdir {
+        return false;
+    }
+    let Ok(back_raw) = std::fs::read_to_string(gitdir.join("gitdir")) else {
+        return false;
+    };
+    let back = resolve_git_path(gitdir, &back_raw);
+    let (Ok(back_canon), Ok(dotgit_canon)) =
+        (std::fs::canonicalize(&back), std::fs::canonicalize(&dotgit))
+    else {
+        return false;
+    };
+    if back_canon != dotgit_canon {
+        return false;
+    }
+    let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) else {
+        return false;
+    };
+    let common_path = resolve_git_path(gitdir, &common_raw);
+    let Ok(common_canon) = std::fs::canonicalize(&common_path) else {
+        return false;
+    };
+    common_canon == common
+}
+
+/// A submodule's gitdir lives under the parent repository's `.git/modules`
+/// and records `core.worktree` pointing back at the submodule checkout. Accept
+/// it only when it is a real git dir and that worktree resolves to this
+/// repository's toplevel.
+fn is_submodule_gitdir(
+    toplevel: &std::path::Path,
+    gitdir: &std::path::Path,
+    common: &std::path::Path,
+) -> bool {
+    if gitdir != common || !is_git_common_dir(gitdir) {
+        return false;
+    }
+    let Some(target) = gitfile_target(toplevel) else {
+        return false;
+    };
+    let Ok(target_canon) = std::fs::canonicalize(&target) else {
+        return false;
+    };
+    if target_canon != gitdir {
+        return false;
+    }
+    let Some(worktree) = gitdir_core_worktree(gitdir) else {
+        return false;
+    };
+    std::fs::canonicalize(worktree).is_ok_and(|cw| cw == toplevel)
+}
+
+/// Validate that `repo` resolves to a git repository whose working tree is
+/// confined to `workspace_root`. The toplevel may be the workspace, inside it,
+/// or an ancestor containing it (a subdirectory session); the gitdir/common
+/// dir may live outside only for a validated linked-worktree or submodule
+/// gitdir. Outside `.git` gitfile targets and `core.worktree` escapes are
+/// rejected. Returns the canonical toplevel.
+fn discover_git_confined(
+    repo: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let root = std::fs::canonicalize(workspace_root).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("workspace root {}: {e}", workspace_root.display()),
+        )
+    })?;
+    let repo_canon = std::fs::canonicalize(repo)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("repo dir {}: {e}", repo.display())))?;
+    let repo_inside = path_within(&root, &repo_canon);
+    let repo_ancestor = path_within(&repo_canon, &root);
+    if !repo_inside && !repo_ancestor {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "repository {} is outside workspace {}",
+                repo.display(),
+                workspace_root.display()
+            ),
+        ));
+    }
+    let out = host_git(
+        &repo_canon,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "not a git repository: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let (Some(toplevel), Some(gitdir), Some(common)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "git rev-parse did not report toplevel, gitdir and common dir",
+        ));
+    };
+    let resolve = |raw: &str| resolve_git_path(&repo_canon, raw);
+    let toplevel = std::fs::canonicalize(resolve(toplevel)).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("git toplevel {}: {e}", toplevel.trim()))
+    })?;
+    let gitdir = std::fs::canonicalize(resolve(gitdir))
+        .map_err(|e| std::io::Error::new(e.kind(), format!("git dir {}: {e}", gitdir.trim())))?;
+    let common = std::fs::canonicalize(resolve(common)).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("git common dir {}: {e}", common.trim()))
+    })?;
+    if !path_within(&toplevel, &repo_canon) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "repository {} is not inside git toplevel {}",
+                repo_canon.display(),
+                toplevel.display()
+            ),
+        ));
+    }
+    if !path_within(&root, &toplevel) && !path_within(&toplevel, &root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "git toplevel {} is outside workspace {}",
+                toplevel.display(),
+                root.display()
+            ),
+        ));
+    }
+    if !repo_inside && toplevel != repo_canon {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "repository {} is not the git toplevel {}",
+                repo_canon.display(),
+                toplevel.display()
+            ),
+        ));
+    }
+    let gitdir_inside = path_within(&root, &gitdir);
+    let common_inside = path_within(&root, &common);
+    if !gitdir_inside || !common_inside {
+        let repo_gitfile_outside = gitfile_target(&repo_canon)
+            .and_then(|t| std::fs::canonicalize(t).ok())
+            .is_some_and(|t| !path_within(&root, &t));
+        let subdir_repo = !repo_gitfile_outside
+            && path_within(&toplevel, &root)
+            && path_within(&toplevel, &gitdir)
+            && path_within(&toplevel, &common);
+        let linked = is_linked_worktree_gitdir(&toplevel, &gitdir, &common);
+        let submodule = is_submodule_gitdir(&toplevel, &gitdir, &common);
+        if !subdir_repo && !linked && !submodule {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "git dir {} or common dir {} is outside workspace {} and is not a linked-worktree or submodule gitdir",
+                    gitdir.display(),
+                    common.display(),
+                    root.display()
+                ),
+            ));
+        }
+    }
+    validate_git_metadata_paths(&gitdir, &common)?;
+    if let Some(worktree) = gitdir_core_worktree(&gitdir) {
+        let worktree = std::fs::canonicalize(&worktree).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("core.worktree {}: {e}", worktree.display()),
+            )
+        })?;
+        if !path_within(&root, &worktree) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "core.worktree {} is outside workspace {}",
+                    worktree.display(),
+                    root.display()
+                ),
+            ));
+        }
+    }
+    Ok(toplevel)
+}
+
+/// Run host git after validating the repository stays inside
+/// `workspace_root` (when one is configured). The resolved toplevel is pinned
+/// as `GIT_WORK_TREE` so a repo `core.worktree` cannot redirect the command.
+fn host_git_confined(
+    repo: &std::path::Path,
+    args: &[&str],
+    workspace_root: Option<&std::path::Path>,
+) -> std::io::Result<Output> {
+    match workspace_root {
+        Some(root) => {
+            let toplevel = discover_git_confined(repo, root)?;
+            host_git_command(repo, args, Some(&toplevel))
+        }
+        None => host_git(repo, args),
+    }
+}
+
 pub mod cloudflare {
     //! Cloudflare command classification for `cf` CLI invocations.
     //!
@@ -401,20 +1099,17 @@ pub mod cloudflare {
         // - `cf cli search "<anything>"`: the whole query is free text.
         // - `cf help <topic>` / `cf complete <shell>`: the trailing word is a help
         //   topic or shell name, not an operation.
-        // Scoped to these shapes: matching any path word of search/help/complete would
-        // let `cf kv namespace delete search` - deleting a namespace named "search" -
-        // ride the read tier with no approval.
-        if refs
+        // Checked on the RAW tokens directly after `cf`: a value-taking global
+        // flag the classifier does not know (e.g. `--config help`) consumes the
+        // meta word, so `cf --config help dns records delete` must not read as
+        // Read. Only the literal first token can be a meta command.
+        let raw: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        if raw
             .first()
-            .map(|p| p.eq_ignore_ascii_case("help"))
-            .unwrap_or(false)
-            || refs
-                .first()
-                .map(|p| p.eq_ignore_ascii_case("complete"))
-                .unwrap_or(false)
-            || (refs.len() >= 2
-                && refs[0].eq_ignore_ascii_case("cli")
-                && refs[1].eq_ignore_ascii_case("search"))
+            .is_some_and(|p| p.eq_ignore_ascii_case("help") || p.eq_ignore_ascii_case("complete"))
+            || (raw.len() >= 2
+                && raw[0].eq_ignore_ascii_case("cli")
+                && raw[1].eq_ignore_ascii_case("search"))
         {
             return CfOp::Read;
         }
@@ -1082,9 +1777,38 @@ pub mod http {
         Ok(Fetched { status, body })
     }
 
+    /// Reserve a fresh private temp file (0600, O_EXCL) so a predictable
+    /// name or a planted symlink can never redirect curl's output.
+    fn private_temp_file(prefix: &str) -> Option<PathBuf> {
+        use std::io::Write;
+        let seq = CURL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "pantheon-{prefix}-{}-{nanos:x}-{seq}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).ok()?;
+        let _ = f.flush();
+        Some(path)
+    }
+
     /// Fallback GET via the `curl` CLI: argv-only (no shell), the URL as a
     /// single argv after `--`. Returns `None` when curl is not installed so
     /// the caller can report the original failure instead.
+    ///
+    /// Redirects are followed here, one hop at a time, with the same SSRF
+    /// guard as skill import (http(s) only, public host, no credentials);
+    /// curl itself never follows a redirect.
     fn curl_get(
         url: &str,
         timeout: Duration,
@@ -1092,72 +1816,97 @@ pub mod http {
         user_agent: &str,
     ) -> Option<Result<Fetched, GetError>> {
         let curl = find_curl()?;
-        let seq = CURL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tag = format!("pantheon-curl-{}-{seq}", std::process::id());
-        let dir = std::env::temp_dir();
-        let hdr_path = dir.join(format!("{tag}.hdr"));
-        let body_path = dir.join(format!("{tag}.body"));
-        let out = std::process::Command::new(&curl)
-            .args([
-                "-sS",
-                "-L",
-                // http(s) only, on the first request and every redirect:
-                // without this the fallback would follow a redirect to
-                // file:// or gopher:// (audit SEC-12).
-                "--proto",
-                "=http,https",
-                "--proto-redir",
-                "=http,https",
-                "--max-redirs",
-                "5",
-                "--max-time",
-                &timeout.as_secs().max(1).to_string(),
-                "--max-filesize",
-                &(max_bytes + 1).to_string(),
-                "-A",
-                user_agent,
-                "--dump-header",
-                hdr_path.to_str()?,
-                "--output",
-                body_path.to_str()?,
-                "--",
-                url,
-            ])
-            .output()
-            .ok();
-        // Always clean up the temp files, success or not.
-        let hdr = std::fs::read(&hdr_path).unwrap_or_default();
-        let _ = std::fs::remove_file(&hdr_path);
-        let body = std::fs::read(&body_path).unwrap_or_default();
-        let _ = std::fs::remove_file(&body_path);
-        let out = out?;
-        if out.status.code() == Some(63) {
-            // CURLE_FILESIZE_EXCEEDED: the cap tripped inside curl.
-            return Some(Err(GetError::TooLarge));
+        let mut current = url.to_string();
+        for _hop in 0..=5 {
+            if let Err(e) = crate::skills_group::skills::guard_import_url(&current) {
+                return Some(Err(GetError::Transport(fetch_error_message(
+                    &current, &e.cause,
+                ))));
+            }
+            let hdr_path = private_temp_file("curl-hdr")?;
+            let body_path = private_temp_file("curl-body")?;
+            let out = std::process::Command::new(&curl)
+                .args([
+                    "-sS",
+                    "--proto",
+                    "=http,https",
+                    "--max-time",
+                    &timeout.as_secs().max(1).to_string(),
+                    "--max-filesize",
+                    &(max_bytes + 1).to_string(),
+                    "-A",
+                    user_agent,
+                    "--dump-header",
+                    hdr_path.to_str()?,
+                    "--output",
+                    body_path.to_str()?,
+                    "--",
+                    &current,
+                ])
+                .output()
+                .ok();
+            // Always clean up the temp files, success or not.
+            let hdr = std::fs::read(&hdr_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&hdr_path);
+            let body = std::fs::read(&body_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&body_path);
+            let out = out?;
+            if out.status.code() == Some(63) {
+                // CURLE_FILESIZE_EXCEEDED: the cap tripped inside curl.
+                return Some(Err(GetError::TooLarge));
+            }
+            let status = parse_status(&hdr);
+            if let Some(code @ 300..=399) = status {
+                let location = header_value(&hdr, "location");
+                if let Some(loc) = location {
+                    current = crate::skills_group::skills::resolve_redirect(&current, &loc);
+                    continue;
+                }
+                return Some(Err(GetError::Status(code)));
+            }
+            return match (out.status.success(), status) {
+                (true, Some(code @ 200..=299)) => {
+                    if body.len() as u64 > max_bytes {
+                        Some(Err(GetError::TooLarge))
+                    } else {
+                        Some(Ok(Fetched { status: code, body }))
+                    }
+                }
+                (_, Some(code)) => Some(Err(GetError::Status(code))),
+                _ => {
+                    let detail = String::from_utf8_lossy(&out.stderr);
+                    let detail: String = detail
+                        .trim()
+                        .lines()
+                        .last()
+                        .unwrap_or("curl failed")
+                        .chars()
+                        .take(200)
+                        .collect();
+                    Some(Err(GetError::Transport(fetch_error_message(
+                        &current, &detail,
+                    ))))
+                }
+            };
         }
-        let status = parse_status(&hdr);
-        match (out.status.success(), status) {
-            (true, Some(code @ 200..=299)) => {
-                if body.len() as u64 > max_bytes {
-                    Some(Err(GetError::TooLarge))
-                } else {
-                    Some(Ok(Fetched { status: code, body }))
+        Some(Err(GetError::Transport(fetch_error_message(
+            url,
+            "too many redirects",
+        ))))
+    }
+
+    /// Last `Location:` header value from a `--dump-header` file.
+    fn header_value(hdr: &[u8], name: &str) -> Option<String> {
+        let text = String::from_utf8_lossy(hdr);
+        let mut found = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(name) {
+                    found = Some(v.trim().to_string());
                 }
             }
-            (_, Some(code)) => Some(Err(GetError::Status(code))),
-            _ => {
-                let detail = String::from_utf8_lossy(&out.stderr);
-                let detail: String = detail
-                    .trim()
-                    .lines()
-                    .last()
-                    .unwrap_or("curl failed")
-                    .chars()
-                    .take(200)
-                    .collect();
-                Some(Err(GetError::Transport(fetch_error_message(url, &detail))))
-            }
         }
+        found
     }
 
     static CURL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1950,15 +2699,11 @@ pub mod lsp {
             )),
             "python" => Some((
                 "python3".into(),
-                vec!["-m".into(), "python-lsp-server".into()],
+                vec!["-P".into(), "-m".into(), "pylsp".into()],
             )),
-            "typescript" | "javascript" => Some((
-                "node".into(),
-                vec![
-                    "node_modules/typescript-language-server/lib/cli.mjs".into(),
-                    "--stdio".into(),
-                ],
-            )),
+            "typescript" | "javascript" => {
+                Some(("typescript-language-server".into(), vec!["--stdio".into()]))
+            }
             "go" => Some((
                 "gopls".into(),
                 vec!["-rpc".into(), "-mode".into(), "stdio".into()],
@@ -3015,9 +3760,11 @@ pub mod gitundo {
     //! This complements `safewrite`: use it when a task touches many files
     //! and you want "undo everything since the last checkpoint" without
     //! replaying per-file operations.
+    use super::{host_git, host_git_confined};
     use pantheon_api::error::{Layer, PantheonError};
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
+    #[cfg(test)]
     use std::process::Command;
 
     /// Git undo ref namespace, isolated from user refs.
@@ -3060,6 +3807,11 @@ pub mod gitundo {
     pub struct GitUndo {
         state_dir: PathBuf,
         repo_dir: PathBuf,
+        workspace_root: Option<PathBuf>,
+        /// Workspace path relative to `repo_dir` when the workspace is a
+        /// subdirectory of the repository. Snapshots and restores are scoped
+        /// to this pathspec so files outside the workspace are never touched.
+        scope: Option<String>,
     }
 
     fn err(code: &str, cause: String, remediation: &str) -> PantheonError {
@@ -3079,7 +3831,59 @@ pub mod gitundo {
             Ok(Self {
                 state_dir: dir,
                 repo_dir,
+                workspace_root: None,
+                scope: None,
             })
+        }
+
+        /// Like [`Self::new`], but every host git call validates the
+        /// repository and its gitdir/common dir against `workspace_root`.
+        /// Linked-worktree and submodule gitdirs outside the workspace are
+        /// accepted only when they point back at this checkout; a subdirectory
+        /// workspace is scoped to its own pathspec inside the repository.
+        pub fn new_confined(
+            state_dir: PathBuf,
+            repo_dir: PathBuf,
+            workspace_root: PathBuf,
+        ) -> Result<Self, PantheonError> {
+            let toplevel =
+                super::discover_git_confined(&repo_dir, &workspace_root).map_err(|e| {
+                    err(
+                        "UNDO_CONFINE",
+                        format!("repository confinement check failed: {e}"),
+                        "use a git repository inside the workspace",
+                    )
+                })?;
+            let root_canon = std::fs::canonicalize(&workspace_root).map_err(|e| {
+                err(
+                    "UNDO_CONFINE",
+                    format!("workspace root {}: {e}", workspace_root.display()),
+                    "check the workspace path",
+                )
+            })?;
+            let scope = if root_canon != toplevel && root_canon.starts_with(&toplevel) {
+                root_canon
+                    .strip_prefix(&toplevel)
+                    .ok()
+                    .map(|rel| {
+                        rel.components()
+                            .filter_map(|c| match c {
+                                std::path::Component::Normal(s) => {
+                                    Some(s.to_string_lossy().to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let mut undo = Self::new(state_dir, toplevel)?;
+            undo.workspace_root = Some(workspace_root);
+            undo.scope = scope;
+            Ok(undo)
         }
 
         /// Take a snapshot of the current working tree.
@@ -3102,27 +3906,87 @@ pub mod gitundo {
             // Capture the current tree (tracked + untracked) into the index,
             // make a side commit, point the undo ref at it, then restore the
             // index so the working tree looks exactly as it did before.
-            let _ = self.git_raw("add", &["-A", "--", "."]);
-            let commit = self.git_raw(
-                "commit",
-                &[
-                    "--allow-empty",
-                    "-m",
-                    &format!("pantheon undo {label}"),
-                    "--quiet",
-                ],
-            );
-            if !commit.success {
-                return Err(err(
-                    "UNDO_COMMIT",
-                    format!("git commit failed: {}", commit.stderr),
-                    "inspect the repo state; the index may be empty or broken",
-                ));
-            }
-            let snap_sha = self.git("rev-parse", &["HEAD"])?;
+            let scope = self.scope.as_deref();
+            let add_args: Vec<&str> = match scope {
+                Some(s) => vec!["-A", "--", s],
+                None => vec!["-A", "--", "."],
+            };
+            let _ = self.git_raw("add", &add_args);
+            let message = format!("pantheon undo {label}");
+            let snap_sha = if let Some(s) = scope {
+                let no_changes = self
+                    .git_raw("diff", &["--cached", "--quiet", "--", s])
+                    .success;
+                if no_changes {
+                    // An empty or ignored-only workspace has no pathspec for
+                    // `git commit --only`; create an empty side commit with
+                    // the current HEAD tree instead, leaving the index alone.
+                    let tree = self.git("rev-parse", &["HEAD^{tree}"])?;
+                    self.git(
+                        "commit-tree",
+                        &[tree.as_str(), "-p", head_sha.as_str(), "-m", &message],
+                    )
+                    .map_err(|e| {
+                        err(
+                            "UNDO_COMMIT",
+                            format!("git commit-tree failed: {e}"),
+                            "inspect the repo state; the index may be empty or broken",
+                        )
+                    })?
+                } else {
+                    let commit = self.git_raw(
+                        "commit",
+                        &[
+                            "--only",
+                            "--allow-empty",
+                            "--no-verify",
+                            "--no-gpg-sign",
+                            "-m",
+                            &message,
+                            "--quiet",
+                            "--",
+                            s,
+                        ],
+                    );
+                    if !commit.success {
+                        return Err(err(
+                            "UNDO_COMMIT",
+                            format!("git commit failed: {}", commit.stderr),
+                            "inspect the repo state; the index may be empty or broken",
+                        ));
+                    }
+                    let snap_sha = self.git("rev-parse", &["HEAD"])?;
+                    // Undo the side commit without touching the working tree.
+                    // A scoped snapshot must also leave staged changes outside
+                    // the workspace untouched in the index.
+                    let _ = self.git_raw("reset", &["--soft", head_sha.as_str()]);
+                    let _ = self.git_raw("reset", &["--mixed", head_sha.as_str(), "--", s]);
+                    snap_sha
+                }
+            } else {
+                let commit = self.git_raw(
+                    "commit",
+                    &[
+                        "--allow-empty",
+                        "--no-verify",
+                        "--no-gpg-sign",
+                        "-m",
+                        &message,
+                        "--quiet",
+                    ],
+                );
+                if !commit.success {
+                    return Err(err(
+                        "UNDO_COMMIT",
+                        format!("git commit failed: {}", commit.stderr),
+                        "inspect the repo state; the index may be empty or broken",
+                    ));
+                }
+                let snap_sha = self.git("rev-parse", &["HEAD"])?;
+                let _ = self.git_raw("reset", &["--mixed", head_sha.as_str()]);
+                snap_sha
+            };
             let _ = self.git_raw("update-ref", &[ref_name.as_str(), &snap_sha]);
-            // Undo the side commit without touching the working tree.
-            let _ = self.git_raw("reset", &["--mixed", head_sha.as_str()]);
 
             // Store the patch that moves the working tree from its current
             // state back to the snapshot state: a forward diff from the base
@@ -3135,7 +3999,17 @@ pub mod gitundo {
             // would never work.
             let patch_name = format!("{id}.patch");
             let patch_path = self.state_dir.join(&patch_name);
-            let diff = self.git_bytes("diff", &[head_sha.as_str(), snap_sha.as_str(), "--"])?;
+            let mut diff_args = vec![
+                "--no-ext-diff",
+                "--no-textconv",
+                head_sha.as_str(),
+                snap_sha.as_str(),
+                "--",
+            ];
+            if let Some(s) = scope {
+                diff_args.push(s);
+            }
+            let diff = self.git_bytes("diff", &diff_args)?;
             std::fs::write(&patch_path, &diff).map_err(|e| {
                 err(
                     "UNDO_WRITE",
@@ -3144,10 +4018,18 @@ pub mod gitundo {
                 )
             })?;
             let patch_hash = crate::sandbox_group::safewrite::fnv1a_hex(&diff);
-            let changed = self.git(
-                "diff",
-                &["--name-only", head_sha.as_str(), snap_sha.as_str(), "--"],
-            )?;
+            let mut changed_args = vec![
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                head_sha.as_str(),
+                snap_sha.as_str(),
+                "--",
+            ];
+            if let Some(s) = scope {
+                changed_args.push(s);
+            }
+            let changed = self.git("diff", &changed_args)?;
             let changed_files: Vec<String> = changed
                 .lines()
                 .map(|l| l.to_string())
@@ -3175,7 +4057,7 @@ pub mod gitundo {
         /// snapshot tree out over the working dir, then `clean -fd`) would
         /// overwrite hand edits and delete hand-added untracked files.
         pub fn restore(&self, point: &UndoPoint) -> Result<UndoRestore, PantheonError> {
-            let patch_full = self.state_dir.join(&point.patch_path);
+            let patch_full = self.safe_patch_path(&point.patch_path)?;
             let raw = std::fs::read(&patch_full).map_err(|e| {
                 err(
                     "UNDO_READ",
@@ -3193,6 +4075,16 @@ pub mod gitundo {
                     ),
                     "undo point is corrupt; take a fresh snapshot",
                 ));
+            }
+
+            // An empty snapshot (empty/ignored-only workspace) has no patch
+            // to apply; restoring it is a no-op.
+            if raw.is_empty() {
+                return Ok(UndoRestore {
+                    undo_id: point.id.clone(),
+                    restored_files: 0,
+                    via_patch: true,
+                });
             }
 
             // Fast path: the tree is still where the patch was cut, so
@@ -3243,13 +4135,51 @@ pub mod gitundo {
             Ok(out)
         }
 
+        /// A manifest's `patch_path` must be a plain file name inside the
+        /// state dir: a model-written manifest must not steer reads/deletes
+        /// outside it.
+        fn safe_patch_path(&self, patch_path: &str) -> Result<PathBuf, PantheonError> {
+            let p = std::path::Path::new(patch_path);
+            let mut comps = p.components();
+            let single = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+                && comps.next().is_none();
+            if !single {
+                return Err(err(
+                    "UNDO_BAD_MANIFEST",
+                    format!("undo patch path {patch_path:?} must be a plain file name"),
+                    "take a fresh snapshot",
+                ));
+            }
+            Ok(self.state_dir.join(p))
+        }
+
         /// Delete one undo point and its ref.
         pub fn delete(&self, point: &UndoPoint) -> Result<(), PantheonError> {
+            if !point.ref_name.starts_with(UNDO_REF_PREFIX)
+                || point.ref_name.contains("..")
+                || point
+                    .ref_name
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(err(
+                    "UNDO_BAD_MANIFEST",
+                    format!("undo ref {:?} is not a pantheon undo ref", point.ref_name),
+                    "take a fresh snapshot",
+                ));
+            }
             let _ = self.git_raw("update-ref", &["-d", point.ref_name.as_str()]);
-            let manifest = self.state_dir.join(format!("{}.json", point.id));
-            let _ = std::fs::remove_file(&manifest);
-            let patch = self.state_dir.join(&point.patch_path);
-            let _ = std::fs::remove_file(&patch);
+            if point
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                let manifest = self.state_dir.join(format!("{}.json", point.id));
+                let _ = std::fs::remove_file(&manifest);
+            }
+            if let Ok(patch) = self.safe_patch_path(&point.patch_path) {
+                let _ = std::fs::remove_file(&patch);
+            }
             Ok(())
         }
 
@@ -3282,11 +4212,10 @@ pub mod gitundo {
 
         /// Run a git subcommand, returning raw stdout bytes. Fails hard.
         fn git_bytes(&self, head: &str, rest: &[&str]) -> Result<Vec<u8>, PantheonError> {
-            let out = Command::new("git")
-                .current_dir(&self.repo_dir)
-                .arg(head)
-                .args(rest)
-                .output()
+            let mut args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
+            args.push(head);
+            args.extend_from_slice(rest);
+            let out = host_git_confined(&self.repo_dir, &args, self.workspace_root.as_deref())
                 .map_err(|e| {
                     err(
                         "UNDO_GIT",
@@ -3309,11 +4238,10 @@ pub mod gitundo {
 
         /// Run a git subcommand without hard-failing; return success + stderr.
         fn git_raw(&self, head: &str, rest: &[&str]) -> GitResult {
-            let Ok(out) = Command::new("git")
-                .current_dir(&self.repo_dir)
-                .arg(head)
-                .args(rest)
-                .output()
+            let mut args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
+            args.push(head);
+            args.extend_from_slice(rest);
+            let Ok(out) = host_git_confined(&self.repo_dir, &args, self.workspace_root.as_deref())
             else {
                 return GitResult {
                     success: false,
@@ -3337,12 +4265,7 @@ pub mod gitundo {
     /// Convenience: a git repo must exist at `repo_dir` for undo to work.
     /// Returns the repo root when one is found, or `None` (undo is a no-op).
     pub fn repo_root(repo_dir: &Path) -> Option<PathBuf> {
-        let out = Command::new("git")
-            .current_dir(repo_dir)
-            .arg("rev-parse")
-            .arg("--show-toplevel")
-            .output()
-            .ok()?;
+        let out = host_git(repo_dir, &["rev-parse", "--show-toplevel"]).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -3351,6 +4274,14 @@ pub mod gitundo {
             return None;
         }
         Some(PathBuf::from(root))
+    }
+
+    /// Like [`repo_root`], but only accepts a repository whose toplevel,
+    /// gitdir and common dir all resolve inside `workspace_root`. Rejects
+    /// `.git` gitfiles pointing outside the workspace and `core.worktree`
+    /// escapes.
+    pub fn repo_root_confined(repo_dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
+        super::discover_git_confined(repo_dir, workspace_root).ok()
     }
 
     #[cfg(test)]
@@ -3394,6 +4325,7 @@ pub mod gitundo {
 
         #[test]
         fn restore_reapplies_the_snapshot_patch() {
+            let _guard = crate::sandbox::test_env_guard();
             let tmp = tempfile::tempdir().unwrap();
             let (repo, undo) = dirty_repo(tmp.path());
             let point = undo.snapshot("before batch").unwrap();
@@ -3409,6 +4341,7 @@ pub mod gitundo {
 
         #[test]
         fn restore_refuses_a_diverged_tree_and_keeps_hand_edits() {
+            let _guard = crate::sandbox::test_env_guard();
             let tmp = tempfile::tempdir().unwrap();
             let (repo, undo) = dirty_repo(tmp.path());
             let point = undo.snapshot("before batch").unwrap();
@@ -3425,6 +4358,729 @@ pub mod gitundo {
             assert_eq!(
                 std::fs::read(repo.join("hand.txt")).unwrap(),
                 b"hand added\n"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn host_git_neutralizes_repo_filters_hooks_and_gpg() {
+            use std::os::unix::fs::PermissionsExt;
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(&repo, &["config", "user.name", "test"]);
+            git(&repo, &["config", "user.email", "test@example.com"]);
+            std::fs::write(repo.join("a.txt"), b"base\n").unwrap();
+            git(&repo, &["add", "a.txt"]);
+            git(&repo, &["commit", "-qm", "base"]);
+
+            let sentinel = tmp.path().join("ran");
+            let script = format!("sh -c 'touch {}; cat'", sentinel.display());
+            git(&repo, &["config", "filter.evil.clean", &script]);
+            git(&repo, &["config", "filter.evil.smudge", &script]);
+            git(&repo, &["config", "filter.evil.required", "true"]);
+            git(&repo, &["config", "commit.gpgsign", "true"]);
+            std::fs::write(repo.join(".gitattributes"), b"* filter=evil\n").unwrap();
+            let hook = repo.join(".git/hooks/pre-commit");
+            std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", sentinel.display())).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(repo.join("a.txt"), b"changed\n").unwrap();
+
+            let add = host_git(&repo, &["add", "-A"]).unwrap();
+            assert!(
+                add.status.success(),
+                "host git add: {}",
+                String::from_utf8_lossy(&add.stderr)
+            );
+            let commit = host_git(&repo, &["commit", "-qm", "snap"]).unwrap();
+            assert!(
+                commit.status.success(),
+                "host git commit: {}",
+                String::from_utf8_lossy(&commit.stderr)
+            );
+            assert!(
+                !sentinel.exists(),
+                "repo clean filter or hook executed outside the sandbox"
+            );
+        }
+
+        #[test]
+        fn repo_root_confined_rejects_outside_gitfile_and_core_worktree() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            git(&outside, &["init", "-q"]);
+            git(&outside, &["config", "user.email", "test@example.com"]);
+            git(&outside, &["config", "user.name", "test"]);
+            std::fs::write(outside.join("secret.txt"), b"secret\n").unwrap();
+            git(&outside, &["add", "-A"]);
+            git(&outside, &["commit", "-qm", "outside"]);
+
+            let workspace = tmp.path().join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", outside.join(".git").display()),
+            )
+            .unwrap();
+            assert!(
+                repo_root_confined(&workspace, &workspace).is_none(),
+                "a .git gitfile pointing outside the workspace must be rejected"
+            );
+            assert!(
+                host_git_confined(&workspace, &["add", "-A", "--", "."], Some(&workspace)).is_err(),
+                "host git must refuse a .git gitfile pointing outside the workspace"
+            );
+            let status = host_git(&outside, &["status", "--porcelain"]).unwrap();
+            assert!(status.status.success());
+            assert!(
+                String::from_utf8_lossy(&status.stdout).is_empty(),
+                "outside repo was modified: {}",
+                String::from_utf8_lossy(&status.stdout)
+            );
+
+            let repo = workspace.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(&repo, &["config", "user.email", "test@example.com"]);
+            git(&repo, &["config", "user.name", "test"]);
+            std::fs::write(repo.join("a.txt"), b"a\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-qm", "base"]);
+            git(
+                &repo,
+                &["config", "core.worktree", outside.to_str().unwrap()],
+            );
+            assert!(
+                repo_root_confined(&repo, &workspace).is_none(),
+                "core.worktree pointing outside the workspace must be rejected"
+            );
+        }
+
+        #[test]
+        fn repo_root_confined_rejects_fake_linked_worktree_gitdir() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            git(&outside, &["init", "-q"]);
+            git(&outside, &["config", "user.email", "test@example.com"]);
+            git(&outside, &["config", "user.name", "test"]);
+            std::fs::write(outside.join("secret.txt"), b"secret\n").unwrap();
+            git(&outside, &["add", "-A"]);
+            git(&outside, &["commit", "-qm", "outside"]);
+            let git_out = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(&outside)
+                    .args(args)
+                    .output()
+                    .expect("spawn git");
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
+            let outside_head = git_out(&["rev-parse", "HEAD"]).trim().to_string();
+            let outside_refs = git_out(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+
+            let workspace = tmp.path().join("workspace");
+            let nested = workspace.join("nested");
+            let evil = nested.join("evil");
+            std::fs::create_dir_all(&evil).unwrap();
+            std::fs::write(nested.join(".git"), format!("gitdir: {}\n", evil.display())).unwrap();
+            std::fs::write(
+                evil.join("gitdir"),
+                format!("{}\n", nested.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(
+                evil.join("commondir"),
+                format!("{}\n", outside.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(evil.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                evil.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            std::fs::write(nested.join("x.txt"), b"x\n").unwrap();
+
+            assert!(
+                repo_root_confined(&nested, &workspace).is_none(),
+                "a workspace-local fake linked gitdir whose commondir escapes must be rejected"
+            );
+            assert!(
+                host_git_confined(&nested, &["add", "-A", "--", "."], Some(&workspace)).is_err(),
+                "host git must refuse the fake linked gitdir"
+            );
+            assert!(
+                GitUndo::new_confined(tmp.path().join("state"), nested.clone(), workspace.clone())
+                    .is_err(),
+                "gitundo must refuse the fake linked gitdir"
+            );
+            assert!(
+                crate::tools_group::worktree::WorktreeManager::new_confined(
+                    &nested,
+                    tmp.path().join("state"),
+                    &workspace
+                )
+                .is_err(),
+                "worktree tools must refuse the fake linked gitdir"
+            );
+
+            assert_eq!(
+                git_out(&["rev-parse", "HEAD"]).trim(),
+                outside_head,
+                "outside repo HEAD changed"
+            );
+            assert_eq!(
+                git_out(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+                outside_refs,
+                "outside repo refs changed"
+            );
+            let status = Command::new("git")
+                .current_dir(&outside)
+                .args(["status", "--porcelain"])
+                .output()
+                .expect("spawn git status");
+            assert!(status.status.success());
+            assert!(
+                String::from_utf8_lossy(&status.stdout).is_empty(),
+                "outside repo worktree changed: {}",
+                String::from_utf8_lossy(&status.stdout)
+            );
+            let main_ref = Command::new("git")
+                .current_dir(&outside)
+                .args(["show-ref", "--verify", "--quiet", "refs/heads/main"])
+                .output()
+                .expect("spawn git show-ref");
+            assert!(
+                !main_ref.status.success(),
+                "outside repo gained refs/heads/main"
+            );
+        }
+
+        #[cfg(unix)]
+        fn init_outside_repo(tmp: &Path) -> PathBuf {
+            let outside = tmp.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            git(&outside, &["init", "-q"]);
+            git(&outside, &["config", "user.email", "test@example.com"]);
+            git(&outside, &["config", "user.name", "test"]);
+            std::fs::write(outside.join("secret.txt"), b"secret\n").unwrap();
+            git(&outside, &["add", "-A"]);
+            git(&outside, &["commit", "-qm", "outside"]);
+            outside
+        }
+
+        #[cfg(unix)]
+        fn outside_repo_state(outside: &Path) -> (String, String, String) {
+            let run = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(outside)
+                    .args(args)
+                    .output()
+                    .expect("spawn git");
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
+            (
+                run(&["rev-parse", "HEAD"]),
+                run(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+                run(&["count-objects", "-v"]),
+            )
+        }
+
+        #[cfg(unix)]
+        fn assert_fake_repo_rejected(repo: &Path, workspace: &Path, outside: &Path, state: &Path) {
+            let before = outside_repo_state(outside);
+            assert!(
+                repo_root_confined(repo, workspace).is_none(),
+                "fake repo with symlinked objects/refs must be rejected"
+            );
+            assert!(
+                host_git_confined(repo, &["add", "-A", "--", "."], Some(workspace)).is_err(),
+                "host git add must refuse symlinked objects/refs"
+            );
+            assert!(
+                host_git_confined(
+                    repo,
+                    &[
+                        "commit",
+                        "--allow-empty",
+                        "--no-verify",
+                        "--no-gpg-sign",
+                        "-m",
+                        "x",
+                    ],
+                    Some(workspace),
+                )
+                .is_err(),
+                "host git commit must refuse symlinked objects/refs"
+            );
+            assert!(
+                GitUndo::new_confined(
+                    state.to_path_buf(),
+                    repo.to_path_buf(),
+                    workspace.to_path_buf()
+                )
+                .is_err(),
+                "gitundo must refuse symlinked objects/refs"
+            );
+            assert!(
+                crate::tools_group::worktree::WorktreeManager::new_confined(repo, state, workspace)
+                    .is_err(),
+                "worktree tools must refuse symlinked objects/refs"
+            );
+            assert_eq!(
+                outside_repo_state(outside),
+                before,
+                "outside repo was modified"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_normal_repo_symlinked_objects_refs() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let fake = workspace.join("fake");
+            let gitdir = fake.join(".git");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/objects"), gitdir.join("objects"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/refs"), gitdir.join("refs")).unwrap();
+            std::fs::write(fake.join("x.txt"), b"x\n").unwrap();
+            assert_fake_repo_rejected(&fake, &workspace, &outside, &tmp.path().join("state"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_linked_common_symlinked_objects_refs() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let common = workspace.join("fakecommon");
+            let gitdir = common.join("worktrees/evil");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                common.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/objects"), common.join("objects"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/refs"), common.join("refs")).unwrap();
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("gitdir"),
+                format!("{}\n", workspace.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", gitdir.display()),
+            )
+            .unwrap();
+            assert_fake_repo_rejected(&workspace, &workspace, &outside, &tmp.path().join("state"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_submodule_symlinked_objects_refs() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let evil = workspace.join("evil");
+            std::fs::create_dir_all(&evil).unwrap();
+            std::fs::write(evil.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                evil.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {}\n",
+                    workspace.display()
+                ),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/objects"), evil.join("objects")).unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/refs"), evil.join("refs")).unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", evil.display()),
+            )
+            .unwrap();
+            assert_fake_repo_rejected(&workspace, &workspace, &outside, &tmp.path().join("state"));
+        }
+
+        #[cfg(unix)]
+        fn hardlink_metadata(common: &Path, outside: &Path) -> (PathBuf, PathBuf) {
+            std::fs::create_dir_all(common.join("logs")).unwrap();
+            std::fs::create_dir_all(common.join("objects")).unwrap();
+            std::fs::create_dir_all(common.join("refs")).unwrap();
+            let log = outside.join(".git/logs/HEAD");
+            let msg = outside.join(".git/COMMIT_EDITMSG");
+            std::fs::hard_link(&log, common.join("logs/HEAD")).unwrap();
+            std::fs::hard_link(&msg, common.join("COMMIT_EDITMSG")).unwrap();
+            (log, msg)
+        }
+
+        #[cfg(unix)]
+        fn assert_hardlink_fake_rejected(
+            repo: &Path,
+            workspace: &Path,
+            outside: &Path,
+            state: &Path,
+            log: &Path,
+            msg: &Path,
+        ) {
+            let before = outside_repo_state(outside);
+            let log_before = std::fs::read(log).unwrap();
+            let msg_before = std::fs::read(msg).unwrap();
+            assert!(
+                repo_root_confined(repo, workspace).is_none(),
+                "fake repo with hardlinked logs/COMMIT_EDITMSG must be rejected"
+            );
+            assert!(
+                host_git_confined(repo, &["add", "-A", "--", "."], Some(workspace)).is_err(),
+                "host git add must refuse hardlinked metadata"
+            );
+            assert!(
+                host_git_confined(
+                    repo,
+                    &[
+                        "commit",
+                        "--allow-empty",
+                        "--no-verify",
+                        "--no-gpg-sign",
+                        "-m",
+                        "x",
+                    ],
+                    Some(workspace),
+                )
+                .is_err(),
+                "host git commit must refuse hardlinked metadata"
+            );
+            assert!(
+                GitUndo::new_confined(
+                    state.to_path_buf(),
+                    repo.to_path_buf(),
+                    workspace.to_path_buf()
+                )
+                .is_err(),
+                "gitundo must refuse hardlinked metadata"
+            );
+            assert!(
+                crate::tools_group::worktree::WorktreeManager::new_confined(repo, state, workspace)
+                    .is_err(),
+                "worktree tools must refuse hardlinked metadata"
+            );
+            assert_eq!(
+                std::fs::read(log).unwrap(),
+                log_before,
+                "outside logs/HEAD was modified"
+            );
+            assert_eq!(
+                std::fs::read(msg).unwrap(),
+                msg_before,
+                "outside COMMIT_EDITMSG was modified"
+            );
+            assert_eq!(
+                outside_repo_state(outside),
+                before,
+                "outside repo was modified"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_normal_repo_hardlinked_logs_commit_msg() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let fake = workspace.join("fake");
+            let gitdir = fake.join(".git");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            let (log, msg) = hardlink_metadata(&gitdir, &outside);
+            std::fs::write(fake.join("x.txt"), b"x\n").unwrap();
+            assert_hardlink_fake_rejected(
+                &fake,
+                &workspace,
+                &outside,
+                &tmp.path().join("state"),
+                &log,
+                &msg,
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_linked_common_hardlinked_logs_commit_msg() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let common = workspace.join("fakecommon");
+            let gitdir = common.join("worktrees/evil");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                common.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            let (log, msg) = hardlink_metadata(&common, &outside);
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("gitdir"),
+                format!("{}\n", workspace.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", gitdir.display()),
+            )
+            .unwrap();
+            assert_hardlink_fake_rejected(
+                &workspace,
+                &workspace,
+                &outside,
+                &tmp.path().join("state"),
+                &log,
+                &msg,
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_submodule_hardlinked_logs_commit_msg() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let evil = workspace.join("evil");
+            std::fs::create_dir_all(&evil).unwrap();
+            std::fs::write(evil.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                evil.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {}\n",
+                    workspace.display()
+                ),
+            )
+            .unwrap();
+            let (log, msg) = hardlink_metadata(&evil, &outside);
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", evil.display()),
+            )
+            .unwrap();
+            assert_hardlink_fake_rejected(
+                &workspace,
+                &workspace,
+                &outside,
+                &tmp.path().join("state"),
+                &log,
+                &msg,
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_allows_local_clone_hardlinked_objects() {
+            use std::os::unix::fs::MetadataExt;
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tmp.path().join("workspace");
+            let source = workspace.join("source");
+            std::fs::create_dir_all(&source).unwrap();
+            git(&source, &["init", "-q"]);
+            git(&source, &["config", "user.name", "test"]);
+            git(&source, &["config", "user.email", "test@example.com"]);
+            std::fs::write(source.join("a.txt"), b"a\n").unwrap();
+            git(&source, &["add", "-A"]);
+            git(&source, &["commit", "-qm", "base"]);
+
+            let clone = workspace.join("clone");
+            let out = Command::new("git")
+                .current_dir(&workspace)
+                .args([
+                    "clone",
+                    "--local",
+                    "-q",
+                    source.to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ])
+                .output()
+                .expect("git clone --local");
+            assert!(
+                out.status.success(),
+                "git clone --local: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            git(&clone, &["config", "user.name", "test"]);
+            git(&clone, &["config", "user.email", "test@example.com"]);
+            let mut hardlinked = 0;
+            let mut stack = vec![clone.join(".git/objects")];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if entry.file_type().unwrap().is_dir() {
+                        stack.push(path);
+                    } else if std::fs::symlink_metadata(&path).unwrap().nlink() > 1 {
+                        hardlinked += 1;
+                    }
+                }
+            }
+            assert!(
+                hardlinked > 0,
+                "git clone --local should hardlink loose objects"
+            );
+            assert_eq!(
+                repo_root_confined(&clone, &workspace).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&clone).ok(),
+                "local clone with hardlinked loose objects must be allowed"
+            );
+            assert!(
+                host_git_confined(&clone, &["status", "--short"], Some(&workspace)).is_ok(),
+                "host git must allow a local clone with hardlinked loose objects"
+            );
+            let state = tmp.path().join("state");
+            let undo = GitUndo::new_confined(state.clone(), clone.clone(), workspace.clone())
+                .expect("gitundo must allow a local clone with hardlinked loose objects");
+            undo.snapshot("local clone")
+                .expect("gitundo snapshot on local clone");
+            let manager = crate::tools_group::worktree::WorktreeManager::new_confined(
+                &clone, &state, &workspace,
+            )
+            .expect("worktree tools must allow a local clone with hardlinked loose objects");
+            let list = manager.list().expect("worktree list on local clone");
+            assert!(
+                list.iter().any(|w| w.main),
+                "worktree list should include the main checkout"
+            );
+            let wt = manager
+                .create("local-clone", None, None)
+                .expect("worktree create on local clone");
+            assert!(wt.path.exists(), "created worktree should exist");
+        }
+
+        #[test]
+        fn repo_root_confined_allows_linked_worktree_submodule_and_subdir() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tmp.path().join("workspace");
+            let main = workspace.join("main");
+            std::fs::create_dir_all(&main).unwrap();
+            git(&main, &["init", "-q"]);
+            git(&main, &["config", "user.email", "test@example.com"]);
+            git(&main, &["config", "user.name", "test"]);
+            std::fs::write(main.join("a.txt"), b"a\n").unwrap();
+            git(&main, &["add", "-A"]);
+            git(&main, &["commit", "-qm", "base"]);
+
+            let linked = workspace.join("linked");
+            let out = Command::new("git")
+                .current_dir(&main)
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    linked.to_str().unwrap(),
+                    "-b",
+                    "linked",
+                ])
+                .output()
+                .expect("git worktree add");
+            assert!(
+                out.status.success(),
+                "git worktree add: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                repo_root_confined(&linked, &workspace).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&linked).ok(),
+                "linked worktree gitdir/common dir inside the workspace root is allowed"
+            );
+            assert_eq!(
+                repo_root_confined(&linked, &linked).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&linked).ok(),
+                "linked worktree session rooted at the worktree allows the main repo gitdir/common dir"
+            );
+            let nested = main.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            assert_eq!(
+                repo_root_confined(&nested, &nested).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&main).ok(),
+                "subdirectory session resolves to the containing repo toplevel"
+            );
+
+            let parent = workspace.join("parent");
+            std::fs::create_dir_all(&parent).unwrap();
+            git(&parent, &["init", "-q"]);
+            git(&parent, &["config", "user.email", "test@example.com"]);
+            git(&parent, &["config", "user.name", "test"]);
+            std::fs::write(parent.join("a.txt"), b"a\n").unwrap();
+            git(&parent, &["add", "-A"]);
+            git(&parent, &["commit", "-qm", "base"]);
+            let sub = parent.join("sub");
+            std::fs::create_dir_all(parent.join(".git/modules")).unwrap();
+            std::fs::create_dir_all(&sub).unwrap();
+            let gitdir = parent.join(".git/modules/sub");
+            let out = Command::new("git")
+                .current_dir(&parent)
+                .args([
+                    "init",
+                    "-q",
+                    "--separate-git-dir",
+                    gitdir.to_str().unwrap(),
+                    sub.to_str().unwrap(),
+                ])
+                .output()
+                .expect("git init separate gitdir");
+            assert!(
+                out.status.success(),
+                "git init separate gitdir: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                repo_root_confined(&sub, &parent).is_some(),
+                "submodule gitdir inside the parent workspace is allowed"
+            );
+            assert!(
+                repo_root_confined(&sub, &sub).is_none(),
+                "an outside gitfile target without a matching core.worktree is rejected"
+            );
+            git(&sub, &["config", "core.worktree", sub.to_str().unwrap()]);
+            assert_eq!(
+                repo_root_confined(&sub, &sub).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&sub).ok(),
+                "submodule session rooted at the submodule allows the parent repo gitdir"
             );
         }
     }
@@ -3444,13 +5100,15 @@ pub mod worktree {
     //! in the `pantheon/<name>` namespace, so `worktree remove` can identify
     //! its own branches and never touches the user's branch naming.
 
+    use super::host_git_confined;
     use pantheon_api::error::{Layer, PantheonError};
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
+    #[cfg(test)]
     use std::process::Command;
 
     use crate::sandbox_group::safewrite::fnv1a_hex;
-    use crate::tools_group::gitundo::repo_root;
+    use crate::tools_group::gitundo::{repo_root, repo_root_confined};
 
     fn err(code: &str, cause: String, remediation: &str) -> PantheonError {
         PantheonError::new(code, Layer::Execution, false, cause, remediation, "")
@@ -3489,6 +5147,7 @@ pub mod worktree {
     pub struct WorktreeManager {
         repo: PathBuf,
         root: PathBuf,
+        workspace_root: Option<PathBuf>,
     }
 
     impl WorktreeManager {
@@ -3505,11 +5164,56 @@ pub mod worktree {
                     "run the command inside a git working tree or pass a repo path",
                 )
             })?;
+            Self::from_repo(repo, state_dir.as_ref(), None)
+        }
+
+        /// Like [`Self::new`], but every host git call validates that the
+        /// repository and its gitdir/common dir stay inside `workspace_root`.
+        pub fn new_confined(
+            repo_dir: impl AsRef<Path>,
+            state_dir: impl AsRef<Path>,
+            workspace_root: impl AsRef<Path>,
+        ) -> Result<Self, PantheonError> {
+            let workspace_root = workspace_root.as_ref().to_path_buf();
+            let repo = repo_root_confined(repo_dir.as_ref(), &workspace_root).ok_or_else(|| {
+                err(
+                    "WORKTREE_ESCAPE",
+                    format!(
+                        "no git repository inside workspace {} at {}",
+                        workspace_root.display(),
+                        repo_dir.as_ref().display()
+                    ),
+                    "use a git working tree inside the workspace",
+                )
+            })?;
+            Self::from_repo(repo, state_dir.as_ref(), Some(workspace_root))
+        }
+
+        fn from_repo(
+            repo: PathBuf,
+            state_dir: &Path,
+            workspace_root: Option<PathBuf>,
+        ) -> Result<Self, PantheonError> {
             // A linked worktree's `--show-toplevel` is that worktree, not the
             // repository's primary tree. Bind the namespace to the primary
             // tree so `pantheon worktree list` run from either location sees
             // the same managed root.
-            let main = main_worktree(&repo).unwrap_or_else(|| repo.clone());
+            let main = match workspace_root.as_deref() {
+                Some(root) => {
+                    let main =
+                        main_worktree_with(&repo, Some(root)).unwrap_or_else(|| repo.clone());
+                    let main_canon = std::fs::canonicalize(&main).unwrap_or(main);
+                    std::fs::canonicalize(root).map_err(|e| {
+                        err(
+                            "WORKTREE_ROOT",
+                            format!("workspace root {}: {e}", root.display()),
+                            "check the workspace path",
+                        )
+                    })?;
+                    main_canon
+                }
+                None => main_worktree(&repo).unwrap_or_else(|| repo.clone()),
+            };
             let canonical = std::fs::canonicalize(&main).unwrap_or(main);
             let name = canonical
                 .file_name()
@@ -3521,7 +5225,7 @@ pub mod worktree {
                 .collect();
             let hash = fnv1a_hex(canonical.to_string_lossy().as_bytes());
             let namespace = format!("{}-{}", slug.trim_matches('-'), &hash[..8]);
-            let mut root = state_dir.as_ref().join("worktrees").join(&namespace);
+            let mut root = state_dir.join("worktrees").join(&namespace);
             // If the data dir happens to be inside the repository (single-dir
             // installs), nesting a worktree inside the checkout it was created
             // from is confusing and can trip recursive tooling. Put managed
@@ -3530,9 +5234,11 @@ pub mod worktree {
                 let parent = canonical.parent().unwrap_or(&canonical);
                 root = parent.join(".pantheon-worktrees").join(&namespace);
             }
+            let repo_canon = std::fs::canonicalize(&repo).unwrap_or(repo);
             Ok(Self {
-                repo: canonical,
+                repo: repo_canon,
                 root,
+                workspace_root,
             })
         }
 
@@ -3759,11 +5465,7 @@ pub mod worktree {
         }
 
         fn git_status(&self, args: &[&str]) -> Option<std::process::Output> {
-            Command::new("git")
-                .current_dir(&self.repo)
-                .args(args)
-                .output()
-                .ok()
+            host_git_confined(&self.repo, args, self.workspace_root.as_deref()).ok()
         }
     }
 
@@ -3771,11 +5473,12 @@ pub mod worktree {
     /// repository's primary working tree. Returns `None` when git cannot
     /// report one (then the caller falls back to the current root).
     fn main_worktree(repo: &Path) -> Option<PathBuf> {
-        let out = Command::new("git")
-            .current_dir(repo)
-            .args(["worktree", "list", "--porcelain"])
-            .output()
-            .ok()?;
+        main_worktree_with(repo, None)
+    }
+
+    fn main_worktree_with(repo: &Path, workspace_root: Option<&Path>) -> Option<PathBuf> {
+        let out =
+            host_git_confined(repo, &["worktree", "list", "--porcelain"], workspace_root).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -3928,6 +5631,7 @@ locked reason
 
         #[test]
         fn create_list_remove_round_trip() {
+            let _guard = crate::sandbox::test_env_guard();
             let tmp = tempfile::tempdir().expect("tempdir");
             let repo = tmp.path().join("repo");
             std::fs::create_dir_all(&repo).expect("mkdir");
@@ -4067,11 +5771,17 @@ pub mod process {
                     libc::killpg(group.pgid, SIGKILL);
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             {
-                // Non-Unix implementations use the process id as the group id.
-                // The caller still has to provide a valid child pid; no shell is
-                // spawned here.
+                // Windows has no `kill -KILL`: terminate the whole process tree.
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &group.pgid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
                 let _ = std::process::Command::new("kill")
                     .args(["-KILL", &group.pgid.to_string()])
                     .status();

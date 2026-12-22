@@ -625,6 +625,60 @@ fn doc_pack_rejects_relative_paths_and_unknown_tools() {
     );
 }
 
+#[test]
+fn doc_pack_prefers_plugin_work_over_data_dir() {
+    if !python_has("docx") {
+        eprintln!("SKIP: python-docx not installed");
+        return;
+    }
+    let dir = tmp_dir("docx-workdir");
+    let work = dir.join("work");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let work_s = work.to_str().unwrap().to_string();
+    let data_s = data.to_str().unwrap().to_string();
+    let runner = plugin_dir("doc-pack").join("runner.py");
+    let envs = [
+        ("PANTHEON_PLUGIN_WORK", work_s.as_str()),
+        ("PANTHEON_DATA_DIR", data_s.as_str()),
+    ];
+
+    let path = work.join("out.docx");
+    let resp = call_tool_env(
+        "python3",
+        &runner,
+        "docx_create",
+        serde_json::json!({"path": path.to_str().unwrap(), "blocks": []}),
+        &envs,
+        &[],
+    );
+    assert!(resp.get("error").is_none(), "docx_create failed: {resp}");
+    assert!(
+        path.is_file(),
+        "file must be created under PANTHEON_PLUGIN_WORK"
+    );
+
+    let outside = data.join("out.docx");
+    let resp = call_tool_env(
+        "python3",
+        &runner,
+        "docx_create",
+        serde_json::json!({"path": outside.to_str().unwrap(), "blocks": []}),
+        &envs,
+        &[],
+    );
+    assert_eq!(
+        resp.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str()),
+        Some("DOC_PACK_BAD_PATH"),
+        "PANTHEON_DATA_DIR must not widen the plugin work dir: {resp}"
+    );
+    assert!(!outside.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---------------------------------------------------------- skill-vetter ---
 
 fn write_fixture(dir: &Path, name: &str, content: &str) {

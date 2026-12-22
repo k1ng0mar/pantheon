@@ -350,14 +350,17 @@ fn to_engine_wav(input: &Path) -> Result<(PathBuf, bool), PantheonError> {
     if is_engine_wav(input) {
         return Ok((input.to_path_buf(), false));
     }
-    let out = std::env::temp_dir().join(format!(
-        "pantheon-stt-{}-{}.wav",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let out = match reserve_temp_file("pantheon-stt", "wav") {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(verr(
+                "STT_TEMP",
+                format!("create temp wav: {e}"),
+                true,
+                "check the temp directory is writable",
+            ))
+        }
+    };
     let status = Command::new(ffmpeg_bin())
         .args(["-v", "error", "-y", "-i"])
         .arg(input)
@@ -403,17 +406,51 @@ fn to_engine_wav(input: &Path) -> Result<(PathBuf, bool), PantheonError> {
     }
 }
 
-/// ffmpeg binary under test can be overridden via env (test seam).
+/// Reserve a unique temp file with `O_EXCL` (0600 on Unix) so a pre-planted
+/// symlink cannot redirect ffmpeg's `-y` output to another file.
+fn reserve_temp_file(prefix: &str, ext: &str) -> std::io::Result<std::path::PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path =
+        std::env::temp_dir().join(format!("{prefix}-{}-{nanos:x}.{ext}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&path)?;
+    Ok(path)
+}
+
+/// ffmpeg binary under test can be overridden via env (test seam, debug builds only).
 fn ffmpeg_bin() -> String {
-    std::env::var("PANTHEON_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
+    if cfg!(debug_assertions) {
+        std::env::var("PANTHEON_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
+    } else {
+        "ffmpeg".to_string()
+    }
 }
 
 /// True when the file is already a 16 kHz mono WAV, so it can be
 /// handed to the engine untouched.
 fn is_engine_wav(input: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(input) else {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(input) else {
         return false;
     };
+    // Only the header and early chunks matter; cap the read so a huge file
+    // cannot be pulled into memory just to sniff its format.
+    let mut bytes = Vec::new();
+    if std::io::Read::take(file, 64 * 1024)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return false;
     }

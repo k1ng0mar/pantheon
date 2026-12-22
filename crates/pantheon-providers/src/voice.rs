@@ -212,12 +212,14 @@ pub(crate) fn run_bounded(
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(verr(
                     "VOICE_WAIT",
                     format!("wait for {program}: {e}"),
                     true,
                     "retry; if persistent, check system process limits",
-                ))
+                ));
             }
         }
     };
@@ -239,10 +241,23 @@ fn options_get<'a>(options: &'a HashMap<String, String>, key: &str) -> Option<&'
 fn base_url_option(options: &HashMap<String, String>, default: &str) -> String {
     options_get(options, "base_url")
         .map(str::trim)
-        .filter(|b| !b.is_empty())
+        .filter(|b| b.starts_with("http://") || b.starts_with("https://"))
         .unwrap_or(default)
         .trim_end_matches('/')
         .to_string()
+}
+
+/// Percent-encode one URL path or query component (RFC 3986 unreserved kept).
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn require_option<'a>(
@@ -457,12 +472,29 @@ pub fn stt_multipart(
     filename: &str,
     audio: &[u8],
 ) -> (String, Vec<u8>) {
-    let boundary = "pantheon-boundary-7f3a9c";
+    // A fresh boundary per body: a fixed one can be guessed by a prompt and
+    // used to inject multipart parts (or CRLF into the part headers).
+    static BOUNDARY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BOUNDARY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let boundary = format!(
+        "pantheon-boundary-{}-{:x}-{seq:x}",
+        std::process::id(),
+        nanos
+    );
+    // Values are single-line header-adjacent form fields: CR/LF would let a
+    // prompt or filename open a new part, a quote would close the quoted name.
+    let one_line = |v: &str| v.replace(['\r', '\n'], " ");
+    let safe_filename = one_line(filename).replace(['"', '/', '\\'], "_");
     let mut body = Vec::with_capacity(audio.len() + 512);
     let mut field = |name: &str, value: &str| {
         body.extend_from_slice(
             format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{}\r\n",
+                one_line(value)
             )
             .as_bytes(),
         );
@@ -476,8 +508,8 @@ pub fn stt_multipart(
     }
     body.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {}\r\n\r\n",
-            audio_mime(filename)
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_filename}\"\r\nContent-Type: {}\r\n\r\n",
+            audio_mime(&safe_filename)
         )
         .as_bytes(),
     );
@@ -876,11 +908,12 @@ pub fn deepgram_listen_url_at(
     diarize: bool,
 ) -> String {
     let mut url = format!(
-        "{}/listen?model={model}&smart_format=true",
-        base.trim_end_matches('/')
+        "{}/listen?model={}&smart_format=true",
+        base.trim_end_matches('/'),
+        encode_uri_component(model)
     );
     if let Some(l) = language {
-        url.push_str(&format!("&language={l}"));
+        url.push_str(&format!("&language={}", encode_uri_component(l)));
     }
     if diarize {
         url.push_str("&diarize=true");
@@ -1102,8 +1135,10 @@ pub fn deepgram_speak_url(model: &str, encoding: &str) -> String {
 
 pub fn deepgram_speak_url_at(base: &str, model: &str, encoding: &str) -> String {
     format!(
-        "{}/speak?model={model}&encoding={encoding}",
-        base.trim_end_matches('/')
+        "{}/speak?model={}&encoding={}",
+        base.trim_end_matches('/'),
+        encode_uri_component(model),
+        encode_uri_component(encoding)
     )
 }
 
@@ -1134,8 +1169,9 @@ pub const GEMINI_API_KEY_HEADER: &str = "x-goog-api-key";
 
 pub fn gemini_tts_url(model: &str) -> String {
     format!(
-        "{}/models/{model}:generateContent",
-        crate::catalog::native_google_base()
+        "{}/models/{}:generateContent",
+        crate::catalog::native_google_base(),
+        encode_uri_component(model)
     )
 }
 
@@ -1267,11 +1303,15 @@ pub fn fishaudio_output_format(format: AudioFormat) -> &'static str {
 // --- ElevenLabs TTS: voice id in the path, `xi-api-key` header ---
 
 pub fn elevenlabs_tts_url(voice_id: &str) -> String {
-    format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}")
+    elevenlabs_tts_url_at("https://api.elevenlabs.io/v1", voice_id)
 }
 
 pub fn elevenlabs_tts_url_at(base: &str, voice_id: &str) -> String {
-    format!("{}/text-to-speech/{voice_id}", base.trim_end_matches('/'))
+    format!(
+        "{}/text-to-speech/{}",
+        base.trim_end_matches('/'),
+        encode_uri_component(voice_id)
+    )
 }
 
 /// Map the requested [`AudioFormat`] to ElevenLabs' `output_format` query
@@ -2978,25 +3018,43 @@ pub fn voice_api_key(
     provider: &str,
     options: &HashMap<String, String>,
 ) -> Result<Option<SecretValue>, PantheonError> {
-    let name = options_get(options, "api_key_env")
+    let own_env = voice_key_env(provider)
         .map(str::to_string)
-        .or_else(|| voice_key_env(provider).map(str::to_string))
         .or_else(|| {
             catalog::provider(provider).map(|p| {
                 if p.key_env.is_empty() {
                     format!("PANTHEON_KEY_{}", catalog::env_part(&p.id))
                 } else {
-                    p.key_env
+                    p.key_env.clone()
                 }
             })
         })
         .unwrap_or_else(|| format!("PANTHEON_KEY_{}", catalog::env_part(provider)));
+    // `api_key_env` may only name the provider's own key variable or a
+    // variable the operator allowlisted for `env:` reads. Arbitrary names
+    // would turn a config option into a dump of any process env var.
+    let allowlist = secrets.env_allowlist();
+    let explicit = options_get(options, "api_key_env")
+        .map(str::to_string)
+        .filter(|n| n == &own_env || pantheon_secrets::env::env_var_allowed(allowlist, n));
+    let name = explicit.unwrap_or(own_env);
     match secrets.resolve(&name) {
         Ok(Some(v)) => Ok(Some(v)),
-        Ok(None) => Ok(std::env::var(&name)
-            .ok()
-            .map(SecretValue::new)
-            .filter(|v| !v.expose().trim().is_empty())),
+        Ok(None) => {
+            // Process-env fallback only for the provider's own key variable or
+            // an explicitly allowlisted name, so `.env` keys keep working.
+            let own = voice_key_env(provider) == Some(name.as_str())
+                || catalog::provider(provider).is_some_and(|p| p.key_env == name)
+                || name == format!("PANTHEON_KEY_{}", catalog::env_part(provider));
+            if own || pantheon_secrets::env::env_var_allowed(allowlist, &name) {
+                Ok(std::env::var(&name)
+                    .ok()
+                    .map(SecretValue::new)
+                    .filter(|v| !v.expose().trim().is_empty()))
+            } else {
+                Ok(None)
+            }
+        }
         Err(e) => Err(verr(
             "VOICE_SECRETS",
             format!("resolve {name}: {e}"),
@@ -3128,7 +3186,7 @@ pub const GEMINI_TTS_VOICES: &[&str] = &[
     "Leda",
     "Orus",
     "Aoede",
-    "Callirene",
+    "Callirrhoe",
     "Autonoe",
     "Enceladus",
     "Iapetus",

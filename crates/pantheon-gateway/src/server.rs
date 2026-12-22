@@ -255,22 +255,13 @@ pub mod http {
         s.flush()
     }
 
-    /// Generate the per-instance 256-bit token: 32 bytes from the OS RNG,
-    /// hex-encoded. Falls back to a (weaker) time+pid hash only when
-    /// `/dev/urandom` is unreadable, which on Linux effectively never happens.
+    /// Generate the per-instance 256-bit token: 32 bytes from the OS RNG
+    /// (`rand`'s `getrandom`-backed generator), hex-encoded. Portable across
+    /// Unix and Windows.
     pub fn generate_token() -> String {
+        use rand::Rng;
         let mut bytes = [0u8; 32];
-        let ok = std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| {
-                use std::io::Read;
-                f.read_exact(&mut bytes).map(|_| true)
-            })
-            .unwrap_or(false);
-        if !ok {
-            // Fail closed: a predictable token is worse than no
-            // token. Panic at startup rather than mint a guessable one.
-            panic!("cannot read /dev/urandom to generate the dashboard token");
-        }
+        rand::rng().fill_bytes(&mut bytes);
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
@@ -2206,7 +2197,7 @@ pub mod mcp_boot {
     /// `per_server_timeout` caps the stdio handshake (the config's own
     /// `timeout_secs` still applies below the cap).
     pub fn check(data_dir: &Path, per_server_timeout: Duration) -> Vec<McpBootHealth> {
-        let approved = pantheon_api::approval::ApprovalStore::open(&data_dir.join("mcp")).names();
+        let approval_store = pantheon_api::approval::ApprovalStore::open(&data_dir.join("mcp"));
         let mut out = Vec::new();
         let mut specs = config_specs(data_dir);
         for spec in declaration_specs(data_dir) {
@@ -2223,8 +2214,11 @@ pub mod mcp_boot {
             // third-party server. Session time still enforces the hash/version gate and
             // the capability policy before any tool call; the boot probe only handshakes
             // already-consented servers.
+            // Compare the full spec binding (content hash), not just the
+            // name: a config entry reusing an approved name with a different
+            // command/URL must not be handshaked at boot.
             let consented = pantheon_mcp::manager::is_canonical_bundled(&spec)
-                || approved.iter().any(|a| a == &spec.name);
+                || pantheon_mcp::manager::binding_is_approved(&spec, &approval_store);
             if !consented {
                 out.push(McpBootHealth {
                     name: spec.name.clone(),

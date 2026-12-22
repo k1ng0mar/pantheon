@@ -334,6 +334,7 @@ pub fn build_sandboxed(
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
                 }
+                push_hidden_masks_under_writable(&mut cmd, profile);
 
                 if profile.drop_capabilities {
                     cmd.arg("--unshare-user");
@@ -394,6 +395,7 @@ pub fn build_sandboxed(
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
                 }
+                push_hidden_masks_under_writable(&mut cmd, profile);
                 // Seccomp goes inside the sandbox: bwrap loads the BPF program from
                 // an fd and applies it to the payload after its own setup. Installing
                 // the filter in the wrapper's pre_exec denies the mount/pivot_root/
@@ -498,11 +500,18 @@ fn docker_command(
         let gid = unsafe { libc::getgid() };
         cmd.arg("-u").arg(format!("{uid}:{gid}"));
     }
+    // `--mount` avoids the `-v host:container` colon ambiguity; the CSV form
+    // cannot carry commas or newlines, so fail closed when the path has one.
+    if cwd.contains([',', '\n', '\r', '"']) {
+        return None;
+    }
     let writable = profile.writable_paths.iter().any(|p| p == cwd);
     if writable {
-        cmd.arg("-v").arg(format!("{cwd}:{cwd}"));
+        cmd.arg("--mount")
+            .arg(format!("type=bind,source={cwd},target={cwd}"));
     } else {
-        cmd.arg("-v").arg(format!("{cwd}:{cwd}:ro"));
+        cmd.arg("--mount")
+            .arg(format!("type=bind,source={cwd},target={cwd},readonly"));
         cmd.arg("--read-only");
     }
     cmd.arg("-w").arg(cwd);
@@ -517,6 +526,12 @@ fn docker_command(
     cmd.arg(program);
     cmd.args(args);
     Some(cmd)
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The `ssh` argv for one terminal command: a single remote string, so
@@ -545,6 +560,11 @@ fn ssh_command(
     let ssh = find_binary("ssh")?;
     let mut remote = format!("cd {} &&", shell_quote(cwd));
     for (k, v) in extra_env {
+        // An env var name is not a quoted word: reject anything that is not
+        // a plain shell identifier so it cannot break out of the assignment.
+        if !valid_env_name(k) {
+            continue;
+        }
         remote.push_str(&format!(" {}={}", k, shell_quote(v)));
     }
     remote.push(' ');
@@ -828,6 +848,39 @@ fn push_hidden_masks(cmd: &mut Command, profile: &SandboxProfile, cwd: &str, pro
                     }
                 }
             }
+        }
+    }
+}
+
+/// A writable bind re-exposes its whole subtree, including masks that were
+/// placed inside it before the bind (e.g. the workspace's `.git/config` and
+/// `.git/hooks`). Re-apply the hidden-path masks that fall inside any
+/// writable path after those binds, so write protection wins for secrets,
+/// git config and hooks while plugin work dirs inside the data dir stay
+/// writable.
+fn push_hidden_masks_under_writable(cmd: &mut Command, profile: &SandboxProfile) {
+    let writable: Vec<std::path::PathBuf> = profile
+        .writable_paths
+        .iter()
+        .filter_map(|w| std::fs::canonicalize(w).ok())
+        .collect();
+    if writable.is_empty() {
+        return;
+    }
+    for hidden in &profile.hidden_paths {
+        let Ok(real) = std::fs::canonicalize(hidden) else {
+            continue;
+        };
+        if real == std::path::Path::new("/") {
+            continue;
+        }
+        if !writable.iter().any(|w| real.starts_with(w)) {
+            continue;
+        }
+        if real.is_dir() {
+            cmd.arg("--tmpfs").arg(&real);
+        } else {
+            cmd.arg("--ro-bind").arg("/dev/null").arg(&real);
         }
     }
 }
@@ -2103,7 +2156,7 @@ mod sandbox_escape_tests {
     /// A stub `docker`: `info` and `image inspect` succeed, `run`
     /// strips the docker options and the image, then executes the
     /// remaining program locally.
-    const DOCKER_STUB: &str = "#!/bin/sh\nif [ \"$1\" = \"info\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ]; then exit 0; fi\nshift\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -u|-v|-w|--tmpfs|--network|-e) shift 2 ;;\n    --rm|--read-only) shift ;;\n    *) break ;;\n  esac\ndone\nshift\nexec \"$@\"\n";
+    const DOCKER_STUB: &str = "#!/bin/sh\nif [ \"$1\" = \"info\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ]; then exit 0; fi\nshift\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -u|-v|-w|--tmpfs|--network|-e|--mount) shift 2 ;;\n    --rm|--read-only) shift ;;\n    *) break ;;\n  esac\ndone\nshift\nexec \"$@\"\n";
 
     /// A stub `ssh`: a probe (`true` as the last argument) succeeds,
     /// anything else is executed as a remote command locally.
@@ -2124,6 +2177,7 @@ mod sandbox_escape_tests {
     /// probe and the runner resolve the stub even while a parallel test
     /// replaces PATH). Returns both old values for restore.
     fn stub_path_env(dir: &std::path::Path) -> (std::ffi::OsString, Option<std::ffi::OsString>) {
+        crate::sandbox::terminal::clear_remote_probe_cache();
         let old_path = prepend_path(dir);
         let old_sandbox = std::env::var_os("PANTHEON_SANDBOX_PATH");
         std::env::set_var("PANTHEON_SANDBOX_PATH", dir);
@@ -2140,6 +2194,7 @@ mod sandbox_escape_tests {
     }
 
     fn restore_terminal_backend() {
+        crate::sandbox::terminal::clear_remote_probe_cache();
         crate::sandbox::apply_terminal_config(
             crate::sandbox::TerminalBackend::Bubblewrap,
             crate::sandbox::TerminalProfile::Workspace,
@@ -2200,8 +2255,9 @@ mod sandbox_escape_tests {
         assert!(args.contains(&"--network".to_string()), "args: {args:?}");
         assert!(args.contains(&"none".to_string()), "args: {args:?}");
         assert!(
-            args.windows(2)
-                .any(|w| w[0] == "-v" && w[1] == format!("{cwd}:{cwd}")),
+            args.windows(2).any(|w| {
+                w[0] == "--mount" && w[1] == format!("type=bind,source={cwd},target={cwd}")
+            }),
             "workspace must be mounted writable: {args:?}"
         );
         assert!(
