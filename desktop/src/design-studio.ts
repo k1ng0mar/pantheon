@@ -1,4 +1,5 @@
 import './design-studio.css';
+import { artboardDocument } from './design-frame';
 import { escape, icon } from './dom';
 
 /* The Design Studio workspace: a full-width view, not an inspector panel.
@@ -230,7 +231,7 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
       // A different document: show it, and let the canvas fit its new width.
       painted = state.html;
       delete frame.dataset.fitted;
-      frame.srcdoc = state.html;
+      frame.srcdoc = artboardDocument(state.html);
     } else {
       // The same document: the selection, the zoom and the scroll survive a
       // slider move.

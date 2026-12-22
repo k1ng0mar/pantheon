@@ -120,7 +120,7 @@ function createView(dialog: HTMLDialogElement, title: string, variant: string) {
   views.get(dialog)?.();
   const host = document.createElement('div');
   host.className = 'jev-view';
-  host.innerHTML = `<div class="dialog-heading"><div class="jev-heading"><span class="jev-mark">${icon('globe')}</span><h2>${title}</h2><span class="jev-preview-badge">Preview</span></div><button type="button" class="icon-button" data-jev-close aria-label="Close ${title}">${icon('close')}</button></div>`;
+  host.innerHTML = `<div class="dialog-heading"><div class="jev-heading"><span class="jev-mark">${icon('globe')}</span><h2>${escape(title)}</h2><span class="jev-preview-badge">Preview</span></div><button type="button" class="icon-button" data-jev-close aria-label="Close ${escape(title)}">${icon('close')}</button></div>`;
   dialog.className = `settings-dialog jev-dialog ${variant}`;
   dialog.replaceChildren(host);
   let disposed = false;

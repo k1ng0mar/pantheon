@@ -41,8 +41,11 @@ function listItems(chunk: string): Item[] {
 /** Groups lines into blocks: blank lines end a block, and so does the start of a list. */
 export function parse(source: string): { title?: string; blocks: Block[] } {
   const lines = source.replace(/\r\n/g, '\n').trim().split('\n');
-  const heading = lines[0]?.match(/^#\s+(.+)$/)?.[1];
-  const title = heading && !/^Pantheon \d/.test(heading) ? heading : undefined;
+  // A heading may use one or two hashes (1.1.3 starts with "## 1.1.3 (2026-12-21)"). One that
+  // only repeats the version, with or without a date, is the release marker rather than a title:
+  // the page already prints the version and date above the body.
+  const heading = lines[0]?.match(/^#{1,2}\s+(.+)$/)?.[1];
+  const title = heading && !/^(?:Pantheon\s+)?\d+\.\d+\.\d+/.test(heading) ? heading : undefined;
   // A list may follow its lead-in paragraph without a blank line between them.
   const leadIn = (chunk: string): string[] => {
     const at = chunk.search(/\n- /);

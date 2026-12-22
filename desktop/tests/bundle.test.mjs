@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 
-test('production entry stays below the 80 KiB compressed startup budget', async () => {
+// These assertions are about the bundle, which only exists after `npm run build`. Skip with a
+// reason instead of failing a clean checkout, where nobody has built yet.
+const built = await access(new URL('../dist/index.html', import.meta.url)).then(() => true, () => false);
+const skip = built ? false : 'run `npm run build` first: the startup budget is measured on dist/';
+
+test('production entry stays below the 80 KiB compressed startup budget', { skip }, async () => {
   const html = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8');
   const entry = html.match(/<script[^>]+src="([^"]+)"/);
   assert.ok(entry, 'built entry script exists');
@@ -12,9 +17,7 @@ test('production entry stays below the 80 KiB compressed startup budget', async 
   assert.ok(!html.includes('cdn.'), 'no third-party runtime scripts');
 });
 
-test('production entry does not eagerly initialize a terminal or a local HTTP server', async () => {
-  const html = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8');
-  assert.ok(!/<link[^>]+modulepreload[^>]+(?:xterm|terminal)/.test(html));
+test('the app ships one window and a CSP that allows no eval', async () => {
   const config = JSON.parse(await readFile(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
   assert.equal(config.build.frontendDist, '../dist');
   assert.equal(config.app.windows.length, 1);
@@ -24,7 +27,12 @@ test('production entry does not eagerly initialize a terminal or a local HTTP se
   assert.doesNotMatch(config.app.security.csp, /(^|\s)'unsafe-eval'/);
 });
 
-test('file icon chunk is not loaded or preloaded by the entry', async () => {
+test('production entry does not eagerly initialize a terminal or a local HTTP server', { skip }, async () => {
+  const html = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8');
+  assert.ok(!/<link[^>]+modulepreload[^>]+(?:xterm|terminal)/.test(html));
+});
+
+test('file icon chunk is not loaded or preloaded by the entry', { skip }, async () => {
   const html = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8');
   const entry = html.match(/<script[^>]+src="([^"]+)"/)[1];
   const source = await readFile(new URL(`../dist${entry}`, import.meta.url), 'utf8');
