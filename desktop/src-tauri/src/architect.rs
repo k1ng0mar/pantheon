@@ -1461,6 +1461,107 @@ impl ShellWrites {
     }
 }
 
+fn decode_ansi_c_quote(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => break,
+            '\\' => {
+                let Some(e) = chars.next() else { break };
+                match e {
+                    'a' => out.push('\u{7}'),
+                    'b' => out.push('\u{8}'),
+                    'e' | 'E' => out.push('\u{1b}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'v' => out.push('\u{b}'),
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    '?' => out.push('?'),
+                    'x' => {
+                        let mut value = 0u32;
+                        let mut digits = 0;
+                        while digits < 2 {
+                            let Some(next) = chars.peek().copied() else {
+                                break;
+                            };
+                            let Some(digit) = next.to_digit(16) else {
+                                break;
+                            };
+                            chars.next();
+                            value = value * 16 + digit;
+                            digits += 1;
+                        }
+                        if digits == 0 {
+                            out.push('\\');
+                            out.push('x');
+                        } else if let Some(ch) = char::from_u32(value) {
+                            out.push(ch);
+                        }
+                    }
+                    'u' | 'U' => {
+                        let max = if e == 'u' { 4 } else { 8 };
+                        let mut value = 0u32;
+                        let mut digits = 0;
+                        while digits < max {
+                            let Some(next) = chars.peek().copied() else {
+                                break;
+                            };
+                            let Some(digit) = next.to_digit(16) else {
+                                break;
+                            };
+                            chars.next();
+                            value = value * 16 + digit;
+                            digits += 1;
+                        }
+                        if digits == 0 {
+                            out.push('\\');
+                            out.push(e);
+                        } else if let Some(ch) = char::from_u32(value) {
+                            out.push(ch);
+                        }
+                    }
+                    '0'..='7' => {
+                        let mut value = e.to_digit(8).unwrap_or(0);
+                        let mut digits = 1;
+                        while digits < 3 {
+                            let Some(next) = chars.peek().copied() else {
+                                break;
+                            };
+                            let Some(digit) = next.to_digit(8) else {
+                                break;
+                            };
+                            chars.next();
+                            value = value * 8 + digit;
+                            digits += 1;
+                        }
+                        if let Some(ch) = char::from_u32(value) {
+                            out.push(ch);
+                        }
+                    }
+                    'c' => {
+                        if let Some(next) = chars.next() {
+                            let code = (next.to_ascii_uppercase() as u32) & 0x1f;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Splits a shell command into simple commands at `;`, `&&`, `||`, `|`, `&`, and
 /// newlines, honouring quotes and backslash escapes. Redirections stay in their
 /// command as separate tokens.
@@ -1495,6 +1596,13 @@ fn shell_segments(command: &str) -> Vec<Vec<String>> {
                         '"' => break,
                         '\\' => {
                             if let Some(e) = chars.next() {
+                                if e == '\n' {
+                                    continue;
+                                }
+                                if e == '\r' && chars.peek() == Some(&'\n') {
+                                    chars.next();
+                                    continue;
+                                }
                                 word.push(e);
                             }
                         }
@@ -1502,8 +1610,19 @@ fn shell_segments(command: &str) -> Vec<Vec<String>> {
                     }
                 }
             }
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                word.push_str(&decode_ansi_c_quote(&mut chars));
+            }
             '\\' => {
                 if let Some(e) = chars.next() {
+                    if e == '\n' {
+                        continue;
+                    }
+                    if e == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                        continue;
+                    }
                     word.push(e);
                 }
             }
@@ -2109,24 +2228,53 @@ fn package_spec_is_sensitive(spec: &str) -> bool {
         || name.contains("aws-cli")
 }
 
+fn runner_option_takes_value(token: &str) -> bool {
+    matches!(
+        token,
+        "--package"
+            | "-p"
+            | "--call"
+            | "-c"
+            | "--workspace"
+            | "-w"
+            | "--prefix"
+            | "-C"
+            | "--filter"
+            | "-F"
+            | "--dir"
+            | "--cwd"
+    )
+}
+
 fn package_runner_sensitive(command: &str, rest: &[&str], scan: &mut ShellWrites, depth: usize) {
     let mut index = 0;
-    match command {
-        "npx" | "bunx" => {}
-        "npm" => {
-            let Some(position) = rest.iter().position(|token| matches!(*token, "exec" | "x"))
-            else {
-                return;
-            };
-            index = position + 1;
+    if matches!(command, "npm" | "pnpm" | "yarn") {
+        let mut probe = 0;
+        while probe < rest.len() {
+            let token = rest[probe];
+            if token == "--" {
+                probe += 1;
+                break;
+            }
+            if token.starts_with('-') && token != "-" {
+                probe += if runner_option_takes_value(token) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            break;
         }
-        "pnpm" | "yarn" => {
-            let Some(position) = rest.iter().position(|token| *token == "dlx") else {
-                return;
-            };
-            index = position + 1;
+        if probe >= rest.len() {
+            return;
         }
-        _ => return,
+        let subcommand = rest[probe];
+        index = if matches!(subcommand, "exec" | "x" | "dlx" | "run" | "run-script") {
+            probe + 1
+        } else {
+            probe
+        };
     }
     let mut options_done = false;
     while index < rest.len() {
@@ -2157,13 +2305,73 @@ fn package_runner_sensitive(command: &str, rest: &[&str], scan: &mut ShellWrites
             } else if let Some(value) = token.strip_prefix("--call=") {
                 scan_command(value, scan, depth + 1);
             }
-            index += 1;
+            index += if runner_option_takes_value(token) {
+                2
+            } else {
+                1
+            };
             continue;
         }
         if package_spec_is_sensitive(token) {
             scan.sensitive = true;
         }
+        let trailing: Vec<String> = rest[index..]
+            .iter()
+            .map(|token| (*token).to_string())
+            .collect();
+        scan_segment(&trailing, scan, depth + 1);
         return;
+    }
+}
+
+fn scan_command_executing_wrapper(rest: &[&str], scan: &mut ShellWrites, depth: usize) {
+    scan.unknown = true;
+    for (index, token) in rest.iter().enumerate() {
+        let name = token.rsplit('/').next().unwrap_or(token);
+        let name = name
+            .strip_suffix(".exe")
+            .unwrap_or(name)
+            .to_ascii_lowercase();
+        if is_sensitive_cloud_cli(&name)
+            || matches!(
+                name.as_str(),
+                "git"
+                    | "rm"
+                    | "npx"
+                    | "npm"
+                    | "pnpm"
+                    | "yarn"
+                    | "bunx"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "fish"
+                    | "ksh"
+                    | "ash"
+                    | "mksh"
+                    | "env"
+                    | "sudo"
+                    | "doas"
+                    | "command"
+                    | "nohup"
+                    | "setsid"
+                    | "stdbuf"
+                    | "nice"
+                    | "ionice"
+                    | "timeout"
+            )
+        {
+            let trailing: Vec<String> = rest[index..]
+                .iter()
+                .map(|token| (*token).to_string())
+                .collect();
+            scan_segment(&trailing, scan, depth + 1);
+            return;
+        }
+        if token.chars().any(char::is_whitespace) {
+            scan_command(token, scan, depth + 1);
+        }
     }
 }
 
@@ -2234,6 +2442,10 @@ fn rm_requires_approval(rest: &[&str]) -> bool {
 }
 
 fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
+    if depth > 8 {
+        scan.unknown = true;
+        return;
+    }
     let mut args: Vec<&str> = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
@@ -2645,6 +2857,10 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
             let joined = rest.join(" ");
             scan_command(&joined, scan, depth + 1);
         }
+        "ssh" | "docker" | "podman" | "kubectl" | "oc" | "helm" | "nsenter" | "unshare" | "su"
+        | "runuser" | "systemd-run" | "flatpak-spawn" | "firejail" | "bwrap" | "proot"
+        | "fakeroot" | "strace" | "ltrace" | "gdb" | "lldb" | "watch" | "screen" | "tmux"
+        | "script" => scan_command_executing_wrapper(rest, scan, depth),
         "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "ash" | "mksh" => {
             if let Some(inner) = shell_inner_command(rest) {
                 scan_command(inner, scan, depth + 1);

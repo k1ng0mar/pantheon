@@ -3054,6 +3054,47 @@ fn worker_shell_sensitive_detection_uses_scanner_parsing() {
         "bash -c 'git push'",
         "sh -c 'rm -rf /tmp/x'",
         "bash -c 'wrangler deploy'",
+        "pnpm exec wrangler deploy",
+        "pnpm exec cf pages deploy",
+        "pnpm exec git push",
+        "yarn wrangler deploy",
+        "yarn run wrangler",
+        "yarn git push",
+        "npm run wrangler",
+        "pnpm run wrangler",
+        "npm run --silent wrangler",
+        "pnpm run --silent wrangler",
+        "yarn run --silent wrangler",
+        "npm --silent run wrangler",
+        "pnpm --dir foo exec wrangler deploy",
+        "yarn --cwd foo run wrangler",
+        "npm exec --package wrangler -- wrangler deploy",
+        "pnpm exec -- wrangler deploy",
+        "yarn exec wrangler deploy",
+        "ssh host git push",
+        "ssh host wrangler deploy",
+        "ssh host pnpm exec wrangler deploy",
+        "ssh host 'git push'",
+        "ssh host 'rm -rf /tmp/x'",
+        "docker run --rm wrangler deploy",
+        "docker exec c git push",
+        "docker run --rm pnpm exec wrangler deploy",
+        "docker run --rm env -S 'git push'",
+        "docker run --rm sh -c 'git push'",
+        "kubectl exec pod -- wrangler deploy",
+        "kubectl exec pod -- sh -c 'git push'",
+        "npx -c 'pnpm exec wrangler deploy'",
+        "npx --call='git push'",
+        "npx --call 'git push'",
+        "env -S 'pnpm exec wrangler deploy'",
+        "sudo pnpm exec wrangler deploy",
+        "timeout 5 pnpm exec wrangler deploy",
+        "command pnpm exec wrangler deploy",
+        "git \\\npush",
+        "git $'push'",
+        "git $'\\x70ush'",
+        "git $'pu\\163h'",
+        "git $'pu\\u0073h'",
     ] {
         assert!(
             shell_command_requires_approval(command),
@@ -3066,6 +3107,12 @@ fn worker_shell_sensitive_detection_uses_scanner_parsing() {
         "git status",
         "rm src/lib.rs",
         "rm -- -r",
+        "npm run deploy",
+        "npx prettier --write src/main.rs",
+        "npm install",
+        "pnpm install",
+        "curl -X POST",
+        "gh pr create",
     ] {
         assert!(
             !shell_command_requires_approval(command),
@@ -3088,6 +3135,38 @@ fn worker_shell_sensitive_detection_uses_scanner_parsing() {
     assert!(!worker_shell_auto_allow_in(None, &[], "python3 script.py"));
     assert!(!worker_shell_auto_allow_in(None, &[], "bash -c 'ls'"));
     assert!(worker_shell_auto_allow_in(None, &[], "ls -la src"));
+    for command in [
+        "pnpm exec wrangler deploy",
+        "yarn wrangler deploy",
+        "npm run wrangler",
+        "ssh host git push",
+        "docker run --rm wrangler deploy",
+        "kubectl exec pod -- wrangler deploy",
+        "git \\\npush",
+        "git $'push'",
+    ] {
+        assert!(
+            !worker_shell_auto_allow_in(None, &files, command),
+            "scoped writer auto-allowed {command}"
+        );
+        assert!(
+            !worker_shell_auto_allow_in(None, &[], command),
+            "whole-checkout writer auto-allowed {command}"
+        );
+    }
+    for command in [
+        "npm run deploy",
+        "npx prettier --write src/main.rs",
+        "npm install",
+        "pnpm install",
+        "curl -X POST",
+        "gh pr create",
+    ] {
+        assert!(
+            worker_shell_auto_allow_in(None, &[], command),
+            "expected pre-existing allow for {command}"
+        );
+    }
 }
 
 #[cfg(unix)]
