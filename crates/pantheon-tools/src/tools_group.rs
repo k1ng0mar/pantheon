@@ -1338,6 +1338,8 @@ pub mod builtins {
             push_unique(&mut out, dotgit.join("hooks"));
             push_unique(&mut out, dotgit.join("objects"));
             push_unique(&mut out, dotgit.join("refs"));
+            push_unique(&mut out, dotgit.join("logs"));
+            push_unique(&mut out, dotgit.join("COMMIT_EDITMSG"));
         } else if ft.is_file() || ft.is_symlink() {
             // A gitfile can point at an outside repo or set core.worktree to
             // one; hiding the gitfile itself stops the shell rewriting it.
@@ -1356,6 +1358,8 @@ pub mod builtins {
                     push_unique(&mut out, gitdir.join("hooks"));
                     push_unique(&mut out, gitdir.join("objects"));
                     push_unique(&mut out, gitdir.join("refs"));
+                    push_unique(&mut out, gitdir.join("logs"));
+                    push_unique(&mut out, gitdir.join("COMMIT_EDITMSG"));
                     if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
                         let common = PathBuf::from(common.trim());
                         let common = if common.is_absolute() {
@@ -1369,6 +1373,8 @@ pub mod builtins {
                         push_unique(&mut out, common.join("hooks"));
                         push_unique(&mut out, common.join("objects"));
                         push_unique(&mut out, common.join("refs"));
+                        push_unique(&mut out, common.join("logs"));
+                        push_unique(&mut out, common.join("COMMIT_EDITMSG"));
                     }
                 }
             }
@@ -2311,6 +2317,8 @@ pub mod builtins {
             assert!(paths.contains(&ws.join(".git/hooks")), "{paths:?}");
             assert!(paths.contains(&ws.join(".git/objects")), "{paths:?}");
             assert!(paths.contains(&ws.join(".git/refs")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/logs")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/COMMIT_EDITMSG")), "{paths:?}");
             assert!(
                 !paths.contains(&ws.join(".git")),
                 "a normal .git directory must stay usable: {paths:?}"
@@ -2337,8 +2345,12 @@ pub mod builtins {
             assert!(paths.contains(&gitdir.join("hooks")), "{paths:?}");
             assert!(paths.contains(&gitdir.join("objects")), "{paths:?}");
             assert!(paths.contains(&gitdir.join("refs")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("logs")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("COMMIT_EDITMSG")), "{paths:?}");
             assert!(paths.contains(&common.join("objects")), "{paths:?}");
             assert!(paths.contains(&common.join("refs")), "{paths:?}");
+            assert!(paths.contains(&common.join("logs")), "{paths:?}");
+            assert!(paths.contains(&common.join("COMMIT_EDITMSG")), "{paths:?}");
         }
     }
 }

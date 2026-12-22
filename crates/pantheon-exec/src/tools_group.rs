@@ -256,6 +256,27 @@ fn is_real_dir(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A regular file with more than one link may be hardlinked to a file outside
+/// the workspace; git writes through the shared inode and modifies the outside
+/// file. Reject it just like a symlink.
+fn has_multiple_links(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.number_of_links().is_some_and(|n| n > 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 /// A real git common dir has the repository's HEAD, config, object store and
 /// refs. A worktree gitdir or a model-created directory with only a
 /// `commondir` file does not. Symlinked metadata is rejected here so a
@@ -299,6 +320,18 @@ fn reject_symlinks_recursive(
                     format!("git metadata symlink {} is not allowed", path.display()),
                 ));
             }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("stat git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if ft.is_file() && has_multiple_links(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata hardlink {} is not allowed", path.display()),
+                ));
+            }
             let canon = std::fs::canonicalize(&path).map_err(|e| {
                 std::io::Error::new(
                     e.kind(),
@@ -324,9 +357,9 @@ fn reject_symlinks_recursive(
 }
 
 /// Validate every git metadata path that host git may write or read as
-/// authority. All existing paths must be non-symlinks and resolve inside the
-/// real common dir; object/ref/log/worktree trees must not contain symlinked
-/// directories or files that redirect writes outside.
+/// authority. All existing paths must be non-symlinks, non-hardlinks and
+/// resolve inside the real common dir; object/ref/log/worktree trees must not
+/// contain symlinked or hardlinked entries that redirect writes outside.
 fn validate_git_metadata_paths(
     gitdir: &std::path::Path,
     common: &std::path::Path,
@@ -366,6 +399,12 @@ fn validate_git_metadata_paths(
                     format!("git metadata symlink {} is not allowed", path.display()),
                 ));
             }
+            if meta.file_type().is_file() && has_multiple_links(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata hardlink {} is not allowed", path.display()),
+                ));
+            }
             let canon = std::fs::canonicalize(&path).map_err(|e| {
                 std::io::Error::new(
                     e.kind(),
@@ -386,55 +425,7 @@ fn validate_git_metadata_paths(
     }
     let objects = common.join("objects");
     if is_real_dir(&objects) {
-        let entries = std::fs::read_dir(&objects).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("read git objects {}: {e}", objects.display()),
-            )
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("read git objects {}: {e}", objects.display()),
-                )
-            })?;
-            let path = entry.path();
-            let ft = entry.file_type().map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("stat git objects {}: {e}", path.display()),
-                )
-            })?;
-            if ft.is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("git object path symlink {} is not allowed", path.display()),
-                ));
-            }
-            let canon = std::fs::canonicalize(&path).map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("resolve git objects {}: {e}", path.display()),
-                )
-            })?;
-            if !path_within(common, &canon) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "git object path {} resolves outside common dir {}",
-                        canon.display(),
-                        common.display()
-                    ),
-                ));
-            }
-        }
-        for sub in ["pack", "info"] {
-            let path = objects.join(sub);
-            if is_real_dir(&path) {
-                reject_symlinks_recursive(&path, common)?;
-            }
-        }
+        reject_symlinks_recursive(&objects, common)?;
     }
     for name in ["refs", "logs", "worktrees"] {
         let path = common.join(name);
@@ -4720,6 +4711,186 @@ pub mod gitundo {
             )
             .unwrap();
             assert_fake_repo_rejected(&workspace, &workspace, &outside, &tmp.path().join("state"));
+        }
+
+        #[cfg(unix)]
+        fn hardlink_metadata(common: &Path, outside: &Path) -> (PathBuf, PathBuf) {
+            std::fs::create_dir_all(common.join("logs")).unwrap();
+            std::fs::create_dir_all(common.join("objects")).unwrap();
+            std::fs::create_dir_all(common.join("refs")).unwrap();
+            let log = outside.join(".git/logs/HEAD");
+            let msg = outside.join(".git/COMMIT_EDITMSG");
+            std::fs::hard_link(&log, common.join("logs/HEAD")).unwrap();
+            std::fs::hard_link(&msg, common.join("COMMIT_EDITMSG")).unwrap();
+            (log, msg)
+        }
+
+        #[cfg(unix)]
+        fn assert_hardlink_fake_rejected(
+            repo: &Path,
+            workspace: &Path,
+            outside: &Path,
+            state: &Path,
+            log: &Path,
+            msg: &Path,
+        ) {
+            let before = outside_repo_state(outside);
+            let log_before = std::fs::read(log).unwrap();
+            let msg_before = std::fs::read(msg).unwrap();
+            assert!(
+                repo_root_confined(repo, workspace).is_none(),
+                "fake repo with hardlinked logs/COMMIT_EDITMSG must be rejected"
+            );
+            assert!(
+                host_git_confined(repo, &["add", "-A", "--", "."], Some(workspace)).is_err(),
+                "host git add must refuse hardlinked metadata"
+            );
+            assert!(
+                host_git_confined(
+                    repo,
+                    &[
+                        "commit",
+                        "--allow-empty",
+                        "--no-verify",
+                        "--no-gpg-sign",
+                        "-m",
+                        "x",
+                    ],
+                    Some(workspace),
+                )
+                .is_err(),
+                "host git commit must refuse hardlinked metadata"
+            );
+            assert!(
+                GitUndo::new_confined(
+                    state.to_path_buf(),
+                    repo.to_path_buf(),
+                    workspace.to_path_buf()
+                )
+                .is_err(),
+                "gitundo must refuse hardlinked metadata"
+            );
+            assert!(
+                crate::tools_group::worktree::WorktreeManager::new_confined(repo, state, workspace)
+                    .is_err(),
+                "worktree tools must refuse hardlinked metadata"
+            );
+            assert_eq!(
+                std::fs::read(log).unwrap(),
+                log_before,
+                "outside logs/HEAD was modified"
+            );
+            assert_eq!(
+                std::fs::read(msg).unwrap(),
+                msg_before,
+                "outside COMMIT_EDITMSG was modified"
+            );
+            assert_eq!(
+                outside_repo_state(outside),
+                before,
+                "outside repo was modified"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_normal_repo_hardlinked_logs_commit_msg() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let fake = workspace.join("fake");
+            let gitdir = fake.join(".git");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            let (log, msg) = hardlink_metadata(&gitdir, &outside);
+            std::fs::write(fake.join("x.txt"), b"x\n").unwrap();
+            assert_hardlink_fake_rejected(
+                &fake,
+                &workspace,
+                &outside,
+                &tmp.path().join("state"),
+                &log,
+                &msg,
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_linked_common_hardlinked_logs_commit_msg() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let common = workspace.join("fakecommon");
+            let gitdir = common.join("worktrees/evil");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                common.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            let (log, msg) = hardlink_metadata(&common, &outside);
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("gitdir"),
+                format!("{}\n", workspace.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", gitdir.display()),
+            )
+            .unwrap();
+            assert_hardlink_fake_rejected(
+                &workspace,
+                &workspace,
+                &outside,
+                &tmp.path().join("state"),
+                &log,
+                &msg,
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_submodule_hardlinked_logs_commit_msg() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let evil = workspace.join("evil");
+            std::fs::create_dir_all(&evil).unwrap();
+            std::fs::write(evil.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                evil.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {}\n",
+                    workspace.display()
+                ),
+            )
+            .unwrap();
+            let (log, msg) = hardlink_metadata(&evil, &outside);
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", evil.display()),
+            )
+            .unwrap();
+            assert_hardlink_fake_rejected(
+                &workspace,
+                &workspace,
+                &outside,
+                &tmp.path().join("state"),
+                &log,
+                &msg,
+            );
         }
 
         #[test]
