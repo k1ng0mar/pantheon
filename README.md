@@ -156,7 +156,7 @@ Pantheon Desktop lives in [desktop/](desktop/README.md) as a first-party client.
 
 ## Contributing
 
-See [docs/developer/contributing.md](docs/developer/contributing.md) for the workspace layout and development workflow. CI runs formatting, Clippy with warnings denied, the workspace tests and a release binary smoke check.
+See [docs/developer/contributing.md](docs/developer/contributing.md) for the workspace layout and development workflow. CI runs formatting, the defaults lint, Clippy with warnings denied, the workspace tests, dependency advisories, the cross-platform and eval suites, and a release binary smoke check.
 
 ## License
 
