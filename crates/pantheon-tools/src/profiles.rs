@@ -48,9 +48,7 @@ pub fn allows(profile: Profile, capability: &Capability) -> bool {
         // Fail closed: an unknown `Other(..)` capability is not assumed safe.
         // Only the two host-mediated read surfaces are allowed by name.
         Profile::Safe => match capability {
-            Capability::FilesystemRead
-            | Capability::MemoryRead
-            | Capability::GitRead => true,
+            Capability::FilesystemRead | Capability::MemoryRead | Capability::GitRead => true,
             Capability::Other(name) => name == "load_tools" || name == "schedule",
             _ => false,
         },

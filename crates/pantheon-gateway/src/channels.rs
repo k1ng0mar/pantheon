@@ -70,9 +70,8 @@ pub mod channel {
     /// Telegram caps callback_data at 64 bytes and Discord custom_id at 100
     /// characters; the full scope (`call_id:tool:args`) routinely exceeds
     /// both. Buttons carry `verb:<id>` and the scope is looked up here.
-    static APPROVAL_SCOPES: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<String, String>>,
-    > = std::sync::OnceLock::new();
+    static APPROVAL_SCOPES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
 
     fn approval_scopes() -> &'static std::sync::Mutex<HashMap<String, String>> {
         APPROVAL_SCOPES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -657,16 +656,12 @@ pub mod telegram {
             if let Some(object) = body.as_object_mut() {
                 object.insert("chat_id".into(), json!(chat_id));
             }
-            let mut resp = self
-                .agent
-                .post(&url)
-                .send_json(body)
-                .map_err(|e| {
-                    ChannelError::new(
-                        "TELEGRAM_HTTP",
-                        scrub_telegram_token(&e.to_string(), &self.bot_token),
-                    )
-                })?;
+            let mut resp = self.agent.post(&url).send_json(body).map_err(|e| {
+                ChannelError::new(
+                    "TELEGRAM_HTTP",
+                    scrub_telegram_token(&e.to_string(), &self.bot_token),
+                )
+            })?;
             if resp.status().as_u16() >= 400 {
                 return Err(send_err(&mut resp));
             }
@@ -699,15 +694,12 @@ pub mod telegram {
             if resp.status().as_u16() >= 400 {
                 return Err(telegram_http_err(&resp));
             }
-            let body: Value = resp
-                .into_body()
-                .read_json()
-                .map_err(|e| {
-                    ChannelError::new(
-                        "TELEGRAM_HTTP",
-                        scrub_telegram_token(&e.to_string(), &self.bot_token),
-                    )
-                })?;
+            let body: Value = resp.into_body().read_json().map_err(|e| {
+                ChannelError::new(
+                    "TELEGRAM_HTTP",
+                    scrub_telegram_token(&e.to_string(), &self.bot_token),
+                )
+            })?;
             if body.get("ok").and_then(Value::as_bool) != Some(true) {
                 return Err(ChannelError::new(
                     "TELEGRAM_HTTP",
@@ -2636,9 +2628,14 @@ pub mod schedule_delivery {
             let to = env_first(&["PANTHEON_DELIVER_EMAIL_TO"])
                 .map_err(|_| "PANTHEON_DELIVER_EMAIL_TO is not set".to_string())?;
             let from = env_first(&["PANTHEON_SMTP_FROM"]).unwrap_or_else(|_| to.clone());
-            for (name, value) in [("PANTHEON_DELIVER_EMAIL_TO", &to), ("PANTHEON_SMTP_FROM", &from)] {
+            for (name, value) in [
+                ("PANTHEON_DELIVER_EMAIL_TO", &to),
+                ("PANTHEON_SMTP_FROM", &from),
+            ] {
                 if value.contains(['\r', '\n']) || value.chars().any(|c| c.is_control()) {
-                    return Err(format!("{name} must not contain CR/LF or control characters"));
+                    return Err(format!(
+                        "{name} must not contain CR/LF or control characters"
+                    ));
                 }
             }
             let subject = "pantheon";

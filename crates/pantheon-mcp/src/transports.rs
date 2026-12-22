@@ -1777,9 +1777,7 @@ pub mod http {
             out.push_str(&rest[..pos + 3]);
             let after = &rest[pos + 3..];
             let end = after
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';')
-                })
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
                 .unwrap_or(after.len());
             let url = &after[..end];
             let url = match url.split_once('@') {
@@ -1931,15 +1929,11 @@ pub mod http {
                 HttpTransport::Streamable => (url.to_string(), None),
                 HttpTransport::Sse => {
                     let stream_agent = http_agent(SSE_STREAM_TIMEOUT);
-                    let mut req = stream_agent
-                        .get(url)
-                        .header("Accept", "text/event-stream");
+                    let mut req = stream_agent.get(url).header("Accept", "text/event-stream");
                     for (k, v) in headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    let resp = req
-                        .call()
-                        .map_err(|e| ureq_err(e, "sse connect"))?;
+                    let resp = req.call().map_err(|e| ureq_err(e, "sse connect"))?;
                     if resp.status().as_u16() >= 400 {
                         return Err(status_err(&resp));
                     }
@@ -6449,7 +6443,11 @@ pub mod rea {
         #[test]
         fn static_tools_are_filesystem_read() {
             let m = rea_tool_capabilities();
-            for tool in ["list_unknowns", "frida_session_status", "get_evidence_bundle"] {
+            for tool in [
+                "list_unknowns",
+                "frida_session_status",
+                "get_evidence_bundle",
+            ] {
                 assert_eq!(
                     m.get(&(REA_SERVER_NAME.to_string(), tool.to_string())),
                     Some(&Capability::FilesystemRead),
@@ -7285,7 +7283,11 @@ pub mod rea_audit {
                 let key = (REA_SERVER_NAME.to_string(), tool.to_string());
                 assert_eq!(m.get(&key), Some(&Capability::BinaryTrace), "tool {tool}");
             }
-            for tool in ["list_unknowns", "frida_session_status", "get_evidence_bundle"] {
+            for tool in [
+                "list_unknowns",
+                "frida_session_status",
+                "get_evidence_bundle",
+            ] {
                 let key = (REA_SERVER_NAME.to_string(), tool.to_string());
                 assert_eq!(
                     m.get(&key),

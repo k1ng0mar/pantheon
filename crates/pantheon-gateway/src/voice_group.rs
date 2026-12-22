@@ -510,9 +510,8 @@ pub mod voice {
     ) -> Result<T, ()> {
         let deadline = std::time::Instant::now() + timeout;
         let guard = {
-            let (lock, cv) = WORKERS.get_or_init(|| {
-                (std::sync::Mutex::new(0), std::sync::Condvar::new())
-            });
+            let (lock, cv) =
+                WORKERS.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
             let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if *active < MAX_CONCURRENT_WORKERS {
@@ -2780,10 +2779,8 @@ pub mod channel_voice {
     impl TempAudio {
         fn stage(bytes: &[u8], ext: &str) -> std::io::Result<Self> {
             use std::io::Write as _;
-            let (path, mut file) = crate::voice_group::voice::private_temp_file(
-                "channel",
-                Some(&sanitize_ext(ext)),
-            )?;
+            let (path, mut file) =
+                crate::voice_group::voice::private_temp_file("channel", Some(&sanitize_ext(ext)))?;
             file.write_all(bytes)?;
             Ok(Self { path })
         }

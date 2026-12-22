@@ -1495,8 +1495,9 @@ pub mod service {
     /// Quote one word for a cron line (cron runs it through /bin/sh).
     fn cron_quote(s: &str) -> String {
         if !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@'))
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@')
+            })
         {
             return s.to_string();
         }

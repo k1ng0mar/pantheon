@@ -2218,12 +2218,9 @@ mod sandbox_escape_tests {
         assert!(args.contains(&"--network".to_string()), "args: {args:?}");
         assert!(args.contains(&"none".to_string()), "args: {args:?}");
         assert!(
-            args.windows(2)
-                .any(|w| {
-                    w[0] == "--mount"
-                        && w[1]
-                            == format!("type=bind,source={cwd},target={cwd}")
-                }),
+            args.windows(2).any(|w| {
+                w[0] == "--mount" && w[1] == format!("type=bind,source={cwd},target={cwd}")
+            }),
             "workspace must be mounted writable: {args:?}"
         );
         assert!(

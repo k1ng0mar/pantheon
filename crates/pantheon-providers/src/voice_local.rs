@@ -413,10 +413,8 @@ fn reserve_temp_file(prefix: &str, ext: &str) -> std::io::Result<std::path::Path
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "{prefix}-{}-{nanos:x}.{ext}",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("{prefix}-{}-{nanos:x}.{ext}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

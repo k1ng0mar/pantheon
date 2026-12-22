@@ -3046,9 +3046,10 @@ pub mod codegraph_tools {
                 Some(root) => pantheon_exec::confine::confine(std::path::Path::new(p), root),
                 None => Ok(PathBuf::from(p)),
             },
-            None => Ok(wroot.as_ref().clone().unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            })),
+            None => Ok(wroot
+                .as_ref()
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))),
         }
     }
 
@@ -3350,7 +3351,10 @@ pub mod format {
             let effective = if trimmed == "prettier" {
                 "prettier --no-config --no-editorconfig".to_string()
             } else if let Some(rest) = trimmed.strip_prefix("prettier ") {
-                format!("prettier --no-config --no-editorconfig {}", rest.trim_start())
+                format!(
+                    "prettier --no-config --no-editorconfig {}",
+                    rest.trim_start()
+                )
             } else {
                 trimmed.to_string()
             };
@@ -3843,10 +3847,7 @@ pub mod lsp_tools {
 
         /// Confine a model-supplied path to the workspace root when one is
         /// configured; unconfined otherwise.
-        fn resolve_in_ws(
-            ws: &Arc<Option<PathBuf>>,
-            raw: &str,
-        ) -> Result<PathBuf, PantheonError> {
+        fn resolve_in_ws(ws: &Arc<Option<PathBuf>>, raw: &str) -> Result<PathBuf, PantheonError> {
             match ws.as_ref() {
                 Some(root) => pantheon_exec::confine::confine(Path::new(raw), root),
                 None => Ok(PathBuf::from(raw)),
@@ -4059,28 +4060,27 @@ pub mod lsp_tools {
         // Don't Add navigation tools beyond what the model can use: each one
         // is `textDocument/*` on an opened document, with a 0-based
         // (line, character) position the caller supplies.
-        let nav_setup =
-            |language: Option<&str>,
-             path: &str,
-             ws: &Arc<Option<PathBuf>>|
-             -> Result<(String, PathBuf), PantheonError> {
-                let lang = language
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        Path::new(path)
-                            .extension()
-                            .and_then(|e| language_for(e.to_str()?))
-                            .map(|s| s.to_string())
-                    })
-                    .ok_or_else(|| {
-                        err(
-                            "LSP_NO_LANG",
-                            format!("cannot infer language for '{path}'"),
-                            "pass 'language' explicitly",
-                        )
-                    })?;
-                Ok((lang, resolve_in_ws(ws, path)?))
-            };
+        let nav_setup = |language: Option<&str>,
+                         path: &str,
+                         ws: &Arc<Option<PathBuf>>|
+         -> Result<(String, PathBuf), PantheonError> {
+            let lang = language
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    Path::new(path)
+                        .extension()
+                        .and_then(|e| language_for(e.to_str()?))
+                        .map(|s| s.to_string())
+                })
+                .ok_or_else(|| {
+                    err(
+                        "LSP_NO_LANG",
+                        format!("cannot infer language for '{path}'"),
+                        "pass 'language' explicitly",
+                    )
+                })?;
+            Ok((lang, resolve_in_ws(ws, path)?))
+        };
 
         let n1 = server.clone();
         let n1a = active_root.clone();
@@ -4122,7 +4122,8 @@ pub mod lsp_tools {
                         "pass a 0-based character",
                     )
                 })? as u32;
-                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w1n)?;
+                let (lang, cpath) =
+                    nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w1n)?;
                 *n1l.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
                 let target_root = match v.get("root").and_then(|x| x.as_str()) {
                     Some(explicit) => Some(path_uri(&resolve_in_ws(&w1n, explicit)?)),
@@ -4256,7 +4257,8 @@ pub mod lsp_tools {
                         "pass a 0-based character",
                     )
                 })? as u32;
-                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w3)?;
+                let (lang, cpath) =
+                    nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w3)?;
                 *n3l.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
                 let target_root = match v.get("root").and_then(|x| x.as_str()) {
                     Some(explicit) => Some(path_uri(&resolve_in_ws(&w3, explicit)?)),
@@ -4314,7 +4316,8 @@ pub mod lsp_tools {
             move |args| {
                 let v = parse_args(args)?;
                 let path = crate::tools::arg_str(&v, "path")?;
-                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w4)?;
+                let (lang, cpath) =
+                    nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w4)?;
                 *n4l.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
                 let target_root = match v.get("root").and_then(|x| x.as_str()) {
                     Some(explicit) => Some(path_uri(&resolve_in_ws(&w4, explicit)?)),
@@ -6824,50 +6827,87 @@ pub mod safewrite_tools {
         let r2 = root.clone();
         let ad2 = Arc::clone(&data_dir);
         let f2 = formatter.clone();
-        reg.register(mk("apply_files", "Validate + checkpoint + atomically apply edits. Fails on stale expected_hash.",
-        serde_json::json!({"edits":{"type":"array"},"ledger_seq":{"type":"integer"}}), vec!["edits"]),
-        Capability::FilesystemWrite, move |args| {
-            let v = parse_args(args)?;
-            let sd = (*d2).clone();
-            let w = writer(sd, &r2)?;
-            let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-            let edits = parse_edit_list(&v)?;
-            refuse_edits(ad2.as_deref(), &r2, &edits)?;
-            let r = w.apply_edits(edits, seq)?;
-            let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
-            json_out_with_format(&r, f2.as_deref(), &paths)
-        });
+        reg.register(
+            mk(
+                "apply_files",
+                "Validate + checkpoint + atomically apply edits. Fails on stale expected_hash.",
+                serde_json::json!({"edits":{"type":"array"},"ledger_seq":{"type":"integer"}}),
+                vec!["edits"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d2).clone();
+                let w = writer(sd, &r2)?;
+                let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let edits = parse_edit_list(&v)?;
+                refuse_edits(ad2.as_deref(), &r2, &edits)?;
+                let r = w.apply_edits(edits, seq)?;
+                let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
+                json_out_with_format(&r, f2.as_deref(), &paths)
+            },
+        );
         let d3 = dir.clone();
         let r3 = root.clone();
         let f3 = formatter;
-        reg.register(mk("apply_staged", "Atomically apply a staged batch by id.",
-        serde_json::json!({"stage_id":{"type":"string"},"ledger_seq":{"type":"integer"}}), vec!["stage_id"]),
-        Capability::FilesystemWrite, move |args| {
-            let v = parse_args(args)?;
-            let sd = (*d3).clone();
-            let w = writer(sd, &r3)?;
-            let sid = jstr(&v, "stage_id").ok_or_else(|| crate::tools::tool_err("TOOL_BAD_ARGS", Layer::Execution, false, "missing 'stage_id'".into(), "check tool arguments"))?;
-            let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-            let r = w.apply_staged(&sid, seq)?;
-            let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
-            json_out_with_format(&r, f3.as_deref(), &paths)
-        });
+        reg.register(
+            mk(
+                "apply_staged",
+                "Atomically apply a staged batch by id.",
+                serde_json::json!({"stage_id":{"type":"string"},"ledger_seq":{"type":"integer"}}),
+                vec!["stage_id"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d3).clone();
+                let w = writer(sd, &r3)?;
+                let sid = jstr(&v, "stage_id").ok_or_else(|| {
+                    crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "missing 'stage_id'".into(),
+                        "check tool arguments",
+                    )
+                })?;
+                let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let r = w.apply_staged(&sid, seq)?;
+                let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
+                json_out_with_format(&r, f3.as_deref(), &paths)
+            },
+        );
         let d4 = dir.clone();
         let r4 = root.clone();
         let ad4 = Arc::clone(&data_dir);
-        reg.register(mk("checkpoint_files", "Snapshot pre-images for paths, anchored to a ledger seq.",
-        serde_json::json!({"paths":{"type":"array"},"ledger_seq":{"type":"integer"}}), vec!["paths"]),
-        Capability::FilesystemWrite, move |args| {
-            let v = parse_args(args)?;
-            let sd = (*d4).clone();
-            let w = writer(sd, &r4)?;
-            let paths: Vec<PathBuf> = v.get("paths").and_then(|x| x.as_array()).map(|a| a.iter()
-                .filter_map(|x| x.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
-            refuse_paths(ad4.as_deref(), &r4, &paths)?;
-            let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-            let cp = w.checkpoint(&paths, seq)?;
-            json_out(&cp)
-        });
+        reg.register(
+            mk(
+                "checkpoint_files",
+                "Snapshot pre-images for paths, anchored to a ledger seq.",
+                serde_json::json!({"paths":{"type":"array"},"ledger_seq":{"type":"integer"}}),
+                vec!["paths"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d4).clone();
+                let w = writer(sd, &r4)?;
+                let paths: Vec<PathBuf> = v
+                    .get("paths")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(PathBuf::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                refuse_paths(ad4.as_deref(), &r4, &paths)?;
+                let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let cp = w.checkpoint(&paths, seq)?;
+                json_out(&cp)
+            },
+        );
         let d5 = dir.clone();
         let r5 = root.clone();
         reg.register(
@@ -6889,33 +6929,33 @@ pub mod safewrite_tools {
         let d6 = dir.clone();
         let r6 = root.clone();
         reg.register(
-        mk(
-            "rollback_checkpoint",
-            "Restore a checkpoint by id (atomic per file).",
-            serde_json::json!({"checkpoint_id":{"type":"string"}}),
-            vec!["checkpoint_id"],
-        ),
-        Capability::FilesystemWrite,
-        move |args| {
-            let v = parse_args(args)?;
-            let sd = (*d6).clone();
-            let w = writer(sd, &r6)?;
-            let id = jstr(&v, "checkpoint_id").ok_or_else(|| {
-                crate::tools::tool_err(
-                    "TOOL_BAD_ARGS",
-                    Layer::Execution,
-                    false,
-                    "missing 'checkpoint_id'".into(),
-                    "check tool arguments",
+            mk(
+                "rollback_checkpoint",
+                "Restore a checkpoint by id (atomic per file).",
+                serde_json::json!({"checkpoint_id":{"type":"string"}}),
+                vec!["checkpoint_id"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d6).clone();
+                let w = writer(sd, &r6)?;
+                let id = jstr(&v, "checkpoint_id").ok_or_else(|| {
+                    crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "missing 'checkpoint_id'".into(),
+                        "check tool arguments",
+                    )
+                })?;
+                let restored = w.restore_checkpoint(&id)?;
+                Ok(serde_json::to_string_pretty(
+                    &serde_json::json!({"checkpoint": id, "restored": restored}),
                 )
-            })?;
-            let restored = w.restore_checkpoint(&id)?;
-            Ok(serde_json::to_string_pretty(
-                &serde_json::json!({"checkpoint": id, "restored": restored}),
-            )
-            .unwrap())
-        },
-    );
+                .unwrap())
+            },
+        );
         let d7 = dir;
         let r7 = root;
         reg.register(
@@ -8798,15 +8838,14 @@ pub mod worktree_tools {
     ) -> Result<WorktreeManager, PantheonError> {
         let repo = match v.get("repo_dir").and_then(|x| x.as_str()) {
             Some(d) => match wroot.as_ref() {
-                Some(root) => {
-                    pantheon_exec::confine::confine(std::path::Path::new(d), root)
-                        .map_err(|e| err("WORKTREE_BAD_PATH", e.to_string()))?
-                }
+                Some(root) => pantheon_exec::confine::confine(std::path::Path::new(d), root)
+                    .map_err(|e| err("WORKTREE_BAD_PATH", e.to_string()))?,
                 None => PathBuf::from(d),
             },
-            None => wroot.as_ref().clone().unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            }),
+            None => wroot
+                .as_ref()
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
         };
         WorktreeManager::new(&repo, state_dir.as_ref())
             .map_err(|e| err("WORKTREE_NO_REPO", e.to_string()))

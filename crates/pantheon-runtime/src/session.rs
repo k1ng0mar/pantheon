@@ -4934,7 +4934,8 @@ impl Session {
         // (ui_id, revision, node_id, action_id, submitted_index) submissions.
         let mut submissions: Vec<(String, u64, String, String, usize)> = Vec::new();
         let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut revisions: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut revisions: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
         for (idx, e) in entries.iter().enumerate() {
             match &e.event {
                 Event::UiContent { ui_id, .. } => {
@@ -4994,11 +4995,7 @@ impl Session {
             // pinned revision.
             let mut decision: Option<bool> = None;
             for (s_ui, s_rev, s_node, s_action, s_idx) in &submissions {
-                if s_ui != ui_id
-                    || *s_idx < *req_idx
-                    || *s_idx > next_req
-                    || *s_rev != *req_rev
-                {
+                if s_ui != ui_id || *s_idx < *req_idx || *s_idx > next_req || *s_rev != *req_rev {
                     continue;
                 }
                 let approved = match self.ui_document_at_revision(run_id, s_ui, *s_rev)? {
@@ -11003,7 +11000,8 @@ impl Session {
         let entries = self.supervisor.replay(run_id)?;
         let mut requested: Vec<(String, String, usize, u64)> = Vec::new();
         let mut submissions: Vec<(String, u64, String, String, usize)> = Vec::new();
-        let mut revisions: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut revisions: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
         for (idx, e) in entries.iter().enumerate() {
             match &e.event {
                 Event::UiContent { ui_id, .. } => {
@@ -11289,8 +11287,7 @@ impl Session {
                     && self.tool_is_mutating(tool, &args)
                 {
                     Some(PLAN_MODE_REFUSAL.to_string())
-                } else if let Some(reason) =
-                    desktop_takeover_gate(self.supervisor.data_dir(), tool)
+                } else if let Some(reason) = desktop_takeover_gate(self.supervisor.data_dir(), tool)
                 {
                     Some(reason)
                 } else {

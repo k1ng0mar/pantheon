@@ -1200,8 +1200,7 @@ pub mod http {
         for _hop in 0..=5 {
             if let Err(e) = crate::skills_group::skills::guard_import_url(&current) {
                 return Some(Err(GetError::Transport(fetch_error_message(
-                    &current,
-                    &e.cause,
+                    &current, &e.cause,
                 ))));
             }
             let hdr_path = private_temp_file("curl-hdr")?;
@@ -1240,8 +1239,7 @@ pub mod http {
             if let Some(code @ 300..=399) = status {
                 let location = header_value(&hdr, "location");
                 if let Some(loc) = location {
-                    current =
-                        crate::skills_group::skills::resolve_redirect(&current, &loc);
+                    current = crate::skills_group::skills::resolve_redirect(&current, &loc);
                     continue;
                 }
                 return Some(Err(GetError::Status(code)));
@@ -1265,7 +1263,9 @@ pub mod http {
                         .chars()
                         .take(200)
                         .collect();
-                    Some(Err(GetError::Transport(fetch_error_message(&current, &detail))))
+                    Some(Err(GetError::Transport(fetch_error_message(
+                        &current, &detail,
+                    ))))
                 }
             };
         }
@@ -2077,14 +2077,10 @@ pub mod lsp {
                 // the didOpen/initialize payload.
                 Vec::new(),
             )),
-            "python" => Some((
-                "python3".into(),
-                vec!["-m".into(), "pylsp".into()],
-            )),
-            "typescript" | "javascript" => Some((
-                "typescript-language-server".into(),
-                vec!["--stdio".into()],
-            )),
+            "python" => Some(("python3".into(), vec!["-m".into(), "pylsp".into()])),
+            "typescript" | "javascript" => {
+                Some(("typescript-language-server".into(), vec!["--stdio".into()]))
+            }
             "go" => Some((
                 "gopls".into(),
                 vec!["-rpc".into(), "-mode".into(), "stdio".into()],
@@ -3451,14 +3447,13 @@ pub mod gitundo {
             let mut args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
             args.push(head);
             args.extend_from_slice(rest);
-            let out = host_git(&self.repo_dir, &args)
-                .map_err(|e| {
-                    err(
-                        "UNDO_GIT",
-                        format!("spawn git: {e}"),
-                        "git binary missing or path invalid",
-                    )
-                })?;
+            let out = host_git(&self.repo_dir, &args).map_err(|e| {
+                err(
+                    "UNDO_GIT",
+                    format!("spawn git: {e}"),
+                    "git binary missing or path invalid",
+                )
+            })?;
             if !out.status.success() {
                 return Err(err(
                     "UNDO_GIT_FAIL",

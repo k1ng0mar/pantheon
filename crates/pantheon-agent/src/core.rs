@@ -809,7 +809,11 @@ pub mod subagent {
                 ),
                 ));
             }
-            let parent = if parent.is_empty() { ROOT_PARENT } else { parent };
+            let parent = if parent.is_empty() {
+                ROOT_PARENT
+            } else {
+                parent
+            };
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             prune_settled(&mut state, MAX_RETAINED_SETTLED);
             let live = state

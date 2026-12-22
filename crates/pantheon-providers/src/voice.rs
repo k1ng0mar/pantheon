@@ -219,7 +219,7 @@ pub(crate) fn run_bounded(
                     format!("wait for {program}: {e}"),
                     true,
                     "retry; if persistent, check system process limits",
-                ))
+                ));
             }
         }
     };
@@ -3036,9 +3036,7 @@ pub fn voice_api_key(
     let allowlist = secrets.env_allowlist();
     let explicit = options_get(options, "api_key_env")
         .map(str::to_string)
-        .filter(|n| {
-            n == &own_env || pantheon_secrets::env::env_var_allowed(allowlist, n)
-        });
+        .filter(|n| n == &own_env || pantheon_secrets::env::env_var_allowed(allowlist, n));
     let name = explicit.unwrap_or(own_env);
     match secrets.resolve(&name) {
         Ok(Some(v)) => Ok(Some(v)),

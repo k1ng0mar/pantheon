@@ -3726,8 +3726,7 @@ pub mod bundled_skills {
         for f in bundled.files {
             // Defense in depth: the registry is generated from our own tree,
             // but a `..` here must never escape the skill dir.
-            if f
-                .path
+            if f.path
                 .split(['/', '\\'])
                 .any(|s| s.is_empty() || s == ".." || s.contains('\\'))
             {

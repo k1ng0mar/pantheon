@@ -638,7 +638,10 @@ fn run_upscale_with_root(
         .ok_or_else(|| perr("IMAGE_NO_SOURCE", "`source` is required".into()))?
         .to_string();
     let lower = source.to_ascii_lowercase();
-    let source = if lower.starts_with("data:") || lower.starts_with("http://") || lower.starts_with("https://") {
+    let source = if lower.starts_with("data:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
         source
     } else {
         confine_source(&source, data_dir, workspace_root)?
