@@ -44,7 +44,8 @@ test('changelog lists every release, newest first, with dates and working anchor
   await expect(page.locator('.changelog-note')).toContainText('Alpha preview');
   // Bullets written without a blank line after their lead-in, and nested bullets, render as lists.
   await expect(page.locator('.release-body')).not.toContainText([/\. - [A-Z]/]);
-  await expect(page.locator('.release-body')).not.toContainText('## ');
+  const releaseBodies = await page.locator('.release-body').allTextContents();
+  expect(releaseBodies.join('\n')).not.toContain('## ');
   await expect(page.locator('#v0-2-44 .release-body li li').first()).toBeVisible();
 
   const rail = page.locator('.changelog-rail');
