@@ -227,8 +227,10 @@ mod tmp_path_tests {
 
     #[test]
     fn tmp_paths_are_unique_across_rapid_calls() {
-        let a = tmp_path();
-        let b = tmp_path();
-        assert_ne!(a, b, "same-nanos calls must not share a tmp file");
+        let a = tmp_dir().expect("first temp dir");
+        let b = tmp_dir().expect("second temp dir");
+        assert_ne!(a, b, "same-nanos calls must not share a tmp dir");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 }
