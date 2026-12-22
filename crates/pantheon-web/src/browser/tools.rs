@@ -116,8 +116,9 @@ fn berr(code: &str, cause: String) -> PantheonError {
 /// IPv4 spellings the URL parser normalizes), exact metadata names after
 /// stripping a trailing FQDN dot, and DNS names whose resolved addresses are
 /// link-local or the metadata ULA. It is a guard on the URL being opened;
-/// backends that follow HTTP redirects must re-check the final URL (CDP does
-/// in [`super::cdp`], Camoufox in its shim route guard).
+/// backends that follow HTTP redirects re-check the final URL after every
+/// navigation-capable command (CDP, GSD, Playwright and Camoufox; Camoufox
+/// also blocks requests in its shim route guard).
 pub fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
     let trimmed = url.trim();
     let (scheme, rest) = match trimmed.split_once(':') {

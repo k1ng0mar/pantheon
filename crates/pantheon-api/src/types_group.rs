@@ -1275,8 +1275,9 @@ pub mod message {
         pub name: String,
         /// Mime type, sniffed from magic bytes at attach time.
         pub mime: String,
-        /// Raw bytes, base64 (standard alphabet). Stored on the ledger row so
-        /// history replay re-sends the picture, not a stale disk path.
+        /// Base64-encoded raw image bytes (standard alphabet, padded). Stored
+        /// on the ledger row so history replay re-sends the picture, not a
+        /// stale disk path.
         pub data: String,
     }
 
@@ -1328,14 +1329,39 @@ pub mod message {
         }
 
         /// One-line `[image: <name> (<mime>, <n> bytes)]` note for text-only
-        /// renderers (compression input, transcript export, tool rows).
+        /// renderers (compression input, transcript export, tool rows). The
+        /// byte count is the decoded image size, not the base64 wire length.
         pub fn note(&self) -> String {
             format!(
                 "[image: {} ({}, {} bytes)]",
                 self.name,
                 self.mime,
-                self.data.len()
+                self.decoded_len()
             )
+        }
+
+        /// Decoded size of the base64 `data` payload in bytes. Padding is
+        /// subtracted so the note reports the image's actual size rather than
+        /// the ~4/3 wire expansion.
+        fn decoded_len(&self) -> usize {
+            let bytes = self.data.as_bytes();
+            if bytes.is_empty() {
+                return 0;
+            }
+            let padding = bytes
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'=')
+                .take(2)
+                .count();
+            let groups = bytes.len() / 4;
+            let full = (groups * 3).saturating_sub(padding);
+            let tail = match bytes.len() % 4 {
+                2 => 1,
+                3 => 2,
+                _ => 0,
+            };
+            full + tail
         }
     }
 
@@ -1616,6 +1642,29 @@ pub mod message {
                     "parameters": self.parameters,
                 }
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod image_note_tests {
+        use super::ImagePart;
+
+        #[test]
+        fn note_reports_decoded_image_bytes_not_base64_length() {
+            let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            let part = ImagePart::from_bytes("x.png", &png).unwrap();
+            assert_eq!(part.data.len(), 12, "8 raw bytes encode to 12 base64 chars");
+            assert!(
+                part.note().contains("8 bytes"),
+                "note must report decoded size: {}",
+                part.note()
+            );
+            let one = ImagePart {
+                name: "one".into(),
+                mime: "image/png".into(),
+                data: "TQ==".into(),
+            };
+            assert!(one.note().contains("1 bytes"), "{}", one.note());
         }
     }
 }

@@ -261,11 +261,13 @@ pub mod backup {
     /// Copy a backup file back over the live database path. Refuses when the
     /// destination's parent is missing so a typo cannot scatter files.
     ///
-    /// Stale `<dest>-wal` / `<dest>-shm` sidecars are removed first: a WAL
-    /// left by the previous live database would otherwise be replayed over
-    /// the restored file on the next open. The copy lands through a unique
-    /// temp file + fsync + rename, so a crash mid-restore leaves the previous
-    /// database intact instead of a truncated one.
+    /// The copy is staged to a unique temp file + fsync first; stale
+    /// `<dest>-wal` / `<dest>-shm` sidecars are removed only after staging
+    /// succeeds and immediately before the rename, so a missing source or a
+    /// copy/fsync failure leaves the live database and its sidecars untouched.
+    /// A WAL left by the previous live database would otherwise be replayed
+    /// over the restored file on the next open; a crash mid-restore leaves the
+    /// previous database intact instead of a truncated one.
     pub fn restore_db(src: &Path, dest: &Path) -> Result<(), String> {
         let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {
@@ -274,18 +276,6 @@ pub mod backup {
                     "restore: parent of {} does not exist",
                     dest.display()
                 ));
-            }
-        }
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = dest.as_os_str().to_owned();
-            sidecar.push(suffix);
-            let sidecar = PathBuf::from(sidecar);
-            match std::fs::remove_file(&sidecar) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!("restore: remove {}: {e}", sidecar.display()));
-                }
             }
         }
         let dir = parent.unwrap_or_else(|| Path::new("."));
@@ -303,15 +293,28 @@ pub mod backup {
         ));
         let tmp = dir.join(name);
         let result = (|| -> Result<(), String> {
+            let mut input =
+                std::fs::File::open(src).map_err(|e| format!("restore {}: {e}", src.display()))?;
             {
                 let mut out = std::fs::File::create(&tmp)
                     .map_err(|e| format!("restore {}: {e}", tmp.display()))?;
-                let mut input = std::fs::File::open(src)
-                    .map_err(|e| format!("restore {}: {e}", src.display()))?;
                 std::io::copy(&mut input, &mut out)
                     .map_err(|e| format!("restore {}: {e}", dest.display()))?;
                 out.sync_all()
                     .map_err(|e| format!("restore {}: fsync: {e}", dest.display()))?;
+            }
+            drop(input);
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = dest.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar = PathBuf::from(sidecar);
+                match std::fs::remove_file(&sidecar) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("restore: remove {}: {e}", sidecar.display()));
+                    }
+                }
             }
             std::fs::rename(&tmp, dest).map_err(|e| format!("restore {}: {e}", dest.display()))
         })();
@@ -369,6 +372,22 @@ pub mod backup {
             snapshot_db(&src, &dest).unwrap();
             let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "snapshot must be owner-only");
+        }
+
+        #[test]
+        fn restore_missing_source_keeps_live_db_and_sidecars() {
+            let d = tmp("restore-missing");
+            let dest = d.join("live.db");
+            std::fs::write(&dest, b"live").unwrap();
+            let wal = d.join("live.db-wal");
+            let shm = d.join("live.db-shm");
+            std::fs::write(&wal, b"wal").unwrap();
+            std::fs::write(&shm, b"shm").unwrap();
+            let err = restore_db(&d.join("missing.db"), &dest).unwrap_err();
+            assert!(err.contains("missing.db"), "unexpected: {err}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"live");
+            assert!(wal.exists(), "WAL must survive a failed restore staging");
+            assert!(shm.exists(), "SHM must survive a failed restore staging");
         }
 
         #[test]

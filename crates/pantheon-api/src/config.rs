@@ -293,7 +293,7 @@ pub struct LiveVoiceSection {
     /// detection); absent keeps the local STT -> agent -> TTS path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime_backend: Option<String>,
-    /// realtime model id. absent = `gpt-4o-realtime-preview`.
+    /// realtime model id. absent = `gpt-realtime`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime_model: Option<String>,
     /// realtime input-transcription model id. absent =

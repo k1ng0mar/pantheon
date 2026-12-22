@@ -385,15 +385,106 @@ impl CdpDriver {
             return Err(self.unsupported("(empty command)"));
         }
         let timeout = Duration::from_secs(self.op_timeout_secs);
+        // render/capture load a trusted local file:// document for the design
+        // gate; every browser-tool command is guarded before and after so a
+        // redirect or page script cannot leave a blocked URL readable.
+        let guard = !matches!(cmd, "render" | "capture");
         shared_runtime().block_on(async {
             let page = self.session_page(session, argv).await?;
-            tokio::time::timeout(timeout, self.dispatch(&page, session, argv))
-                .await
-                .map_err(|_| BrowserError::Timeout {
-                    argv: argv.to_vec(),
-                    secs: self.op_timeout_secs,
-                })?
+            tokio::time::timeout(timeout, async {
+                if guard && cmd != "navigate" {
+                    self.guard_current_url(&page, session, argv).await?;
+                }
+                match self.dispatch(&page, session, argv).await {
+                    Ok(value) => {
+                        if guard && cmd != "navigate" {
+                            self.guard_current_url(&page, session, argv).await?;
+                        }
+                        Ok(value)
+                    }
+                    Err(e) => {
+                        if guard && super::backend::may_navigate(cmd) {
+                            if let Ok(actual) = self.read_current_url(&page, argv).await {
+                                if !super::backend::is_browser_error_page(&actual) {
+                                    if let Err(blocked) = super::tools::guard_navigate_url(&actual)
+                                    {
+                                        self.close_blocked_session(&page, session).await;
+                                        return Err(BrowserError::BlockedUrl {
+                                            message: blocked.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Err(e)
+                    }
+                }
+            })
+            .await
+            .map_err(|_| BrowserError::Timeout {
+                argv: argv.to_vec(),
+                secs: self.op_timeout_secs,
+            })?
         })
+    }
+
+    /// Close the page and drop its session so a blocked response can never be
+    /// read through a later command.
+    async fn close_blocked_session(&self, page: &Page, session: &str) {
+        self.inner.lock().await.sessions.remove(session);
+        let _ = page.clone().close().await;
+    }
+
+    /// Read `location.href`, retrying briefly while a navigation is swapping
+    /// execution contexts. A closed page or non-transient error fails at once.
+    async fn read_current_url(&self, page: &Page, argv: &[String]) -> Result<String, BrowserError> {
+        let mut last_err = None;
+        for attempt in 0..50 {
+            match self.eval_js::<String>(page, argv, "location.href").await {
+                Ok(url) => return Ok(url),
+                Err(e) => {
+                    let transient = {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        msg.contains("context")
+                            || msg.contains("navigat")
+                            || msg.contains("destroyed")
+                    };
+                    last_err = Some(e);
+                    if !transient || attempt == 49 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        Err(last_err.expect("at least one attempt"))
+    }
+
+    /// Read the page's actual URL and refuse it if the guard rejects it. An
+    /// unreadable URL fails closed: the session is torn down and the command
+    /// errors instead of trusting the requested URL.
+    async fn guard_current_url(
+        &self,
+        page: &Page,
+        session: &str,
+        argv: &[String],
+    ) -> Result<String, BrowserError> {
+        let actual: String = match self.read_current_url(page, argv).await {
+            Ok(url) => url,
+            Err(e) => {
+                self.close_blocked_session(page, session).await;
+                return Err(BrowserError::BlockedUrl {
+                    message: format!("could not verify post-navigation URL: {e}"),
+                });
+            }
+        };
+        if let Err(e) = super::tools::guard_navigate_url(&actual) {
+            self.close_blocked_session(page, session).await;
+            return Err(BrowserError::BlockedUrl {
+                message: e.to_string(),
+            });
+        }
+        Ok(actual)
     }
 
     /// Drop the browser when its connection has gone, so the next command
@@ -440,23 +531,12 @@ impl CdpDriver {
                     .build()
                     .map_err(|e| self.cdp_err(argv, e))?;
                 page.goto(params).await.map_err(err)?;
-                // Report the actual post-redirect URL, never the
-                // requested one: credential fill verifies against it.
-                let actual: String = self
-                    .eval_js(page, argv, "location.href")
-                    .await
-                    .unwrap_or_else(|_| url.clone());
-                // A redirect can land on a link-local/metadata host or a
-                // non-http(s) scheme even when the requested URL passed the
-                // guard. Close the page and drop the session so the blocked
-                // response is never readable through a later command.
-                if let Err(e) = super::tools::guard_navigate_url(&actual) {
-                    let _ = page.clone().close().await;
-                    self.inner.lock().await.sessions.remove(session);
-                    return Err(BrowserError::BlockedUrl {
-                        message: e.to_string(),
-                    });
-                }
+                // Report the actual post-redirect URL, never the requested
+                // one: credential fill verifies against it. A redirect can
+                // land on a link-local/metadata host or a non-http(s) scheme
+                // even when the requested URL passed the guard; an unreadable
+                // URL also fails closed and drops the session.
+                let actual = self.guard_current_url(page, session, argv).await?;
                 Ok(serde_json::json!({"ok": true, "url": actual}))
             }
             "back" => {
