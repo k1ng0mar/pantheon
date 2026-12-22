@@ -567,9 +567,7 @@ pub mod vault {
         }
 
         fn state(&self) -> MutexGuard<'_, HashMap<String, SecretValue>> {
-            self.secrets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            self.secrets.lock().unwrap_or_else(|e| e.into_inner())
         }
     }
 

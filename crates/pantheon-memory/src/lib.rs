@@ -134,10 +134,7 @@ impl MarkdownMemory {
     }
 
     /// Take the cross-process exclusive lock guarding `namespace`'s file.
-    fn lock_namespace(
-        &self,
-        namespace: &str,
-    ) -> Result<std::fs::File, PantheonError> {
+    fn lock_namespace(&self, namespace: &str) -> Result<std::fs::File, PantheonError> {
         let path = self.file_for(namespace);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -252,10 +249,7 @@ impl MemoryBackend for MarkdownMemory {
             ));
         }
         let namespace = proposal.namespace.clone();
-        let _proc = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _proc = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = self.lock_namespace(&namespace)?;
         let store = self.load(&[namespace.as_str()])?;
         let record = propose_write(&store, policy, proposal, max_bytes)?;
@@ -277,10 +271,7 @@ impl MemoryBackend for MarkdownMemory {
     }
 
     fn forget(&self, layer: LayerKind, namespace: &str, key: &str) -> Result<bool, PantheonError> {
-        let _proc = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _proc = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = self.lock_namespace(namespace)?;
         let store = self.load(&[namespace])?;
         let removed = store.forget(layer, namespace, key)?;
@@ -297,10 +288,7 @@ impl MemoryBackend for MarkdownMemory {
         namespace: &str,
         key: &str,
     ) -> Result<MemoryRecord, PantheonError> {
-        let _proc = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _proc = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = self.lock_namespace(namespace)?;
         let store = self.load(&[namespace])?;
         let record = confirm_write(&store, policy, layer, namespace, key)?;

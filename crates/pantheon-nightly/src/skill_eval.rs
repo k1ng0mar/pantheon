@@ -293,9 +293,7 @@ impl<'a> SkillEvalRunner<'a> {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let _ = child.wait();
-                    let out = rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap_or_default();
+                    let out = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
                     let out = String::from_utf8_lossy(&out).to_string();
                     return if status.success() {
                         Rollout::Output(out)

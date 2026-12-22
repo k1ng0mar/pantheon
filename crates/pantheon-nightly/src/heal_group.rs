@@ -726,7 +726,8 @@ pub mod fixloop {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(all) => Ok(all),
                 Err(e) => {
-                    let saved = crate::heal_group::apply::quarantine_corrupt(&escalated_path(data_dir));
+                    let saved =
+                        crate::heal_group::apply::quarantine_corrupt(&escalated_path(data_dir));
                     eprintln!(
                         "nightly: escalations {} are torn ({e}); treating as empty{}",
                         escalated_path(data_dir).display(),
@@ -2402,10 +2403,7 @@ pub mod replay {
         let base = staging_base_dir()?;
         for _ in 0..8 {
             let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let dir = base.join(format!(
-                "{kind}-{label}-{}-{seq}",
-                std::process::id()
-            ));
+            let dir = base.join(format!("{kind}-{label}-{}-{seq}", std::process::id()));
             let mut b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

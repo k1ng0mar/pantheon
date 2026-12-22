@@ -2211,7 +2211,10 @@ pub mod model {
         #[test]
         fn bound_title_strips_ascii_and_curly_quotes() {
             assert_eq!(bound_title("\"Hello world\"", 80), "Hello world");
-            assert_eq!(bound_title("\u{201c}Hello world\u{201d}", 80), "Hello world");
+            assert_eq!(
+                bound_title("\u{201c}Hello world\u{201d}", 80),
+                "Hello world"
+            );
             assert_eq!(bound_title("'single quoted'", 80), "single quoted");
         }
     }

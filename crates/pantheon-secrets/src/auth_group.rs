@@ -2998,12 +2998,7 @@ pub mod env {
     impl Clone for EnvVault {
         fn clone(&self) -> Self {
             Self {
-                vars: Mutex::new(
-                    self.vars
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                ),
+                vars: Mutex::new(self.vars.lock().unwrap_or_else(|e| e.into_inner()).clone()),
                 system: self.system,
                 env_allowlist: self.env_allowlist.clone(),
             }

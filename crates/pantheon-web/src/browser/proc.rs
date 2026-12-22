@@ -149,7 +149,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_with_timeout_drains_large_output() {
-        let args = vec!["-c".to_string(), "head -c 200000 /dev/zero | tr '\\0' 'x'".to_string()];
+        let args = vec![
+            "-c".to_string(),
+            "head -c 200000 /dev/zero | tr '\\0' 'x'".to_string(),
+        ];
         let env = HashMap::new();
         let spec = SpawnSpec {
             binary: Path::new("sh"),

@@ -202,24 +202,20 @@ pub mod backend {
     /// to the file, even if the caller put it in `options`.
     pub fn save_selection(data_dir: &Path, sel: &BackendSelection) -> Result<(), PantheonError> {
         let sel = strip_credential_options(sel);
-        std::fs::create_dir_all(data_dir)
+        std::fs::create_dir_all(data_dir).map_err(|e| {
+            merr(
+                "MEM_SELECTION_WRITE",
+                format!("creating {}: {e}", data_dir.display()),
+            )
+        })?;
+        let path = selection_path(data_dir);
+        crate::plane::write_atomic(&path, toml::to_string(&sel).unwrap_or_default().as_bytes())
             .map_err(|e| {
                 merr(
                     "MEM_SELECTION_WRITE",
-                    format!("creating {}: {e}", data_dir.display()),
+                    format!("writing {}: {e}", path.display()),
                 )
-            })?;
-        let path = selection_path(data_dir);
-        crate::plane::write_atomic(
-            &path,
-            toml::to_string(&sel).unwrap_or_default().as_bytes(),
-        )
-        .map_err(|e| {
-            merr(
-                "MEM_SELECTION_WRITE",
-                format!("writing {}: {e}", path.display()),
-            )
-        })
+            })
     }
 
     /// Sync the persisted selection from `config.toml [memory]`, which wins on
@@ -1190,7 +1186,10 @@ pub mod http_backend {
     }
 
     fn http_conn_err(method: &str, url: &str, e: ureq::Error) -> PantheonError {
-        merr("MEM_HTTP_CONN", format!("{method} {}: {e}", redact_url(url)))
+        merr(
+            "MEM_HTTP_CONN",
+            format!("{method} {}: {e}", redact_url(url)),
+        )
     }
 
     /// Read a response body capped at [`crate::MAX_RESPONSE_BYTES`]. A buggy

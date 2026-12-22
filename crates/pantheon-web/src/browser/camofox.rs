@@ -336,8 +336,7 @@ fn write_embedded_shim() -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&dir);
     }
     if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     std::fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     #[cfg(unix)]
@@ -536,9 +535,7 @@ impl CamofoxBackend {
         // Drain stderr on its own thread so a chatty shim cannot block on a
         // full pipe while it waits for the next command.
         if let Some(stderr) = child.stderr.take() {
-            std::thread::spawn(move || {
-                for _ in BufReader::new(stderr).lines() {}
-            });
+            std::thread::spawn(move || for _ in BufReader::new(stderr).lines() {});
         }
         let mut sess = ShimSession {
             stdin,

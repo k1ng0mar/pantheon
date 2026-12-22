@@ -2361,7 +2361,10 @@ mod tests {
             }
         });
         let (doc, unknown) = UiDocument::from_value_lenient(&value).unwrap();
-        assert!(unknown.is_empty(), "known components reported unknown: {unknown:?}");
+        assert!(
+            unknown.is_empty(),
+            "known components reported unknown: {unknown:?}"
+        );
         assert!(doc.validate().is_ok());
         match &doc.root.component {
             Component::Layout(l) => {

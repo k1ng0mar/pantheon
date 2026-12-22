@@ -583,9 +583,7 @@ pub mod doctor {
         let ext_dir = crate::extensions_root_for(dir);
         if !pantheon_api::approval::is_bundled(&ext_dir, dir) && !man.name.trim().is_empty() {
             let approved = pantheon_api::approval::dir_hash(dir)
-                .map(|h| {
-                    pantheon_api::approval::is_approved(&ext_dir, &man.name, &man.version, &h)
-                })
+                .map(|h| pantheon_api::approval::is_approved(&ext_dir, &man.name, &man.version, &h))
                 .unwrap_or(false);
             if !approved {
                 findings.push(f(
@@ -3214,9 +3212,15 @@ print(json.dumps(result))
             );
             // Generous: the run takes well under a second; the timeout is
             // only a backstop so a regression fails instead of hanging.
-            let (status, out, err) =
-                run_drained(cmd, None, Duration::from_secs(30), "EXT_TIMEOUT", "test", false)
-                    .expect("drained spawn should complete");
+            let (status, out, err) = run_drained(
+                cmd,
+                None,
+                Duration::from_secs(30),
+                "EXT_TIMEOUT",
+                "test",
+                false,
+            )
+            .expect("drained spawn should complete");
             assert!(status.success());
             assert_eq!(out.len(), 200_000, "stdout fully captured");
             assert_eq!(err.len(), 200_000, "stderr fully captured");
@@ -3243,9 +3247,15 @@ print(json.dumps(result))
              sys.stdout.write('PLUGIN_ANSWER\\n'); sys.stdout.flush()",
             );
             let start = std::time::Instant::now();
-            let (status, out, _err) =
-                run_drained(cmd, None, Duration::from_secs(30), "EXT_TIMEOUT", "test", true)
-                    .expect("drain must complete despite the pipe-holding grandchild");
+            let (status, out, _err) = run_drained(
+                cmd,
+                None,
+                Duration::from_secs(30),
+                "EXT_TIMEOUT",
+                "test",
+                true,
+            )
+            .expect("drain must complete despite the pipe-holding grandchild");
             let elapsed = start.elapsed();
             assert!(status.success(), "child exited 0");
             assert!(

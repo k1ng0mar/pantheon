@@ -848,9 +848,7 @@ fn stage_is_private(stage: &Path) -> bool {
     {
         use std::os::unix::fs::PermissionsExt;
         match std::fs::symlink_metadata(stage) {
-            Ok(md) => {
-                md.file_type().is_dir() && md.permissions().mode() & 0o077 == 0
-            }
+            Ok(md) => md.file_type().is_dir() && md.permissions().mode() & 0o077 == 0,
             Err(_) => false,
         }
     }
@@ -1108,6 +1106,7 @@ fn find_running_pantheon_processes(target_exe: &Path) -> Vec<u32> {
         .and_then(|n| n.to_str())
         .unwrap_or("pantheon")
         .to_string();
+    #[cfg(target_os = "linux")]
     let canonical_target = target_exe.canonicalize().ok();
     let mut pids = Vec::new();
     #[cfg(unix)]

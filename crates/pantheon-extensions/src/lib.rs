@@ -88,10 +88,7 @@ pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File, String> {
     let mut name = path.as_os_str().to_os_string();
     name.push(".lock");
     let lock_path = PathBuf::from(name);
-    if let Some(dir) = lock_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
+    if let Some(dir) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
     let file = std::fs::OpenOptions::new()
@@ -101,7 +98,8 @@ pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File, String> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
-    fs2::FileExt::lock_exclusive(&file).map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
     Ok(file)
 }
 
