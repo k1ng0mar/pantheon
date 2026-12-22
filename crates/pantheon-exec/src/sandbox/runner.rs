@@ -1439,7 +1439,7 @@ fn probe_wrapper(profile: &SandboxProfile, cwd: &str) -> ProbeResult {
     probe
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let Ok(mut child) = probe.spawn() else {
+    let Ok(mut child) = super::terminal::spawn_with_retry(&mut probe) else {
         return ProbeResult {
             ok: false,
             stderr: String::new(),
@@ -1690,10 +1690,8 @@ pub fn run_sandboxed_with_spawn_hook_and_env(
         }
     }
 
-    let mut child = builder
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    builder.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = super::terminal::spawn_with_retry(&mut builder)
         .map_err(|e| berr("SANDBOX_SPAWN", format!("spawn {}: {}", program, e), false))?;
 
     // The pid is the process-group id too (setsid in pre-exec): report
@@ -2766,5 +2764,51 @@ mod sandbox_escape_tests {
             r.output.lines().any(|l| l.starts_with("PATH=")),
             "PATH must survive the scrub (the child needs it to exec)"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod spawn_retry_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn run_sandboxed_retries_text_file_busy() {
+        let _guard = crate::sandbox::test_env_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-sb-etxtbsy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stub.sh");
+        std::fs::write(&script, "#!/bin/sh\necho retried\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        let mut profile = crate::SandboxLevel::High.profile();
+        profile.boundary = crate::sandbox::ExecutionBoundary::InProcess;
+        let out = run_sandboxed_with_spawn_hook_and_env(
+            &profile,
+            script.to_str().unwrap(),
+            &[],
+            dir.to_str().unwrap(),
+            None,
+            &[],
+        );
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let result = out.expect("ETXTBSY must be retried");
+        assert_eq!(result.output.trim(), "retried");
+        assert_eq!(result.exit_code, 0);
     }
 }
