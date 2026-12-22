@@ -71,7 +71,7 @@ pub(crate) fn parse_command(text: &str, has_pending_approval: bool) -> Command {
     };
     let word = text.trim_end_matches(['.', '!']).to_lowercase();
     match word.as_str() {
-        "/stop" | "stop!" => Command::Stop,
+        "/stop" | "stop" => Command::Stop,
         "/help" => Command::Help,
         "/status" => Command::Status,
         "/sethome" => Command::SetHome,
@@ -573,14 +573,14 @@ pub(crate) async fn approval_requested(
         // action text there. The desktop app shows it in full.
         "Approval needed. Decide it in a private chat or the Pantheon app.".to_string()
     } else if !private {
-        "Approval needed. Approvals are not posted or decided in group chats;          decide it in a private chat or the Pantheon app."
+        "Approval needed. Approvals are not posted or decided in group chats; decide it in a private chat or the Pantheon app."
             .to_string()
     } else if chat_answerable {
         format!(
             "Approval needed: {text}\nReply yes, no, or always (allow this exact action from now on)."
         )
     } else {
-        "Approval needed, but the action is too long to show in full here.          Decide it in the Pantheon app, where the full text is readable."
+        "Approval needed, but the action is too long to show in full here. Decide it in the Pantheon app, where the full text is readable."
             .to_string()
     };
     match thread.channel_id.as_str() {

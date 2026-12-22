@@ -72,13 +72,18 @@ fn artifact_state(store: &Store, session: &Session) -> (Vec<String>, Vec<String>
     let git_head = if root.is_empty() {
         String::new()
     } else {
-        std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        command
             .args(["rev-parse", "--short", "HEAD"])
-            .current_dir(&root)
-            .output()
+            .current_dir(&root);
+        crate::workspace::run_process(command, "Git", 64 * 1024, std::time::Duration::from_secs(5))
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout.bytes)
+                    .trim()
+                    .to_string()
+            })
             .unwrap_or_default()
     };
     let (mut done, mut pending) = (Vec::new(), Vec::new());

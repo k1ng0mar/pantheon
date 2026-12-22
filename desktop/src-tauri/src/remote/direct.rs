@@ -6,7 +6,7 @@ use super::{config, crypto, host, remote, socket, Device, Inner};
 use crate::Result;
 use chacha20poly1305::{aead::OsRng, AeadCore, XChaCha20Poly1305};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use x25519_dalek::StaticSecret;
@@ -34,6 +34,8 @@ const ATTEMPTS: u32 = 5;
 const LOCKOUT: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ADDRESS: usize = 256;
+/// Direct connections served at once; the rest wait in the TCP backlog.
+const MAX_CONNECTIONS: usize = 32;
 
 /// A pairing code shown on the host and typed on the computer joining it.
 #[derive(Debug, Clone)]
@@ -197,22 +199,52 @@ fn connect_url(address: &str) -> Result<String> {
     } else {
         ("ws", address)
     };
-    let (given, port) = match rest.rsplit_once(':') {
-        Some((given, port)) => (given, Some(port)),
-        None => (rest, None),
-    };
-    let given = given.trim_start_matches('[').trim_end_matches(']').trim();
-    if given.is_empty() {
-        return Err("Enter the computer's address as host:port.".into());
+    let (given, port) = split_host_port(rest)?;
+    if scheme == "ws" && host_kind(given) == HostKind::Public {
+        return Err("That address is public, so it needs TLS: enter it as wss://host:port, or use a Tailscale address.".into());
     }
     let port = port
         .map(parse_port)
         .transpose()?
         .unwrap_or(if scheme == "wss" { 443 } else { DEFAULT_PORT });
-    if scheme == "ws" && host_kind(given) == HostKind::Public {
-        return Err("That address is public, so it needs TLS: enter it as wss://host:port, or use a Tailscale address.".into());
+    let host = if given.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{given}]")
+    } else {
+        given.to_string()
+    };
+    Ok(format!("{scheme}://{host}:{port}/"))
+}
+
+/// Splits `host:port`, `[v6]:port`, `[v6]`, or a bare IPv6 literal into its host and
+/// optional port. The host comes back without brackets; a URL wraps IPv6 in them again.
+fn split_host_port(rest: &str) -> Result<(&str, Option<&str>)> {
+    if let Some(inner) = rest.strip_prefix('[') {
+        let Some((host, tail)) = inner.split_once(']') else {
+            return Err("Enter the computer's address as host:port.".into());
+        };
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Enter the computer's IPv6 address as [host]:port.".into());
+        }
+        let port = match tail {
+            "" => None,
+            _ => Some(
+                tail.strip_prefix(':')
+                    .ok_or("Enter the computer's address as host:port.")?,
+            ),
+        };
+        return Ok((host, port));
     }
-    Ok(format!("{scheme}://{given}:{port}/"))
+    if rest.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok((rest, None));
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (rest, None),
+    };
+    if host.is_empty() {
+        return Err("Enter the computer's address as host:port.".into());
+    }
+    Ok((host, port))
 }
 
 /// Wrong pairing codes, so a stranger on the network cannot guess one all night.
@@ -438,21 +470,30 @@ pub(crate) fn forget(app: &tauri::AppHandle, device_id: &str) -> Result<Value> {
 /// carries the same frames the relay would.
 async fn accept(app: AppHandle, listener: TcpListener, generation: u64) {
     let attempts = Arc::new(Mutex::new(Attempts::default()));
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     while remote(&app).lock().direct_generation == generation {
         let (stream, _) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(_) => continue,
         };
+        let Ok(permit) = connections.clone().acquire_owned().await else {
+            continue;
+        };
         let app = app.clone();
         let attempts = attempts.clone();
-        tauri::async_runtime::spawn(serve(app, stream, generation, attempts));
+        tauri::async_runtime::spawn(async move {
+            serve(app, stream, generation, attempts).await;
+            drop(permit);
+        });
     }
 }
 
 async fn serve(app: AppHandle, stream: TcpStream, generation: u64, attempts: Arc<Mutex<Attempts>>) {
     // Who is on the other end, before the socket is consumed by the handshake.
     let peer = stream.peer_addr().ok().map(|addr| addr.ip());
-    let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+    let Ok(Ok(socket)) =
+        tokio::time::timeout(TIMEOUT, tokio_tungstenite::accept_async(stream)).await
+    else {
         return;
     };
     let state = remote(&app);
@@ -980,7 +1021,10 @@ mod tests {
             connect_url("studio.local:7447").unwrap(),
             "ws://studio.local:7447/"
         );
-        assert_eq!(connect_url("[::1]:7447").unwrap(), "ws://::1:7447/");
+        assert_eq!(connect_url("[::1]:7447").unwrap(), "ws://[::1]:7447/");
+        assert_eq!(connect_url("[::1]").unwrap(), "ws://[::1]:7447/");
+        assert_eq!(connect_url("::1").unwrap(), "ws://[::1]:7447/");
+        assert_eq!(connect_url("wss://[::1]").unwrap(), "wss://[::1]:443/");
         assert_eq!(
             connect_url("ws://192.168.1.5:7447").unwrap(),
             "ws://192.168.1.5:7447/"
@@ -1017,6 +1061,10 @@ mod tests {
             "192.168.1.5:0",
             "192.168.1.5:x",
             ":7447",
+            "[::1",
+            "[::1]:0",
+            "[]:7447",
+            "[not-an-address]:7447",
             "",
         ] {
             assert!(connect_url(address).is_err(), "{address}");

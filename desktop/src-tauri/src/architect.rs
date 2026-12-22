@@ -1137,10 +1137,17 @@ pub fn host(
                 } else {
                     if let Some((files, read_only)) = &scope {
                         if !scope_allows_shell_writes(files, *read_only, &name, &args) {
-                            return Err(format!(
-                                "This worker may only write its assigned files: {}",
-                                files.join(", ")
-                            ));
+                            return Err(if *read_only {
+                                "This is a read-only assignment; it cannot run shell commands."
+                                    .into()
+                            } else if files.is_empty() {
+                                "This shell command may write outside the checkout.".into()
+                            } else {
+                                format!(
+                                    "This worker may only write its assigned files: {}",
+                                    files.join(", ")
+                                )
+                            });
                         }
                         let paths = crate::providers::tool_write_paths_value(&name, &args);
                         if !scope_allows_write(files, *read_only, paths) {
@@ -1198,30 +1205,554 @@ fn validate_files(files: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn shell_write_targets(command: &str) -> Vec<String> {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    let mut targets = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let target = if *token == ">" || *token == ">>" {
-            tokens.get(index + 1).copied()
-        } else if *token == "tee" {
-            tokens
-                .get(index + 1)
-                .copied()
-                .filter(|next| !next.starts_with('-'))
-        } else {
-            None
-        };
-        if let Some(target) = target {
-            targets.push(target.trim_matches(['\'', '"']).to_string());
-        }
-    }
-    targets
+/// What a shell command is known to write, and whether it can write somewhere the
+/// scanner cannot name (interpreters, `git checkout` of a branch, `curl -O`).
+#[derive(Default)]
+struct ShellWrites {
+    targets: Vec<String>,
+    unknown: bool,
 }
 
-/// Shell commands are not parsed into explicit write targets by the tool
-/// layer. Catch the common indirect writes (redirection and `tee`) so a
-/// scoped worker cannot edit outside its declared files through a shell.
+impl ShellWrites {
+    fn target(&mut self, path: &str) {
+        let path = path.trim();
+        if !path.is_empty() && !matches!(path, "/dev/null" | "/dev/stdout" | "/dev/stderr") {
+            self.targets.push(path.to_string());
+        }
+    }
+}
+
+/// Splits a shell command into simple commands at `;`, `&&`, `||`, `|`, `&`, and
+/// newlines, honouring quotes and backslash escapes. Redirections stay in their
+/// command as separate tokens.
+fn shell_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut segment: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut chars = command.chars().peekable();
+    let flush = |word: &mut String, segment: &mut Vec<String>| {
+        if !word.is_empty() {
+            segment.push(std::mem::take(word));
+        }
+    };
+    let end = |segment: &mut Vec<String>, segments: &mut Vec<Vec<String>>| {
+        if !segment.is_empty() {
+            segments.push(std::mem::take(segment));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                while let Some(q) = chars.next() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(e) = chars.next() {
+                                word.push(e);
+                            }
+                        }
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(e) = chars.next() {
+                    word.push(e);
+                }
+            }
+            ' ' | '\t' | '\r' => flush(&mut word, &mut segment),
+            '\n' | ';' => {
+                flush(&mut word, &mut segment);
+                end(&mut segment, &mut segments);
+            }
+            '|' => {
+                flush(&mut word, &mut segment);
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                end(&mut segment, &mut segments);
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    flush(&mut word, &mut segment);
+                    end(&mut segment, &mut segments);
+                } else if chars.peek() == Some(&'>') {
+                    chars.next();
+                    let op = if chars.peek() == Some(&'>') {
+                        chars.next();
+                        "&>>"
+                    } else {
+                        "&>"
+                    };
+                    flush(&mut word, &mut segment);
+                    segment.push(format!("\u{0}{op}"));
+                } else {
+                    flush(&mut word, &mut segment);
+                    end(&mut segment, &mut segments);
+                }
+            }
+            '>' => {
+                let mut op = String::new();
+                if !word.is_empty() && word.chars().all(|ch| ch.is_ascii_digit()) {
+                    op = std::mem::take(&mut word);
+                } else {
+                    flush(&mut word, &mut segment);
+                }
+                op.push('>');
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                    op.push('>');
+                } else if chars.peek() == Some(&'|') {
+                    chars.next();
+                    op.push('|');
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    op.push('&');
+                    while let Some(p) = chars.peek() {
+                        if p.is_ascii_alphanumeric() || *p == '-' {
+                            op.push(chars.next().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                segment.push(format!("\u{0}{op}"));
+            }
+            '<' => {
+                flush(&mut word, &mut segment);
+                let mut op = String::from("<");
+                if chars.peek() == Some(&'<') {
+                    chars.next();
+                    op.push('<');
+                    if chars.peek() == Some(&'<') {
+                        chars.next();
+                        op.push('<');
+                    }
+                } else if chars.peek() == Some(&'&') {
+                    chars.next();
+                    op.push('&');
+                    while let Some(p) = chars.peek() {
+                        if p.is_ascii_alphanumeric() || *p == '-' {
+                            op.push(chars.next().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                segment.push(format!("\u{0}{op}"));
+            }
+            other => word.push(other),
+        }
+    }
+    flush(&mut word, &mut segment);
+    end(&mut segment, &mut segments);
+    segments
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Positional arguments of a command, skipping options and the values of the
+/// options listed in `with_value` (plus `--`).
+fn positionals<'a>(rest: &[&'a str], with_value: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut options_done = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if !options_done && token == "--" {
+            options_done = true;
+            index += 1;
+            continue;
+        }
+        if !options_done && token.starts_with('-') && token != "-" {
+            index += if with_value.contains(&token) { 2 } else { 1 };
+            continue;
+        }
+        out.push(token);
+        index += 1;
+    }
+    out
+}
+
+fn scan_sed(rest: &[&str], scan: &mut ShellWrites) {
+    let mut in_place = false;
+    let mut explicit_script = false;
+    let mut files: Vec<&str> = Vec::new();
+    let mut options_done = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if !options_done && token == "--" {
+            options_done = true;
+            index += 1;
+            continue;
+        }
+        if !options_done && token.starts_with('-') && token != "-" {
+            if token == "-e" || token == "--expression" || token == "-f" || token == "--file" {
+                explicit_script = true;
+                index += 2;
+                continue;
+            }
+            if token.starts_with("--expression=")
+                || token.starts_with("--file=")
+                || (token.starts_with("-e") && token.len() > 2)
+                || (token.starts_with("-f") && token.len() > 2)
+            {
+                explicit_script = true;
+            } else if token == "--in-place" || token.starts_with("--in-place=") {
+                in_place = true;
+            } else if !token.starts_with("--") && token[1..].contains('i') {
+                in_place = true;
+            }
+            index += 1;
+            continue;
+        }
+        files.push(token);
+        index += 1;
+    }
+    if !in_place {
+        return;
+    }
+    let targets = if explicit_script {
+        files.as_slice()
+    } else {
+        files.get(1..).unwrap_or(&[])
+    };
+    for path in targets {
+        scan.target(path);
+    }
+}
+
+fn scan_curl(rest: &[&str], scan: &mut ShellWrites) {
+    let mut output_dir: Option<&str> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "-o" || token == "--output" {
+            if let Some(path) = rest.get(index + 1) {
+                curl_target(path, output_dir, scan);
+            }
+            index += 2;
+            continue;
+        }
+        if token == "--output-dir" {
+            output_dir = rest.get(index + 1).copied();
+            index += 2;
+            continue;
+        }
+        if let Some(dir) = token.strip_prefix("--output-dir=") {
+            output_dir = Some(dir);
+        } else if let Some(path) = token.strip_prefix("--output=") {
+            curl_target(path, output_dir, scan);
+        } else if let Some(path) = token.strip_prefix("-o") {
+            if !path.is_empty() {
+                curl_target(path, output_dir, scan);
+            }
+        } else if token == "--remote-name" || token == "--remote-name-all" {
+            scan.unknown = true;
+        } else if token.starts_with('-') && !token.starts_with("--") && token.len() > 1 {
+            let flags = &token[1..];
+            if let Some(position) = flags.find('o') {
+                let attached = &flags[position + 1..];
+                if attached.is_empty() {
+                    if let Some(path) = rest.get(index + 1) {
+                        curl_target(path, output_dir, scan);
+                    }
+                    index += 2;
+                    continue;
+                }
+                curl_target(attached, output_dir, scan);
+            }
+            if flags.contains('O') {
+                scan.unknown = true;
+            }
+        }
+        index += 1;
+    }
+}
+
+fn curl_target(path: &str, output_dir: Option<&str>, scan: &mut ShellWrites) {
+    if path.is_empty() || path == "-" {
+        return;
+    }
+    match output_dir {
+        Some(dir) if !path.starts_with('/') => scan.target(&format!("{dir}/{path}")),
+        _ => scan.target(path),
+    }
+}
+
+fn scan_wget(rest: &[&str], scan: &mut ShellWrites) {
+    let mut output: Option<&str> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "-O" || token == "--output-document" {
+            output = rest.get(index + 1).copied();
+            index += 2;
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("--output-document=") {
+            output = Some(path);
+        } else if let Some(path) = token.strip_prefix("-O") {
+            if !path.is_empty() {
+                output = Some(path);
+            }
+        } else if token.starts_with('-') && !token.starts_with("--") {
+            if let Some(position) = token[1..].find('O') {
+                let attached = &token[1 + position + 1..];
+                if attached.is_empty() {
+                    output = rest.get(index + 1).copied();
+                    index += 2;
+                    continue;
+                }
+                output = Some(attached);
+            }
+        }
+        index += 1;
+    }
+    match output {
+        Some("-") => {}
+        Some(path) => scan.target(path),
+        None => scan.unknown = true,
+    }
+}
+
+fn scan_git(rest: &[&str], scan: &mut ShellWrites) {
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if matches!(
+            token,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            index += 2;
+            continue;
+        }
+        if token.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(subcommand) = rest.get(index).copied() else {
+        return;
+    };
+    let args = &rest[index + 1..];
+    match subcommand {
+        "checkout" | "restore" | "switch" | "rm" | "mv" => {
+            let paths = positionals(
+                args,
+                &["-b", "-B", "--orphan", "-s", "--source", "-c", "-C"],
+            );
+            for path in paths {
+                scan.target(path);
+            }
+        }
+        "add" | "commit" | "reset" | "clean" | "apply" | "am" | "merge" | "rebase" | "pull"
+        | "cherry-pick" | "revert" | "stash" | "clone" | "init" | "worktree" | "submodule" => {
+            scan.unknown = true;
+        }
+        _ => {}
+    }
+}
+
+fn scan_segment(tokens: &[String], scan: &mut ShellWrites) {
+    let mut args: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        if let Some(op) = token.strip_prefix('\u{0}') {
+            if op.starts_with('<') {
+                index += 2;
+                continue;
+            }
+            if op.contains(">&") {
+                index += 1;
+                continue;
+            }
+            if let Some(target) = tokens.get(index + 1) {
+                scan.target(target);
+            }
+            index += 2;
+            continue;
+        }
+        args.push(token);
+        index += 1;
+    }
+    let mut start = 0;
+    while start < args.len() {
+        let token = args[start];
+        if token.starts_with('-') || is_env_assignment(token) {
+            start += 1;
+            continue;
+        }
+        if matches!(
+            token,
+            "if" | "then"
+                | "elif"
+                | "else"
+                | "do"
+                | "while"
+                | "until"
+                | "for"
+                | "case"
+                | "{"
+                | "("
+                | "!"
+                | "time"
+        ) {
+            start += 1;
+            continue;
+        }
+        if matches!(
+            token,
+            "env" | "sudo" | "nohup" | "command" | "exec" | "stdbuf" | "nice" | "ionice"
+        ) {
+            start += 1;
+            while start < args.len() {
+                let option = args[start];
+                if matches!(option, "-u" | "-g" | "-h" | "-p" | "-C" | "-n" | "-i") {
+                    start += 2;
+                } else if option.starts_with('-') || is_env_assignment(option) {
+                    start += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    if start >= args.len() {
+        return;
+    }
+    let command = args[start].rsplit('/').next().unwrap_or(args[start]);
+    let command = command
+        .strip_suffix(".exe")
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    let rest = &args[start + 1..];
+    match command.as_str() {
+        "sed" => scan_sed(rest, scan),
+        "tee" => {
+            for path in positionals(rest, &[]) {
+                scan.target(path);
+            }
+        }
+        "cp" | "install" | "ln" => {
+            let mut target_dir = None;
+            let mut directory_mode = false;
+            let mut index = 0;
+            while index < rest.len() {
+                let token = rest[index];
+                if token == "-t" || token == "--target-directory" {
+                    target_dir = rest.get(index + 1).copied();
+                    index += 2;
+                    continue;
+                }
+                if let Some(dir) = token.strip_prefix("--target-directory=") {
+                    target_dir = Some(dir);
+                } else if token == "-d" || token == "--directory" {
+                    directory_mode = true;
+                }
+                index += 1;
+            }
+            if let Some(dir) = target_dir {
+                scan.target(dir);
+            } else {
+                let paths = positionals(
+                    rest,
+                    &[
+                        "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group",
+                    ],
+                );
+                if directory_mode {
+                    for path in paths {
+                        scan.target(path);
+                    }
+                } else if paths.len() >= 2 {
+                    scan.target(paths[paths.len() - 1]);
+                }
+            }
+        }
+        "mv" => {
+            let mut target_dir = None;
+            let mut index = 0;
+            while index < rest.len() {
+                let token = rest[index];
+                if token == "-t" || token == "--target-directory" {
+                    target_dir = rest.get(index + 1).copied();
+                    index += 2;
+                    continue;
+                }
+                if let Some(dir) = token.strip_prefix("--target-directory=") {
+                    target_dir = Some(dir);
+                }
+                index += 1;
+            }
+            if let Some(dir) = target_dir {
+                scan.target(dir);
+            }
+            for path in positionals(rest, &["-S", "--suffix"]) {
+                scan.target(path);
+            }
+        }
+        "rm" | "rmdir" | "touch" | "mkdir" | "truncate" => {
+            let with_value: &[&str] = match command.as_str() {
+                "touch" => &["-d", "--date", "-t", "-r", "--reference"],
+                "truncate" => &["-s", "--size", "-r", "--reference"],
+                "mkdir" => &["-m", "--mode"],
+                _ => &[],
+            };
+            for path in positionals(rest, with_value) {
+                scan.target(path);
+            }
+        }
+        "dd" => {
+            for token in rest {
+                if let Some(path) = token.strip_prefix("of=") {
+                    scan.target(path);
+                }
+            }
+        }
+        "curl" => scan_curl(rest, scan),
+        "wget" => scan_wget(rest, scan),
+        "git" => scan_git(rest, scan),
+        "python" | "python3" | "node" | "nodejs" | "deno" | "bun" | "perl" | "ruby" | "php"
+        | "lua" | "sh" | "bash" | "zsh" | "dash" | "fish" | "pwsh" | "powershell" | "cmd"
+        | "osascript" | "expect" | "tclsh" | "wish" | "xargs" | "patch" => scan.unknown = true,
+        _ if command.starts_with("python") => scan.unknown = true,
+        _ => {}
+    }
+}
+
+fn scan_shell_writes(command: &str) -> ShellWrites {
+    let mut scan = ShellWrites::default();
+    for segment in shell_segments(command) {
+        scan_segment(&segment, &mut scan);
+    }
+    scan
+}
+
+/// Shell commands are not parsed into explicit write targets by the tool layer.
+/// Scan the common ways a command writes (redirection, `tee`, `sed -i`, `cp`/`mv`,
+/// `dd`, `curl -o`, `git checkout`, ...) so a scoped worker cannot edit outside
+/// its declared files through a shell. Read-only workers cannot run shell
+/// commands at all: any command could write, so the check fails closed.
 fn scope_allows_shell_writes(
     files: &[String],
     read_only: bool,
@@ -1231,17 +1762,23 @@ fn scope_allows_shell_writes(
     if !matches!(name, "Bash" | "Command") {
         return true;
     }
+    if read_only {
+        return false;
+    }
     let command = args
         .get("command")
         .or_else(|| args.get("cmd"))
         .or_else(|| args.get("input"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let targets = shell_write_targets(command);
-    if targets.is_empty() {
+    let scan = scan_shell_writes(command);
+    if scan.unknown && !files.is_empty() {
+        return false;
+    }
+    if scan.targets.is_empty() {
         return true;
     }
-    !read_only && scope_allows_write(files, false, Some(targets))
+    scope_allows_write(files, false, Some(scan.targets))
 }
 
 /// A worker may only write inside its declared file scopes. An unknown write
@@ -1258,11 +1795,15 @@ fn scope_allows_write(files: &[String], read_only: bool, paths: Option<Vec<Strin
         let path = path.replace('\\', "/");
         let path = path.trim();
         let path = path.strip_prefix("./").unwrap_or(path);
+        let path = path.trim_end_matches('/');
         if path.is_empty()
             || path.starts_with('/')
             || path.split('/').any(|part| part == ".." || part.is_empty())
         {
             return false;
+        }
+        if files.is_empty() {
+            return true;
         }
         let path = path.to_ascii_lowercase();
         files.iter().any(|scope| {

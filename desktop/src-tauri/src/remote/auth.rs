@@ -156,7 +156,7 @@ async fn request(
             .header("Content-Type", "application/json")
             .body(body.to_string());
     }
-    let response = request.send().await.map_err(|e| {
+    let mut response = request.send().await.map_err(|e| {
         if e.is_timeout() {
             "The relay did not answer in time.".to_string()
         } else {
@@ -164,12 +164,24 @@ async fn request(
         }
     })?;
     let status = response.status().as_u16();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| "The relay's response was cut off.")?;
-    if bytes.len() > LIMIT {
+    if response
+        .content_length()
+        .is_some_and(|length| length > LIMIT as u64)
+    {
         return Err("The relay sent a response that is too large.".into());
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > LIMIT {
+                    return Err("The relay sent a response that is too large.".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return Err("The relay's response was cut off.".into()),
+        }
     }
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     match status {

@@ -306,7 +306,9 @@ class Image:
         return self
 class _Out:
     def __init__(self, text): self.text = text
-    def read(self): return self.text
+    def __iter__(self):
+        for i in range(0, len(self.text), 65536):
+            yield self.text[i:i + 65536]
 class _In:
     def __init__(self): self.data = b""
     def write(self, data): self.data += data
@@ -318,7 +320,11 @@ class _Process:
         self.command = command
         self.returncode = None
     @property
-    def stdout(self): return _Out("ran " + self.command.split("\n", 1)[1] + (" with " + self.stdin.data.decode() if self.stdin.data else ""))
+    def stdout(self):
+        text = "ran " + self.command.split("\n", 1)[1] + (" with " + self.stdin.data.decode() if self.stdin.data else "")
+        if "big-output" in self.command:
+            text += "x" * 3000000
+        return _Out(text)
     def wait(self): self.returncode = 7
 class Sandbox:
     object_id = "sb-1"
@@ -417,6 +423,12 @@ class Sandbox:
                 .unwrap(),
             (Some(7), "ran echo hi".to_string())
         );
+        let (code, output) = modal
+            .exec("sb-1", "big-output", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(code, Some(7));
+        assert!(output.ends_with("[output truncated]\n"));
+        assert!(output.len() <= 2 * 1024 * 1024 + 64);
         modal.power("sb-1", "delete").unwrap();
         assert!(modal.power("sb-1", "start").is_err());
         // The upload rides stdin; the fake echoes it back with exit code 7, so it counts as failed.

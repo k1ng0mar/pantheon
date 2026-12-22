@@ -233,7 +233,19 @@ fn vercel_ids(
     Ok((project, team_id))
 }
 
+/// A Vercel team slug or `team_…` id; it becomes a URL path segment.
+fn valid_vercel_team(team: &str) -> bool {
+    !team.is_empty()
+        && team.len() <= 100
+        && team
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 async fn verify_vercel(token: &str, team: Option<&str>) -> Result<()> {
+    if team.is_some_and(|team| !valid_vercel_team(team)) {
+        return Err("That does not look like a Vercel team slug or team ID.".into());
+    }
     let client = super::http::client(Duration::from_secs(30))?;
     let url = match team {
         Some(team) => format!("https://api.vercel.com/v2/teams/{team}"),
@@ -591,6 +603,18 @@ mod tests {
         assert_eq!(ok(None, None).unwrap(), (None, None));
         assert!(ok(Some("project"), None).is_err() && ok(Some("prj_"), None).is_err());
         assert!(ok(None, Some("acme")).is_err());
+    }
+
+    #[tokio::test]
+    async fn vercel_team_is_a_safe_url_segment() {
+        for bad in ["", "a/b", "team?x=1", "team#frag", "team%2F", "a b"] {
+            assert!(verify_vercel("tok", Some(bad)).await.is_err(), "{bad}");
+        }
+        let long = "x".repeat(101);
+        assert!(verify_vercel("tok", Some(&long)).await.is_err());
+        assert!(valid_vercel_team("team_Ab12"));
+        assert!(valid_vercel_team("my-team"));
+        assert!(!valid_vercel_team("a/b"));
     }
 
     #[test]

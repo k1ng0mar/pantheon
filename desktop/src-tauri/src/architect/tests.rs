@@ -2686,31 +2686,187 @@ fn lead_guidance_is_bounded_to_two_kilobytes() {
 }
 
 #[test]
-fn worker_scope_blocks_shell_redirection_outside_assigned_files() {
+fn worker_scope_blocks_shell_writes_outside_assigned_files() {
     let files = vec!["src/lib.rs".to_string()];
+    let dir = vec!["src".to_string()];
+    let bash = |command: &str| serde_json::json!({ "command": command });
     assert!(scope_allows_shell_writes(
         &files,
         false,
         "Bash",
-        &serde_json::json!({ "command": "echo x > src/lib.rs" })
+        &bash("echo x > src/lib.rs")
     ));
     assert!(!scope_allows_shell_writes(
         &files,
         false,
         "Bash",
-        &serde_json::json!({ "command": "echo x > /etc/secret" })
+        &bash("echo x > /etc/secret")
     ));
     assert!(!scope_allows_shell_writes(
         &files,
         false,
         "Bash",
-        &serde_json::json!({ "command": "echo x | tee ../secret" })
+        &bash("echo x | tee ../secret")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("echo x > /dev/null")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("echo x 2>&1")
+    ));
+    // sed -i, cp, mv, dd, curl -o, and git checkout name their write targets.
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed -i 's/a/b/' src/lib.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed -i 's/a/b/' src/main.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed -i -e 's/a/b/' src/lib.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed 's/a/b/' src/main.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("cp src/a.rs src/b.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("cp src/a.rs /tmp/b")
+    ));
+    assert!(scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("mv src/a.rs src/b.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("mv src/a.rs /tmp/b")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("dd if=/dev/zero of=src/lib.rs bs=1 count=1")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("dd if=/dev/zero of=/tmp/out bs=1 count=1")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("curl -o src/lib.rs https://example.com")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("curl -o /tmp/out https://example.com")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout -- src/lib.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout -- src/main.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout main")
+    ));
+    // Arbitrary code and unenumerable writes are refused for a scoped worker.
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("python3 -c 'open(\"/tmp/x\", \"w\")'")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("curl -O https://example.com/x")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("ls -la src")
+    ));
+    // Read-only workers cannot run shell commands at all: any command could write.
+    assert!(!scope_allows_shell_writes(
+        &files,
+        true,
+        "Bash",
+        &bash("echo x > src/lib.rs")
     ));
     assert!(!scope_allows_shell_writes(
         &files,
         true,
         "Bash",
-        &serde_json::json!({ "command": "echo x > src/lib.rs" })
+        &bash("ls -la")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        true,
+        "Bash",
+        &bash("sed -i 's/a/b/' src/lib.rs")
+    ));
+    // A whole-checkout writer may write anywhere inside the checkout, but not outside it.
+    assert!(scope_allows_shell_writes(
+        &[],
+        false,
+        "Bash",
+        &bash("echo x > src/lib.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &[],
+        false,
+        "Bash",
+        &bash("python3 script.py")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &[],
+        false,
+        "Bash",
+        &bash("echo x > /etc/secret")
     ));
 }
 
@@ -2742,5 +2898,27 @@ fn worker_write_scope_gates_explicit_file_tools() {
         &files,
         true,
         Some(vec!["src/lib.rs".into()])
+    ));
+    // An empty scope reserves the whole checkout for a writer, but still refuses
+    // paths outside it.
+    assert!(scope_allows_write(
+        &[],
+        false,
+        Some(vec!["src/main.rs".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["../secret".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["/etc/passwd".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        true,
+        Some(vec!["src/main.rs".into()])
     ));
 }
