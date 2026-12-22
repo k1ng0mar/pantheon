@@ -408,7 +408,7 @@ pub(super) fn transient_spawn_error(e: &std::io::Error) -> bool {
 /// Spawn `cmd`, retrying briefly on transient errors. A sibling thread's
 /// fork can inherit a freshly written stub script's write fd for a few
 /// milliseconds, so exec fails with ETXTBSY; retrying like the gateway and
-/// browser spawners closes that race for every sandbox spawn path.
+/// browser spawners closes that race for the sandbox spawn paths.
 pub(crate) fn spawn_with_retry(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
