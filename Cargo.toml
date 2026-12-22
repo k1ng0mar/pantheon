@@ -69,10 +69,11 @@ license = "MIT"
 authors = ["Pantheon"]
 
 [workspace.dependencies]
-# One version per external dependency, so crates cannot skew (sha2 was
-# split 0.10/0.11 and serde pinned to a patch version before this table).
-# Crates inherit with `dep.workspace = true`; feature differences are
-# additive at the crate (`features = [...]`), never a second version.
+# Shared external dependencies live here so most crates inherit the same
+# version with `dep.workspace = true`; feature differences are additive at
+# the crate (`features = [...]`). A few crates still declare direct versions
+# outside this table (left over from the sha2/serde split) and are migrated
+# here incrementally.
 # Embedded tzdb (bundle-always, no host zoneinfo): timezone-name
 # validation/resolution must not depend on the host's zoneinfo install.
 jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }

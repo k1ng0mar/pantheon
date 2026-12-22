@@ -4,6 +4,7 @@
 
 use pantheon_tui::notify::{find_notify_send, notify_command_with, should_notify, summarize_turn};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use tempfile::tempdir;
 
@@ -34,6 +35,7 @@ fn summarize_turn_falls_back_without_text() {
     assert_eq!(summarize_turn(Some("   "), 2), "turn 2 done");
 }
 
+#[cfg(unix)]
 #[test]
 fn find_notify_send_detects_executable() {
     let dir = tempdir().unwrap();
@@ -45,6 +47,7 @@ fn find_notify_send_detects_executable() {
     assert_eq!(found, Some(bin));
 }
 
+#[cfg(unix)]
 #[test]
 fn find_notify_send_rejects_non_executable_and_missing() {
     let dir = tempdir().unwrap();

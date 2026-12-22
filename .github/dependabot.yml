@@ -70,3 +70,20 @@ updates:
       relay-npm:
         patterns: ["*"]
     open-pull-requests-limit: 5
+  # Bundled skill packages carry their own lockfiles too.
+  - package-ecosystem: npm
+    directory: /crates/pantheon-exec/bundled-skills/app-designer
+    schedule:
+      interval: weekly
+    groups:
+      app-designer-npm:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+  - package-ecosystem: npm
+    directory: /crates/pantheon-exec/bundled-skills/web-designer
+    schedule:
+      interval: weekly
+    groups:
+      web-designer-npm:
+        patterns: ["*"]
+    open-pull-requests-limit: 5

@@ -14,6 +14,14 @@ use pantheon_providers::voice::{
 };
 use std::collections::HashMap;
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn opts(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
         .iter()
@@ -23,6 +31,7 @@ fn opts(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[test]
 fn deepgram_stt_wire_is_query_params_not_multipart_fields() {
+    let _env = env_lock();
     // Options ride the query string; the body is raw audio bytes.
     let url = deepgram_listen_url("nova-3", Some("en"), true);
     assert!(url.starts_with("https://api.deepgram.com/v1/listen?"));
@@ -39,6 +48,7 @@ fn deepgram_stt_wire_is_query_params_not_multipart_fields() {
 
 #[test]
 fn deepgram_transcript_comes_from_channels_alternatives() {
+    let _env = env_lock();
     let body = r#"{
         "results": {"channels": [{"alternatives": [
             {"transcript": "hello world", "confidence": 0.99},
@@ -55,6 +65,7 @@ fn deepgram_transcript_comes_from_channels_alternatives() {
 
 #[test]
 fn elevenlabs_stt_uses_bespoke_field_names() {
+    let _env = env_lock();
     let (ct, body) = elevenlabs_stt_multipart("scribe_v2", Some("en"), true, "clip.wav", b"RIFF");
     assert_eq!(
         ELEVENLABS_STT_URL,
@@ -75,6 +86,7 @@ fn elevenlabs_stt_uses_bespoke_field_names() {
 
 #[test]
 fn elevenlabs_transcript_comes_from_text_field() {
+    let _env = env_lock();
     let body = r#"{"text": "scribe heard this", "language_code": "en",
                    "words": [{"text": "scribe", "speaker_id": "spk0"}]}"#;
     assert_eq!(
@@ -86,6 +98,7 @@ fn elevenlabs_transcript_comes_from_text_field() {
 
 #[test]
 fn xai_stt_sends_options_before_the_file_part() {
+    let _env = env_lock();
     let (_, body) = xai_stt_multipart("grok-stt", Some("en"), "clip.wav", b"RIFF");
     assert_eq!(XAI_STT_URL, "https://api.x.ai/v1/stt");
     let text = String::from_utf8_lossy(&body);
@@ -98,6 +111,7 @@ fn xai_stt_sends_options_before_the_file_part() {
 
 #[test]
 fn assemblyai_async_flow_shapes() {
+    let _env = env_lock();
     // Step 2 body: JSON with the upload URL.
     let v = assemblyai_transcript_body(
         "https://cdn.assemblyai.com/up/abc",
@@ -126,6 +140,7 @@ fn assemblyai_async_flow_shapes() {
 
 #[test]
 fn deepgram_tts_voice_is_a_query_param() {
+    let _env = env_lock();
     let url = deepgram_speak_url("aura-2-thalia-en", "mp3");
     assert_eq!(
         url,
@@ -138,6 +153,7 @@ fn deepgram_tts_voice_is_a_query_param() {
 
 #[test]
 fn gemini_tts_request_shape_and_pcm_extraction() {
+    let _env = env_lock();
     assert_eq!(
         gemini_tts_url("gemini-2.5-flash-preview-tts"),
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent"
@@ -161,6 +177,7 @@ fn gemini_tts_request_shape_and_pcm_extraction() {
 
 #[test]
 fn gemini_pcm_wraps_in_a_valid_wav_header() {
+    let _env = env_lock();
     // Two 16-bit samples, mono, 24 kHz.
     let wav = gemini_pcm_to_wav(&[0x01, 0x02, 0x03, 0x04]);
     assert_eq!(wav.len(), 44 + 4);
@@ -185,6 +202,7 @@ fn gemini_pcm_wraps_in_a_valid_wav_header() {
 
 #[test]
 fn b64decode_handles_standard_urlsafe_and_padding() {
+    let _env = env_lock();
     assert_eq!(b64decode("TWFu").unwrap(), b"Man");
     assert_eq!(b64decode("TWE=").unwrap(), b"Ma");
     assert_eq!(b64decode("TQ==").unwrap(), b"M");
@@ -198,6 +216,7 @@ fn b64decode_handles_standard_urlsafe_and_padding() {
 
 #[test]
 fn fishaudio_model_goes_in_a_header_and_bills_per_byte() {
+    let _env = env_lock();
     assert_eq!(FISHAUDIO_TTS_URL, "https://api.fish.audio/v1/tts");
     assert_eq!(FISHAUDIO_MODEL_HEADER, "model");
     let v = fishaudio_tts_body("hello", "ref-123");
@@ -212,6 +231,7 @@ fn fishaudio_model_goes_in_a_header_and_bills_per_byte() {
 
 #[test]
 fn elevenlabs_tts_url_carries_the_voice_id() {
+    let _env = env_lock();
     let url = elevenlabs_tts_url("voice-uuid-123");
     assert_eq!(
         url,
@@ -225,6 +245,7 @@ fn elevenlabs_tts_url_carries_the_voice_id() {
 #[cfg(unix)]
 #[test]
 fn local_binary_detection_probes_path_and_piper_backend_runs() {
+    let _env = env_lock();
     use std::os::unix::fs::PermissionsExt;
 
     let dir = std::env::temp_dir().join(format!("pantheon-voice-detect-{}", std::process::id()));

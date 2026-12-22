@@ -1,24 +1,38 @@
-# Advisory exceptions for the Tauri lock file only.
+# Advisory exceptions for the desktop Tauri lock file AND the root workspace
+# lock.
 #
 # Each entry names one RUSTSEC id and why the lock still contains the crate.
-# These are transitive dependencies of tauri 2's Linux and crypto stacks; the
-# root workspace lock is audited with no exceptions above. Review all of them
-# before 2026-12-31: the CI audit job fails from that date while any
-# exception remains, so a review of the rest must happen before then, not
-# after. Entries
-# whose crate has a patched major release are not a permanent answer: the
-# real fix is the parent dependency upgrade named below.
+# Cargo reads this file for every `cargo audit` run from the repository root,
+# so it applies to both Cargo.lock and desktop/src-tauri/Cargo.lock. Reviewed
+# 2026-12-22: the CI audit job fails from 2027-03-31 while any exception
+# remains (scripts/check-audit-expiry.py), so the next review must happen
+# before then, not after. Entries whose crate has a patched major release are
+# not a permanent answer: the real fix is the parent dependency upgrade named
+# below.
+#
+# Root-lock reachability: keyring 4.2.0 ->
+# zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 ->
+# zbus 5.19.0 pulls zvariant, zbus_names and zvariant_derive into the CLI
+# lock too. The latest zbus-secret-service-keyring-store (1.0.1) still pins
+# secret-service ^5 / zbus ^5, and zvariant/zbus_names/zvariant_derive were
+# merged into zbus 6.0.0 with no patched 5.x release. proc-macro-error and
+# glib are reached only through the desktop's Tauri stack.
+#
+# The root lock also carries chrono (RUSTSEC-2026-0543) and unsafe-libyaml
+# via deprecated serde_yaml (RUSTSEC-2024-0449). Those are unmaintained
+# warnings, not vulnerabilities, and are deliberately not suppressed here.
 
 [advisories]
 ignore = [
     # proc-macro-error is a build-time proc-macro helper, unmaintained since
-    # 2024; no runtime code from this crate ships.
+    # 2024; no runtime code from this crate ships (desktop lock only).
     "RUSTSEC-2024-0370",
     # Unsound Iterator/DoubleEndedIterator impls for glib::VariantStrIter;
-    # reached only through Tauri's D-Bus portal layer.
+    # reached only through Tauri's D-Bus portal layer (desktop lock only).
     "RUSTSEC-2024-0429",
     # zvariant, zbus_names and zvariant_derive were declared unmaintained on
-    # 2026-10-16; replacements are tracked upstream in zbus 5.
+    # 2026-10-16; merged into zbus 6.0.0's wire/names modules. Present in
+    # both locks; no 5.x fix exists upstream.
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",

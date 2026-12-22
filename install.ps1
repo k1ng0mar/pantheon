@@ -1,8 +1,10 @@
 # Pantheon installer for Windows PowerShell
-#   iwr https://raw.githubusercontent.com/k1ng0mar/pantheon/master/install.ps1 -useb | iex
+#   iwr https://raw.githubusercontent.com/k1ng0mar/pantheon/v1.1.3/install.ps1 -useb | iex
 #
-# Downloads a prebuilt Pantheon binary from GitHub Releases. Needs only
-# what Windows already has. No Node, npm, Git, Python, Rust, or Cargo required.
+# Downloads a prebuilt Pantheon binary from GitHub Releases. Needs what
+# Windows already has plus minisign to verify the release signature
+# (`winget install jedisct1.minisign`; pass -AllowUnverified to skip). No
+# Node, npm, Git, Python, Rust, or Cargo required.
 param(
     [string]$Version = "latest",
     [string]$Repo = "k1ng0mar/pantheon",
@@ -18,16 +20,24 @@ function Step($n, $title) { Write-Host "`n[$n] $title`n" }
 function Ok($msg) { Write-Host "✓ $msg" }
 function Run($msg) { Write-Host "· $msg" }
 function Warn($msg) { Write-Host "⚠ $msg" -ForegroundColor Yellow }
-function Fail($msg) { Write-Host "✗ $msg" -ForegroundColor Red; exit 1 }
+function Fail($msg) {
+    Write-Host "✗ $msg" -ForegroundColor Red
+    if ($script:tmp -and (Test-Path $script:tmp)) {
+        Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue
+    }
+    exit 1
+}
 
 Write-Host "Preparing Pantheon installer...`n"
 Write-Host "  PANTHEON"
 Write-Host "  Agent runtime for autonomous work.`n"
 
+$script:tmp = $null
 $arch = $env:PROCESSOR_ARCHITECTURE
+if ($arch -eq "x86" -and $env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
 if ($arch -eq "AMD64") { $archId = "x86_64" }
-elseif ($arch -eq "ARM64") { $archId = "aarch64" }
-else { Fail "unsupported architecture: $arch (Pantheon ships x86_64 and aarch64 binaries)" }
+elseif ($arch -eq "ARM64") { Fail "unsupported architecture: ARM64 (there is no Windows arm64 CLI build yet)" }
+else { Fail "unsupported architecture: $arch (Pantheon ships an x86_64 Windows binary)" }
 
 Ok "Detected: windows"
 Ok "Architecture: $archId"
@@ -65,27 +75,27 @@ $asset = "pantheon-$tag-windows-$archId.zip"
 $url = "https://github.com/$Repo/releases/download/$tag/$asset"
 
 Run "Downloading Pantheon $tag"
-$tmp = Join-Path $env:TEMP ("pantheon-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+$script:tmp = Join-Path $env:TEMP ("pantheon-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $script:tmp | Out-Null
 try {
-    Invoke-WebRequest $url -OutFile (Join-Path $tmp $asset) -UseBasicParsing
+    Invoke-WebRequest $url -OutFile (Join-Path $script:tmp $asset) -UseBasicParsing
 } catch {
     Fail "download failed: $url (check the version and your network)"
 }
 
 Run "Verifying release"
-$assetPath = Join-Path $tmp $asset
+$assetPath = Join-Path $script:tmp $asset
 $verified = $false
 try {
-    Invoke-WebRequest "$url.sha256" -OutFile (Join-Path $tmp "$asset.sha256") -UseBasicParsing
-    $expected = ((Get-Content (Join-Path $tmp "$asset.sha256") -Raw) -split '\s+')[0]
+    Invoke-WebRequest "$url.sha256" -OutFile (Join-Path $script:tmp "$asset.sha256") -UseBasicParsing
+    $expected = ((Get-Content (Join-Path $script:tmp "$asset.sha256") -Raw) -split '\s+')[0]
     $actual = (Get-FileHash $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected.ToLowerInvariant()) { throw "checksum mismatch for $asset" }
     $verified = $true
     Ok "Checksum verified (integrity only; the checksum comes from the same origin)"
 } catch {
     if ($AllowUnverified) {
-        Warn "could not verify checksum: $($_.Exception.Message); continuing with PANTHEON_ALLOW_UNVERIFIED equivalent"
+        Warn "could not verify checksum: $($_.Exception.Message); continuing unauthenticated (-AllowUnverified)"
     } else {
         Fail "could not verify checksum: $($_.Exception.Message) (pass -AllowUnverified to override)"
     }
@@ -110,15 +120,15 @@ if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
 if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
     $keyLine = $publicKey -split "`n" | Where-Object { $_ -match '^RW' } | Select-Object -First 1
     if (-not $keyLine) { Fail "PANTHEON_MINISIGN_PUBKEY holds no 'RW...' key line" }
-    $pubFile = Join-Path $tmp "minisign.pub"
+    $pubFile = Join-Path $script:tmp "minisign.pub"
     "untrusted comment: pantheon release key`n$($keyLine.Trim())`n" | Out-File -FilePath $pubFile -Encoding ascii
     try {
-        Invoke-WebRequest "$url.minisig" -OutFile (Join-Path $tmp "$asset.minisig") -UseBasicParsing
+        Invoke-WebRequest "$url.minisig" -OutFile (Join-Path $script:tmp "$asset.minisig") -UseBasicParsing
     } catch {
         if ($AllowUnverified) { Warn "no .minisig published for $asset; continuing unauthenticated" }
         else { Fail "no signature published for $asset (pass -AllowUnverified to override)" }
     }
-    if (Test-Path (Join-Path $tmp "$asset.minisig")) {
+    if (Test-Path (Join-Path $script:tmp "$asset.minisig")) {
         & minisign -V -p $pubFile -m $assetPath | Out-Null
         if ($LASTEXITCODE -ne 0) { Fail "signature verification FAILED for $asset" }
         Ok "Signature verified against the pinned key"
@@ -128,17 +138,17 @@ if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
 }
 
 Run "Installing binaries"
-Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
-$bin = Get-ChildItem -Path $tmp -Recurse -Filter "pantheon.exe" | Select-Object -First 1
+Expand-Archive -Path (Join-Path $script:tmp $asset) -DestinationPath $script:tmp -Force
+$bin = Get-ChildItem -Path $script:tmp -Recurse -Filter "pantheon.exe" | Select-Object -First 1
 if (-not $bin) { Fail "archive did not contain a pantheon.exe binary" }
-$helper = Get-ChildItem -Path $tmp -Recurse -Filter "pantheon-helper.exe" | Select-Object -First 1
+$helper = Get-ChildItem -Path $script:tmp -Recurse -Filter "pantheon-helper.exe" | Select-Object -First 1
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item $bin.FullName "$InstallDir/pantheon.exe" -Force
 if ($helper) { Copy-Item $helper.FullName "$InstallDir/pantheon-helper.exe" -Force }
 
 Ok "Pantheon installed"
-Ok "Binary linked at $InstallDir/pantheon.exe"
-if ($helper) { Ok "Update helper linked at $InstallDir/pantheon-helper.exe" }
+Ok "Binary installed at $InstallDir/pantheon.exe"
+if ($helper) { Ok "Update helper installed at $InstallDir/pantheon-helper.exe" }
 else { Warn "archive did not contain pantheon-helper.exe; self-update will bootstrap it on first use" }
 if (-not ($env:PATH -split ';' | Where-Object { $_ -eq $InstallDir })) {
     Write-Host "`nAdd to your PATH:`n  $InstallDir"
@@ -162,7 +172,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $DataDir "extensions") | Ou
 Ok "Local storage ready"
 
 Run "Checking provider configuration"
-if (Select-String -Path (Join-Path $DataDir "config.toml") -Pattern "api_key_env" -Quiet) {
+$configFile = Join-Path $DataDir "config.toml"
+if ((Test-Path $configFile) -and (Select-String -Path $configFile -Pattern "api_key_env" -Quiet)) {
     Ok "Provider key configured (env var named in config.toml)"
 } else {
     Warn "no provider key configured yet; run `pantheon setup` to add one"
@@ -172,12 +183,11 @@ Ok "Pantheon initialized"
 
 Step "4/4" "Verifying installation"
 
-try {
-    & "$InstallDir/pantheon.exe" --version | Out-Null
-    Ok "pantheon --version"
-} catch {
+& "$InstallDir/pantheon.exe" --version | Out-Null
+if ($LASTEXITCODE -ne 0) {
     Fail "pantheon --version failed; the binary at $InstallDir/pantheon.exe does not run"
 }
+Ok "pantheon --version"
 
 # Runtime probe: bounded via a job so a hang reports as a timeout,
 # never as a failed install.
@@ -185,11 +195,12 @@ Run "Runtime check"
 $job = Start-Job -ScriptBlock { param($b) & $b doctor | Out-Null; exit $LASTEXITCODE } -ArgumentList "$InstallDir/pantheon.exe"
 $done = Wait-Job $job -Timeout $ProbeTimeoutSecs
 if ($done) {
-    $code = (Receive-Job $job)
+    $completed = $job.State -eq "Completed"
+    Receive-Job $job | Out-Null
     Remove-Job $job -Force
     # doctor exits non-zero when a provider key is missing: the normal
     # fresh-install state, a warning rather than a failure.
-    if ($job.State -eq "Completed") { Ok "Runtime check" }
+    if ($completed) { Ok "Runtime check" }
     else { Warn "Runtime check reported issues; run `pantheon doctor` for details" }
 } else {
     Remove-Job $job -Force
@@ -202,7 +213,14 @@ if ($done) {
 if (Test-Path (Join-Path $DataDir "config.toml")) { Ok "Configuration check" }
 else { Warn "no config.toml at $DataDir/config.toml; run ``pantheon setup``" }
 
-Ok "Storage check"
+try {
+    $probe = Join-Path $DataDir ".pantheon-write-test"
+    [System.IO.File]::WriteAllText($probe, "ok")
+    Remove-Item $probe -Force
+    Ok "Storage check"
+} catch {
+    Warn "Storage check: $DataDir is not writable"
+}
 
 $installed = (& "$InstallDir/pantheon.exe" --version) -replace '.*\s', ''
 if (-not $installed) { $installed = $tag }
@@ -216,4 +234,4 @@ Write-Host "  Config:`n    $DataDir/config.toml`n"
 Write-Host "  Docs:`n    https://github.com/$Repo`n"
 Write-Host "  Version:`n    $installed"
 
-Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue

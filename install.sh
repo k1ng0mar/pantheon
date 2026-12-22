@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Pantheon installer - GitHub Releases, no toolchain required.
-#   curl -fsSL https://raw.githubusercontent.com/k1ng0mar/pantheon/master/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/k1ng0mar/pantheon/v1.1.3/install.sh | bash
 #
-# Downloads a prebuilt Pantheon binary from GitHub Releases and links it
-# into ~/.local/bin. Needs only curl and tar. No Node, npm, Git, Python,
-# Rust, or Cargo required.
+# Downloads a prebuilt Pantheon binary from GitHub Releases and installs it
+# into ~/.local/bin. Needs curl, tar and a SHA-256 tool (sha256sum or shasum);
+# release signature verification also needs minisign (fail-closed unless
+# PANTHEON_ALLOW_UNVERIFIED=1). No Node, npm, Git, Python, Rust, or Cargo
+# required; the optional doc-pack Python dependencies are installed only when
+# pip is available (skip with PANTHEON_NO_PYTHON_DEPS=1).
 #
 # Env overrides:
 #   PANTHEON_VERSION    version to install (default: latest). e.g. v1.0.0
@@ -13,7 +16,9 @@
 #   PANTHEON_DATA_DIR     data dir (default: $HOME/.pantheon)
 #   PANTHEON_NO_INIT      =1 to skip the init stage
 #   PANTHEON_NO_VERIFY    =1 to skip the verify stage
-#   PANTHEON_NO_PYTHON_DEPS =1 to skip optional Python plugin dependencies
+#   PANTHEON_NO_PATH      =1 to skip PATH setup
+#   PANTHEON_NO_PYTHON_DEPS=1 to skip optional Python plugin dependencies
+#   PANTHEON_PROBE_TIMEOUT_SECS  seconds for the runtime probe (default: 10)
 #   PANTHEON_ALLOW_UNVERIFIED =1 to install without checksum/signature
 #                              verification (fail-closed otherwise)
 #   PANTHEON_MINISIGN_PUBKEY   base64 minisign public key (`RW...`) to
@@ -88,7 +93,9 @@ step "2/4" "Installing Pantheon"
 run "Resolving $REQUESTED_VERSION release"
 if [ "$REQUESTED_VERSION" = "latest" ]; then
   # GitHub redirect gives the latest tag without needing the API or jq.
-  VERSION="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" | sed 's#.*/tag/##')"
+  if ! VERSION="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" | sed 's#.*/tag/##')"; then
+    fail "could not resolve the latest release for $REPO"
+  fi
   [ -n "$VERSION" ] || fail "could not resolve the latest release for $REPO"
 else
   VERSION="$REQUESTED_VERSION"
@@ -97,143 +104,155 @@ fi
 ASSET="pantheon-${VERSION}-${OS_ID}-${ARCH_ID}.tar.gz"
 URL="https://github.com/$REPO/releases/download/${VERSION}/${ASSET}"
 
-# I-13: re-running the installer for the version already on disk is a
-# no-op - skip the download instead of fetching it again. A missing helper
+# I-13: re-running the installer for the version already on disk skips the
+# download instead of fetching it again; PATH setup, init and verify still
+# run so a re-run repairs a missing PATH entry or data dir. A missing helper
 # (pre-helper releases) does not force a reinstall: the update path
 # bootstraps it on first use.
+ALREADY_CURRENT=0
 if [ -x "$BIN_DIR/pantheon" ]; then
-  INSTALLED_BEFORE="$("$BIN_DIR/pantheon" --version 2>/dev/null | awk '{print $NF}')"
+  INSTALLED_BEFORE="$("$BIN_DIR/pantheon" --version 2>/dev/null | awk '{print $NF}' || true)"
   norm_ver() { printf '%s' "$1" | sed 's/^v//'; }
   if [ -n "${INSTALLED_BEFORE:-}" ] \
      && [ "$(norm_ver "$INSTALLED_BEFORE")" = "$(norm_ver "$VERSION")" ]; then
-    ok "Pantheon $(norm_ver "$VERSION") is already installed at $BIN_DIR/pantheon; nothing to do"
-    exit 0
+    ok "Pantheon $(norm_ver "$VERSION") is already installed at $BIN_DIR/pantheon; skipping download"
+    ALREADY_CURRENT=1
+  else
+    [ -n "${INSTALLED_BEFORE:-}" ] && run "Installed $INSTALLED_BEFORE differs from $VERSION; upgrading"
   fi
-  [ -n "${INSTALLED_BEFORE:-}" ] && run "Installed $INSTALLED_BEFORE differs from $VERSION; upgrading"
 fi
 
-run "Downloading Pantheon $VERSION"
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
-if ! curl -fsSL "$URL" -o "$TMPDIR/$ASSET"; then
-  fail "download failed: $URL (check the version and your network)"
-fi
-
-run "Verifying release"
-# Pick the checksum verifier per platform: Linux ships GNU sha256sum,
-# macOS ships BSD shasum (I-7: sha256sum does not exist on macOS, and a
-# missing tool used to misreport as "checksum mismatch").
-# Returns: 0 = verified, 1 = mismatch, 2 = no usable tool.
-verify_checksum() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$TMPDIR" && sha256sum -c "$ASSET.sha256" >/dev/null 2>&1)
-    return $?
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "$TMPDIR" && shasum -a 256 -c "$ASSET.sha256" >/dev/null 2>&1)
-    return $?
-  else
-    return 2
+if [ "$ALREADY_CURRENT" = "0" ]; then
+  run "Downloading Pantheon $VERSION"
+  TMPDIR="$(mktemp -d)"
+  trap 'rm -rf "$TMPDIR"' EXIT
+  if ! curl -fsSL "$URL" -o "$TMPDIR/$ASSET"; then
+    fail "download failed: $URL (check the version and your network)"
   fi
-}
-# Fail-closed, like `pantheon update` (I-11): a missing checksum file or a
-# mismatch aborts the install. Warn-and-continue needs the explicit
-# PANTHEON_ALLOW_UNVERIFIED=1 opt-out.
-if curl -fsSL "${URL}.sha256" -o "$TMPDIR/$ASSET.sha256" 2>/dev/null; then
-  if verify_checksum; then
-    ok "Checksum verified"
-    # Say what the check actually proves. The .sha256 file comes from the
-    # same origin as the archive, so it detects corruption, never
-    # authorship. Authorship comes from the minisign signature below,
-    # checked against the release key embedded in this script (the same
-    # key `pantheon update` pins; see docs/release-signing.md). The
-    # checksum alone never authenticates a release.
-    run "Integrity only: the checksum is published alongside the archive; it is not a signature."
-    EMBEDDED_PUBKEY="RWQfdih4Dd0BpT+16PEvcBm9h0F1LOmTY/mHksosHvt/sl0JUbIlXlpO"
-    PUBKEY="${PANTHEON_MINISIGN_PUBKEY:-$EMBEDDED_PUBKEY}"
-    if [ -z "${PANTHEON_MINISIGN_PUBKEY:-}" ] && [ -n "${PANTHEON_MINISIGN_PUBKEY_FILE:-}" ]; then
-      if [ -r "${PANTHEON_MINISIGN_PUBKEY_FILE}" ]; then
-        # The key file is `untrusted comment: ...` then the base64 key line.
-        PUBKEY="$(grep -E '^RW' "${PANTHEON_MINISIGN_PUBKEY_FILE}" | tail -n 1 || true)"
-      else
-        fail "PANTHEON_MINISIGN_PUBKEY_FILE is not readable: ${PANTHEON_MINISIGN_PUBKEY_FILE}"
-      fi
+
+  run "Verifying release"
+  # Pick the checksum verifier per platform: Linux ships GNU sha256sum,
+  # macOS ships BSD shasum (I-7: sha256sum does not exist on macOS, and a
+  # missing tool used to misreport as "checksum mismatch").
+  # Returns: 0 = verified, 1 = mismatch, 2 = no usable tool.
+  verify_checksum() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "$TMPDIR" && sha256sum -c "$ASSET.sha256" >/dev/null 2>&1)
+      return $?
+    elif command -v shasum >/dev/null 2>&1; then
+      (cd "$TMPDIR" && shasum -a 256 -c "$ASSET.sha256" >/dev/null 2>&1)
+      return $?
+    else
+      return 2
     fi
-    if [ -n "$PUBKEY" ]; then
-      if ! command -v minisign >/dev/null 2>&1; then
-        if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
-          warn "minisign is not installed; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
-          PUBKEY=""
+  }
+  # Fail-closed, like `pantheon update` (I-11): a missing checksum file or a
+  # mismatch aborts the install. Warn-and-continue needs the explicit
+  # PANTHEON_ALLOW_UNVERIFIED=1 opt-out.
+  if curl -fsSL "${URL}.sha256" -o "$TMPDIR/$ASSET.sha256" 2>/dev/null; then
+    if verify_checksum; then
+      ok "Checksum verified"
+      # Say what the check actually proves. The .sha256 file comes from the
+      # same origin as the archive, so it detects corruption, never
+      # authorship. Authorship comes from the minisign signature below,
+      # checked against the release key embedded in this script (the same
+      # key `pantheon update` pins; see docs/release-signing.md). The
+      # checksum alone never authenticates a release.
+      run "Integrity only: the checksum is published alongside the archive; it is not a signature."
+      EMBEDDED_PUBKEY="RWQfdih4Dd0BpT+16PEvcBm9h0F1LOmTY/mHksosHvt/sl0JUbIlXlpO"
+      PUBKEY="${PANTHEON_MINISIGN_PUBKEY:-$EMBEDDED_PUBKEY}"
+      if [ -z "${PANTHEON_MINISIGN_PUBKEY:-}" ] && [ -n "${PANTHEON_MINISIGN_PUBKEY_FILE:-}" ]; then
+        if [ -r "${PANTHEON_MINISIGN_PUBKEY_FILE}" ]; then
+          # The key file is `untrusted comment: ...` then the base64 key line.
+          PUBKEY="$(grep -E '^RW' "${PANTHEON_MINISIGN_PUBKEY_FILE}" | tail -n 1 || true)"
         else
-          fail "minisign is not installed, so the release signature cannot be checked (apt/brew install minisign; PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+          fail "PANTHEON_MINISIGN_PUBKEY_FILE is not readable: ${PANTHEON_MINISIGN_PUBKEY_FILE}"
         fi
       fi
-    fi
-    if [ -n "$PUBKEY" ]; then
-      if ! curl -fsSL "${URL}.minisig" -o "$TMPDIR/$ASSET.minisig" 2>/dev/null; then
-        if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
-          warn "no .minisig published for $ASSET; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
-        else
-          fail "no signature published for $ASSET - refusing to install unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
-        fi
-      else
-        # minisign's `-p` file is a two-line file: an `untrusted comment:` line
-        # then the base64 key. Accept either the whole file or just the `RW...`
-        # line in the env var, and always write the two-line form.
-        PUBKEY_LINE="$(printf '%s\n' "$PUBKEY" | grep -E '^RW' | tail -n 1 || true)"
-        [ -n "$PUBKEY_LINE" ] \
-          || fail "PANTHEON_MINISIGN_PUBKEY holds no 'RW...' key line"
-        printf 'untrusted comment: pantheon release key\n%s\n' "$PUBKEY_LINE" > "$TMPDIR/minisign.pub"
-        if (cd "$TMPDIR" && minisign -V -p minisign.pub -m "$ASSET" >/dev/null 2>&1); then
-          ok "Signature verified against the pinned key"
-        else
-          fail "signature verification FAILED for $ASSET - the archive is not the one signed by the pinned key (do not install)"
+      if [ -n "$PUBKEY" ]; then
+        if ! command -v minisign >/dev/null 2>&1; then
+          if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+            warn "minisign is not installed; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
+            PUBKEY=""
+          else
+            fail "minisign is not installed, so the release signature cannot be checked (apt/brew install minisign; PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+          fi
         fi
       fi
-    elif [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" != "1" ]; then
-      fail "no usable release public key - refusing to install unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
-    fi
-  else
-    code=$?
-    if [ "$code" -eq 2 ]; then
-      if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
-        warn "no sha256 tool found (sha256sum/shasum); skipping verification (PANTHEON_ALLOW_UNVERIFIED=1)"
-      else
-        fail "no sha256 tool found (install coreutils on Linux; macOS ships shasum) - refusing to install unverified (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+      if [ -n "$PUBKEY" ]; then
+        if ! curl -fsSL "${URL}.minisig" -o "$TMPDIR/$ASSET.minisig" 2>/dev/null; then
+          if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+            warn "no .minisig published for $ASSET; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
+          else
+            fail "no signature published for $ASSET - refusing to install unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+          fi
+        else
+          # minisign's `-p` file is a two-line file: an `untrusted comment:` line
+          # then the base64 key. Accept either the whole file or just the `RW...`
+          # line in the env var, and always write the two-line form.
+          PUBKEY_LINE="$(printf '%s\n' "$PUBKEY" | grep -E '^RW' | tail -n 1 || true)"
+          [ -n "$PUBKEY_LINE" ] \
+            || fail "PANTHEON_MINISIGN_PUBKEY holds no 'RW...' key line"
+          printf 'untrusted comment: pantheon release key\n%s\n' "$PUBKEY_LINE" > "$TMPDIR/minisign.pub"
+          if (cd "$TMPDIR" && minisign -V -p minisign.pub -m "$ASSET" >/dev/null 2>&1); then
+            ok "Signature verified against the pinned key"
+          else
+            fail "signature verification FAILED for $ASSET - the archive is not the one signed by the pinned key (do not install)"
+          fi
+        fi
+      elif [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+        fail "no usable release public key - refusing to install unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
       fi
     else
-      fail "checksum mismatch for $ASSET (download may be corrupt)"
+      code=$?
+      if [ "$code" -eq 2 ]; then
+        if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+          warn "no sha256 tool found (sha256sum/shasum); skipping verification (PANTHEON_ALLOW_UNVERIFIED=1)"
+        else
+          fail "no sha256 tool found (install coreutils on Linux; macOS ships shasum) - refusing to install unverified (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+        fi
+      else
+        fail "checksum mismatch for $ASSET (download may be corrupt)"
+      fi
+    fi
+  else
+    if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+      warn "no checksum published for $ASSET; installing unverified (PANTHEON_ALLOW_UNVERIFIED=1)"
+    else
+      fail "no checksum published for $ASSET - refusing to install unverified (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
     fi
   fi
-else
-  if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
-    warn "no checksum published for $ASSET; installing unverified (PANTHEON_ALLOW_UNVERIFIED=1)"
-  else
-    fail "no checksum published for $ASSET - refusing to install unverified (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+
+  run "Installing binaries"
+  if ! tar --no-same-owner -xzf "$TMPDIR/$ASSET" -C "$TMPDIR" 2>/dev/null; then
+    tar -xzf "$TMPDIR/$ASSET" -C "$TMPDIR" || fail "could not extract $ASSET"
   fi
-fi
+  # Current release archives contain pantheon and pantheon-helper. Older
+  # releases contain only pantheon; keep those installs working, but do not
+  # claim the helper is installed when it is absent.
+  BIN_SRC="$(find "$TMPDIR" -maxdepth 2 -name pantheon -type f | head -n 1)"
+  [ -n "${BIN_SRC:-}" ] || fail "archive did not contain a pantheon binary"
+  HELPER_SRC="$(find "$TMPDIR" -maxdepth 2 -name pantheon-helper -type f | head -n 1)"
+  mkdir -p "$BIN_DIR"
+  install_bin() {
+    local src="$1" dest="$2" staged="$2.new.$$"
+    cp "$src" "$staged"
+    chmod +x "$staged"
+    mv -f "$staged" "$dest"
+  }
+  install_bin "$BIN_SRC" "$BIN_DIR/pantheon"
+  if [ -n "${HELPER_SRC:-}" ]; then
+    install_bin "$HELPER_SRC" "$BIN_DIR/pantheon-helper"
+  fi
 
-run "Installing binaries"
-tar -xzf "$TMPDIR/$ASSET" -C "$TMPDIR"
-# Current release archives contain pantheon and pantheon-helper. Older
-# releases contain only pantheon; keep those installs working, but do not
-# claim the helper is installed when it is absent.
-BIN_SRC="$(find "$TMPDIR" -maxdepth 2 -name pantheon -type f | head -n 1)"
-[ -n "${BIN_SRC:-}" ] || fail "archive did not contain a pantheon binary"
-HELPER_SRC="$(find "$TMPDIR" -maxdepth 2 -name pantheon-helper -type f | head -n 1)"
-mkdir -p "$BIN_DIR"
-cp "$BIN_SRC" "$BIN_DIR/pantheon"
-chmod +x "$BIN_DIR/pantheon"
-if [ -n "${HELPER_SRC:-}" ]; then
-  cp "$HELPER_SRC" "$BIN_DIR/pantheon-helper"
-  chmod +x "$BIN_DIR/pantheon-helper"
-fi
+  ok "Pantheon installed"
+  ok "Binary installed at $BIN_DIR/pantheon"
+  if [ -n "${HELPER_SRC:-}" ]; then
+    ok "Update helper installed at $BIN_DIR/pantheon-helper"
+  else
+    warn "archive did not contain pantheon-helper; self-update will bootstrap it on first use"
+  fi
 
-ok "Pantheon installed"
-ok "Binary linked at $BIN_DIR/pantheon"
-if [ -n "${HELPER_SRC:-}" ]; then
-  ok "Update helper linked at $BIN_DIR/pantheon-helper"
-else
-  warn "archive did not contain pantheon-helper; self-update will bootstrap it on first use"
 fi
 
 # Adds BIN_DIR to PATH by default (PANTHEON_NO_PATH=1 to skip). Detects the
@@ -379,12 +398,14 @@ else
 fi
 
 # The doc-pack plugin (Word/Excel/PowerPoint) needs python-docx, openpyxl
-# and python-pptx. Best-effort only: this never fails the install.
+# and python-pptx. Versions are pinned; best-effort only: this never fails the
+# install.
+PY_DEPS=(python-docx==1.2.0 openpyxl==3.1.5 python-pptx==1.0.2)
 if [ "${PANTHEON_NO_PYTHON_DEPS:-0}" = "1" ]; then
   run "Python plugin dependencies skipped (PANTHEON_NO_PYTHON_DEPS=1)"
 elif ! command -v python3 >/dev/null 2>&1; then
   warn "python3 not found; skipping Python plugin dependencies"
-  warn "The doc-pack plugin needs: pip install python-docx openpyxl python-pptx"
+  warn "The doc-pack plugin needs: pip install --user ${PY_DEPS[*]}"
 else
   if python3 -c "import docx, openpyxl, pptx" >/dev/null 2>&1; then
     ok "Python plugin dependencies already installed"
@@ -399,23 +420,23 @@ else
     fi
     if [ "${#PIP[@]}" -eq 0 ]; then
       warn "pip not found; skipping Python plugin dependencies"
-      warn "Install pip, then run: python3 -m pip install --user python-docx openpyxl python-pptx"
+      warn "Install pip, then run: python3 -m pip install --user ${PY_DEPS[*]}"
     else
-      run "Installing Python plugin dependencies (python-docx openpyxl python-pptx)"
-      PIP_OUT="$("${PIP[@]}" install --user python-docx openpyxl python-pptx 2>&1)" || true
+      run "Installing Python plugin dependencies (${PY_DEPS[*]})"
+      PIP_OUT="$("${PIP[@]}" install --user "${PY_DEPS[@]}" 2>&1)" || true
       if echo "$PIP_OUT" | grep -q "externally-managed-environment"; then
         # Debian/Ubuntu-style PEP 668: --user alone is refused. Retrying with
         # --break-system-packages is safe here because --user still confines
         # everything to the user's own site-packages.
         warn "system Python is externally managed; retrying user-local install"
-        PIP_OUT="$("${PIP[@]}" install --user --break-system-packages --quiet python-docx openpyxl python-pptx 2>&1)" || true
+        PIP_OUT="$("${PIP[@]}" install --user --break-system-packages --quiet "${PY_DEPS[@]}" 2>&1)" || true
       fi
       if python3 -c "import docx, openpyxl, pptx" >/dev/null 2>&1; then
         ok "Python plugin dependencies installed"
       else
         warn "Could not install Python packages automatically"
         [ -n "${PIP_OUT:-}" ] && printf '%s\n' "$PIP_OUT" | tail -3 >&2
-        warn "Run: python3 -m pip install --user python-docx openpyxl python-pptx"
+        warn "Run: python3 -m pip install --user ${PY_DEPS[*]}"
       fi
     fi
   fi
@@ -427,7 +448,7 @@ fi
 if [ "${PANTHEON_NO_VERIFY:-0}" = "1" ]; then
   INSTALLED_VERSION="$VERSION"
 else
-  INSTALLED_VERSION="$("$BIN_DIR/pantheon" --version 2>/dev/null | awk '{print $NF}')"
+  INSTALLED_VERSION="$("$BIN_DIR/pantheon" --version 2>/dev/null | awk '{print $NF}' || true)"
   [ -n "${INSTALLED_VERSION:-}" ] || INSTALLED_VERSION="$VERSION"
 fi
 

@@ -15,8 +15,17 @@ use pantheon_providers::voice_local::{
 };
 use std::collections::HashMap;
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn local_engine_result_shapes_are_read_per_engine() {
+    let _env = env_lock();
     // Whistle and Photon report the transcript under `text`.
     let (text, lang) = parse_engine_result(
         r#"{"text":"turn off the kitchen lights","language":"en","ttft_ms":11.0,"decode_tps":1319.0}"#,
@@ -44,6 +53,7 @@ fn local_engine_result_shapes_are_read_per_engine() {
 
 #[test]
 fn malformed_local_engine_result_is_a_parse_error_not_a_silent_empty() {
+    let _env = env_lock();
     // A result without a transcript field is a broken engine, and must
     // not read as an empty transcript.
     let err = parse_engine_result(r#"{"segments":[]}"#).unwrap_err();
@@ -55,6 +65,7 @@ fn malformed_local_engine_result_is_a_parse_error_not_a_silent_empty() {
 
 #[test]
 fn bridge_result_is_found_past_library_chatter() {
+    let _env = env_lock();
     // The engine's own line wins; download logs and progress bars on
     // stdout are ignored.
     let stdout = b"Fetching weights...\n__PANTHEON_STT__ {\"text\":\"hello\"}\n";
@@ -74,6 +85,7 @@ fn bridge_result_is_found_past_library_chatter() {
 
 #[test]
 fn every_local_backend_is_registered_with_its_engine_and_model() {
+    let _env = env_lock();
     let rows = local_stt_backends();
     assert_eq!(rows.len(), LocalBackend::all().len());
     for b in LocalBackend::all() {
@@ -129,6 +141,7 @@ fn b_engine(b: LocalBackend) -> LocalEngine {
 
 #[test]
 fn local_backends_construct_without_a_key() {
+    let _env = env_lock();
     // Construction is config-only: no engine, no weights, no key.
     for b in LocalBackend::all() {
         let stt = pantheon_providers::voice::open_stt(b.id(), &HashMap::new(), None)
@@ -139,6 +152,7 @@ fn local_backends_construct_without_a_key() {
 
 #[test]
 fn local_backend_reports_a_missing_audio_file_as_an_input_error() {
+    let _env = env_lock();
     let stt = pantheon_providers::voice::open_stt("whistle", &HashMap::new(), None).unwrap();
     let err = stt
         .transcribe(&SttRequest::new("/nonexistent/clip.wav"))
@@ -149,8 +163,10 @@ fn local_backend_reports_a_missing_audio_file_as_an_input_error() {
 /// End-to-end through the bridge: a stub `python3` on PATH stands in for
 /// the engine, so the argv, the stdin-piped bridge and the result
 /// parsing are all exercised without an engine or a model.
+#[cfg(unix)]
 #[test]
 fn local_backend_drives_the_bridge_and_parses_its_result() {
+    let _env = env_lock();
     use std::os::unix::fs::PermissionsExt;
 
     let dir = std::env::temp_dir().join(format!("pantheon-voice-local-{}", std::process::id()));

@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # No toolchain input: the action reads the pinned channel from
+      # The toolchain is pinned explicitly here and kept in sync with
       # rust-toolchain.toml, so CI and local fmt/clippy resolution can
       # never drift apart (the audit-F9 failure mode).
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -49,7 +49,7 @@ jobs:
         run: python3 scripts/check-defaults.py
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features
+        run: cargo clippy --locked --workspace --all-targets --all-features
 
       - name: test
         # One run reports every failing binary, not the first: a crate that
@@ -72,17 +72,12 @@ jobs:
         # The same audit.toml applies: its exceptions are transitive Tauri
         # crates, named one by one with a review date.
         run: cargo audit --file desktop/src-tauri/Cargo.lock
-      # The .cargo/audit.toml exceptions expire 2026-12-31. A comment is not
-      # a deadline: fail once the date passes while exceptions remain.
+      # The .cargo/audit.toml exceptions expire 2027-03-31 (reviewed
+      # 2026-12-22). A comment is not a deadline: fail once the date passes
+      # while exceptions remain. The ignore array is parsed, so comments
+      # mentioning RUSTSEC ids do not count as exceptions.
       - name: cargo-audit exceptions expiry
-        run: |
-          set -euo pipefail
-          today="$(date -u +%Y%m%d)"
-          if [ "$today" -ge 20261231 ] && grep -q 'RUSTSEC-' .cargo/audit.toml; then
-            echo "::error::.cargo/audit.toml exceptions expired 2026-12-31; land the parent upgrades named in that file (and review the rest) or renew each exception with a new date"
-            exit 1
-          fi
-          echo "cargo-audit exceptions within their window (today: $today)"
+        run: python3 scripts/check-audit-expiry.py
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
@@ -94,20 +89,27 @@ jobs:
         run: python3 scripts/check-npm-audit.py
       # npm audit/OSV cannot see a dependency pinned to a CDN tarball
       # (the desktop once carried one for its spreadsheet reader), so
-      # every resolved desktop package must come from the npm registry.
+      # every resolved package in every lockfile must come from the npm
+      # registry.
       - name: no CDN tarball dependencies
         run: |
           set -euo pipefail
-          if grep -hE '"resolved": "https://' desktop/package-lock.json | grep -qv '"resolved": "https://registry.npmjs.org/'; then
-            echo "::error::desktop/package-lock.json resolves a package outside registry.npmjs.org; scanners cannot see CDN tarballs"
-            grep -hE '"resolved": "https://' desktop/package-lock.json | grep -v '"resolved": "https://registry.npmjs.org/' || true
-            exit 1
-          fi
-          if grep -qE '": "https://[^"]*\.tgz"' desktop/package.json; then
-            echo "::error::desktop/package.json pins a tarball URL; use a registry version so scanners can see it"
-            exit 1
-          fi
-          echo "all desktop packages resolve from registry.npmjs.org"
+          mapfile -t locks < <(find . -name package-lock.json -not -path '*/node_modules/*' -not -path './target/*' -not -path '*/target/*' | sort)
+          for lock in "${locks[@]}"; do
+            if grep -hE '"resolved": "https://' "$lock" | grep -qv '"resolved": "https://registry.npmjs.org/'; then
+              echo "::error::$lock resolves a package outside registry.npmjs.org; scanners cannot see CDN tarballs"
+              grep -hE '"resolved": "https://' "$lock" | grep -v '"resolved": "https://registry.npmjs.org/' || true
+              exit 1
+            fi
+          done
+          mapfile -t manifests < <(find . -name package.json -not -path '*/node_modules/*' -not -path './target/*' -not -path '*/target/*' | sort)
+          for manifest in "${manifests[@]}"; do
+            if grep -qE '": "https://[^"]*\.tgz"' "$manifest"; then
+              echo "::error::$manifest pins a tarball URL; use a registry version so scanners can see it"
+              exit 1
+            fi
+          done
+          echo "all npm lockfiles resolve from registry.npmjs.org"
 
   sandbox-root:
     name: sandbox tests as root
@@ -165,15 +167,9 @@ jobs:
     # Windows and macOS by the release matrix but have never been *tested*
     # there. This job runs the crates that actually branch on platform.
     #
-    # `continue-on-error` is deliberate for the first pass: these paths have
-    # never executed anywhere but Linux, so treating the first red as a
-    # merge blocker would freeze every PR on pre-existing breakage. Flip it
-    # to false once this job has been green for a full week; the tracking
-    # issue is in docs/developer/ci.md.
-    # EXPIRES 2026-12-31: after that date this must be false, green or not.
-    # The `cross-platform-expiry` job below enforces the date; a comment
-    # alone was the finding (audit F10).
-    continue-on-error: true
+    # The advisory window opened for the first pass (these paths had only run
+    # on Linux) and closed on 2026-12-22: the job is a merge blocker again,
+    # and the date-gated `cross-platform-expiry` job is gone.
     strategy:
       fail-fast: false
       matrix:
@@ -186,7 +182,9 @@ jobs:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: test the platform-branching crates
-        run: cargo test -p pantheon-helper -p pantheon-exec -p pantheon-api
+        env:
+          RUSTFLAGS: ""
+        run: cargo test --locked -p pantheon-helper -p pantheon-exec -p pantheon-api
       # The test above covers three crates. The release binary is built from
       # all of them, so a platform-only compile error anywhere else (the
       # dashboard's Windows process check sat unfixed for two months) only
@@ -198,24 +196,12 @@ jobs:
         env:
           RUSTFLAGS: ""
         run: cargo check --locked --bin pantheon --bin pantheon-helper
-
-  cross-platform-expiry:
-    name: cross-platform advisory expiry
-    runs-on: ubuntu-latest
-    # The `cross-platform` job above is advisory (`continue-on-error`) until
-    # 2026-12-31. A comment is not a deadline: this job fails the workflow
-    # once the date passes, so the advisory state cannot outlive its stated
-    # window without someone deciding (audit F10).
-    steps:
-      - name: fail once the advisory window has expired
-        run: |
-          set -euo pipefail
-          today="$(date -u +%Y%m%d)"
-          if [ "$today" -ge 20261231 ]; then
-            echo "::error::the cross-platform job is still continue-on-error past its 2026-12-31 expiry; set it to false (or delete the job) and update docs/developer/ci.md"
-            exit 1
-          fi
-          echo "advisory window open until 2026-12-31 (today: $today)"
+      # The eval crate is a workspace member; a Unix-only import there broke
+      # `cargo test --workspace` on Windows without CI noticing.
+      - name: type-check the eval suite
+        env:
+          RUSTFLAGS: ""
+        run: cargo check --locked -p pantheon-eval --tests
 
   eval:
     name: eval harness (real CLI)
@@ -229,7 +215,7 @@ jobs:
       # The harness drives the real binary, so it needs a build. Debug is
       # enough and much faster than release.
       - name: build the CLI
-        run: cargo build -p pantheon-tui --bin pantheon
+        run: cargo build --locked -p pantheon-tui --bin pantheon
       # eval/run.py is a stdlib-only regression suite over the shipped CLI.
       # It was never wired into CI, so its 31 cases - including the run
       # lifecycle, audit, memory and send paths - ran nowhere by default,
@@ -296,7 +282,7 @@ jobs:
         working-directory: desktop
       - name: desktop rustfmt
         run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --check
-      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
+      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
@@ -339,9 +325,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y minisign
       - name: run installer against latest release
         env:
-          # Latest release (v1.1.2) predates release signing; drop this
-          # once a signed release is latest again.
-          PANTHEON_ALLOW_UNVERIFIED: "1"
+          # The latest release (v1.1.3+) is signed, so the installer verifies
+          # the minisign signature against the pinned key here.
           PANTHEON_NO_INIT: "1"
           PANTHEON_NO_PYTHON_DEPS: "1"
           PANTHEON_INSTALL_DIR: ${{ runner.temp }}/pantheon-bin

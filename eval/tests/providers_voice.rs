@@ -10,6 +10,14 @@ use pantheon_providers::voice::{
 use std::collections::HashMap;
 use std::time::Duration;
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn opts(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
         .iter()
@@ -19,6 +27,7 @@ fn opts(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[test]
 fn command_stt_reads_stdout_of_the_template_command() {
+    let _env = env_lock();
     // `cat {file}` echoes the audio file's bytes - a stand-in for any
     // whisper-style binary that prints the transcript to stdout.
     let dir = std::env::temp_dir().join(format!("pantheon-stt-{}", std::process::id()));
@@ -42,6 +51,7 @@ fn command_stt_reads_stdout_of_the_template_command() {
 
 #[test]
 fn command_tts_pipes_text_through_stdout() {
+    let _env = env_lock();
     // `cat` with no args: stdin text comes back as "audio" bytes.
     let tts = CommandTts::from_options(&opts(&[("cmd", "cat")])).unwrap();
     let out = tts.synthesize(&TtsRequest::new("hello out loud")).unwrap();
@@ -51,6 +61,7 @@ fn command_tts_pipes_text_through_stdout() {
 
 #[test]
 fn command_tts_substitutes_voice_and_format_placeholders() {
+    let _env = env_lock();
     let tts = CommandTts::from_options(&opts(&[
         ("cmd", "echo"),
         ("args", "voice={voice} fmt={format}"),
@@ -65,6 +76,7 @@ fn command_tts_substitutes_voice_and_format_placeholders() {
 
 #[test]
 fn command_failure_is_structured_not_empty_success() {
+    let _env = env_lock();
     let stt = CommandStt::from_options(&opts(&[("cmd", "false")])).unwrap();
     let dir = std::env::temp_dir().join(format!("pantheon-stt2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -77,6 +89,7 @@ fn command_failure_is_structured_not_empty_success() {
 
 #[test]
 fn missing_audio_file_is_an_input_error() {
+    let _env = env_lock();
     let stt = CommandStt::from_options(&opts(&[("cmd", "cat")])).unwrap();
     let err = stt
         .transcribe(&SttRequest::new("/nonexistent/audio.wav"))
@@ -86,6 +99,7 @@ fn missing_audio_file_is_an_input_error() {
 
 #[test]
 fn subprocess_run_is_wall_clock_bounded() {
+    let _env = env_lock();
     let stt = CommandStt::from_options(&opts(&[
         ("cmd", "sleep"),
         ("args", "5"),
@@ -105,6 +119,7 @@ fn subprocess_run_is_wall_clock_bounded() {
 
 #[test]
 fn http_voice_backends_honor_http_timeout() {
+    let _env = env_lock();
     // Hanging server: accepts connections and never responds. Before the
     // fix, HttpStt/HttpTts used bare `ureq::post` with no timeout and
     // blocked until the handler below dropped the socket (60s per call);

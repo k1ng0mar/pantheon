@@ -16,16 +16,21 @@ fn catalog_sha_must_be_a_full_commit_id() {
 #[test]
 fn skill_repo_import_refuses_option_and_local_transport_urls() {
     let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("sec12-sentinel");
+    let sentinel_path = sentinel.to_string_lossy().into_owned();
     for repo in [
-        "--upload-pack=touch /tmp/pantheon-sec12",
-        "ext::sh -c touch% /tmp/pantheon-sec12",
-        "file:///etc",
-        "/etc",
-        "http://example.com/repo.git",
+        format!("--upload-pack=touch {sentinel_path}"),
+        format!("ext::sh -c touch% {sentinel_path}"),
+        "file:///etc".to_string(),
+        "/etc".to_string(),
+        "http://example.com/repo.git".to_string(),
     ] {
-        let e =
-            pantheon_exec::skills::import_skills_from_repo(dir.path(), repo, None).expect_err(repo);
+        let e = pantheon_exec::skills::import_skills_from_repo(dir.path(), &repo, None)
+            .expect_err(&repo);
         assert_eq!(e.code, "SKILL_REPO_URL", "{repo}: {e:?}");
     }
-    assert!(!std::path::Path::new("/tmp/pantheon-sec12").exists());
+    assert!(
+        !sentinel.exists(),
+        "a refused repo URL must not run its shell"
+    );
 }

@@ -12,6 +12,8 @@
 //! the password itself. Both were untested; `write_meta` also created its
 //! temp file at the umask default and ignored a failed chmod.
 
+#![cfg(unix)]
+
 use pantheon_secrets::logins::{LoginStore, LOGINS_META_FILE};
 use std::os::unix::fs::PermissionsExt;
 
