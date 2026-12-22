@@ -304,6 +304,7 @@ fn is_git_common_dir(dir: &std::path::Path) -> bool {
 fn reject_symlinks_recursive(
     root: &std::path::Path,
     common: &std::path::Path,
+    reject_hardlinks: bool,
 ) -> std::io::Result<()> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -339,7 +340,7 @@ fn reject_symlinks_recursive(
                     format!("stat git metadata {}: {e}", path.display()),
                 )
             })?;
-            if ft.is_file() && has_multiple_links(&path, &meta) {
+            if reject_hardlinks && ft.is_file() && has_multiple_links(&path, &meta) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("git metadata hardlink {} is not allowed", path.display()),
@@ -372,7 +373,9 @@ fn reject_symlinks_recursive(
 /// Validate every git metadata path that host git may write or read as
 /// authority. All existing paths must be non-symlinks, non-hardlinks and
 /// resolve inside the real common dir; object/ref/log/worktree trees must not
-/// contain symlinked or hardlinked entries that redirect writes outside.
+/// contain symlinked entries that redirect writes outside. Hardlinked loose
+/// objects and pack files are allowed: local clones share immutable objects
+/// with their source repo, and host git never rewrites existing objects.
 fn validate_git_metadata_paths(
     gitdir: &std::path::Path,
     common: &std::path::Path,
@@ -438,12 +441,12 @@ fn validate_git_metadata_paths(
     }
     let objects = common.join("objects");
     if is_real_dir(&objects) {
-        reject_symlinks_recursive(&objects, common)?;
+        reject_symlinks_recursive(&objects, common, false)?;
     }
     for name in ["refs", "logs", "worktrees"] {
         let path = common.join(name);
         if is_real_dir(&path) {
-            reject_symlinks_recursive(&path, common)?;
+            reject_symlinks_recursive(&path, common, true)?;
         }
     }
     Ok(())
@@ -4904,6 +4907,85 @@ pub mod gitundo {
                 &log,
                 &msg,
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_allows_local_clone_hardlinked_objects() {
+            use std::os::unix::fs::MetadataExt;
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tmp.path().join("workspace");
+            let source = workspace.join("source");
+            std::fs::create_dir_all(&source).unwrap();
+            git(&source, &["init", "-q"]);
+            git(&source, &["config", "user.name", "test"]);
+            git(&source, &["config", "user.email", "test@example.com"]);
+            std::fs::write(source.join("a.txt"), b"a\n").unwrap();
+            git(&source, &["add", "-A"]);
+            git(&source, &["commit", "-qm", "base"]);
+
+            let clone = workspace.join("clone");
+            let out = Command::new("git")
+                .current_dir(&workspace)
+                .args([
+                    "clone",
+                    "--local",
+                    "-q",
+                    source.to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ])
+                .output()
+                .expect("git clone --local");
+            assert!(
+                out.status.success(),
+                "git clone --local: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut hardlinked = 0;
+            let mut stack = vec![clone.join(".git/objects")];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if entry.file_type().unwrap().is_dir() {
+                        stack.push(path);
+                    } else if std::fs::symlink_metadata(&path).unwrap().nlink() > 1 {
+                        hardlinked += 1;
+                    }
+                }
+            }
+            assert!(
+                hardlinked > 0,
+                "git clone --local should hardlink loose objects"
+            );
+            assert_eq!(
+                repo_root_confined(&clone, &workspace).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&clone).ok(),
+                "local clone with hardlinked loose objects must be allowed"
+            );
+            assert!(
+                host_git_confined(&clone, &["status", "--short"], Some(&workspace)).is_ok(),
+                "host git must allow a local clone with hardlinked loose objects"
+            );
+            let state = tmp.path().join("state");
+            let undo = GitUndo::new_confined(state.clone(), clone.clone(), workspace.clone())
+                .expect("gitundo must allow a local clone with hardlinked loose objects");
+            undo.snapshot("local clone")
+                .expect("gitundo snapshot on local clone");
+            let manager = crate::tools_group::worktree::WorktreeManager::new_confined(
+                &clone, &state, &workspace,
+            )
+            .expect("worktree tools must allow a local clone with hardlinked loose objects");
+            let list = manager.list().expect("worktree list on local clone");
+            assert!(
+                list.iter().any(|w| w.main),
+                "worktree list should include the main checkout"
+            );
+            let wt = manager
+                .create("local-clone", None, None)
+                .expect("worktree create on local clone");
+            assert!(wt.path.exists(), "created worktree should exist");
         }
 
         #[test]
