@@ -225,6 +225,26 @@ fn check_len(field: &'static str, s: &str, max: usize) -> Result<(), UiError> {
     }
 }
 
+/// A ref link is opened by the client: `javascript:`/`data:`/`file:` URLs
+/// must never reach it, so only http(s), mailto, and relative targets pass.
+fn ref_url_is_allowed(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return true;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('#') {
+        return true;
+    }
+    // Relative path/query: no scheme separator before the first path char.
+    let head = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    !head.contains(':')
+}
+
 /// A renderable component. Externally tagged (`{"type": "table", ...}`) so
 /// clients can match on the tag without parsing the whole payload, and so
 /// unknown tags are detectable for graceful degradation.
@@ -300,7 +320,7 @@ impl Component {
                 for h in &t.headers {
                     check_len("table.header", h, MAX_CELL_LEN)?;
                 }
-                for (i, row) in t.rows.iter().enumerate() {
+                for row in &t.rows {
                     if row.len() > MAX_TABLE_COLS {
                         return Err(UiError::TooMany {
                             field: "table.columns",
@@ -310,7 +330,6 @@ impl Component {
                     for cell in row {
                         check_len("table.cell", cell, MAX_CELL_LEN)?;
                     }
-                    let _ = i;
                 }
                 if let Some(a) = &t.align {
                     if a.len() > MAX_TABLE_COLS {
@@ -371,6 +390,14 @@ impl Component {
                 for item in &r.items {
                     check_len("refs.title", &item.title, MAX_SHORT_LEN)?;
                     check_len("refs.url", &item.url, 2048)?;
+                    if !ref_url_is_allowed(&item.url) {
+                        return Err(UiError::Malformed {
+                            reason: format!(
+                                "refs.url must be http(s), mailto, or a relative URL: {:?}",
+                                item.url
+                            ),
+                        });
+                    }
                     if let Some(n) = &item.note {
                         check_len("refs.note", n, MAX_CELL_LEN)?;
                     }
@@ -1096,6 +1123,14 @@ impl UiDocument {
             nodes.push(node.id.as_str());
             match &node.component {
                 Component::Form(f) => actions.push((node.id.as_str(), f.submit.action_id.as_str())),
+                Component::Checklist(c) => {
+                    for item in &c.items {
+                        nodes.push(item.id.as_str());
+                    }
+                    if let Some(a) = &c.on_change {
+                        actions.push((node.id.as_str(), a.action_id.as_str()));
+                    }
+                }
                 Component::Approval(a) => {
                     actions.push((node.id.as_str(), a.approve.action_id.as_str()));
                     actions.push((node.id.as_str(), a.deny.action_id.as_str()));
@@ -1266,6 +1301,8 @@ fn scrub_unknown_tags(value: &mut serde_json::Value, out: &mut Vec<String>) {
         "list",
         "code",
         "refs",
+        "suggestions",
+        "checklist",
         "form",
         "task_list",
         "progress",
@@ -1464,10 +1501,12 @@ fn validate_field_value(field: &FormField, v: &serde_json::Value) -> Result<(), 
             }
         }
         FieldType::Number => {
-            let ok =
-                v.as_f64().is_some() || v.as_str().is_some_and(|s| s.trim().parse::<f64>().is_ok());
+            let ok = v.as_f64().is_some_and(f64::is_finite)
+                || v.as_str()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .is_some_and(f64::is_finite);
             if !ok {
-                return Err(bad("expected a number"));
+                return Err(bad("expected a finite number"));
             }
         }
         FieldType::Boolean => {
@@ -2304,5 +2343,89 @@ mod tests {
             s.validate_against(&d),
             Err(UiError::UnknownAction { .. })
         ));
+    }
+
+    #[test]
+    fn lenient_parse_keeps_suggestions_and_checklist() {
+        let value = json!({
+            "version": 1,
+            "id": "turn1-ui_0",
+            "root": {
+                "id": "root",
+                "type": "layout",
+                "kind": "stack",
+                "children": [
+                    {"id": "s1", "type": "suggestions", "items": ["what next?"]},
+                    {"id": "c1", "type": "checklist", "items": [{"id": "item-1", "text": "pack"}]}
+                ]
+            }
+        });
+        let (doc, unknown) = UiDocument::from_value_lenient(&value).unwrap();
+        assert!(unknown.is_empty(), "known components reported unknown: {unknown:?}");
+        assert!(doc.validate().is_ok());
+        match &doc.root.component {
+            Component::Layout(l) => {
+                assert!(matches!(l.children[0].component, Component::Suggestions(_)));
+                assert!(matches!(l.children[1].component, Component::Checklist(_)));
+            }
+            other => panic!("expected layout, got {}", other.tag()),
+        }
+    }
+
+    #[test]
+    fn refs_reject_script_urls() {
+        let bad = doc(Component::Refs(Refs {
+            title: None,
+            items: vec![RefItem {
+                title: "x".to_string(),
+                url: "javascript:alert(1)".to_string(),
+                note: None,
+            }],
+        }));
+        assert!(bad.validate().is_err());
+        let good = doc(Component::Refs(Refs {
+            title: None,
+            items: vec![RefItem {
+                title: "x".to_string(),
+                url: "https://example.com/".to_string(),
+                note: None,
+            }],
+        }));
+        assert!(good.validate().is_ok());
+    }
+
+    #[test]
+    fn duplicate_checklist_ids_are_rejected() {
+        let d = doc(Component::Checklist(Checklist {
+            title: None,
+            items: vec![
+                CheckItem {
+                    id: "dup".to_string(),
+                    text: "a".to_string(),
+                    group: None,
+                    done: false,
+                },
+                CheckItem {
+                    id: "dup".to_string(),
+                    text: "b".to_string(),
+                    group: None,
+                    done: false,
+                },
+            ],
+            on_change: None,
+        }));
+        assert!(matches!(d.validate(), Err(UiError::BadId { .. })));
+    }
+
+    #[test]
+    fn number_field_rejects_non_finite_strings() {
+        let d = form_doc();
+        for value in ["NaN", "inf", "-inf"] {
+            let s = submission(json!({"name": "ada", "count": value}));
+            assert!(
+                matches!(s.validate_against(&d), Err(UiError::BadParams { .. })),
+                "{value} must be rejected"
+            );
+        }
     }
 }

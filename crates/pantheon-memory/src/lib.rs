@@ -117,6 +117,9 @@ pub struct MarkdownMemory {
     /// Used only to load the operator's own file into the scratch store.
     /// Callers' policies still gate the recall and write they asked for.
     load_policy: Policy,
+    /// Serializes read-modify-write cycles within this process; the sidecar
+    /// lock file in `lock_namespace` serializes them across processes.
+    write_lock: std::sync::Mutex<()>,
 }
 
 impl MarkdownMemory {
@@ -126,7 +129,49 @@ impl MarkdownMemory {
             load_policy: Policy::default()
                 .allow(Capability::MemoryRead)
                 .allow(Capability::MemoryWrite),
+            write_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    /// Take the cross-process exclusive lock guarding `namespace`'s file.
+    fn lock_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<std::fs::File, PantheonError> {
+        let path = self.file_for(namespace);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                merr(
+                    "MEM_MARKDOWN_IO",
+                    format!("create {}: {e}", parent.display()),
+                    "check permissions on the memory data directory",
+                )
+            })?;
+        }
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let lock_path = std::path::PathBuf::from(lock_path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                merr(
+                    "MEM_MARKDOWN_IO",
+                    format!("open {}: {e}", lock_path.display()),
+                    "check permissions on the memory data directory",
+                )
+            })?;
+        fs2::FileExt::lock_exclusive(&file).map_err(|e| {
+            merr(
+                "MEM_MARKDOWN_IO",
+                format!("lock {}: {e}", lock_path.display()),
+                "retry once the other writer finishes",
+            )
+        })?;
+        Ok(file)
     }
 
     fn file_for(&self, namespace: &str) -> std::path::PathBuf {
@@ -156,7 +201,7 @@ impl MarkdownMemory {
         for ns in namespaces {
             let path = self.file_for(ns);
             if path.exists() {
-                let _ = crate::markdown::import_agent(&store, &self.load_policy, ns, &path);
+                crate::markdown::import_agent(&store, &self.load_policy, ns, &path)?;
             }
         }
         Ok(store)
@@ -165,7 +210,13 @@ impl MarkdownMemory {
     fn flush(&self, store: &MemoryStore, namespace: &str) -> Result<(), PantheonError> {
         let path = self.file_for(namespace);
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| {
+                merr(
+                    "MEM_MARKDOWN_IO",
+                    format!("create {}: {e}", parent.display()),
+                    "check permissions on the memory data directory",
+                )
+            })?;
         }
         crate::markdown::export_agent(store, namespace, &path)
     }
@@ -201,6 +252,11 @@ impl MemoryBackend for MarkdownMemory {
             ));
         }
         let namespace = proposal.namespace.clone();
+        let _proc = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock_namespace(&namespace)?;
         let store = self.load(&[namespace.as_str()])?;
         let record = propose_write(&store, policy, proposal, max_bytes)?;
         self.flush(&store, &namespace)?;
@@ -221,6 +277,11 @@ impl MemoryBackend for MarkdownMemory {
     }
 
     fn forget(&self, layer: LayerKind, namespace: &str, key: &str) -> Result<bool, PantheonError> {
+        let _proc = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock_namespace(namespace)?;
         let store = self.load(&[namespace])?;
         let removed = store.forget(layer, namespace, key)?;
         if removed {
@@ -236,6 +297,11 @@ impl MemoryBackend for MarkdownMemory {
         namespace: &str,
         key: &str,
     ) -> Result<MemoryRecord, PantheonError> {
+        let _proc = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock_namespace(namespace)?;
         let store = self.load(&[namespace])?;
         let record = confirm_write(&store, policy, layer, namespace, key)?;
         self.flush(&store, namespace)?;

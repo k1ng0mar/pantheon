@@ -4,8 +4,9 @@
 //! installed (setup wizard detects it and offers to install). Fragile —
 //! selectors and rate limits shift without notice — so fallback, not default.
 //!
-//! Temp file is in the OS temp dir under a pid+nanos+counter name, removed
-//! after parsing regardless of outcome.
+//! Temp output lives in a private owner-only directory under the OS temp dir
+//! (pid+nanos+counter name, created create-new), removed after parsing
+//! regardless of outcome.
 
 use super::error::SearchError;
 use super::provider::{opt_str, SearchOptions, SearchProvider, SearchResult};
@@ -28,21 +29,51 @@ impl Default for DdgsProvider {
     }
 }
 
-/// one owned temp path per run. Pid+nanos alone collided for concurrent
-/// same-nanos calls in one process, mixing two searches' outputs in one file.
-fn tmp_path() -> std::path::PathBuf {
+/// One owned private temp directory per run. The directory is created
+/// owner-only with create-new semantics under a pid+nanos+counter name, so
+/// a pre-created path (or a symlink planted in shared /tmp) makes this run
+/// retry instead of writing through someone else's file.
+fn tmp_dir() -> Result<std::path::PathBuf, SearchError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let n = CTR.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "pantheon-ddgs-{}-{}-{}.json",
-        std::process::id(),
-        nanos,
-        n
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let n = CTR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pantheon-ddgs-{pid}-{nanos}-{n}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            match b.create(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(SearchError::RequestFailed(format!(
+                        "could not create ddgs temp dir: {e}"
+                    )))
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(SearchError::RequestFailed(format!(
+                        "could not create ddgs temp dir: {e}"
+                    )))
+                }
+            }
+        }
+    }
+    Err(SearchError::RequestFailed(
+        "could not allocate a ddgs temp dir".to_string(),
     ))
 }
 
@@ -52,11 +83,13 @@ impl SearchProvider for DdgsProvider {
     }
 
     fn search(&self, query: &str, opts: &SearchOptions) -> Result<Vec<SearchResult>, SearchError> {
-        let out = tmp_path();
+        let dir = tmp_dir()?;
+        let out = dir.join("results.json");
         // `output()` blocks forever; spawn + try_wait gives ddgs the same
         // 30s bound the HTTP providers get instead of hanging the tool call
-        // on a wedged binary
-        let mut child = std::process::Command::new(DDGS_BINARY)
+        // on a wedged binary. stderr is drained on a thread so a chatty
+        // failure cannot fill the pipe and look like a hang.
+        let mut child = match std::process::Command::new(DDGS_BINARY)
             .args([
                 "text",
                 "-q",
@@ -70,48 +103,55 @@ impl SearchProvider for DdgsProvider {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .map_err(|e| {
-                SearchError::RequestFailed(format!(
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(SearchError::RequestFailed(format!(
                     "ddgs binary not runnable ({e}); install it with `pip install ddgs`"
-                ))
-            })?;
+                )));
+            }
+        };
+        let stderr_pipe = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(mut se) = stderr_pipe {
+                let _ = se.read_to_end(&mut buf);
+            }
+            buf
+        });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let output = loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(status)) => {
-                    let mut stderr = Vec::new();
-                    if let Some(mut se) = child.stderr.take() {
-                        use std::io::Read;
-                        let _ = se.read_to_end(&mut stderr);
-                    }
-                    break std::process::Output {
-                        status,
-                        stdout: Vec::new(),
-                        stderr,
-                    };
-                }
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = std::fs::remove_file(&out);
+                        let _ = stderr_thread.join();
+                        let _ = std::fs::remove_dir_all(&dir);
                         return Err(SearchError::Timeout);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(e) => {
                     let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_thread.join();
+                    let _ = std::fs::remove_dir_all(&dir);
                     return Err(SearchError::RequestFailed(format!("ddgs wait failed: {e}")));
                 }
             }
         };
-        // the output file is ours: remove it whether we succeeded or not
+        let stderr = stderr_thread.join().unwrap_or_default();
+        // the output file is ours: remove the whole dir whether we succeeded or not
         let text = std::fs::read_to_string(&out);
-        let _ = std::fs::remove_file(&out);
-        if !output.status.success() {
+        let _ = std::fs::remove_dir_all(&dir);
+        if !status.success() {
             // surface stderr (truncated): hiding it loses the rate-limit /
             // bot-block reason entirely
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&stderr);
             let stderr = stderr.trim();
             let detail = if stderr.is_empty() {
                 String::new()
@@ -120,7 +160,7 @@ impl SearchProvider for DdgsProvider {
             };
             return Err(SearchError::RequestFailed(format!(
                 "ddgs exited {}{}",
-                output.status.code().unwrap_or(-1),
+                status.code().unwrap_or(-1),
                 detail
             )));
         }

@@ -4,7 +4,8 @@
 //! Camoufox (upstream spelling; `camofox` is Pantheon's stable config id)
 //! speaks the patched Juggler protocol, not CDP, so the chromiumoxide
 //! backends can't talk to it. Instead we spawn `python3` running the embedded
-//! shim ([`SHIM_SOURCE`], materialized to a temp file on first use), one shim
+//! shim ([`SHIM_SOURCE`], materialized into a private cache file on first
+//! use), one shim
 //! process per session, and exchange one JSON command per stdin line / one
 //! JSON response per stdout line.
 //!
@@ -243,31 +244,121 @@ fn opt_str(v: &Option<String>) -> serde_json::Value {
     }
 }
 
-/// write the embedded shim to a content-hashed temp path (once) and return it
-/// to spawn. an explicit `shim_path` override skips the embedded copy (shim dev).
+/// write the embedded shim to a private per-user directory (once per
+/// process) and return it to spawn. an explicit `shim_path` override skips
+/// the embedded copy (shim dev).
+///
+/// The directory is created owner-only with create-new semantics and the
+/// file is written with `create_new` (never following a symlink). A
+/// pre-existing directory is reused only when it is a real private
+/// directory holding byte-identical shim source; anything else fails closed
+/// instead of executing a planted script.
 fn materialize_shim(shim_path: Option<&Path>) -> Result<PathBuf, BrowserError> {
     if let Some(p) = shim_path {
         return Ok(p.to_path_buf());
     }
+    static SHIM: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    match SHIM.get_or_init(write_embedded_shim) {
+        Ok(p) => Ok(p.clone()),
+        Err(e) => Err(BrowserError::Failed {
+            argv: Vec::new(),
+            exit: None,
+            stderr: format!("camofox backend: cannot materialize shim: {e}"),
+        }),
+    }
+}
+
+fn shim_base_dir() -> PathBuf {
+    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(x).join("pantheon");
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(h) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return PathBuf::from(h).join(".cache").join("pantheon");
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn shim_is_intact(dir: &Path, path: &Path) -> bool {
+    let Ok(dir_md) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !dir_md.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if dir_md.permissions().mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    let Ok(file_md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !file_md.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file_md.permissions().mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    std::fs::read(path).is_ok_and(|bytes| bytes == SHIM_SOURCE.as_bytes())
+}
+
+fn write_embedded_shim() -> Result<PathBuf, String> {
     let mut hasher = DefaultHasher::new();
     SHIM_SOURCE.hash(&mut hasher);
-    let dir = std::env::temp_dir().join(format!("pantheon-camofox-shim-{:016x}", hasher.finish()));
+    let tag = format!("{:016x}", hasher.finish());
+    let user: String = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let dir_name = if user.is_empty() {
+        format!("pantheon-camofox-shim-{tag}")
+    } else {
+        format!("pantheon-camofox-shim-{user}-{tag}")
+    };
+    let dir = shim_base_dir().join(dir_name);
     let path = dir.join("camofox_shim.py");
-    if !path.exists() {
-        std::fs::create_dir_all(&dir).map_err(|e| BrowserError::Failed {
-            argv: Vec::new(),
-            exit: None,
-            stderr: format!(
-                "camofox backend: cannot create shim dir {}: {e}",
-                dir.display()
-            ),
-        })?;
-        std::fs::write(&path, SHIM_SOURCE).map_err(|e| BrowserError::Failed {
-            argv: Vec::new(),
-            exit: None,
-            stderr: format!("camofox backend: cannot write shim {}: {e}", path.display()),
-        })?;
+    if shim_is_intact(&dir, &path) {
+        return Ok(path);
     }
+    // A stale or partial directory can be replaced; if it is not ours,
+    // remove_dir_all fails and create_dir below fails closed.
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    std::fs::create_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    f.write_all(SHIM_SOURCE.as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -442,6 +533,13 @@ impl CamofoxBackend {
                 }
             }
         });
+        // Drain stderr on its own thread so a chatty shim cannot block on a
+        // full pipe while it waits for the next command.
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                for _ in BufReader::new(stderr).lines() {}
+            });
+        }
         let mut sess = ShimSession {
             stdin,
             lines: rx,

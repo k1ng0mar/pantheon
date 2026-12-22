@@ -1,3 +1,37 @@
+/// Write `bytes` to `path` atomically: a unique sibling temp file created with
+/// `create_new`, fsynced, then renamed over `path`. A crash leaves either the
+/// old file or the new one, never a truncated file; concurrent writers get
+/// distinct temps instead of clobbering a shared fixed name.
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub mod backend {
     //! Memory backend registry. External backends (GalaxyMem, Mnemosyne, Honcho,
     //! Hindsight, OpenViking, ...) implement `MemoryBackend` and register here, so
@@ -169,18 +203,23 @@ pub mod backend {
     pub fn save_selection(data_dir: &Path, sel: &BackendSelection) -> Result<(), PantheonError> {
         let sel = strip_credential_options(sel);
         std::fs::create_dir_all(data_dir)
-            .and_then(|_| {
-                std::fs::write(
-                    selection_path(data_dir),
-                    toml::to_string(&sel).unwrap_or_default(),
-                )
-            })
             .map_err(|e| {
                 merr(
                     "MEM_SELECTION_WRITE",
-                    format!("writing {}: {e}", selection_path(data_dir).display()),
+                    format!("creating {}: {e}", data_dir.display()),
                 )
-            })
+            })?;
+        let path = selection_path(data_dir);
+        crate::plane::write_atomic(
+            &path,
+            toml::to_string(&sel).unwrap_or_default().as_bytes(),
+        )
+        .map_err(|e| {
+            merr(
+                "MEM_SELECTION_WRITE",
+                format!("writing {}: {e}", path.display()),
+            )
+        })
     }
 
     /// Sync the persisted selection from `config.toml [memory]`, which wins on
@@ -1142,8 +1181,16 @@ pub mod http_backend {
         Some(host.to_lowercase())
     }
 
+    /// Drop query and fragment from a URL before it goes into an error
+    /// message: query strings routinely carry API tokens and should not be
+    /// copied into logs or transcripts.
+    fn redact_url(url: &str) -> String {
+        let cut = url.find(['?', '#']).unwrap_or(url.len());
+        url[..cut].to_string()
+    }
+
     fn http_conn_err(method: &str, url: &str, e: ureq::Error) -> PantheonError {
-        merr("MEM_HTTP_CONN", format!("{method} {url}: {e}"))
+        merr("MEM_HTTP_CONN", format!("{method} {}: {e}", redact_url(url)))
     }
 
     /// Read a response body capped at [`crate::MAX_RESPONSE_BYTES`]. A buggy
@@ -1326,11 +1373,10 @@ pub mod markdown {
                     .map_err(|e| merr("MEM_SYNC_MKDIR", format!("{e}")))?;
             }
         }
-        let tmp = path.with_extension("md.sync.tmp");
         let rows = store.list_agent_meta(namespace)?;
         let md = render_agent(&rows);
-        std::fs::write(&tmp, md).map_err(|e| merr("MEM_SYNC_WRITE", format!("{e}")))?;
-        std::fs::rename(&tmp, path).map_err(|e| merr("MEM_SYNC_RENAME", format!("{e}")))?;
+        crate::plane::write_atomic(path, md.as_bytes())
+            .map_err(|e| merr("MEM_SYNC_WRITE", format!("{e}")))?;
         let exported = true;
 
         Ok(SyncReport {
@@ -1420,7 +1466,7 @@ pub mod markdown {
     ) -> Result<(), PantheonError> {
         let rows = list_agent_records(store, namespace)?;
         let md = render_agent(&rows);
-        std::fs::write(path, md)
+        crate::plane::write_atomic(path, md.as_bytes())
             .map_err(|e| merr("MEM_EXPORT", format!("write {}: {e}", path.display())))
     }
 
@@ -1586,11 +1632,15 @@ pub mod markdown {
                 ));
             }
         }
-        let mut written = 0;
+        // Policy gate for every section before the first write.
+        let mut gated = Vec::with_capacity(proposals.len());
         for p in proposals {
-            crate::propose_write(store, policy, p, 4096)?;
-            written += 1;
+            gated.push(crate::gate_proposal(policy, p, 4096)?);
         }
+        let written = gated.len();
+        // One SQLite transaction for the whole batch: a failure partway
+        // rolls every earlier section back, so the all-or-nothing claim holds.
+        store.put_batch_atomic(&gated)?;
         Ok(written)
     }
 
@@ -1930,7 +1980,7 @@ privileges; set `allow_exec = true` in this manifest to consent to that",
                     .or_else(|| m.command.clone())
                     .unwrap_or_default();
                 let args = if sel.options.contains_key("args") {
-                    split_args(opt("args").unwrap_or_default())
+                    split_args(&opt("args").unwrap_or_default())?
                 } else {
                     m.args.clone()
                 };
@@ -1954,8 +2004,88 @@ privileges; set `allow_exec = true` in this manifest to consent to that",
     }
 
     /// `args="a b c"` option form (selection options are flat strings).
-    fn split_args(s: String) -> Vec<String> {
-        s.split_whitespace().map(|t| t.to_string()).collect()
+    /// Shell-style tokenization: single/double quotes group words so paths
+    /// with spaces survive, and an unterminated quote is an error instead of
+    /// silently splitting the rest.
+    fn split_args(s: &str) -> Result<Vec<String>, PantheonError> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut has_token = false;
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                c if c.is_whitespace() => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                '\'' => {
+                    has_token = true;
+                    let mut closed = false;
+                    for q in chars.by_ref() {
+                        if q == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        cur.push(q);
+                    }
+                    if !closed {
+                        return Err(perr(
+                            "MEM_PLUGIN_MANIFEST",
+                            "unterminated single quote in args".into(),
+                        ));
+                    }
+                }
+                '"' => {
+                    has_token = true;
+                    let mut closed = false;
+                    while let Some(q) = chars.next() {
+                        match q {
+                            '"' => {
+                                closed = true;
+                                break;
+                            }
+                            '\\' => match chars.next() {
+                                Some(esc @ ('"' | '\\')) => cur.push(esc),
+                                Some(other) => {
+                                    cur.push('\\');
+                                    cur.push(other);
+                                }
+                                None => cur.push('\\'),
+                            },
+                            other => cur.push(other),
+                        }
+                    }
+                    if !closed {
+                        return Err(perr(
+                            "MEM_PLUGIN_MANIFEST",
+                            "unterminated double quote in args".into(),
+                        ));
+                    }
+                }
+                '\\' => {
+                    has_token = true;
+                    match chars.next() {
+                        Some(esc) => cur.push(esc),
+                        None => {
+                            return Err(perr(
+                                "MEM_PLUGIN_MANIFEST",
+                                "trailing backslash in args".into(),
+                            ))
+                        }
+                    }
+                }
+                other => {
+                    has_token = true;
+                    cur.push(other);
+                }
+            }
+        }
+        if has_token {
+            out.push(cur);
+        }
+        Ok(out)
     }
 
     fn layer_tag(layer: LayerKind) -> &'static str {
@@ -1971,6 +2101,12 @@ privileges; set `allow_exec = true` in this manifest to consent to that",
     /// Subprocess backend: one JSON request line in, one JSON response line out.
     /// Spawned per call (same model as hook execution) so a wedged plugin is
     /// killed on timeout instead of holding the runtime.
+    ///
+    /// Trust boundary: the child runs unsandboxed as the current user with a
+    /// cleared environment (PATH only) and is killed by process group on
+    /// timeout. Selection options may override the manifest's `command`/`args`
+    /// for a plugin marked `allow_exec = true`; only install manifests whose
+    /// command the operator trusts.
     #[derive(Debug, Clone)]
     pub struct StdioBackend {
         command: String,
@@ -1995,7 +2131,24 @@ privileges; set `allow_exec = true` in this manifest to consent to that",
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => return,
+                Err(_) => break,
+            }
+        }
+        kill_process_group(child);
+    }
+
+    /// Kill the child and everything in its process group. The child is
+    /// spawned as its own group leader (`process_group(0)`), so a plugin that
+    /// forked helpers does not leave them orphaned when it times out.
+    fn kill_process_group(child: &mut std::process::Child) {
+        #[cfg(unix)]
+        {
+            let pid = child.id() as i32;
+            if pid > 0 {
+                // Negative pid targets the whole group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
             }
         }
         let _ = child.kill();
@@ -2040,6 +2193,13 @@ privileges; set `allow_exec = true` in this manifest to consent to that",
             cmd.env_clear();
             if let Ok(path) = std::env::var("PATH") {
                 cmd.env("PATH", path);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                // Own process group so reap/kill takes down children the
+                // plugin spawned as well.
+                cmd.process_group(0);
             }
             let mut child = cmd.spawn().map_err(|e| {
                 perr(
@@ -2654,8 +2814,15 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
 
     /// Add the trust column if the table predates it. `ALTER TABLE ... ADD
     /// COLUMN` with a NOT NULL DEFAULT is instant in SQLite (no table rewrite).
-    fn migrate_trust_column(conn: &Connection) -> Result<(), PantheonError> {
-        let has_trust: bool = conn
+    fn migrate_trust_column(conn: &mut Connection) -> Result<(), PantheonError> {
+        // Immediate transaction: takes the write lock before the check, so two
+        // processes opening a legacy db at once serialize instead of both
+        // trying to ALTER the table. The duplicate-column tolerance covers a
+        // non-transactional caller winning between the lock and the ALTER.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| serr("MEM_SCHEMA", e.to_string()))?;
+        let has_trust: bool = tx
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name='trust'",
                 [],
@@ -2664,9 +2831,13 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
             .map(|n| n > 0)
             .map_err(|e| serr("MEM_SCHEMA", e.to_string()))?;
         if !has_trust {
-            conn.execute_batch(MIGRATE_TRUST)
-                .map_err(|e| serr("MEM_SCHEMA", e.to_string()))?;
+            match tx.execute_batch(MIGRATE_TRUST) {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(serr("MEM_SCHEMA", e.to_string())),
+            }
         }
+        tx.commit().map_err(|e| serr("MEM_SCHEMA", e.to_string()))?;
         Ok(())
     }
 
@@ -2839,6 +3010,92 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
         Ok(())
     }
 
+    /// One upsert + eviction + re-read on an open transaction. Shared by
+    /// [`MemoryStore::put`] and [`MemoryStore::put_batch_atomic`].
+    fn put_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        config: &MemoryConfig,
+        p: &Proposal,
+    ) -> Result<MemoryRecord, PantheonError> {
+        let budget = config.budget_for(p.layer);
+        // A value bigger than the whole layer budget can never fit: refuse
+        // rather than write-then-evict, which would delete the row just written
+        // or leave the layer over budget. Non-budgeted layers skip this.
+        if let Some(budget) = budget {
+            if p.value.len() > budget {
+                return Err(serr(
+                    "MEM_BUDGET_EXCEEDED",
+                    format!(
+                        "value is {} bytes but the {:?} layer budget is {} bytes",
+                        p.value.len(),
+                        p.layer,
+                        budget
+                    ),
+                ));
+            }
+        }
+        tx.execute(
+            // Trust is a ceiling, not a field the writer sets. Ranks:
+            // untrusted(0) < memory(1) < user(2) < system(3). The guard is
+            // strictly `existing > incoming`, so equal rank overwrites (an agent
+            // re-asserting its own note works) and only a higher-trust existing
+            // row holds. Incoming wins at equal rank.
+            &upsert_memory_sql(),
+            params![
+                layer_str(p.layer),
+                p.namespace,
+                p.key,
+                p.value,
+                p.provenance.source,
+                p.provenance.origin,
+                trust_str(p.provenance.trust),
+                p.provenance.recorded_at_ms
+            ],
+        )
+        .map_err(|e| serr("MEM_PUT", e.to_string()))?;
+        let id: i64 = tx
+            .query_row(
+                "SELECT id FROM memories WHERE layer=?1 AND namespace=?2 AND key=?3",
+                params![layer_str(p.layer), p.namespace, p.key],
+                |r| r.get(0),
+            )
+            .map_err(|e| serr("MEM_QUERY", e.to_string()))?;
+        // Bound growth: evict lowest-trust, oldest-first until the layer is
+        // back under budget. The row just written is never evicted: `put` must
+        // not delete what it just stored.
+        if let Some(budget) = budget {
+            evict_over_budget(tx, p.layer, &p.namespace, budget, id)?;
+        }
+        // Re-read instead of echoing the proposal: when a higher-trust row
+        // held, the stored value is the old one and returning `p` would claim
+        // the write landed.
+        let mut stmt = tx
+            .prepare(
+                "SELECT layer, namespace, key, value, source, origin, trust, recorded_at_ms
+             FROM memories WHERE layer=?1 AND namespace=?2 AND key=?3",
+            )
+            .map_err(|e| serr("MEM_QUERY", e.to_string()))?;
+        let mut rows = stmt
+            .query_map(
+                params![layer_str(p.layer), p.namespace, p.key],
+                record_from_row,
+            )
+            .map_err(|e| serr("MEM_QUERY", e.to_string()))?;
+        let rec = match rows.next() {
+            Some(row) => row.map_err(|e| serr("MEM_QUERY", e.to_string()))?,
+            None => {
+                return Err(serr(
+                    "MEM_PUT",
+                    format!("record vanished after write: {}/{}", p.namespace, p.key),
+                ));
+            }
+        };
+        // Drop the statement before returning: it borrows the transaction.
+        drop(rows);
+        drop(stmt);
+        Ok(rec)
+    }
+
     impl MemoryStore {
         pub fn open(path: &Path) -> Result<Self, PantheonError> {
             Self::open_with_config(path, MemoryConfig::default())
@@ -2852,7 +3109,7 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
                         .map_err(|e| serr("MEM_MKDIR", e.to_string()))?;
                 }
             }
-            let conn = Connection::open(path).map_err(|e| serr("MEM_OPEN", e.to_string()))?;
+            let mut conn = Connection::open(path).map_err(|e| serr("MEM_OPEN", e.to_string()))?;
             tune_connection(&conn)?;
             #[cfg(unix)]
             {
@@ -2876,7 +3133,7 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
             }
             conn.execute_batch(SCHEMA)
                 .map_err(|e| serr("MEM_SCHEMA", e.to_string()))?;
-            migrate_trust_column(&conn)?;
+            migrate_trust_column(&mut conn)?;
             Ok(Self {
                 conn: Mutex::new(conn),
                 path: Some(path.to_path_buf()),
@@ -2885,13 +3142,14 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
         }
 
         pub fn open_in_memory() -> Result<Self, PantheonError> {
-            let conn = Connection::open_in_memory().map_err(|e| serr("MEM_OPEN", e.to_string()))?;
+            let mut conn =
+                Connection::open_in_memory().map_err(|e| serr("MEM_OPEN", e.to_string()))?;
             // WAL is a no-op on `:memory:` (SQLite reports `memory`); the
             // busy timeout is still meaningful.
             tune_connection(&conn)?;
             conn.execute_batch(SCHEMA)
                 .map_err(|e| serr("MEM_SCHEMA", e.to_string()))?;
-            migrate_trust_column(&conn)?;
+            migrate_trust_column(&mut conn)?;
             Ok(Self {
                 conn: Mutex::new(conn),
                 path: None,
@@ -3104,23 +3362,7 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
         }
 
         pub fn put(&self, p: &Proposal) -> Result<MemoryRecord, PantheonError> {
-            let budget = self.config()?.budget_for(p.layer);
-            // A value bigger than the whole layer budget can never fit: refuse
-            // rather than write-then-evict, which would delete the row just written
-            // or leave the layer over budget. Non-budgeted layers skip this.
-            if let Some(budget) = budget {
-                if p.value.len() > budget {
-                    return Err(serr(
-                        "MEM_BUDGET_EXCEEDED",
-                        format!(
-                            "value is {} bytes but the {:?} layer budget is {} bytes",
-                            p.value.len(),
-                            p.layer,
-                            budget
-                        ),
-                    ));
-                }
-            }
+            let config = self.config()?;
             let mut conn = self
                 .conn
                 .lock()
@@ -3133,70 +3375,31 @@ ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'memory';";
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| serr("MEM_PUT", e.to_string()))?;
-            tx.execute(
-                // Trust is a ceiling, not a field the writer sets. Ranks:
-                // untrusted(0) < memory(1) < user(2) < system(3). The guard is
-                // strictly `existing > incoming`, so equal rank overwrites (an agent
-                // re-asserting its own note works) and only a higher-trust existing
-                // row holds. Incoming wins at equal rank.
-                &upsert_memory_sql(),
-                params![
-                    layer_str(p.layer),
-                    p.namespace,
-                    p.key,
-                    p.value,
-                    p.provenance.source,
-                    p.provenance.origin,
-                    trust_str(p.provenance.trust),
-                    p.provenance.recorded_at_ms
-                ],
-            )
-            .map_err(|e| serr("MEM_PUT", e.to_string()))?;
-            let id: i64 = tx
-                .query_row(
-                    "SELECT id FROM memories WHERE layer=?1 AND namespace=?2 AND key=?3",
-                    params![layer_str(p.layer), p.namespace, p.key],
-                    |r| r.get(0),
-                )
-                .map_err(|e| serr("MEM_QUERY", e.to_string()))?;
-            // Bound growth: evict lowest-trust, oldest-first until the layer is
-            // back under budget. The row just written is never evicted: `put` must
-            // not delete what it just stored.
-            if let Some(budget) = budget {
-                evict_over_budget(&tx, p.layer, &p.namespace, budget, id)?;
-            }
-            // Re-read instead of echoing the proposal: when a higher-trust row
-            // held, the stored value is the old one and returning `p` would claim
-            // the write landed.
-            //
-            // It runs on the open transaction, not `self.get` - `conn` is a
-            // MutexGuard and `get` locks it again, deadlocking a non-reentrant mutex.
-            let mut stmt = tx
-                .prepare(
-                    "SELECT layer, namespace, key, value, source, origin, trust, recorded_at_ms
-                 FROM memories WHERE layer=?1 AND namespace=?2 AND key=?3",
-                )
-                .map_err(|e| serr("MEM_QUERY", e.to_string()))?;
-            let mut rows = stmt
-                .query_map(
-                    params![layer_str(p.layer), p.namespace, p.key],
-                    record_from_row,
-                )
-                .map_err(|e| serr("MEM_QUERY", e.to_string()))?;
-            let rec = match rows.next() {
-                Some(row) => row.map_err(|e| serr("MEM_QUERY", e.to_string()))?,
-                None => {
-                    return Err(serr(
-                        "MEM_PUT",
-                        format!("record vanished after write: {}/{}", p.namespace, p.key),
-                    ));
-                }
-            };
-            // Drop the statement before commit: it borrows the transaction.
-            drop(rows);
-            drop(stmt);
+            let rec = put_in_tx(&tx, &config, p)?;
             tx.commit().map_err(|e| serr("MEM_PUT", e.to_string()))?;
             Ok(rec)
+        }
+
+        /// Write a batch of proposals in ONE transaction: either every row lands
+        /// or none does. Used by markdown import so a failure partway does not
+        /// leave earlier sections stored while reporting the import failed.
+        pub(crate) fn put_batch_atomic(&self, proposals: &[Proposal]) -> Result<(), PantheonError> {
+            if proposals.is_empty() {
+                return Ok(());
+            }
+            let config = self.config()?;
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|e| serr("MEM_LOCK", e.to_string()))?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| serr("MEM_PUT", e.to_string()))?;
+            for p in proposals {
+                put_in_tx(&tx, &config, p)?;
+            }
+            tx.commit().map_err(|e| serr("MEM_PUT", e.to_string()))?;
+            Ok(())
         }
 
         /// FTS recall for one namespace and a set of layers.

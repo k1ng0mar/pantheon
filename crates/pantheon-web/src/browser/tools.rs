@@ -111,6 +111,13 @@ fn berr(code: &str, cause: String) -> PantheonError {
 /// metadata names resolve to instance credentials. Ordinary loopback and LAN
 /// URLs stay allowed: local dev servers are a real browser use, and the
 /// capability gate still covers actions on the page.
+///
+/// The host check covers literal addresses (including the decimal/octal/hex
+/// IPv4 spellings the URL parser normalizes), exact metadata names after
+/// stripping a trailing FQDN dot, and DNS names whose resolved addresses are
+/// link-local or the metadata ULA. It is a guard on the URL being opened;
+/// backends that follow HTTP redirects must re-check the final URL (CDP does
+/// in [`super::cdp`], Camoufox in its shim route guard).
 pub fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
     let trimmed = url.trim();
     let (scheme, rest) = match trimmed.split_once(':') {
@@ -145,22 +152,22 @@ pub fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
     // the real host.
     let parsed = url::Url::parse(trimmed)
         .map_err(|e| berr("BROWSER_BAD_URL", format!("navigate URL is not valid: {e}")))?;
-    let link_local = match parsed.host() {
-        Some(url::Host::Ipv4(v4)) => v4.is_link_local(),
-        Some(url::Host::Ipv6(v6)) => {
-            v6.is_unicast_link_local()
-                // IMDSv6: ULA, not link-local, so it needs the exact check
-                // here (the Domain arm below never sees a bracketed literal).
-                || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254)
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4: std::net::Ipv4Addr| v4.is_link_local())
-        }
+    let blocked = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => ipv4_is_blocked(v4),
+        Some(url::Host::Ipv6(v6)) => ipv6_is_blocked(v6),
         Some(url::Host::Domain(host)) => {
-            matches!(
-                host.to_ascii_lowercase().as_str(),
+            // A trailing dot is the same DNS name; strip it before matching
+            // the metadata names and drop it for the resolver too.
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
                 "metadata.google.internal" | "metadata" | "instance-data"
-            ) || host.eq_ignore_ascii_case("fd00:ec2::254")
+            ) || name.eq_ignore_ascii_case("fd00:ec2::254")
+            {
+                true
+            } else {
+                domain_resolves_to_blocked(&name, parsed.port_or_known_default())
+            }
         }
         None => {
             return Err(berr(
@@ -169,7 +176,7 @@ pub fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
             ))
         }
     };
-    if link_local {
+    if blocked {
         return Err(berr(
             "BROWSER_BLOCKED_URL",
             format!(
@@ -179,6 +186,44 @@ pub fn guard_navigate_url(url: &str) -> Result<String, PantheonError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+fn ipv4_is_blocked(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local()
+}
+
+fn ipv6_is_blocked(v6: std::net::Ipv6Addr) -> bool {
+    v6.is_unicast_link_local()
+        // IMDSv6: ULA, not link-local, so it needs the exact check here
+        // (the Domain arm never sees a bracketed literal).
+        || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254)
+        || v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4: std::net::Ipv4Addr| ipv4_is_blocked(v4))
+}
+
+/// Resolve `host` and report whether any address is link-local or the
+/// metadata ULA. Resolution is best-effort and bounded: a failed or slow
+/// lookup is not treated as blocked (the browser will fail the navigation
+/// itself), while a successful answer naming a metadata address is refused.
+fn domain_resolves_to_blocked(host: &str, port: Option<u16>) -> bool {
+    use std::net::ToSocketAddrs;
+    let port = port.unwrap_or(80);
+    let host_owned = host.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<_>>());
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(ips)) => ips.into_iter().any(|ip| match ip {
+            std::net::IpAddr::V4(v4) => ipv4_is_blocked(v4),
+            std::net::IpAddr::V6(v6) => ipv6_is_blocked(v6),
+        }),
+        _ => false,
+    }
 }
 
 fn arg_opt_str(v: &serde_json::Value, key: &str) -> Option<String> {
@@ -437,6 +482,13 @@ pub fn host_of(url: &str) -> String {
         .trim();
     // Strip userinfo and port; keep it to the bare host.
     let host = host_port.split('@').next_back().unwrap_or(host_port);
+    // IPv6 literals are bracketed and contain colons: keep the bracketed
+    // form intact instead of splitting at the first ':'.
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return format!("[{}]", &rest[..end]);
+        }
+    }
     host.split(':').next().unwrap_or(host).to_string()
 }
 
@@ -1545,6 +1597,8 @@ mod tools_tests {
             "http://[fd00:ec2::254]/latest/meta-data/",
             "http://[::ffff:169.254.169.254]/",
             "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://METADATA.GOOGLE.INTERNAL./",
             "http://metadata/",
             "http://instance-data/",
         ] {
@@ -1567,5 +1621,17 @@ mod tools_tests {
         ] {
             assert_eq!(guard_navigate_url(url).unwrap(), url);
         }
+    }
+
+    #[test]
+    fn navigate_blocks_link_local_addresses_and_metadata_ula() {
+        assert!(ipv4_is_blocked("169.254.169.254".parse().unwrap()));
+        assert!(ipv4_is_blocked("169.254.0.1".parse().unwrap()));
+        assert!(!ipv4_is_blocked("127.0.0.1".parse().unwrap()));
+        assert!(!ipv4_is_blocked("10.0.0.1".parse().unwrap()));
+        assert!(ipv6_is_blocked("fe80::1".parse().unwrap()));
+        assert!(ipv6_is_blocked("fd00:ec2::254".parse().unwrap()));
+        assert!(ipv6_is_blocked("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(!ipv6_is_blocked("::1".parse().unwrap()));
     }
 }

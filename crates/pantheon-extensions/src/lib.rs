@@ -41,7 +41,82 @@ pub mod python_runner {
 
 use pantheon_api::approval;
 use pantheon_api::error::PantheonError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Atomically write `text` to `path`: a unique sibling temp file created with
+/// `create_new`, fsynced, then renamed over `path`. Concurrent writers get
+/// distinct temps instead of sharing one fixed `.tmp` name.
+pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.write_all(text.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        drop(f);
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Exclusive cross-process lock beside `path` (`<path>.lock`), held while the
+/// returned file lives.
+pub(crate) fn lock_beside(path: &Path) -> Result<std::fs::File, String> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let lock_path = PathBuf::from(name);
+    if let Some(dir) = lock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// Extensions root for a plugin dir: `<ext>/bundled/<name>` and `<ext>/<name>`
+/// both resolve to `<ext>`. Using a plugin dir's plain parent for the bundled
+/// layout would yield `<ext>/bundled`, and `is_bundled` would then look for
+/// `<ext>/bundled/bundled/<name>` and misclassify the shipped plugin.
+pub(crate) fn extensions_root_for(plugin_dir: &Path) -> PathBuf {
+    let parent = plugin_dir.parent().unwrap_or(plugin_dir);
+    if parent.file_name().and_then(|n| n.to_str()) == Some("bundled") {
+        parent.parent().unwrap_or(parent).to_path_buf()
+    } else {
+        parent.to_path_buf()
+    }
+}
 
 /// Load a `plugin.yaml`'s name and version for one plugin directory; used
 /// as the manifest loader for the shared approval store.

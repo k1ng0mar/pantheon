@@ -143,9 +143,12 @@ pub(crate) fn post_json_raw(
 ) -> Result<serde_json::Value, HttpError> {
     // One overall budget (connect through body read); statuses surface as
     // responses, not errors, so the status arm below can read the body.
+    // No redirects: the provider API key travels in a custom header, and
+    // ureq only strips Authorization/Cookie on redirects - a cross-host
+    // redirect would forward the key.
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
-        .max_redirects(5)
+        .max_redirects(0)
         .http_status_as_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -163,13 +166,14 @@ pub(crate) fn post_json_raw(
         .map_err(|e| HttpError::Transport(e.to_string()))?;
     let code = resp.status().as_u16();
     if code >= 400 {
-        let body_snip = resp
+        use std::io::Read as _;
+        let mut raw = String::new();
+        let _ = resp
             .into_body()
-            .read_to_string()
-            .unwrap_or_default()
-            .chars()
-            .take(500)
-            .collect::<String>();
+            .into_reader()
+            .take(4096)
+            .read_to_string(&mut raw);
+        let body_snip = raw.chars().take(500).collect::<String>();
         return Err(HttpError::Status(code, body_snip));
     }
     resp.into_body()

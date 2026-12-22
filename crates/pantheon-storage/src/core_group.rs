@@ -928,6 +928,60 @@ pub mod ledger {
                     }
                 }
             }
+            let entry = Self::append_event_row(&conn, event, &run_id, &json, ts)?;
+            conn.commit()
+                .map_err(|e| err("LEDGER_APPEND", e.to_string()))?;
+            Ok(entry)
+        }
+
+        /// Append `events` in one IMMEDIATE transaction, only when no run row
+        /// exists for `run_id`. Returns `false` (appending nothing) when the
+        /// run already exists. Migration's session import uses this so a crash
+        /// partway can never leave a partial run that a retry then reports as
+        /// already imported.
+        pub fn append_batch_if_run_absent(
+            &self,
+            run_id: &str,
+            events: &[Event],
+        ) -> Result<bool, PantheonError> {
+            let mut raw_conn = self
+                .conn
+                .lock()
+                .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            let conn = raw_conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| err("LEDGER_APPEND", e.to_string()))?;
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM runs WHERE run_id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| err("LEDGER_STATUS", e.to_string()))?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+            for event in events {
+                let json = self.redacted_json(event)?;
+                let ts = now_ms();
+                Self::append_event_row(&conn, event, run_id, &json, ts)?;
+            }
+            conn.commit()
+                .map_err(|e| err("LEDGER_APPEND", e.to_string()))?;
+            Ok(true)
+        }
+
+        /// Insert one event row and update the derived read models on an open
+        /// transaction. Shared by [`Ledger::append_with_claim`] and
+        /// [`Ledger::append_batch_if_run_absent`].
+        fn append_event_row(
+            conn: &Connection,
+            event: &Event,
+            run_id: &str,
+            json: &str,
+            ts: i64,
+        ) -> Result<LedgerEntry, PantheonError> {
             if matches!(event, Event::RunStarted { .. }) {
                 conn.execute(
                     "INSERT OR IGNORE INTO runs (run_id, created_ms, status) VALUES (?1, ?2, 'running')",
@@ -1096,11 +1150,9 @@ pub mod ledger {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(|e| err("LEDGER_APPEND", e.to_string()))?;
-            conn.commit()
-                .map_err(|e| err("LEDGER_APPEND", e.to_string()))?;
             Ok(LedgerEntry {
                 id,
-                run_id,
+                run_id: run_id.to_string(),
                 seq,
                 run_seq,
                 version,
@@ -2810,8 +2862,11 @@ pub mod ledger {
                 .conn
                 .lock()
                 .map_err(|e| err("LEDGER_LOCK", e.to_string()))?;
+            // Immediate: take the write lock before the live-claim check, so a
+            // concurrent writer cannot claim the run between the check and the
+            // delete.
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
             // A live run is not deletable: its turn would keep executing
             // against a deleted ledger row and orphan its state. Cancel
@@ -2910,6 +2965,29 @@ pub mod ledger {
                 tx.execute("DELETE FROM run_leases WHERE run_id = ?1", params![run_id])
                     .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
             }
+            // Run-keyed telemetry/budget rows: leaving them behind kept
+            // per-attempt, per-image and delegation rows alive forever and let
+            // a recreated run id inherit old budgets/restrictions.
+            tx.execute(
+                "DELETE FROM model_attempts WHERE run_id = ?1",
+                params![run_id],
+            )
+            .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            tx.execute(
+                "DELETE FROM image_generations WHERE run_id = ?1",
+                params![run_id],
+            )
+            .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            tx.execute(
+                "DELETE FROM delegate_budgets WHERE root_run_id = ?1",
+                params![run_id],
+            )
+            .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
+            tx.execute(
+                "DELETE FROM child_restrictions WHERE child_run_id = ?1 OR parent_run_id = ?1 OR root_run_id = ?1",
+                params![run_id],
+            )
+            .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
             tx.commit()
                 .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
             Ok((events, runs))
@@ -2942,6 +3020,20 @@ pub mod ledger {
                     params![cutoff_ts_ms],
                 )
                 .map_err(|e| err("LEDGER_PRUNE", e.to_string()))?;
+            // Run-keyed telemetry grows per attempt/image, not per run: prune
+            // it with the same active-run guard so it cannot grow unbounded.
+            conn.execute(
+                "DELETE FROM model_attempts WHERE ts_ms < ?1 \
+                 AND run_id NOT IN (SELECT run_id FROM runs WHERE status NOT IN ('completed','failed','canceled'))",
+                params![cutoff_ts_ms],
+            )
+            .map_err(|e| err("LEDGER_PRUNE", e.to_string()))?;
+            conn.execute(
+                "DELETE FROM image_generations WHERE ts_ms < ?1 \
+                 AND run_id NOT IN (SELECT run_id FROM runs WHERE status NOT IN ('completed','failed','canceled'))",
+                params![cutoff_ts_ms],
+            )
+            .map_err(|e| err("LEDGER_PRUNE", e.to_string()))?;
             Ok(pruned)
         }
         /// A run whose persisted status says it is still live.
@@ -5479,11 +5571,20 @@ pub mod claims {
             }
             let conn = Connection::open(path).map_err(|e| err("CLAIM_OPEN", e.to_string()))?;
             crate::configure_durability(&conn, "CLAIM")?;
+            // Schema + migration under the state-dir init lock, like the
+            // ledger: two processes opening claims.db together must not race
+            // the occurrence-claims migration.
+            let _init = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(crate::InitLock::acquire)
+                .transpose()?;
             conn.execute_batch(SCHEMA)
                 .map_err(|e| err("CLAIM_SCHEMA", e.to_string()))?;
             conn.execute_batch(DRAIN_QUEUE_SCHEMA)
                 .map_err(|e| err("CLAIM_SCHEMA", e.to_string()))?;
             migrate_occurrence_claims(&conn)?;
+            drop(_init);
             Ok(Self {
                 conn: Mutex::new(conn),
             })

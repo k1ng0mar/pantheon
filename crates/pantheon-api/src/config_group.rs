@@ -449,9 +449,8 @@ pub mod config_schema {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
             }
-            let tmp = path.with_extension("toml.tmp");
-            std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+            crate::data_dir::atomic_write_text(&path, &text)
+                .map_err(|e| format!("{}: {e}", path.display()))
         }
 
         /// Apply these overrides onto a base policy, global rules only:
@@ -965,8 +964,11 @@ pub mod dotenv {
     ///
     /// matches the [`atomic_write_dotenv_file`] naming (`<target>.tmp.<pid>`,
     /// e.g. `.env.tmp.123`; note a target that already has an extension keeps
-    /// only its stem: `logins.env` -> `logins.tmp.<pid>`).
+    /// only its stem: `logins.env` -> `logins.tmp.<pid>`). only the known
+    /// dotenv targets are swept, so another component's `<name>.tmp.<pid>`
+    /// file in the data dir is never deleted by mistake.
     pub fn sweep_stale_dotenv_temps(data_dir: &Path) {
+        const KNOWN_PREFIXES: [&str; 3] = [".env", "gateway", "logins"];
         let Ok(entries) = std::fs::read_dir(data_dir) else {
             return;
         };
@@ -977,7 +979,10 @@ pub mod dotenv {
             let Some((prefix, pid_s)) = name.rsplit_once(".tmp.") else {
                 continue;
             };
-            if prefix.is_empty() || pid_s.is_empty() || !pid_s.bytes().all(|b| b.is_ascii_digit()) {
+            if !KNOWN_PREFIXES.contains(&prefix) {
+                continue;
+            }
+            if pid_s.is_empty() || !pid_s.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
             let Ok(pid) = pid_s.parse::<u32>() else {

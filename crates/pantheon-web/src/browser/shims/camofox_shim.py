@@ -246,7 +246,13 @@ def launch_kwargs(cfg):
         kwargs["os"] = cfg["os"]
     humanize = cfg.get("humanize")
     if humanize is not None:
-        kwargs["humanize"] = humanize if humanize is True else float(humanize or 0) or True
+        if humanize is True:
+            kwargs["humanize"] = True
+        elif humanize is False:
+            kwargs["humanize"] = False
+        else:
+            secs = float(humanize)
+            kwargs["humanize"] = secs if secs > 0 else False
     if cfg.get("geoip"):
         kwargs["geoip"] = True
     if cfg.get("locale"):
@@ -273,6 +279,91 @@ def launch_kwargs(cfg):
 def missing_exit(message):
     respond({"ready": False, "error": message, "kind": "missing"})
     sys.exit(3)
+
+
+_DNS_BLOCK_CACHE = {}
+
+
+def _host_is_blocked(host):
+    """True when host is a metadata name or resolves to a link-local /
+    metadata address. Mirrors the Rust navigate guard for redirects."""
+    import ipaddress
+    import socket
+
+    name = host.rstrip(".").lower()
+    if not name:
+        return True
+    if name in ("metadata.google.internal", "metadata", "instance-data"):
+        return True
+    try:
+        ip = ipaddress.ip_address(name)
+        if ip.version == 4:
+            return ip.is_link_local
+        if ip.is_link_local or ip == ipaddress.ip_address("fd00:ec2::254"):
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return mapped is not None and mapped.is_link_local
+    except ValueError:
+        pass
+    cached = _DNS_BLOCK_CACHE.get(name)
+    if cached is not None:
+        return cached
+    blocked = False
+    try:
+        for info in socket.getaddrinfo(name, None):
+            addr = info[4][0]
+            try:
+                ip = ipaddress.ip_address(addr.split("%")[0])
+            except ValueError:
+                continue
+            if ip.version == 4 and ip.is_link_local:
+                blocked = True
+                break
+            if ip.version == 6 and (
+                ip.is_link_local or ip == ipaddress.ip_address("fd00:ec2::254")
+            ):
+                blocked = True
+                break
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if mapped is not None and mapped.is_link_local:
+                blocked = True
+                break
+    except OSError:
+        blocked = False
+    _DNS_BLOCK_CACHE[name] = blocked
+    return blocked
+
+
+def _url_is_blocked(url):
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return True
+        return _host_is_blocked(parts.hostname or "")
+    except Exception:  # noqa: BLE001 - unparseable URL is refused
+        return True
+
+
+def _install_route_guard(page):
+    def guard(route):
+        try:
+            if _url_is_blocked(route.request.url):
+                route.abort()
+            else:
+                route.continue_()
+        except Exception:  # noqa: BLE001 - never wedge the event loop
+            try:
+                route.abort()
+            except Exception:
+                pass
+
+    try:
+        page.route("**/*", guard)
+    except Exception:  # noqa: BLE001 - routing is best-effort on old builds
+        pass
 
 
 def main():
@@ -316,6 +407,8 @@ def main():
     except Exception as e:  # noqa: BLE001
         sys.stderr.write(f"camofox shim: new_page failed: {e}\n")
         sys.exit(2)
+
+    _install_route_guard(page)
 
     respond({"ready": True})
     shim = Shim(page)

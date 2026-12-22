@@ -410,16 +410,8 @@ pub mod approval {
             // atomic: write tmp, fsync the tmp file, rename, so a crash never
             // leaves half JSON and the renamed file is durable. the dir fsync
             // is best-effort (not all filesystems support it).
-            let tmp = self.path.with_extension("json.tmp");
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp)
-                    .map_err(|e| merr("APPROVAL_WRITE", format!("write: {e}")))?;
-                f.write_all(text.as_bytes())
-                    .map_err(|e| merr("APPROVAL_WRITE", format!("write: {e}")))?;
-                f.sync_all()
-                    .map_err(|e| merr("APPROVAL_WRITE", format!("fsync: {e}")))?;
-            }
+            let tmp = unique_tmp_path(&self.path);
+            write_tmp_private(&tmp, text.as_bytes())?;
             std::fs::rename(&tmp, &self.path)
                 .map_err(|e| merr("APPROVAL_WRITE", format!("rename: {e}")))?;
             if let Some(parent) = self.path.parent() {
@@ -429,6 +421,42 @@ pub mod approval {
             }
             Ok(())
         }
+    }
+
+    /// A unique sibling temp path for an atomic write: pid + process-wide
+    /// sequence, so two writers never share one fixed `.tmp` name.
+    fn unique_tmp_path(path: &Path) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(format!(".{}.{}.tmp", std::process::id(), n));
+        path.with_file_name(name)
+    }
+
+    /// Create `tmp` owner-only with create-new semantics and write + fsync
+    /// `bytes`. The approval stores carry plugin hashes and invocation
+    /// decisions, so the temp file must not be world-readable.
+    fn write_tmp_private(tmp: &Path, bytes: &[u8]) -> Result<(), PantheonError> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(tmp)
+            .map_err(|e| merr("APPROVAL_WRITE", format!("write: {e}")))?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(merr("APPROVAL_WRITE", format!("write: {e}")));
+        }
+        Ok(())
     }
 
     /// How far one approval answer reaches. All three are bound to the exact
@@ -669,16 +697,8 @@ pub mod approval {
             }
             let text = serde_json::to_string_pretty(&self.keys)
                 .map_err(|e| merr("APPROVAL_WRITE", format!("serialize: {e}")))?;
-            let tmp = self.path.with_extension("json.tmp");
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp)
-                    .map_err(|e| merr("APPROVAL_WRITE", format!("write: {e}")))?;
-                f.write_all(text.as_bytes())
-                    .map_err(|e| merr("APPROVAL_WRITE", format!("write: {e}")))?;
-                f.sync_all()
-                    .map_err(|e| merr("APPROVAL_WRITE", format!("fsync: {e}")))?;
-            }
+            let tmp = unique_tmp_path(&self.path);
+            write_tmp_private(&tmp, text.as_bytes())?;
             std::fs::rename(&tmp, &self.path)
                 .map_err(|e| merr("APPROVAL_WRITE", format!("rename: {e}")))?;
             if let Some(parent) = self.path.parent() {
@@ -692,8 +712,32 @@ pub mod approval {
 
     /// true for plugins shipped with pantheon: `<scope_dir>/bundled/<name>`.
     /// only these skip approval; everything else is third-party.
+    ///
+    /// Both paths are canonicalized when they exist (and lexically folded
+    /// otherwise), so a `..` segment or a symlink inside `bundled/` cannot
+    /// make a third-party plugin look bundled.
     pub fn is_bundled(scope_dir: &Path, plugin_dir: &Path) -> bool {
-        plugin_dir.starts_with(scope_dir.join("bundled"))
+        let scope = scope_dir
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical(scope_dir));
+        let plugin = plugin_dir
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical(plugin_dir));
+        plugin.starts_with(scope.join("bundled"))
+    }
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
     }
 
     /// convenience: is this plugin currently approved in `scope_dir`?
@@ -1477,17 +1521,17 @@ pub mod capability {
         }
 
         pub fn allow(mut self, cap: Capability) -> Self {
-            self.rules.insert(cap, Decision::Allow);
+            self.rules_insert(cap, Decision::Allow);
             self
         }
 
         pub fn approval(mut self, cap: Capability) -> Self {
-            self.rules.insert(cap, Decision::Approval);
+            self.rules_insert(cap, Decision::Approval);
             self
         }
 
         pub fn deny(mut self, cap: Capability) -> Self {
-            self.rules.insert(cap, Decision::Deny);
+            self.rules_insert(cap, Decision::Deny);
             self
         }
 
@@ -1495,7 +1539,20 @@ pub mod capability {
             if Self::is_forbidden(cap) {
                 return Decision::Forbidden;
             }
-            self.rules.get(cap).copied().unwrap_or(Decision::Deny)
+            if let Some(d) = self.rules.get(cap) {
+                return *d;
+            }
+            // `message.send` rules are stored under the token's canonical
+            // `MessageSend("")`; a check on a channel-carrying capability
+            // falls back to that rule instead of missing it.
+            if let Capability::MessageSend(channel) = cap {
+                if !channel.is_empty() {
+                    if let Some(d) = self.rules.get(&Capability::MessageSend(String::new())) {
+                        return *d;
+                    }
+                }
+            }
+            Decision::Deny
         }
 
         /// The stricter of two policies, capability by capability
@@ -1659,7 +1716,9 @@ pub mod capability {
                     ToolGroup::VideoAnalysis => {}
                     ToolGroup::ComputerUse => {}
                     ToolGroup::Plugins => {
-                        allow(&mut policy, Capability::Browser);
+                        // Plugins & MCP registers plugin/MCP/connector tools;
+                        // it does not grant browser navigation (that is the
+                        // Browser group's own arm above).
                     }
                     ToolGroup::CodeIntel => {
                         allow(&mut policy, Capability::GitRead);
@@ -2051,6 +2110,9 @@ pub mod authority {
             (true, ".env") => Some("secrets.raw"),
             (true, _) if is_ledger(name) => Some("ledger.write"),
             (true, _) if is_secret(name) => Some("secrets.raw"),
+            // MCP server approvals live in a subdirectory beside the server
+            // declarations; they are harness state like the top-level store.
+            (false, _) if rel == Path::new("mcp/.approvals.json") => Some("approval.write"),
             // Plugin directories hold code that runs as the operator, and the
             // approval that lets it run lives beside it.
             (false, _) if rel.starts_with("plugins") || rel.starts_with("extensions") => {
@@ -2072,7 +2134,10 @@ pub mod authority {
     }
 
     fn is_secret(name: &str) -> bool {
-        name.starts_with("secrets") || name.starts_with("credentials")
+        name.starts_with("secrets")
+            || name.starts_with("credentials")
+            || name == "gateway.env"
+            || name == "logins.env"
     }
 
     /// Fold `.` and `..` components so two spellings of one path compare
@@ -2102,13 +2167,27 @@ pub mod authority {
     /// The data dir *prefix* is not the boundary. A project or a test
     /// workspace can sit inside it, and writing there is ordinary work.
     pub fn shell_mentions_authority(data_dir: &Path, command: &str) -> bool {
-        const ALIASES: [&str; 4] = [
+        const ALIASES: [&str; 9] = [
             "$PANTHEON_DATA_DIR",
             "${PANTHEON_DATA_DIR}",
             "~/.pantheon",
             "$HOME/.pantheon",
+            "${HOME}/.pantheon",
+            "$XDG_DATA_HOME/pantheon",
+            "${XDG_DATA_HOME}/pantheon",
+            "%USERPROFILE%/.pantheon",
+            "%USERPROFILE%\\.pantheon",
         ];
-        if ALIASES.iter().any(|alias| command.contains(alias)) {
+        // Quotes split a shell word (`"$HOME"/.pantheon`), so check the
+        // aliases against the command with quotes removed as well.
+        let unquoted: String = command
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | '`'))
+            .collect();
+        if ALIASES
+            .iter()
+            .any(|alias| command.contains(alias) || unquoted.contains(alias))
+        {
             return true;
         }
         command

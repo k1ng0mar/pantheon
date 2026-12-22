@@ -1256,7 +1256,7 @@ pub mod message {
         }
     }
 
-    /// Hard cap on one image's raw bytes: 10 MiB. Base64 inflates stored rows
+    /// Hard cap on one image's raw bytes: 25 MiB. Base64 inflates stored rows
     /// by ~4/3 on top of this, and providers cap per-image payloads too - so
     /// anything bigger is rejected at the attach site, not mid-request.
     pub const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -1265,7 +1265,7 @@ pub mod message {
     pub const ALLOWED_IMAGE_MIMES: &[&str] =
         &["image/png", "image/jpeg", "image/gif", "image/webp"];
     /// Max images on one message: bounds the worst-case request
-    /// (10 images x 10 MiB x 4/3 base64). Enforced by the provider chain.
+    /// (10 images x 25 MiB x 4/3 base64). Enforced by the provider chain.
     pub const MAX_IMAGES_PER_MESSAGE: usize = 10;
 
     /// One image riding a message: base64 payload for the wire.
@@ -1334,7 +1334,7 @@ pub mod message {
                 "[image: {} ({}, {} bytes)]",
                 self.name,
                 self.mime,
-                self.data.len() * 3 / 4
+                self.data.len()
             )
         }
     }
@@ -1364,6 +1364,10 @@ pub mod message {
     /// JPEG quality for downscaled re-encodes: visually lossless for
     /// description work, far smaller than a phone's q95+ original.
     const DOWNSCALE_JPEG_QUALITY: u8 = 85;
+    /// Upper bound on decoded pixels: a small file can declare enormous
+    /// dimensions (decompression bomb), so the header is checked before
+    /// `load_from_memory` allocates the full pixel buffer.
+    const VISION_MAX_DECODE_PIXELS: u64 = 50_000_000;
 
     /// Shrink `raw` image bytes so the longest edge fits
     /// [`VISION_DOWNSCALE_MAX_EDGE`], returning the re-encoded bytes.
@@ -1378,6 +1382,17 @@ pub mod message {
     /// enabled) and pass through untouched.
     pub fn downscale_image(raw: &[u8]) -> Option<Vec<u8>> {
         let fmt = image::guess_format(raw).ok()?;
+        // Read the declared dimensions first: a small file can declare huge
+        // width/height (decompression bomb), and `load_from_memory` allocates
+        // the full pixel buffer before resizing. Refuse oversized images
+        // without decoding them.
+        let reader = image::ImageReader::new(std::io::Cursor::new(raw))
+            .with_guessed_format()
+            .ok()?;
+        let (w, h) = reader.into_dimensions().ok()?;
+        if (w as u64).saturating_mul(h as u64) > VISION_MAX_DECODE_PIXELS {
+            return None;
+        }
         let img = image::load_from_memory(raw).ok()?;
         let (w, h) = (img.width(), img.height());
         let longest = w.max(h);
@@ -1487,6 +1502,14 @@ pub mod message {
                 continue;
             };
             if !canon.starts_with(&uploads_dir) {
+                continue;
+            }
+            // Check the size before reading: a large upload must not be read
+            // fully into memory just to be rejected by `from_bytes`.
+            let Ok(meta) = std::fs::metadata(&canon) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&canon) else {
@@ -1892,8 +1915,9 @@ pub mod model {
         pub provider: String,
         pub model: String,
         /// Per-aux request timeout in seconds. Resolved from the aux
-        /// section's `timeout_secs` (default 120); call sites apply it to
-        /// the aux HTTP transport.
+        /// section's `timeout_secs`, falling back to the kind's built-in
+        /// default (`AuxiliaryKind::default_timeout_secs`: 10-120s depending
+        /// on the slot); call sites apply it to the aux HTTP transport.
         pub timeout_secs: u64,
         /// Compression only: summary target as a percentage (1-100) of the
         /// absorbed transcript chars (`[compression] target_percent`).
@@ -2121,7 +2145,12 @@ pub mod model {
             .unwrap_or("")
             .to_string();
         // Strip one layer of wrapping quotes (ASCII or curly).
-        for (a, b) in [('"', '"'), ('"', '"'), ('\'', '\'')] {
+        for (a, b) in [
+            ('"', '"'),
+            ('\u{201c}', '\u{201d}'),
+            ('\'', '\''),
+            ('\u{2018}', '\u{2019}'),
+        ] {
             if s.chars().count() >= 2 && s.starts_with(a) && s.ends_with(b) {
                 let inner = s.strip_prefix(a).and_then(|t| t.strip_suffix(b));
                 if let Some(inner) = inner {
@@ -2173,6 +2202,18 @@ pub mod model {
     /// can replace it (last title wins).
     pub fn fallback_title(prompt: &str) -> String {
         bound_title(prompt, TITLE_MAX_CHARS)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::bound_title;
+
+        #[test]
+        fn bound_title_strips_ascii_and_curly_quotes() {
+            assert_eq!(bound_title("\"Hello world\"", 80), "Hello world");
+            assert_eq!(bound_title("\u{201c}Hello world\u{201d}", 80), "Hello world");
+            assert_eq!(bound_title("'single quoted'", 80), "single quoted");
+        }
     }
 }
 
@@ -3449,9 +3490,9 @@ pub mod logging {
     }
 
     /// JSON-aware pass over a log line that is not itself JSON: scan for
-    /// JSON objects/arrays embedded in the line and redact values under
+    /// JSON objects and arrays embedded in the line and redact values under
     /// sensitive keys inside each one, leaving the surrounding text
-    /// untouched. A `{` that does not start a parseable JSON value is
+    /// untouched. A `{`/`[` that does not start a parseable JSON value is
     /// emitted verbatim and scanning resumes after it, so Rust-Debug-style
     /// braces and truncated fragments pass through. A value that parses
     /// with nothing sensitive inside is copied verbatim, never
@@ -3459,9 +3500,10 @@ pub mod logging {
     fn redact_embedded_json(input: &str) -> String {
         let mut out = String::with_capacity(input.len());
         let mut rest = input;
-        while let Some(pos) = rest.find('{') {
+        while let Some(pos) = rest.find(['{', '[']) {
             out.push_str(&rest[..pos]);
             let candidate = &rest[pos..];
+            let opener = candidate.chars().next().unwrap_or('{');
             let mut stream =
                 serde_json::Deserializer::from_str(candidate).into_iter::<serde_json::Value>();
             if let Some(Ok(mut v)) = stream.next() {
@@ -3477,8 +3519,8 @@ pub mod logging {
                 out.push_str(&candidate[..consumed]);
                 rest = &candidate[consumed..];
             } else {
-                out.push('{');
-                rest = &candidate[1..];
+                out.push(opener);
+                rest = &candidate[opener.len_utf8()..];
             }
         }
         out.push_str(rest);
@@ -3514,27 +3556,36 @@ pub mod logging {
     /// sessions, cannot afford (audit SEC-16). `min_value` skips matches
     /// whose value is shorter (token formats with a known length floor).
     fn redact_prefix_min(input: &str, prefix: &str, min_value: usize) -> String {
-        if !input.contains(prefix) {
+        // ASCII case-insensitive matching: `API-Key:`, `BEARER`, and
+        // `pantheon_secret_` are as common as their canonical spellings.
+        // `to_ascii_lowercase` preserves byte length and char boundaries.
+        let haystack = input.to_ascii_lowercase();
+        let needle = prefix.to_ascii_lowercase();
+        if !haystack.contains(&needle) {
             return input.to_string();
         }
         let mut out = String::with_capacity(input.len());
         let mut rest = input;
-        while let Some(pos) = rest.find(prefix) {
+        let mut rest_h = haystack.as_str();
+        while let Some(pos) = rest_h.find(&needle) {
             let boundary = rest[..pos]
                 .chars()
                 .next_back()
                 .is_none_or(|c| !c.is_alphanumeric());
             let after = &rest[pos + prefix.len()..];
+            let after_h = &rest_h[pos + needle.len()..];
             let end = after.find(char::is_whitespace).unwrap_or(after.len());
             if !boundary || end < min_value {
                 // Not a secret: keep the prefix text and move past it.
                 out.push_str(&rest[..pos + prefix.len()]);
                 rest = after;
+                rest_h = after_h;
                 continue;
             }
             out.push_str(&rest[..pos]);
             out.push_str("[REDACTED]");
             rest = &after[end..];
+            rest_h = &after_h[end..];
         }
         out.push_str(rest);
         out
@@ -3673,6 +3724,25 @@ pub mod logging {
                 let out = redact(&format!("saw key {secret} end"));
                 assert!(!out.contains(secret), "{secret} leaked: {out}");
             }
+        }
+
+        #[test]
+        fn prefix_matching_is_case_insensitive() {
+            for (text, leaked) in [
+                ("API-Key: super-secret-value", "super-secret-value"),
+                ("BEARER token-value-123", "token-value-123"),
+                ("pantheon_secret_FOO=bar-baz", "bar-baz"),
+            ] {
+                let out = redact(text);
+                assert!(!out.contains(leaked), "case variant leaked: {out}");
+            }
+        }
+
+        #[test]
+        fn top_level_json_arrays_are_redacted() {
+            let out = redact(r#"[{"password": "hunter2", "user": "alice"}]"#);
+            assert!(!out.contains("hunter2"), "array password leaked: {out}");
+            assert!(out.contains("alice"), "non-sensitive value lost: {out}");
         }
     }
 }
@@ -3985,7 +4055,7 @@ pub mod mcp_catalog {
                 name: "cloudflare-docs".to_string(),
                 version: "remote https://docs.mcp.cloudflare.com/mcp".to_string(),
                 package: None,
-                description: "Cloudflare's official documentation MCP server: up-to-date \\\
+                description: "Cloudflare's official documentation MCP server: up-to-date \
                     docs and reference lookups across every Cloudflare product."
                     .to_string(),
                 transport: "http".to_string(),
@@ -3994,16 +4064,16 @@ pub mod mcp_catalog {
                 url: Some("https://docs.mcp.cloudflare.com/mcp".to_string()),
                 requires_env: vec![],
                 default_env: vec![],
-                setup_notes: "Fully remote and public: no authentication, no token, \\\
-                    nothing runs on this machine. Safe to leave enabled everywhere. \\\
-                    Pair with the cloudflare server (OAuth) for account operations, \\\
-                    or with the cf CLI + CLOUDFLARE_API_TOKEN for the same surface \\\
+                setup_notes: "Fully remote and public: no authentication, no token, \
+                    nothing runs on this machine. Safe to leave enabled everywhere. \
+                    Pair with the cloudflare server (OAuth) for account operations, \
+                    or with the cf CLI + CLOUDFLARE_API_TOKEN for the same surface \
                     through the shell."
                     .to_string(),
                 local_only: false,
                 deprecated_warning: None,
-                privilege_notes: "Read-only documentation lookups against Cloudflare's \\\
-                    hosted endpoint. No account access: the server is public and \\\
+                privilege_notes: "Read-only documentation lookups against Cloudflare's \
+                    hosted endpoint. No account access: the server is public and \
                     unauthenticated."
                     .to_string(),
                 auth: None,
@@ -4268,7 +4338,8 @@ pub mod mcp_catalog {
         table.insert("enabled".to_string(), toml::Value::Boolean(enabled));
         let text = toml::to_string_pretty(&doc)
             .map_err(|e| merr("MCP_CONFIG_WRITE", format!("serialize: {e}")))?;
-        // Atomic: write tmp then rename, so a crash never leaves half a config.
+        // Atomic: unique tmp + fsync + rename, so a crash never leaves half
+        // a config and concurrent writers never share one `config.toml.tmp`.
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 merr(
@@ -4277,9 +4348,7 @@ pub mod mcp_catalog {
                 )
             })?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)
-            .and_then(|_| std::fs::rename(&tmp, &path))
+        crate::data_dir::atomic_write_text(&path, &text)
             .map_err(|e| merr("MCP_CONFIG_WRITE", format!("write {}: {e}", path.display())))?;
         Ok(())
     }

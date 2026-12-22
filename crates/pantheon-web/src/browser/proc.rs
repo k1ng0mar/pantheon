@@ -50,8 +50,11 @@ pub(crate) fn spawn_error(binary: &Path, error_argv: &[String], e: io::Error) ->
 }
 
 /// Spawn, wait with a timeout (killing on expiry), and return the
-/// captured output.
+/// captured output. stdout and stderr are drained on reader threads while
+/// the child runs, so a child that writes more than the pipe buffer cannot
+/// block before exiting.
 pub(crate) fn run_with_timeout(spec: &SpawnSpec) -> Result<Output, BrowserError> {
+    use std::io::Read as _;
     let mut cmd = Command::new(spec.binary);
     cmd.args(spec.args)
         .stdin(Stdio::null())
@@ -61,15 +64,31 @@ pub(crate) fn run_with_timeout(spec: &SpawnSpec) -> Result<Output, BrowserError>
     let mut child = cmd
         .spawn()
         .map_err(|e| spawn_error(spec.binary, spec.error_argv, e))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs.max(1));
-    loop {
+    let outcome = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(BrowserError::Timeout {
+                    break Err(BrowserError::Timeout {
                         argv: spec.error_argv.to_vec(),
                         secs: spec.timeout_secs,
                     });
@@ -77,26 +96,70 @@ pub(crate) fn run_with_timeout(spec: &SpawnSpec) -> Result<Output, BrowserError>
                 std::thread::sleep(WAIT_POLL);
             }
             Err(e) => {
-                return Err(BrowserError::Failed {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(BrowserError::Failed {
                     argv: spec.error_argv.to_vec(),
                     exit: None,
                     stderr: format!("failed waiting on browser child: {e}"),
-                })
+                });
             }
         }
-    }
-    child.wait_with_output().map_err(|e| BrowserError::Failed {
-        argv: spec.error_argv.to_vec(),
-        exit: None,
-        stderr: format!("failed reading browser child output: {e}"),
+    };
+    // The pipes close once the child exits or is killed, so the readers
+    // always finish here.
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let status = outcome?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
     })
 }
 
-/// Truncate a long string for error detail (keeps errors bounded).
+/// Truncate a long string for error detail (keeps errors bounded). The cut
+/// is moved back to a UTF-8 character boundary so non-ASCII output never
+/// panics.
 pub(crate) fn snip(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}...[truncated {} chars]", &s[..max], s.len() - max)
+        let mut end = max.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...[truncated {} chars]", &s[..end], s.len() - end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snip_never_splits_a_multibyte_character() {
+        let text = "é".repeat(20);
+        let out = snip(&text, 5);
+        assert!(out.starts_with("éé"), "{out}");
+        assert!(out.contains("truncated"), "{out}");
+        assert_eq!(snip("short", 10), "short");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_drains_large_output() {
+        let args = vec!["-c".to_string(), "head -c 200000 /dev/zero | tr '\\0' 'x'".to_string()];
+        let env = HashMap::new();
+        let spec = SpawnSpec {
+            binary: Path::new("sh"),
+            args: &args,
+            extra_env: &env,
+            timeout_secs: 5,
+            error_argv: &args,
+        };
+        let out = run_with_timeout(&spec).expect("large output must not deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 200_000);
     }
 }

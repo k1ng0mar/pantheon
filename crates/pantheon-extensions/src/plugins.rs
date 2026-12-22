@@ -236,6 +236,10 @@ pub mod bundled {
             )
         })?;
         let path = Config::path(data_dir);
+        // Serialize the read-modify-write across processes and land the edit
+        // via a unique temp + rename, so two concurrent toggles cannot clobber
+        // each other or share one `config.toml.tmp`.
+        let _lock = crate::lock_beside(&path).map_err(|e| merr("PLUGIN_CONFIG_WRITE", e))?;
         let mut doc: toml::Value = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str::<toml::Value>(&text).map_err(|e| {
                 merr(
@@ -300,24 +304,14 @@ pub mod bundled {
         }
         let text = toml::to_string_pretty(&doc)
             .map_err(|e| merr("PLUGIN_CONFIG_WRITE", format!("serialize: {e}")))?;
-        // Atomic: write tmp then rename, so a crash never leaves half a config.
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                merr(
-                    "PLUGIN_CONFIG_WRITE",
-                    format!("create {}: {e}", parent.display()),
-                )
-            })?;
-        }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .map_err(|e| {
-                merr(
-                    "PLUGIN_CONFIG_WRITE",
-                    format!("write {}: {e}", path.display()),
-                )
-            })?;
+        // Atomic: unique temp + fsync + rename, so a crash never leaves half
+        // a config and concurrent writers do not share a temp path.
+        crate::write_text_atomic(&path, &text).map_err(|e| {
+            merr(
+                "PLUGIN_CONFIG_WRITE",
+                format!("write {}: {e}", path.display()),
+            )
+        })?;
         Ok(())
     }
 
@@ -586,24 +580,23 @@ pub mod doctor {
         }
         // Approval state: a third-party plugin that is not approved will not
         // load, so say so here instead of letting the manifest look healthy.
-        if let Some(ext_dir) = dir.parent() {
-            if !pantheon_api::approval::is_bundled(ext_dir, dir) && !man.name.trim().is_empty() {
-                let approved = pantheon_api::approval::dir_hash(dir)
-                    .map(|h| {
-                        pantheon_api::approval::is_approved(ext_dir, &man.name, &man.version, &h)
-                    })
-                    .unwrap_or(false);
-                if !approved {
-                    findings.push(f(
-                        "warn",
-                        "NOT_APPROVED",
-                        format!(
-                            "'{}' is third-party and not approved; it will not load until you run \
-                         `pantheon extensions approve {}`",
-                            man.name, man.name
-                        ),
-                    ));
-                }
+        let ext_dir = crate::extensions_root_for(dir);
+        if !pantheon_api::approval::is_bundled(&ext_dir, dir) && !man.name.trim().is_empty() {
+            let approved = pantheon_api::approval::dir_hash(dir)
+                .map(|h| {
+                    pantheon_api::approval::is_approved(&ext_dir, &man.name, &man.version, &h)
+                })
+                .unwrap_or(false);
+            if !approved {
+                findings.push(f(
+                    "warn",
+                    "NOT_APPROVED",
+                    format!(
+                        "'{}' is third-party and not approved; it will not load until you run \
+                     `pantheon extensions approve {}`",
+                        man.name, man.name
+                    ),
+                ));
             }
         }
         let ok = !findings.iter().any(|x| x.level == "error");
@@ -1440,9 +1433,10 @@ pub mod manager {
             let pl = PythonPlugin::load(dir)?;
             let name = pl.manifest.name.clone();
             // `load_one` targets a specific plugin dir; the extensions root is
-            // its parent. Approval still applies - an explicit load is not
-            // consent.
-            let ext_dir = dir.parent().unwrap_or(dir);
+            // its parent (or grandparent for `<ext>/bundled/<name>`). Approval
+            // still applies - an explicit load is not consent.
+            let ext_dir_buf = crate::extensions_root_for(dir);
+            let ext_dir = ext_dir_buf.as_path();
             let canonical_bundled = Self::is_canonical_bundled(ext_dir, dir);
             // Systemic gate failure on a single-plugin load: fail closed
             // with the systemic reason, never merely "not approved".
@@ -2434,7 +2428,8 @@ pub mod python_runner {
         /// load time. `fire_hook_full` re-verifies the plugin dir against this
         /// scope immediately before every spawn (canonicalize + containment +
         /// approval-hash re-check, fail closed). `None` = standalone/test
-        /// use: no fire-time re-verification, as before.
+        /// use: the spawn is still bound to `load_hash`, so post-load
+        /// tampering fails closed.
         pub scope_dir: Option<PathBuf>,
         /// First-party plugin loaded from `<ext_dir>/bundled/` and verified
         /// byte-identical to the shipped registry. Its enablement was already
@@ -2444,6 +2439,10 @@ pub mod python_runner {
         /// the config on every fire: a plugin the operator disabled after
         /// load stops firing, it just never waits on agent approval.
         pub bundled: bool,
+        /// Tree hash taken when the plugin was loaded. A hook spawn re-hashes
+        /// the tree and refuses to run when it diverged, so post-load edits
+        /// (including on standalone/no-scope plugins) never execute.
+        pub load_hash: Option<String>,
     }
 
     impl PythonPlugin {
@@ -2456,11 +2455,13 @@ pub mod python_runner {
                     false,
                 ));
             }
+            let load_hash = plugin_tree_hash(dir).ok();
             Ok(Self {
                 dir: dir.to_path_buf(),
                 manifest,
                 scope_dir: None,
                 bundled: false,
+                load_hash,
             })
         }
         pub fn provides(&self, hook: Hook) -> bool {
@@ -2526,14 +2527,16 @@ pub mod python_runner {
     /// capturing ctx, dispatches the requested hook, prints result JSON.
     ///
     /// Hash-bound at load: the host passes the sha256 of the whole verified
-    /// plugin tree as argv[4]. The shim recomputes that digest from the files
-    /// on disk and refuses to run when any file changed, including sibling
-    /// modules imported by `__init__.py`. It then executes exactly the
-    /// entrypoint bytes the host verified - there is no check-then-use gap
-    /// inside the child between hashing and importing.
+    /// plugin tree as argv[3]; the hook payload JSON arrives on stdin, not in
+    /// argv, so tool arguments/results cannot leak through `ps` and large
+    /// results do not hit the argv size limit. The shim recomputes that digest
+    /// from the files on disk and refuses to run when any file changed,
+    /// including sibling modules imported by `__init__.py`. It then executes
+    /// exactly the entrypoint bytes the host verified - there is no
+    /// check-then-use gap inside the child between hashing and importing.
     const SHIM: &str = r#"
 import hashlib, importlib.util, json, os, sys
-plug_dir, hook_name, payload_json, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+plug_dir, hook_name, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]
 entry = plug_dir + "/__init__.py"
 result = {"context": None}
 try:
@@ -2555,6 +2558,7 @@ try:
     if digest.hexdigest() != expected_sha:
         raise RuntimeError(
             "plugin tree changed after host verification; refusing to run swapped code")
+    payload_json = sys.stdin.read()
     with open(entry, "rb") as f:
         src = f.read()
     spec = importlib.util.spec_from_file_location(
@@ -2740,8 +2744,31 @@ print(json.dumps(result))
                 let expected = plugin_tree_hash(&canon_dir)?;
                 return Ok((canon_dir, expected));
             }
+            // Bundled (first-party) plugin: re-verify the tree against the
+            // shipped registry at fire time too, so post-load tampering of
+            // `<ext>/bundled/<name>/` cannot execute on the strength of its
+            // path alone.
+            if !pantheon_exec::plugins::verify_bundled_dir(&canon_dir) {
+                return Err(tampered(format!(
+                    "bundled plugin '{}' does not match the shipped tree; reinstall it",
+                    plugin.manifest.name
+                )));
+            }
+            let expected = plugin_tree_hash(&canon_dir)?;
+            return Ok((canon_dir, expected));
         }
-        // Standalone (no scope) or bundled: no approval hash to bind against.
+        // Standalone (no scope): no approval store to bind against, so bind
+        // to the tree hash taken at load time: any post-load rewrite fails
+        // closed here.
+        if let Some(load_hash) = plugin.load_hash.as_deref() {
+            let now = plugin_tree_hash(&canon_dir)?;
+            if now != load_hash {
+                return Err(tampered(format!(
+                    "plugin '{}' changed since load; refusing to run swapped code",
+                    plugin.manifest.name
+                )));
+            }
+        }
         // Still hand the SHIM the whole tree's hash so a swap between here
         // and the child's import fails closed instead of executing.
         if !canon_dir.join("plugin.yaml").is_file() {
@@ -2878,7 +2905,6 @@ print(json.dumps(result))
             SHIM,
             arg_dir.as_str(),
             hook.name(),
-            payload.as_str(),
             expected_sha.as_str(),
         ];
         // The plugin runs in its own directory; canonicalize always yields an
@@ -2903,8 +2929,14 @@ print(json.dumps(result))
         if let Some(dd) = &cfg.data_dir {
             cmd.env("PANTHEON_DATA_DIR", dd);
         }
-        let (status, out_bytes, _err_bytes) =
-            run_drained(cmd, cfg.timeout, "EXT_TIMEOUT", "plugin hook", group_leader)?;
+        let (status, out_bytes, _err_bytes) = run_drained(
+            cmd,
+            Some(payload.into_bytes()),
+            cfg.timeout,
+            "EXT_TIMEOUT",
+            "plugin hook",
+            group_leader,
+        )?;
         if !status.success() {
             return Err(xerr("EXT_CRASH", format!("plugin exited {status}"), false));
         }
@@ -2930,6 +2962,20 @@ print(json.dumps(result))
     /// buffered when it expires is what we keep.
     const POST_KILL_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+    /// Kill the child, and its whole process group when it is a group leader,
+    /// then reap it. Never signals pid 1 or ourselves.
+    fn kill_child_tree(child: &mut std::process::Child, child_pid: u32, group_leader: bool) {
+        #[cfg(unix)]
+        if group_leader && child_pid > 1 && child_pid != std::process::id() {
+            // SAFETY: killpg with a validated pgid; no memory unsafety.
+            unsafe {
+                libc::killpg(child_pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     /// Spawn `cmd` (already configured with piped stdout/stderr) and wait up
     /// to `timeout`, draining BOTH pipes on reader threads from the moment
     /// of spawn.
@@ -2951,12 +2997,13 @@ print(json.dumps(result))
     /// [`PIPE_CAP_BYTES`]. `timeout_code`/`what` name the timeout error.
     fn run_drained(
         mut cmd: Command,
+        stdin_data: Option<Vec<u8>>,
         timeout: Duration,
         timeout_code: &'static str,
         what: &'static str,
         group_leader: bool,
     ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), PantheonError> {
-        use std::io::Read;
+        use std::io::{Read, Write};
         use std::sync::{Arc, Mutex};
         /// Drain one pipe on a thread, appending into a shared buffer as
         /// bytes arrive - so the parent can take what has been captured
@@ -3025,8 +3072,12 @@ print(json.dumps(result))
             }
         }
 
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
         let mut child = cmd
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3034,6 +3085,15 @@ print(json.dumps(result))
         let child_pid = child.id();
         let stdout_drainer = child.stdout.take().map(drain);
         let stderr_drainer = child.stderr.take().map(drain);
+        // Feed stdin from a helper thread: a payload larger than the pipe
+        // buffer would otherwise block this thread if the child exits early
+        // (e.g. the shim refuses a tampered tree before reading stdin).
+        if let (Some(data), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&data);
+                let _ = stdin.flush();
+            });
+        }
 
         let start = std::time::Instant::now();
         let status = loop {
@@ -3041,8 +3101,7 @@ print(json.dumps(result))
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if start.elapsed() > timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_child_tree(&mut child, child_pid, group_leader);
                         // Bounded drain after the kill too: a grandchild
                         // holding a pipe open must not hang the timeout
                         // path either. (Bytes are discarded; the run
@@ -3058,7 +3117,15 @@ print(json.dumps(result))
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => return Err(xerr("EXT_WAIT", e.to_string(), true)),
+                Err(e) => {
+                    // A wait error must not leave an orphaned hook process
+                    // running: kill the child (and its group) before returning.
+                    kill_child_tree(&mut child, child_pid, group_leader);
+                    for (h, b) in stdout_drainer.into_iter().chain(stderr_drainer) {
+                        finish_drain(h, b, child_pid, group_leader);
+                    }
+                    return Err(xerr("EXT_WAIT", e.to_string(), true));
+                }
             }
         };
         let out = stdout_drainer
@@ -3148,7 +3215,7 @@ print(json.dumps(result))
             // Generous: the run takes well under a second; the timeout is
             // only a backstop so a regression fails instead of hanging.
             let (status, out, err) =
-                run_drained(cmd, Duration::from_secs(30), "EXT_TIMEOUT", "test", false)
+                run_drained(cmd, None, Duration::from_secs(30), "EXT_TIMEOUT", "test", false)
                     .expect("drained spawn should complete");
             assert!(status.success());
             assert_eq!(out.len(), 200_000, "stdout fully captured");
@@ -3177,7 +3244,7 @@ print(json.dumps(result))
             );
             let start = std::time::Instant::now();
             let (status, out, _err) =
-                run_drained(cmd, Duration::from_secs(30), "EXT_TIMEOUT", "test", true)
+                run_drained(cmd, None, Duration::from_secs(30), "EXT_TIMEOUT", "test", true)
                     .expect("drain must complete despite the pipe-holding grandchild");
             let elapsed = start.elapsed();
             assert!(status.success(), "child exited 0");
