@@ -237,6 +237,8 @@ fn vercel_ids(
 fn valid_vercel_team(team: &str) -> bool {
     !team.is_empty()
         && team.len() <= 100
+        && team != "."
+        && team != ".."
         && team
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -615,6 +617,8 @@ mod tests {
         assert!(valid_vercel_team("team_Ab12"));
         assert!(valid_vercel_team("my-team"));
         assert!(!valid_vercel_team("a/b"));
+        assert!(!valid_vercel_team("."));
+        assert!(!valid_vercel_team(".."));
     }
 
     #[test]

@@ -2921,4 +2921,90 @@ fn worker_write_scope_gates_explicit_file_tools() {
         true,
         Some(vec!["src/main.rs".into()])
     ));
+    // Read-only workers may still use non-writing tools.
+    assert!(scope_allows_write(&files, true, None));
+    // Dynamic or home-relative shell targets cannot be verified as inside the checkout.
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["~/secret".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["$HOME/secret".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["`pwd`/secret".into()])
+    ));
+}
+
+#[test]
+fn worker_scope_closes_shell_wrapper_and_substitution_bypasses() {
+    let files = vec!["src/lib.rs".to_string()];
+    let bash = |command: &str| serde_json::json!({ "command": command });
+    for command in [
+        "env -i rm /etc/secret",
+        "sudo -i rm /etc/secret",
+        "timeout 5 rm /etc/secret",
+        "echo $(rm /etc/secret)",
+        "echo `rm /etc/secret`",
+        "eval 'rm /etc/secret'",
+        "awk 'BEGIN { system(\"rm /etc/secret\") }'",
+        "find . -exec rm /etc/secret \\;",
+        "tar -xf archive.tar -C /tmp",
+        "unzip archive.zip -d /tmp",
+        "rsync -a src/lib.rs /tmp/out",
+        "make",
+        "source ./script.sh",
+    ] {
+        assert!(
+            !scope_allows_shell_writes(&files, false, "Bash", &bash(command)),
+            "expected denial for {command}"
+        );
+    }
+    // Pantheon's own shell tool name is gated the same way.
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "shell",
+        &bash("rm /etc/secret")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "shell",
+        &bash("echo x > src/lib.rs")
+    ));
+    // git checkout with an explicit tree-ish and pathspec is a scoped write.
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout HEAD -- src/lib.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout HEAD -- src/main.rs")
+    ));
+    // Explicit Pantheon file tools use `path`.
+    assert_eq!(
+        crate::providers::tool_write_paths_value(
+            "write_file",
+            &serde_json::json!({"path": "src/lib.rs"})
+        ),
+        Some(vec!["src/lib.rs".to_string()])
+    );
+    assert!(!scope_allows_write(
+        &files,
+        false,
+        crate::providers::tool_write_paths_value(
+            "write_file",
+            &serde_json::json!({"path": "src/main.rs"})
+        )
+    ));
 }

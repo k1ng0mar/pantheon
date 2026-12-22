@@ -151,6 +151,14 @@ fn explicit_write_paths(name: &str, input: &Value) -> Option<Vec<String>> {
                 .into_iter()
                 .collect(),
         ),
+        "write_file" | "edit_file" => Some(
+            input["path"]
+                .as_str()
+                .filter(|p| p.len() <= 4096)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+        ),
         "NotebookEdit" => Some(
             input["notebook_path"]
                 .as_str()
@@ -159,15 +167,18 @@ fn explicit_write_paths(name: &str, input: &Value) -> Option<Vec<String>> {
                 .into_iter()
                 .collect(),
         ),
-        "Bash" | "Command" => Some(vec![]),
+        "Bash" | "Command" | "shell" => Some(vec![]),
         _ => None,
     }
 }
 fn tool_write_paths(name: &str, input: &str) -> Option<Vec<String>> {
-    if matches!(name, "Bash" | "Command") {
+    if matches!(name, "Bash" | "Command" | "shell") {
         return Some(vec![]);
     }
-    if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+    if !matches!(
+        name,
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file"
+    ) {
         return None;
     }
     serde_json::from_str(input)

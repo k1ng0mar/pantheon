@@ -61,6 +61,9 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
             .unwrap_or("Pantheon failed");
         return Err(line.chars().take(300).collect());
     }
+    if out.stdout.truncated {
+        return Err("Pantheon returned more output than the panel can safely read.".into());
+    }
     Ok(String::from_utf8_lossy(&out.stdout.bytes).into_owned())
 }
 
