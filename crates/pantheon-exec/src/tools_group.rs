@@ -65,6 +65,7 @@ fn configured_filter_drivers(repo: &std::path::Path) -> std::io::Result<Vec<Stri
         .args(["config", "--name-only", "--get-regexp", "^filter\\."])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1");
+    scrub_git_env(&mut cmd);
     let out = output_with_timeout(cmd, Duration::from_secs(5))?;
     if !out.status.success() {
         if out.status.code() == Some(1) && out.stdout.is_empty() {
@@ -94,12 +95,40 @@ fn configured_filter_drivers(repo: &std::path::Path) -> std::io::Result<Vec<Stri
     Ok(drivers)
 }
 
+/// Remove ambient git environment variables that could redirect a host git
+/// call to a different repository, work tree, index, object store or config.
+fn scrub_git_env(cmd: &mut Command) {
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(name);
+    }
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
 /// Build a host `git` command that cannot execute repo-controlled hooks,
 /// fsmonitor, pager, ssh, credential helpers, filters or gpg. The model can
 /// write `.git/config` and `.git/hooks` inside the workspace, and these tools
 /// run outside the shell sandbox, so every host git call pins these settings
 /// on the command line.
-fn host_git(repo: &std::path::Path, args: &[&str]) -> std::io::Result<Output> {
+fn host_git_command(
+    repo: &std::path::Path,
+    args: &[&str],
+    work_tree: Option<&std::path::Path>,
+) -> std::io::Result<Output> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo).args([
         "-c",
@@ -139,7 +168,143 @@ fn host_git(repo: &std::path::Path, args: &[&str]) -> std::io::Result<Output> {
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_ASKPASS", "false")
         .env("SSH_ASKPASS", "false");
+    scrub_git_env(&mut cmd);
+    if let Some(work_tree) = work_tree {
+        cmd.env("GIT_WORK_TREE", work_tree);
+    }
     output_with_timeout(cmd, HOST_GIT_TIMEOUT)
+}
+
+fn host_git(repo: &std::path::Path, args: &[&str]) -> std::io::Result<Output> {
+    host_git_command(repo, args, None)
+}
+
+/// Resolve the `.git` gitfile target, if `repo/.git` is a file or symlink.
+fn gitfile_target(repo: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dotgit = repo.join(".git");
+    let meta = std::fs::symlink_metadata(&dotgit).ok()?;
+    if meta.file_type().is_symlink() {
+        return std::fs::canonicalize(&dotgit).ok();
+    }
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dotgit).ok()?;
+    let rest = text.trim().strip_prefix("gitdir:")?.trim();
+    let target = std::path::PathBuf::from(rest);
+    Some(if target.is_absolute() {
+        target
+    } else {
+        repo.join(target)
+    })
+}
+
+fn canonicalize_confined(
+    label: &str,
+    path: &std::path::Path,
+    root: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{label} {}: {e}", path.display())))?;
+    if canon == root || canon.starts_with(root) {
+        Ok(canon)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{label} {} is outside workspace {}",
+                canon.display(),
+                root.display()
+            ),
+        ))
+    }
+}
+
+/// Validate that `repo` and the repository it resolves to (toplevel, gitdir,
+/// common dir) all live inside `workspace_root`, rejecting outside `.git`
+/// gitfile targets and `core.worktree` escapes. Returns the canonical
+/// toplevel.
+fn discover_git_confined(
+    repo: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let root = std::fs::canonicalize(workspace_root).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("workspace root {}: {e}", workspace_root.display()),
+        )
+    })?;
+    let repo_canon = std::fs::canonicalize(repo)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("repo dir {}: {e}", repo.display())))?;
+    if repo_canon != root && !repo_canon.starts_with(&root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "repository {} is outside workspace {}",
+                repo.display(),
+                workspace_root.display()
+            ),
+        ));
+    }
+    if let Some(target) = gitfile_target(&repo_canon) {
+        canonicalize_confined("gitfile target", &target, &root)?;
+    }
+    let out = host_git(
+        &repo_canon,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "not a git repository: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let (Some(toplevel), Some(gitdir), Some(common)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "git rev-parse did not report toplevel, gitdir and common dir",
+        ));
+    };
+    let resolve = |raw: &str| {
+        let p = std::path::PathBuf::from(raw.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            repo_canon.join(p)
+        }
+    };
+    let toplevel = canonicalize_confined("git toplevel", &resolve(toplevel), &root)?;
+    canonicalize_confined("git dir", &resolve(gitdir), &root)?;
+    canonicalize_confined("git common dir", &resolve(common), &root)?;
+    Ok(toplevel)
+}
+
+/// Run host git after validating the repository stays inside
+/// `workspace_root` (when one is configured). The resolved toplevel is pinned
+/// as `GIT_WORK_TREE` so a repo `core.worktree` cannot redirect the command.
+fn host_git_confined(
+    repo: &std::path::Path,
+    args: &[&str],
+    workspace_root: Option<&std::path::Path>,
+) -> std::io::Result<Output> {
+    match workspace_root {
+        Some(root) => {
+            let toplevel = discover_git_confined(repo, root)?;
+            host_git_command(repo, args, Some(&toplevel))
+        }
+        None => host_git(repo, args),
+    }
 }
 
 pub mod cloudflare {
@@ -3206,7 +3371,7 @@ pub mod gitundo {
     //! This complements `safewrite`: use it when a task touches many files
     //! and you want "undo everything since the last checkpoint" without
     //! replaying per-file operations.
-    use super::host_git;
+    use super::{host_git, host_git_confined};
     use pantheon_api::error::{Layer, PantheonError};
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
@@ -3253,6 +3418,7 @@ pub mod gitundo {
     pub struct GitUndo {
         state_dir: PathBuf,
         repo_dir: PathBuf,
+        workspace_root: Option<PathBuf>,
     }
 
     fn err(code: &str, cause: String, remediation: &str) -> PantheonError {
@@ -3272,7 +3438,27 @@ pub mod gitundo {
             Ok(Self {
                 state_dir: dir,
                 repo_dir,
+                workspace_root: None,
             })
+        }
+
+        /// Like [`Self::new`], but every host git call validates that the
+        /// repository and its gitdir/common dir stay inside `workspace_root`.
+        pub fn new_confined(
+            state_dir: PathBuf,
+            repo_dir: PathBuf,
+            workspace_root: PathBuf,
+        ) -> Result<Self, PantheonError> {
+            super::discover_git_confined(&repo_dir, &workspace_root).map_err(|e| {
+                err(
+                    "UNDO_CONFINE",
+                    format!("repository confinement check failed: {e}"),
+                    "use a git repository inside the workspace",
+                )
+            })?;
+            let mut undo = Self::new(state_dir, repo_dir)?;
+            undo.workspace_root = Some(workspace_root);
+            Ok(undo)
         }
 
         /// Take a snapshot of the current working tree.
@@ -3534,13 +3720,14 @@ pub mod gitundo {
             let mut args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
             args.push(head);
             args.extend_from_slice(rest);
-            let out = host_git(&self.repo_dir, &args).map_err(|e| {
-                err(
-                    "UNDO_GIT",
-                    format!("spawn git: {e}"),
-                    "git binary missing or path invalid",
-                )
-            })?;
+            let out = host_git_confined(&self.repo_dir, &args, self.workspace_root.as_deref())
+                .map_err(|e| {
+                    err(
+                        "UNDO_GIT",
+                        format!("spawn git: {e}"),
+                        "git binary missing or path invalid",
+                    )
+                })?;
             if !out.status.success() {
                 return Err(err(
                     "UNDO_GIT_FAIL",
@@ -3559,7 +3746,8 @@ pub mod gitundo {
             let mut args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
             args.push(head);
             args.extend_from_slice(rest);
-            let Ok(out) = host_git(&self.repo_dir, &args) else {
+            let Ok(out) = host_git_confined(&self.repo_dir, &args, self.workspace_root.as_deref())
+            else {
                 return GitResult {
                     success: false,
                     stderr: "spawn git failed".to_string(),
@@ -3591,6 +3779,14 @@ pub mod gitundo {
             return None;
         }
         Some(PathBuf::from(root))
+    }
+
+    /// Like [`repo_root`], but only accepts a repository whose toplevel,
+    /// gitdir and common dir all resolve inside `workspace_root`. Rejects
+    /// `.git` gitfiles pointing outside the workspace and `core.worktree`
+    /// escapes.
+    pub fn repo_root_confined(repo_dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
+        super::discover_git_confined(repo_dir, workspace_root).ok()
     }
 
     #[cfg(test)]
@@ -3714,6 +3910,140 @@ pub mod gitundo {
                 "repo clean filter or hook executed outside the sandbox"
             );
         }
+
+        #[test]
+        fn repo_root_confined_rejects_outside_gitfile_and_core_worktree() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            git(&outside, &["init", "-q"]);
+            git(&outside, &["config", "user.email", "test@example.com"]);
+            git(&outside, &["config", "user.name", "test"]);
+            std::fs::write(outside.join("secret.txt"), b"secret\n").unwrap();
+            git(&outside, &["add", "-A"]);
+            git(&outside, &["commit", "-qm", "outside"]);
+
+            let workspace = tmp.path().join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", outside.join(".git").display()),
+            )
+            .unwrap();
+            assert!(
+                repo_root_confined(&workspace, &workspace).is_none(),
+                "a .git gitfile pointing outside the workspace must be rejected"
+            );
+            assert!(
+                host_git_confined(&workspace, &["add", "-A", "--", "."], Some(&workspace)).is_err(),
+                "host git must refuse a .git gitfile pointing outside the workspace"
+            );
+            let status = host_git(&outside, &["status", "--porcelain"]).unwrap();
+            assert!(status.status.success());
+            assert!(
+                String::from_utf8_lossy(&status.stdout).is_empty(),
+                "outside repo was modified: {}",
+                String::from_utf8_lossy(&status.stdout)
+            );
+
+            let repo = workspace.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(&repo, &["config", "user.email", "test@example.com"]);
+            git(&repo, &["config", "user.name", "test"]);
+            std::fs::write(repo.join("a.txt"), b"a\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-qm", "base"]);
+            git(
+                &repo,
+                &["config", "core.worktree", outside.to_str().unwrap()],
+            );
+            assert!(
+                repo_root_confined(&repo, &workspace).is_none(),
+                "core.worktree pointing outside the workspace must be rejected"
+            );
+        }
+
+        #[test]
+        fn repo_root_confined_allows_inside_worktree_and_submodule_gitdirs_only() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tmp.path().join("workspace");
+            let main = workspace.join("main");
+            std::fs::create_dir_all(&main).unwrap();
+            git(&main, &["init", "-q"]);
+            git(&main, &["config", "user.email", "test@example.com"]);
+            git(&main, &["config", "user.name", "test"]);
+            std::fs::write(main.join("a.txt"), b"a\n").unwrap();
+            git(&main, &["add", "-A"]);
+            git(&main, &["commit", "-qm", "base"]);
+
+            let linked = workspace.join("linked");
+            let out = Command::new("git")
+                .current_dir(&main)
+                .args([
+                    "worktree",
+                    "add",
+                    "-q",
+                    linked.to_str().unwrap(),
+                    "-b",
+                    "linked",
+                ])
+                .output()
+                .expect("git worktree add");
+            assert!(
+                out.status.success(),
+                "git worktree add: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                repo_root_confined(&linked, &workspace).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&linked).ok(),
+                "linked worktree gitdir/common dir inside the workspace root is allowed"
+            );
+            assert!(
+                repo_root_confined(&linked, &linked).is_none(),
+                "a linked worktree whose gitdir lives outside its own workspace is rejected"
+            );
+
+            let parent = workspace.join("parent");
+            std::fs::create_dir_all(&parent).unwrap();
+            git(&parent, &["init", "-q"]);
+            git(&parent, &["config", "user.email", "test@example.com"]);
+            git(&parent, &["config", "user.name", "test"]);
+            std::fs::write(parent.join("a.txt"), b"a\n").unwrap();
+            git(&parent, &["add", "-A"]);
+            git(&parent, &["commit", "-qm", "base"]);
+            let sub = parent.join("sub");
+            std::fs::create_dir_all(parent.join(".git/modules")).unwrap();
+            std::fs::create_dir_all(&sub).unwrap();
+            let gitdir = parent.join(".git/modules/sub");
+            let out = Command::new("git")
+                .current_dir(&parent)
+                .args([
+                    "init",
+                    "-q",
+                    "--separate-git-dir",
+                    gitdir.to_str().unwrap(),
+                    sub.to_str().unwrap(),
+                ])
+                .output()
+                .expect("git init separate gitdir");
+            assert!(
+                out.status.success(),
+                "git init separate gitdir: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                repo_root_confined(&sub, &parent).is_some(),
+                "submodule gitdir inside the parent workspace is allowed"
+            );
+            assert!(
+                repo_root_confined(&sub, &sub).is_none(),
+                "submodule gitdir outside the submodule workspace is rejected"
+            );
+        }
     }
 }
 pub mod worktree {
@@ -3731,7 +4061,7 @@ pub mod worktree {
     //! in the `pantheon/<name>` namespace, so `worktree remove` can identify
     //! its own branches and never touches the user's branch naming.
 
-    use super::host_git;
+    use super::host_git_confined;
     use pantheon_api::error::{Layer, PantheonError};
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
@@ -3739,7 +4069,7 @@ pub mod worktree {
     use std::process::Command;
 
     use crate::sandbox_group::safewrite::fnv1a_hex;
-    use crate::tools_group::gitundo::repo_root;
+    use crate::tools_group::gitundo::{repo_root, repo_root_confined};
 
     fn err(code: &str, cause: String, remediation: &str) -> PantheonError {
         PantheonError::new(code, Layer::Execution, false, cause, remediation, "")
@@ -3778,6 +4108,7 @@ pub mod worktree {
     pub struct WorktreeManager {
         repo: PathBuf,
         root: PathBuf,
+        workspace_root: Option<PathBuf>,
     }
 
     impl WorktreeManager {
@@ -3794,11 +4125,67 @@ pub mod worktree {
                     "run the command inside a git working tree or pass a repo path",
                 )
             })?;
+            Self::from_repo(repo, state_dir.as_ref(), None)
+        }
+
+        /// Like [`Self::new`], but every host git call validates that the
+        /// repository and its gitdir/common dir stay inside `workspace_root`.
+        pub fn new_confined(
+            repo_dir: impl AsRef<Path>,
+            state_dir: impl AsRef<Path>,
+            workspace_root: impl AsRef<Path>,
+        ) -> Result<Self, PantheonError> {
+            let workspace_root = workspace_root.as_ref().to_path_buf();
+            let repo = repo_root_confined(repo_dir.as_ref(), &workspace_root).ok_or_else(|| {
+                err(
+                    "WORKTREE_ESCAPE",
+                    format!(
+                        "no git repository inside workspace {} at {}",
+                        workspace_root.display(),
+                        repo_dir.as_ref().display()
+                    ),
+                    "use a git working tree inside the workspace",
+                )
+            })?;
+            Self::from_repo(repo, state_dir.as_ref(), Some(workspace_root))
+        }
+
+        fn from_repo(
+            repo: PathBuf,
+            state_dir: &Path,
+            workspace_root: Option<PathBuf>,
+        ) -> Result<Self, PantheonError> {
             // A linked worktree's `--show-toplevel` is that worktree, not the
             // repository's primary tree. Bind the namespace to the primary
             // tree so `pantheon worktree list` run from either location sees
             // the same managed root.
-            let main = main_worktree(&repo).unwrap_or_else(|| repo.clone());
+            let main = match workspace_root.as_deref() {
+                Some(root) => {
+                    let main =
+                        main_worktree_with(&repo, Some(root)).unwrap_or_else(|| repo.clone());
+                    let main_canon = std::fs::canonicalize(&main).unwrap_or(main);
+                    let root_canon = std::fs::canonicalize(root).map_err(|e| {
+                        err(
+                            "WORKTREE_ROOT",
+                            format!("workspace root {}: {e}", root.display()),
+                            "check the workspace path",
+                        )
+                    })?;
+                    if main_canon != root_canon && !main_canon.starts_with(&root_canon) {
+                        return Err(err(
+                            "WORKTREE_ESCAPE",
+                            format!(
+                                "repository main worktree {} is outside workspace {}",
+                                main_canon.display(),
+                                root.display()
+                            ),
+                            "use a repository inside the workspace",
+                        ));
+                    }
+                    main_canon
+                }
+                None => main_worktree(&repo).unwrap_or_else(|| repo.clone()),
+            };
             let canonical = std::fs::canonicalize(&main).unwrap_or(main);
             let name = canonical
                 .file_name()
@@ -3810,7 +4197,7 @@ pub mod worktree {
                 .collect();
             let hash = fnv1a_hex(canonical.to_string_lossy().as_bytes());
             let namespace = format!("{}-{}", slug.trim_matches('-'), &hash[..8]);
-            let mut root = state_dir.as_ref().join("worktrees").join(&namespace);
+            let mut root = state_dir.join("worktrees").join(&namespace);
             // If the data dir happens to be inside the repository (single-dir
             // installs), nesting a worktree inside the checkout it was created
             // from is confusing and can trip recursive tooling. Put managed
@@ -3822,6 +4209,7 @@ pub mod worktree {
             Ok(Self {
                 repo: canonical,
                 root,
+                workspace_root,
             })
         }
 
@@ -4048,7 +4436,7 @@ pub mod worktree {
         }
 
         fn git_status(&self, args: &[&str]) -> Option<std::process::Output> {
-            host_git(&self.repo, args).ok()
+            host_git_confined(&self.repo, args, self.workspace_root.as_deref()).ok()
         }
     }
 
@@ -4056,7 +4444,12 @@ pub mod worktree {
     /// repository's primary working tree. Returns `None` when git cannot
     /// report one (then the caller falls back to the current root).
     fn main_worktree(repo: &Path) -> Option<PathBuf> {
-        let out = host_git(repo, &["worktree", "list", "--porcelain"]).ok()?;
+        main_worktree_with(repo, None)
+    }
+
+    fn main_worktree_with(repo: &Path, workspace_root: Option<&Path>) -> Option<PathBuf> {
+        let out =
+            host_git_confined(repo, &["worktree", "list", "--porcelain"], workspace_root).ok()?;
         if !out.status.success() {
             return None;
         }

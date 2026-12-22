@@ -309,7 +309,12 @@ pub fn install_policies_from_config(cfg: &pantheon_api::config::Config) {
 /// endpoints, even when egress policy is Off: a redirect or configured
 /// endpoint must not reach instance credentials.
 fn is_link_local_or_metadata_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let h = unbracketed.trim_end_matches('.').to_ascii_lowercase();
     if matches!(
         h.as_str(),
         "metadata"
@@ -322,16 +327,22 @@ fn is_link_local_or_metadata_host(host: &str) -> bool {
     ) {
         return true;
     }
-    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+    let ip_candidate = h.split('%').next().unwrap_or(&h);
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
             std::net::IpAddr::V6(v6) => {
-                v6.is_unicast_link_local()
-                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+                v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6.is_unicast_link_local()
+                    || v6.to_ipv4_mapped().is_some_and(is_blocked_v4)
             }
         };
     }
     false
+}
+
+fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local() || v4.octets() == [100, 100, 100, 200]
 }
 
 /// Check whether `host` is permitted by the policy.
@@ -942,6 +953,13 @@ impl ChatTransport for HttpTransport {
 mod tests {
     use super::*;
 
+    /// Serializes tests that read or mutate the process-wide egress policy.
+    static EGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_egress_tests() -> std::sync::MutexGuard<'static, ()> {
+        EGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The original defect: every aux turn on a native Gemini pin failed with
     /// `PROVIDER_NOT_IMPLEMENTED`, taking title generation, compression and
     /// the judge down with it. This pins that the Gemini arm now dispatches
@@ -1041,6 +1059,7 @@ mod tests {
 
     #[test]
     fn provider_endpoints_are_trusted_config() {
+        let _g = lock_egress_tests();
         for url in [
             "http://127.0.0.1:8015/v1",
             "http://localhost:11434/v1",
@@ -1053,14 +1072,37 @@ mod tests {
 
     #[test]
     fn invalid_provider_url_is_rejected() {
+        let _g = lock_egress_tests();
         let err = validate_url("not a url").unwrap_err();
         assert_eq!(err.code, "PROVIDER_URL");
     }
 
     #[test]
+    fn link_local_and_metadata_literals_are_rejected_even_when_egress_is_off() {
+        let _g = lock_egress_tests();
+        let saved = egress_policy();
+        set_egress_policy(EgressPolicy {
+            mode: EgressMode::Off,
+            allowlist: Vec::new(),
+        });
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.100.100.200/latest/meta-data",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[fe80::1]/",
+            "http://[::ffff:a9fe:a9fe]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:100.100.100.200]/",
+        ] {
+            let err = validate_url(url).unwrap_err();
+            assert_eq!(err.code, "PROVIDER_URL", "{url}: {err}");
+        }
+        set_egress_policy(saved);
+    }
+
+    #[test]
     fn egress_policy_still_applies() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = lock_egress_tests();
         let saved = egress_policy();
         set_egress_policy(EgressPolicy {
             mode: EgressMode::Allowlist,

@@ -1768,9 +1768,70 @@ pub mod http {
             .new_agent()
     }
 
-    /// Strip userinfo and query/fragment from any http(s) URL in a
-    /// transport error before it reaches logs or tool output.
+    /// Strip userinfo and query/fragment from any http(s) URL in a transport
+    /// error before it reaches logs or tool output. Path segments that are not
+    /// well-known endpoint words are redacted too: MCP URLs commonly carry a
+    /// token in the path (e.g. `https://host/sse/<token>`).
     fn scrub_urls(text: &str) -> String {
+        fn safe_segment(seg: &str) -> bool {
+            let lower = seg.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "sse"
+                    | "mcp"
+                    | "message"
+                    | "messages"
+                    | "api"
+                    | "v1"
+                    | "v2"
+                    | "v3"
+                    | "rpc"
+                    | "json"
+                    | "jsonrpc"
+                    | "stream"
+                    | "streamable"
+                    | "http"
+                    | "https"
+                    | "events"
+                    | "event"
+                    | "connect"
+                    | "endpoint"
+                    | "server"
+                    | "servers"
+                    | "tools"
+                    | "call"
+                    | "oauth"
+                    | "auth"
+                    | "authorize"
+                    | "token"
+                    | "callback"
+                    | "register"
+                    | "well-known"
+                    | ".well-known"
+                    | "openid-configuration"
+                    | "oauth-protected-resource"
+                    | "oauth-authorization-server"
+                    | "health"
+                    | "status"
+                    | "ping"
+                    | "info"
+                    | "ws"
+                    | "wss"
+            ) {
+                return true;
+            }
+            let Some(ver) = lower.strip_prefix('v') else {
+                return false;
+            };
+            let mut parts = ver.split('.');
+            let Some(first) = parts.next() else {
+                return false;
+            };
+            !first.is_empty()
+                && first.chars().all(|c| c.is_ascii_digit())
+                && parts.all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        }
+
         let mut out = String::new();
         let mut rest = text;
         while let Some(pos) = rest.find("://") {
@@ -1779,14 +1840,33 @@ pub mod http {
             let end = after
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
                 .unwrap_or(after.len());
-            let url = &after[..end];
-            let url = match url.split_once('@') {
-                Some((_, host)) => host,
-                None => url,
+            let raw = &after[..end];
+            let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+            let raw = raw.trim_end_matches(['.', ':']);
+            let (authority, path) = match raw.find('/') {
+                Some(i) => (&raw[..i], &raw[i..]),
+                None => (raw, ""),
             };
-            let url = url.split(['?', '#']).next().unwrap_or(url);
-            let url = url.trim_end_matches(['.', ':']);
-            out.push_str(url);
+            let authority = match authority.rsplit_once('@') {
+                Some((_, host)) => host,
+                None => authority,
+            };
+            out.push_str(authority);
+            if !path.is_empty() {
+                for (i, seg) in path.split('/').enumerate() {
+                    if i > 0 {
+                        out.push('/');
+                    }
+                    if i == 0 {
+                        continue;
+                    }
+                    if seg.is_empty() || safe_segment(seg) {
+                        out.push_str(seg);
+                    } else {
+                        out.push_str("<redacted>");
+                    }
+                }
+            }
             rest = &after[end..];
         }
         out.push_str(rest);
@@ -2546,6 +2626,38 @@ pub mod http {
             ] {
                 assert_eq!(resolve_endpoint(base, evil), None, "{evil}");
             }
+        }
+
+        #[test]
+        fn scrub_urls_redacts_userinfo_query_and_token_paths() {
+            assert_eq!(
+                scrub_urls("https://user:pass@mcp.example.com/sse/secret-token-123?x=1"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/sse/abc123"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/sse/550e8400-e29b-41d4-a716-446655440000"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/sse/@token"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/mcp"),
+                "https://mcp.example.com/mcp"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/api/v1/mcp"),
+                "https://mcp.example.com/api/v1/mcp"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/.well-known/oauth-protected-resource"),
+                "https://mcp.example.com/.well-known/oauth-protected-resource"
+            );
         }
 
         #[test]

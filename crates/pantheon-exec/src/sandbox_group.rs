@@ -4165,7 +4165,14 @@ pub mod supervisor {
             // configure_command does env_clear; sandbox scrub already cleared,
             // but keep the explicit allowlist here so fallback direct spawn
             // (no sandbox scrub) is still filtered.
-            Self::configure_command(&mut cmd, manifest, &work_dir, env_allowlist, secrets);
+            Self::configure_command(
+                &mut cmd,
+                manifest,
+                &work_dir,
+                data_dir,
+                env_allowlist,
+                secrets,
+            );
             let mut child = cmd
                 .spawn()
                 .map_err(|e| merr("PLUGIN_SPAWN", format!("spawn {}: {e}", staged.display())))?;
@@ -4325,6 +4332,7 @@ pub mod supervisor {
             cmd: &mut Command,
             manifest: &PluginManifest,
             work_dir: &Path,
+            data_dir: &Path,
             env_allowlist: &[String],
             secrets: Option<&pantheon_secrets::SecretsBroker>,
         ) {
@@ -4352,16 +4360,16 @@ pub mod supervisor {
                 }
             }
             // Pantheon-provided vars MUST come after env_clear() - the clear
-            // wipes everything set before it. Both point at the plugin's own
-            // work dir, never the whole data dir: under the Direct fallback
-            // the child runs on the host, so a broader path would expose
-            // `.env`, config and ledgers.
+            // wipes everything set before it. PANTHEON_PLUGIN_WORK is the
+            // plugin's own writable work dir; PANTHEON_DATA_DIR keeps its
+            // historical meaning (the data dir) for plugins that store
+            // state there (e.g. self-improving-agent's .learnings).
             cmd.env("PANTHEON_PLUGIN_NAME", &manifest.name)
                 .env(
                     "PANTHEON_PLUGIN_WORK",
                     work_dir.to_string_lossy().to_string(),
                 )
-                .env("PANTHEON_DATA_DIR", work_dir.to_string_lossy().to_string());
+                .env("PANTHEON_DATA_DIR", data_dir.to_string_lossy().to_string());
         }
 
         /// Call one tool. Blocks up to the supervisor timeout. On timeout the

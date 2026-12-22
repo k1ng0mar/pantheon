@@ -27,7 +27,11 @@ file in / file out operation.
 
 ## Tools
 
-All paths must be absolute. Parent directories are created as needed.
+All paths must be absolute and inside the plugin work directory
+(`PANTHEON_PLUGIN_WORK`; the runner falls back to `PANTHEON_DATA_DIR` only
+when invoked directly without the supervisor). Paths outside that directory
+are refused with `DOC_PACK_BAD_PATH`. Parent directories are created as
+needed.
 
 ### docx_create(path, blocks, title?, author?)
 
@@ -79,7 +83,7 @@ Per-slide title, text shapes, and speaker notes.
 | Code | Meaning |
 |---|---|
 | `DOC_PACK_MISSING_DEP` | A document library is not installed; cause names the pip package |
-| `DOC_PACK_NO_DATA_DIR` | `PANTHEON_DATA_DIR` unset - the runner refuses rather than writing unconfined |
+| `DOC_PACK_NO_DATA_DIR` | `PANTHEON_PLUGIN_WORK` (and fallback `PANTHEON_DATA_DIR`) unset - the runner refuses rather than writing unconfined |
 | `DOC_PACK_BAD_ARGS` | Malformed tool arguments |
 | `DOC_PACK_BAD_PATH` | Path is not absolute |
 | `DOC_PACK_IO` | File not found / unreadable |

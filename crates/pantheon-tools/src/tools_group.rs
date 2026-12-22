@@ -1316,15 +1316,30 @@ pub mod builtins {
     }
 
     /// Git metadata paths the shell must not write: the repository config
-    /// (hooks, filters, sshCommand, gpg) and hooks dir, including the real
-    /// gitdir resolved from a linked worktree's `.git` file.
+    /// (hooks, filters, sshCommand, gpg), worktree config, hooks dir, and the
+    /// `.git` gitfile itself for linked worktrees/submodules, including the
+    /// real gitdir/common dir resolved from a `.git` file.
     fn git_authority_paths(workspace: &Path) -> Vec<PathBuf> {
+        fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
         let mut out = Vec::new();
         let dotgit = workspace.join(".git");
-        if dotgit.is_dir() {
-            out.push(dotgit.join("config"));
-            out.push(dotgit.join("hooks"));
-        } else if dotgit.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(&dotgit) else {
+            return out;
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            push_unique(&mut out, dotgit.join("config"));
+            push_unique(&mut out, dotgit.join("config.worktree"));
+            push_unique(&mut out, dotgit.join("commondir"));
+            push_unique(&mut out, dotgit.join("hooks"));
+        } else if ft.is_file() || ft.is_symlink() {
+            // A gitfile can point at an outside repo or set core.worktree to
+            // one; hiding the gitfile itself stops the shell rewriting it.
+            push_unique(&mut out, dotgit.clone());
             if let Ok(text) = std::fs::read_to_string(&dotgit) {
                 if let Some(rest) = text.trim().strip_prefix("gitdir:") {
                     let gitdir = PathBuf::from(rest.trim());
@@ -1333,8 +1348,10 @@ pub mod builtins {
                     } else {
                         workspace.join(gitdir)
                     };
-                    out.push(gitdir.join("config"));
-                    out.push(gitdir.join("hooks"));
+                    push_unique(&mut out, gitdir.join("config"));
+                    push_unique(&mut out, gitdir.join("config.worktree"));
+                    push_unique(&mut out, gitdir.join("commondir"));
+                    push_unique(&mut out, gitdir.join("hooks"));
                     if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
                         let common = PathBuf::from(common.trim());
                         let common = if common.is_absolute() {
@@ -1342,8 +1359,9 @@ pub mod builtins {
                         } else {
                             gitdir.join(common)
                         };
-                        out.push(common.join("config"));
-                        out.push(common.join("hooks"));
+                        push_unique(&mut out, common.join("config"));
+                        push_unique(&mut out, common.join("config.worktree"));
+                        push_unique(&mut out, common.join("hooks"));
                     }
                 }
             }
@@ -2270,6 +2288,42 @@ pub mod builtins {
             )
             .expect("run json");
             assert_eq!(out["output"][0]["n"], 3);
+        }
+
+        #[test]
+        fn git_authority_paths_mask_gitfile_and_worktree_config() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ws = dir.path().join("repo");
+            std::fs::create_dir_all(ws.join(".git")).unwrap();
+            let paths = super::git_authority_paths(&ws);
+            assert!(paths.contains(&ws.join(".git/config")), "{paths:?}");
+            assert!(
+                paths.contains(&ws.join(".git/config.worktree")),
+                "{paths:?}"
+            );
+            assert!(paths.contains(&ws.join(".git/hooks")), "{paths:?}");
+            assert!(
+                !paths.contains(&ws.join(".git")),
+                "a normal .git directory must stay usable: {paths:?}"
+            );
+
+            let linked = dir.path().join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            let gitdir = dir.path().join("main/.git/worktrees/wt");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(
+                linked.join(".git"),
+                format!("gitdir: {}\n", gitdir.display()),
+            )
+            .unwrap();
+            let paths = super::git_authority_paths(&linked);
+            assert!(
+                paths.contains(&linked.join(".git")),
+                "the .git gitfile itself must be hidden: {paths:?}"
+            );
+            assert!(paths.contains(&gitdir.join("config")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("config.worktree")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("hooks")), "{paths:?}");
         }
     }
 }
@@ -3602,7 +3656,7 @@ pub mod gitundo_tools {
     use pantheon_api::capability::Capability;
     use pantheon_api::error::{Layer, PantheonError};
     use pantheon_api::message::ToolSchema;
-    use pantheon_exec::gitundo::{repo_root, GitUndo};
+    use pantheon_exec::gitundo::{repo_root, repo_root_confined, GitUndo};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -3669,10 +3723,23 @@ pub mod gitundo_tools {
             } else {
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
             };
-            let root = repo_root(&repo).ok_or_else(|| {
-                "no git repo found at the target dir; git undo is a no-op".to_string()
-            })?;
-            GitUndo::new(state_dir, root).map_err(|e| e.to_string())
+            match wroot.as_ref() {
+                Some(workspace) => {
+                    let root = repo_root_confined(&repo, workspace).ok_or_else(|| {
+                        "no git repo found at the target dir inside the workspace; \
+                         git undo is a no-op"
+                            .to_string()
+                    })?;
+                    GitUndo::new_confined(state_dir, root, workspace.clone())
+                        .map_err(|e| e.to_string())
+                }
+                None => {
+                    let root = repo_root(&repo).ok_or_else(|| {
+                        "no git repo found at the target dir; git undo is a no-op".to_string()
+                    })?;
+                    GitUndo::new(state_dir, root).map_err(|e| e.to_string())
+                }
+            }
         }
 
         let mk = |name: &str,
@@ -8889,8 +8956,11 @@ pub mod worktree_tools {
                 .clone()
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
         };
-        WorktreeManager::new(&repo, state_dir.as_ref())
-            .map_err(|e| err("WORKTREE_NO_REPO", e.to_string()))
+        match wroot.as_ref() {
+            Some(root) => WorktreeManager::new_confined(&repo, state_dir.as_ref(), root),
+            None => WorktreeManager::new(&repo, state_dir.as_ref()),
+        }
+        .map_err(|e| err("WORKTREE_NO_REPO", e.to_string()))
     }
 
     fn schema(
