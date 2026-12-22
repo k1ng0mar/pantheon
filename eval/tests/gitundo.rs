@@ -2,6 +2,9 @@
 //! repo in a temp dir. These tests actually run `git`, so they exercise
 //! the real snapshot/patch/reverse-apply path.
 use pantheon_exec::gitundo::{repo_root, GitUndo};
+use pantheon_tools::gitundo_tools::{register_gitundo_with, GitUndoOptions};
+use pantheon_tools::tools::ToolRegistry;
+use pantheon_tools::worktree_tools::register_worktrees_with_root;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -160,4 +163,96 @@ fn corrupt_patch_is_rejected() {
     let res = undo.restore(&point);
     let err = res.expect_err("tampered patch must fail integrity");
     assert_eq!(err.code, "UNDO_CORRUPT");
+}
+
+#[test]
+fn linked_worktree_session_can_snapshot_and_list_worktrees() {
+    let dir = tempdir();
+    let main = dir.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    init_repo(&main);
+    let linked = dir.path().join("linked");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "-b",
+            "linked",
+        ],
+    );
+
+    let state = dir.path().join("state");
+    let mut reg = ToolRegistry::new();
+    register_gitundo_with(
+        &mut reg,
+        GitUndoOptions {
+            state_dir: state.join("git_undo"),
+            repo_dir: Some(linked.clone()),
+            workspace_root: Some(linked.clone()),
+        },
+    );
+    register_worktrees_with_root(&mut reg, state.clone(), Some(linked.clone()));
+
+    std::fs::write(linked.join("README.md"), "# linked\n").unwrap();
+    let snap = reg
+        .execute("gitundo.snapshot", r#"{"label":"linked"}"#)
+        .expect("linked worktree snapshot");
+    assert!(snap.contains("undo_"), "snapshot response: {snap}");
+    let list = reg
+        .execute("worktree.list", "{}")
+        .expect("linked worktree list");
+    assert!(
+        list.contains(linked.to_str().unwrap()),
+        "linked worktree missing from list: {list}"
+    );
+    assert!(
+        list.contains(main.to_str().unwrap()),
+        "main worktree missing from list: {list}"
+    );
+}
+
+#[test]
+fn subdirectory_workspace_snapshot_is_scoped_to_workspace() {
+    let dir = tempdir();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    init_repo(&repo);
+    std::fs::write(repo.join("sub/a.txt"), "one\n").unwrap();
+    git(&repo, &["add", "sub/a.txt"]);
+    git(&repo, &["commit", "-qm", "sub base"]);
+
+    let workspace = repo.join("sub");
+    let state = dir.path().join("state");
+    let undo = GitUndo::new_confined(state, workspace.clone(), workspace.clone())
+        .expect("confined subdirectory undo");
+
+    std::fs::write(repo.join("sub/a.txt"), "dirty\n").unwrap();
+    std::fs::write(repo.join("README.md"), "outside\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    let point = undo.snapshot("subdir").expect("snapshot");
+    assert_eq!(point.changed_files, vec!["sub/a.txt".to_string()]);
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(
+        status.contains("M  README.md"),
+        "outside staged change must be preserved: {status}"
+    );
+    assert!(
+        status.contains(" M sub/a.txt"),
+        "workspace change must remain unstaged: {status}"
+    );
+
+    std::fs::write(repo.join("sub/a.txt"), "one\n").unwrap();
+    let res = undo.restore(&point).expect("restore");
+    assert!(res.via_patch);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("sub/a.txt")).unwrap(),
+        "dirty\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "outside\n"
+    );
 }

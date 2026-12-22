@@ -334,11 +334,36 @@ fn is_link_local_or_metadata_host(host: &str) -> bool {
             std::net::IpAddr::V6(v6) => {
                 v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
                     || v6.is_unicast_link_local()
-                    || v6.to_ipv4_mapped().is_some_and(is_blocked_v4)
+                    || embedded_ipv4(v6).is_some_and(is_blocked_v4)
             }
         };
     }
     false
+}
+
+/// IPv4 address embedded in an IPv6 literal: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`), and NAT64 (`64:ff9b::a.b.c.d` and the
+/// local-use `64:ff9b:1::/48` prefix). These forms reach the embedded IPv4
+/// destination on dual-stack/NAT64 networks, so link-local/metadata checks
+/// must inspect them too.
+fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = v6.segments();
+    let from_pair = |hi: u16, lo: u16| {
+        std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+    };
+    if s[..6] == [0, 0, 0, 0, 0, 0] {
+        return Some(from_pair(s[6], s[7]));
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        return Some(from_pair(s[6], s[7]));
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1 && s[3..6] == [0, 0, 0] {
+        return Some(from_pair(s[6], s[7]));
+    }
+    None
 }
 
 fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
@@ -1093,6 +1118,10 @@ mod tests {
             "http://[::ffff:a9fe:a9fe]/",
             "http://[::ffff:169.254.169.254]/",
             "http://[::ffff:100.100.100.200]/",
+            "http://[::a9fe:a9fe]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b::6464:64c8]/",
+            "http://[64:ff9b:1::a9fe:a9fe]/",
         ] {
             let err = validate_url(url).unwrap_err();
             assert_eq!(err.code, "PROVIDER_URL", "{url}: {err}");

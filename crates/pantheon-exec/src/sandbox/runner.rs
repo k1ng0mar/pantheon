@@ -2177,6 +2177,7 @@ mod sandbox_escape_tests {
     /// probe and the runner resolve the stub even while a parallel test
     /// replaces PATH). Returns both old values for restore.
     fn stub_path_env(dir: &std::path::Path) -> (std::ffi::OsString, Option<std::ffi::OsString>) {
+        crate::sandbox::terminal::clear_remote_probe_cache();
         let old_path = prepend_path(dir);
         let old_sandbox = std::env::var_os("PANTHEON_SANDBOX_PATH");
         std::env::set_var("PANTHEON_SANDBOX_PATH", dir);
@@ -2193,6 +2194,7 @@ mod sandbox_escape_tests {
     }
 
     fn restore_terminal_backend() {
+        crate::sandbox::terminal::clear_remote_probe_cache();
         crate::sandbox::apply_terminal_config(
             crate::sandbox::TerminalBackend::Bubblewrap,
             crate::sandbox::TerminalProfile::Workspace,

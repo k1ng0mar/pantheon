@@ -1772,7 +1772,7 @@ pub mod http {
     /// error before it reaches logs or tool output. Path segments that are not
     /// well-known endpoint words are redacted too: MCP URLs commonly carry a
     /// token in the path (e.g. `https://host/sse/<token>`).
-    fn scrub_urls(text: &str) -> String {
+    pub(crate) fn scrub_urls(text: &str) -> String {
         fn safe_segment(seg: &str) -> bool {
             let lower = seg.to_ascii_lowercase();
             if matches!(
@@ -5443,6 +5443,7 @@ pub mod oauth {
     //! the failure mode explicit: an unauthenticated server reports
     //! [`McpError::Unauthorized`] with the login command to run.
 
+    use super::http::scrub_urls;
     use crate::manager::{McpAuth, McpServerSpec};
     use crate::McpError;
     use pantheon_secrets::oauth::pkce_pair;
@@ -5656,10 +5657,10 @@ pub mod oauth {
         };
         let (new_access, new_refresh) = refresh_token(&meta, &refresh, client_secret.as_deref())
             .map_err(|e| {
-                McpError::Unauthorized(format!(
+                McpError::Unauthorized(scrub_urls(&format!(
                     "mcp server '{}' OAuth refresh failed: {e}; run `pantheon mcp login {}`",
                     spec.name, spec.name
-                ))
+                )))
             })?;
         // Logout/re-login may have landed while the refresh was in
         // flight. Saving now would resurrect a deleted token (or clobber
@@ -5722,9 +5723,9 @@ pub mod oauth {
         .flatten()
         {
             if !valid_oauth_endpoint(endpoint) {
-                return Err(McpError::Unauthorized(format!(
+                return Err(McpError::Unauthorized(scrub_urls(&format!(
                     "authorization server advertised a non-https endpoint {endpoint:?}; refusing"
-                )));
+                ))));
             }
         }
 
@@ -5832,8 +5833,11 @@ pub mod oauth {
     // ---------------------------------------------------------------------------
 
     fn discover_resource(resource_url: &str) -> Result<ResourceMetadata, McpError> {
-        let base = origin(resource_url)
-            .ok_or_else(|| McpError::Unauthorized(format!("invalid MCP url {resource_url:?}")))?;
+        let base = origin(resource_url).ok_or_else(|| {
+            McpError::Unauthorized(
+                "invalid MCP url; expected an https:// (or loopback http://) URL".into(),
+            )
+        })?;
         let path = path_of(resource_url);
         let mut candidates = vec![format!("{base}/.well-known/oauth-protected-resource")];
         if !path.is_empty() && path != "/" {
@@ -5875,7 +5879,10 @@ pub mod oauth {
 
     fn discover_auth_server(issuer: &str) -> Result<AuthServerMetadata, McpError> {
         let base = origin(issuer).ok_or_else(|| {
-            McpError::Unauthorized(format!("invalid authorization server {issuer:?}"))
+            McpError::Unauthorized(
+                "invalid authorization server; expected an https:// (or loopback http://) URL"
+                    .into(),
+            )
         })?;
         let path = path_of(issuer);
         let mut candidates = vec![format!("{base}/.well-known/oauth-authorization-server")];
@@ -5902,9 +5909,9 @@ pub mod oauth {
                 }
             }
         }
-        Err(McpError::Unauthorized(format!(
-        "no OAuth authorization-server metadata at {issuer}; check the server URL or set auth = \"none\" with explicit headers"
-    )))
+        Err(McpError::Unauthorized(scrub_urls(&format!(
+            "no OAuth authorization-server metadata at {issuer}; check the server URL or set auth = \"none\" with explicit headers"
+        ))))
     }
 
     fn resource_from(v: &Value) -> ResourceMetadata {
@@ -5924,10 +5931,10 @@ pub mod oauth {
         redirect_uri: &str,
     ) -> Result<(String, Option<String>), McpError> {
         let endpoint = auth.registration_endpoint.as_deref().ok_or_else(|| {
-        McpError::Unauthorized(format!(
+        McpError::Unauthorized(scrub_urls(&format!(
             "authorization server {} does not support dynamic client registration; set client_id in [mcp.servers.<name>]",
             auth.issuer
-        ))
+        )))
     })?;
         let body = serde_json::json!({
             "client_name": "Pantheon",
@@ -5942,19 +5949,21 @@ pub mod oauth {
             .header("Accept", "application/json")
             .send_json(body)
             .map_err(|e| {
-                McpError::Unauthorized(format!("dynamic client registration failed: {e}"))
+                McpError::Unauthorized(scrub_urls(&format!(
+                    "dynamic client registration failed: {e}"
+                )))
             })?;
         if resp.status().as_u16() >= 400 {
             // Same message the ureq 2 status error displayed.
             let code = resp.status().as_u16();
-            return Err(McpError::Unauthorized(format!(
+            return Err(McpError::Unauthorized(scrub_urls(&format!(
                 "dynamic client registration failed: {endpoint}: status code {code}"
-            )));
+            ))));
         }
         let v: Value = resp
             .into_body()
             .read_json()
-            .map_err(|e| McpError::Protocol(format!("registration response: {e}")))?;
+            .map_err(|e| McpError::Protocol(scrub_urls(&format!("registration response: {e}"))))?;
         let client_id = str_field(&v, "client_id")
             .ok_or_else(|| McpError::Protocol("registration response has no client_id".into()))?;
         Ok((client_id, str_field(&v, "client_secret")))
@@ -6012,27 +6021,28 @@ pub mod oauth {
             .post(endpoint)
             .header("Accept", "application/json")
             .send_form(params.iter().copied())
-            .map_err(|e| McpError::Unauthorized(format!("token request failed: {e}")))?;
+            .map_err(|e| {
+                McpError::Unauthorized(scrub_urls(&format!("token request failed: {e}")))
+            })?;
         if resp.status().as_u16() >= 400 {
             let code = resp.status().as_u16();
             let detail = resp.into_body().read_to_string().unwrap_or_default();
+            let detail = scrub_urls(&detail.chars().take(300).collect::<String>());
             return Err(McpError::Unauthorized(format!(
-                "token endpoint returned {code}: {}",
-                detail.chars().take(300).collect::<String>()
+                "token endpoint returned {code}: {detail}"
             )));
         }
-        let v: Value = resp
-            .into_body()
-            .read_json()
-            .map_err(|e| McpError::Protocol(format!("token response is not JSON: {e}")))?;
+        let v: Value = resp.into_body().read_json().map_err(|e| {
+            McpError::Protocol(scrub_urls(&format!("token response is not JSON: {e}")))
+        })?;
         if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
             let desc = v
                 .get("error_description")
                 .and_then(|d| d.as_str())
                 .unwrap_or("");
-            return Err(McpError::Unauthorized(format!(
+            return Err(McpError::Unauthorized(scrub_urls(&format!(
                 "token endpoint error: {err} {desc}"
-            )));
+            ))));
         }
         let access_token = str_field(&v, "access_token")
             .ok_or_else(|| McpError::Protocol("token response has no access_token".into()))?;
@@ -6195,14 +6205,14 @@ pub mod oauth {
             .get(url)
             .header("Accept", "application/json")
             .call()
-            .map_err(|e| McpError::Io(format!("{url}: {e}")))?;
+            .map_err(|e| McpError::Io(scrub_urls(&format!("{url}: {e}"))))?;
         if resp.status().as_u16() >= 400 {
             return Ok(None);
         }
         let v: Value = resp
             .into_body()
             .read_json()
-            .map_err(|e| McpError::Protocol(format!("{url}: bad JSON: {e}")))?;
+            .map_err(|e| McpError::Protocol(scrub_urls(&format!("{url}: bad JSON: {e}"))))?;
         Ok(Some(v))
     }
 
@@ -6495,6 +6505,57 @@ pub mod oauth {
             let store_a = TokenStore::new(&broker, "a-b");
             let store_b = TokenStore::new(&broker, "a_b");
             assert_ne!(store_a.prefix, store_b.prefix);
+        }
+
+        fn serve_once(response: String) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+                let _ = stream.flush();
+            });
+            (format!("http://{addr}/sse/secret-token"), handle)
+        }
+
+        #[test]
+        fn oauth_discovery_errors_scrub_path_tokens() {
+            let body = "bad";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, handle) = serve_once(response);
+            let err = get_json_opt(&url).expect_err("bad JSON must error");
+            let text = err.to_string();
+            assert!(!text.contains("secret-token"), "path token leaked: {text}");
+            assert!(text.contains("<redacted>"), "expected redaction: {text}");
+            handle.join().expect("server thread");
+
+            let err = discover_resource("not-a-url/secret-token").unwrap_err();
+            assert!(!err.to_string().contains("secret-token"));
+            let err = discover_auth_server("not-a-url/secret-token").unwrap_err();
+            assert!(!err.to_string().contains("secret-token"));
+        }
+
+        #[test]
+        fn oauth_token_errors_scrub_path_tokens() {
+            let body = r#"{"error":"invalid_grant","error_description":"see https://auth.example.com/token/secret-token"}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, handle) = serve_once(response);
+            let err = token_request(&url, &[("grant_type", "authorization_code")])
+                .expect_err("400 must error");
+            let text = err.to_string();
+            assert!(!text.contains("secret-token"), "path token leaked: {text}");
+            assert!(text.contains("<redacted>"), "expected redaction: {text}");
+            handle.join().expect("server thread");
         }
     }
 }

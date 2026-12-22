@@ -85,7 +85,7 @@ Per-slide title, text shapes, and speaker notes.
 | `DOC_PACK_MISSING_DEP` | A document library is not installed; cause names the pip package |
 | `DOC_PACK_NO_DATA_DIR` | `PANTHEON_PLUGIN_WORK` (and fallback `PANTHEON_DATA_DIR`) unset - the runner refuses rather than writing unconfined |
 | `DOC_PACK_BAD_ARGS` | Malformed tool arguments |
-| `DOC_PACK_BAD_PATH` | Path is not absolute |
+| `DOC_PACK_BAD_PATH` | Path is not absolute or is outside the plugin work directory |
 | `DOC_PACK_IO` | File not found / unreadable |
 | `DOC_PACK_UNKNOWN_TOOL` | Unknown tool name |
 | `DOC_PACK_INTERNAL` | Unexpected failure (bug - please report) |

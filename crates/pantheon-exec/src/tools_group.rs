@@ -199,31 +199,124 @@ fn gitfile_target(repo: &std::path::Path) -> Option<std::path::PathBuf> {
     })
 }
 
-fn canonicalize_confined(
-    label: &str,
-    path: &std::path::Path,
-    root: &std::path::Path,
-) -> std::io::Result<std::path::PathBuf> {
-    let canon = std::fs::canonicalize(path)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{label} {}: {e}", path.display())))?;
-    if canon == root || canon.starts_with(root) {
-        Ok(canon)
+fn path_within(parent: &std::path::Path, child: &std::path::Path) -> bool {
+    child == parent || child.starts_with(parent)
+}
+
+fn resolve_git_path(base: &std::path::Path, raw: &str) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        p
     } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "{label} {} is outside workspace {}",
-                canon.display(),
-                root.display()
-            ),
-        ))
+        base.join(p)
     }
 }
 
-/// Validate that `repo` and the repository it resolves to (toplevel, gitdir,
-/// common dir) all live inside `workspace_root`, rejecting outside `.git`
-/// gitfile targets and `core.worktree` escapes. Returns the canonical
-/// toplevel.
+/// Read `core.worktree` from a gitdir's own config files. Relative values are
+/// resolved against the gitdir, matching git's interpretation.
+fn gitdir_core_worktree(gitdir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut value = None;
+    for name in ["config", "config.worktree"] {
+        let Ok(text) = std::fs::read_to_string(gitdir.join(name)) else {
+            continue;
+        };
+        let mut in_core = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_core = line.eq_ignore_ascii_case("[core]");
+                continue;
+            }
+            if !in_core {
+                continue;
+            }
+            let Some((key, raw)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("worktree") {
+                let raw = raw.trim().trim_matches('"');
+                if !raw.is_empty() {
+                    value = Some(resolve_git_path(gitdir, raw));
+                }
+            }
+        }
+    }
+    value
+}
+
+/// A linked worktree's `.git` gitfile points at the main repository's
+/// `worktrees/<name>` gitdir, which lives outside the linked worktree. Accept
+/// that gitdir only when it points back at this worktree and its `commondir`
+/// resolves to the common dir git reported.
+fn is_linked_worktree_gitdir(
+    toplevel: &std::path::Path,
+    gitdir: &std::path::Path,
+    common: &std::path::Path,
+) -> bool {
+    let dotgit = toplevel.join(".git");
+    let Some(target) = gitfile_target(toplevel) else {
+        return false;
+    };
+    let Ok(target_canon) = std::fs::canonicalize(&target) else {
+        return false;
+    };
+    if target_canon != gitdir {
+        return false;
+    }
+    let Ok(back_raw) = std::fs::read_to_string(gitdir.join("gitdir")) else {
+        return false;
+    };
+    let back = resolve_git_path(gitdir, &back_raw);
+    let (Ok(back_canon), Ok(dotgit_canon)) =
+        (std::fs::canonicalize(&back), std::fs::canonicalize(&dotgit))
+    else {
+        return false;
+    };
+    if back_canon != dotgit_canon {
+        return false;
+    }
+    let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) else {
+        return false;
+    };
+    let common_path = resolve_git_path(gitdir, &common_raw);
+    let Ok(common_canon) = std::fs::canonicalize(&common_path) else {
+        return false;
+    };
+    common_canon == common && common.is_dir()
+}
+
+/// A submodule's gitdir lives under the parent repository's `.git/modules`
+/// and records `core.worktree` pointing back at the submodule checkout. Accept
+/// it only when that worktree resolves to this repository's toplevel.
+fn is_submodule_gitdir(
+    toplevel: &std::path::Path,
+    gitdir: &std::path::Path,
+    common: &std::path::Path,
+) -> bool {
+    if gitdir != common {
+        return false;
+    }
+    let Some(target) = gitfile_target(toplevel) else {
+        return false;
+    };
+    let Ok(target_canon) = std::fs::canonicalize(&target) else {
+        return false;
+    };
+    if target_canon != gitdir {
+        return false;
+    }
+    let Some(worktree) = gitdir_core_worktree(gitdir) else {
+        return false;
+    };
+    std::fs::canonicalize(worktree).is_ok_and(|cw| cw == toplevel)
+}
+
+/// Validate that `repo` resolves to a git repository whose working tree is
+/// confined to `workspace_root`. The toplevel may be the workspace, inside it,
+/// or an ancestor containing it (a subdirectory session); the gitdir/common
+/// dir may live outside only for a validated linked-worktree or submodule
+/// gitdir. Outside `.git` gitfile targets and `core.worktree` escapes are
+/// rejected. Returns the canonical toplevel.
 fn discover_git_confined(
     repo: &std::path::Path,
     workspace_root: &std::path::Path,
@@ -236,7 +329,9 @@ fn discover_git_confined(
     })?;
     let repo_canon = std::fs::canonicalize(repo)
         .map_err(|e| std::io::Error::new(e.kind(), format!("repo dir {}: {e}", repo.display())))?;
-    if repo_canon != root && !repo_canon.starts_with(&root) {
+    let repo_inside = path_within(&root, &repo_canon);
+    let repo_ancestor = path_within(&repo_canon, &root);
+    if !repo_inside && !repo_ancestor {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
@@ -245,9 +340,6 @@ fn discover_git_confined(
                 workspace_root.display()
             ),
         ));
-    }
-    if let Some(target) = gitfile_target(&repo_canon) {
-        canonicalize_confined("gitfile target", &target, &root)?;
     }
     let out = host_git(
         &repo_canon,
@@ -276,17 +368,87 @@ fn discover_git_confined(
             "git rev-parse did not report toplevel, gitdir and common dir",
         ));
     };
-    let resolve = |raw: &str| {
-        let p = std::path::PathBuf::from(raw.trim());
-        if p.is_absolute() {
-            p
-        } else {
-            repo_canon.join(p)
+    let resolve = |raw: &str| resolve_git_path(&repo_canon, raw);
+    let toplevel = std::fs::canonicalize(resolve(toplevel)).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("git toplevel {}: {e}", toplevel.trim()))
+    })?;
+    let gitdir = std::fs::canonicalize(resolve(gitdir))
+        .map_err(|e| std::io::Error::new(e.kind(), format!("git dir {}: {e}", gitdir.trim())))?;
+    let common = std::fs::canonicalize(resolve(common)).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("git common dir {}: {e}", common.trim()))
+    })?;
+    if !path_within(&toplevel, &repo_canon) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "repository {} is not inside git toplevel {}",
+                repo_canon.display(),
+                toplevel.display()
+            ),
+        ));
+    }
+    if !path_within(&root, &toplevel) && !path_within(&toplevel, &root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "git toplevel {} is outside workspace {}",
+                toplevel.display(),
+                root.display()
+            ),
+        ));
+    }
+    if !repo_inside && toplevel != repo_canon {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "repository {} is not the git toplevel {}",
+                repo_canon.display(),
+                toplevel.display()
+            ),
+        ));
+    }
+    let gitdir_inside = path_within(&root, &gitdir);
+    let common_inside = path_within(&root, &common);
+    if !gitdir_inside || !common_inside {
+        let repo_gitfile_outside = gitfile_target(&repo_canon)
+            .and_then(|t| std::fs::canonicalize(t).ok())
+            .is_some_and(|t| !path_within(&root, &t));
+        let subdir_repo = !repo_gitfile_outside
+            && path_within(&toplevel, &root)
+            && path_within(&toplevel, &gitdir)
+            && path_within(&toplevel, &common);
+        let linked = is_linked_worktree_gitdir(&toplevel, &gitdir, &common);
+        let submodule = is_submodule_gitdir(&toplevel, &gitdir, &common);
+        if !subdir_repo && !linked && !submodule {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "git dir {} or common dir {} is outside workspace {} and is not a linked-worktree or submodule gitdir",
+                    gitdir.display(),
+                    common.display(),
+                    root.display()
+                ),
+            ));
         }
-    };
-    let toplevel = canonicalize_confined("git toplevel", &resolve(toplevel), &root)?;
-    canonicalize_confined("git dir", &resolve(gitdir), &root)?;
-    canonicalize_confined("git common dir", &resolve(common), &root)?;
+    }
+    if let Some(worktree) = gitdir_core_worktree(&gitdir) {
+        let worktree = std::fs::canonicalize(&worktree).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("core.worktree {}: {e}", worktree.display()),
+            )
+        })?;
+        if !path_within(&root, &worktree) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "core.worktree {} is outside workspace {}",
+                    worktree.display(),
+                    root.display()
+                ),
+            ));
+        }
+    }
     Ok(toplevel)
 }
 
@@ -3419,6 +3581,10 @@ pub mod gitundo {
         state_dir: PathBuf,
         repo_dir: PathBuf,
         workspace_root: Option<PathBuf>,
+        /// Workspace path relative to `repo_dir` when the workspace is a
+        /// subdirectory of the repository. Snapshots and restores are scoped
+        /// to this pathspec so files outside the workspace are never touched.
+        scope: Option<String>,
     }
 
     fn err(code: &str, cause: String, remediation: &str) -> PantheonError {
@@ -3439,25 +3605,57 @@ pub mod gitundo {
                 state_dir: dir,
                 repo_dir,
                 workspace_root: None,
+                scope: None,
             })
         }
 
-        /// Like [`Self::new`], but every host git call validates that the
-        /// repository and its gitdir/common dir stay inside `workspace_root`.
+        /// Like [`Self::new`], but every host git call validates the
+        /// repository and its gitdir/common dir against `workspace_root`.
+        /// Linked-worktree and submodule gitdirs outside the workspace are
+        /// accepted only when they point back at this checkout; a subdirectory
+        /// workspace is scoped to its own pathspec inside the repository.
         pub fn new_confined(
             state_dir: PathBuf,
             repo_dir: PathBuf,
             workspace_root: PathBuf,
         ) -> Result<Self, PantheonError> {
-            super::discover_git_confined(&repo_dir, &workspace_root).map_err(|e| {
+            let toplevel =
+                super::discover_git_confined(&repo_dir, &workspace_root).map_err(|e| {
+                    err(
+                        "UNDO_CONFINE",
+                        format!("repository confinement check failed: {e}"),
+                        "use a git repository inside the workspace",
+                    )
+                })?;
+            let root_canon = std::fs::canonicalize(&workspace_root).map_err(|e| {
                 err(
                     "UNDO_CONFINE",
-                    format!("repository confinement check failed: {e}"),
-                    "use a git repository inside the workspace",
+                    format!("workspace root {}: {e}", workspace_root.display()),
+                    "check the workspace path",
                 )
             })?;
-            let mut undo = Self::new(state_dir, repo_dir)?;
+            let scope = if root_canon != toplevel && root_canon.starts_with(&toplevel) {
+                root_canon
+                    .strip_prefix(&toplevel)
+                    .ok()
+                    .map(|rel| {
+                        rel.components()
+                            .filter_map(|c| match c {
+                                std::path::Component::Normal(s) => {
+                                    Some(s.to_string_lossy().to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let mut undo = Self::new(state_dir, toplevel)?;
             undo.workspace_root = Some(workspace_root);
+            undo.scope = scope;
             Ok(undo)
         }
 
@@ -3481,18 +3679,35 @@ pub mod gitundo {
             // Capture the current tree (tracked + untracked) into the index,
             // make a side commit, point the undo ref at it, then restore the
             // index so the working tree looks exactly as it did before.
-            let _ = self.git_raw("add", &["-A", "--", "."]);
-            let commit = self.git_raw(
-                "commit",
-                &[
+            let scope = self.scope.as_deref();
+            let add_args: Vec<&str> = match scope {
+                Some(s) => vec!["-A", "--", s],
+                None => vec!["-A", "--", "."],
+            };
+            let _ = self.git_raw("add", &add_args);
+            let message = format!("pantheon undo {label}");
+            let commit_args: Vec<&str> = match scope {
+                Some(s) => vec![
+                    "--only",
                     "--allow-empty",
                     "--no-verify",
                     "--no-gpg-sign",
                     "-m",
-                    &format!("pantheon undo {label}"),
+                    &message,
+                    "--quiet",
+                    "--",
+                    s,
+                ],
+                None => vec![
+                    "--allow-empty",
+                    "--no-verify",
+                    "--no-gpg-sign",
+                    "-m",
+                    &message,
                     "--quiet",
                 ],
-            );
+            };
+            let commit = self.git_raw("commit", &commit_args);
             if !commit.success {
                 return Err(err(
                     "UNDO_COMMIT",
@@ -3502,8 +3717,15 @@ pub mod gitundo {
             }
             let snap_sha = self.git("rev-parse", &["HEAD"])?;
             let _ = self.git_raw("update-ref", &[ref_name.as_str(), &snap_sha]);
-            // Undo the side commit without touching the working tree.
-            let _ = self.git_raw("reset", &["--mixed", head_sha.as_str()]);
+            // Undo the side commit without touching the working tree. A
+            // scoped snapshot must also leave staged changes outside the
+            // workspace untouched in the index.
+            if let Some(s) = scope {
+                let _ = self.git_raw("reset", &["--soft", head_sha.as_str()]);
+                let _ = self.git_raw("reset", &["--mixed", head_sha.as_str(), "--", s]);
+            } else {
+                let _ = self.git_raw("reset", &["--mixed", head_sha.as_str()]);
+            }
 
             // Store the patch that moves the working tree from its current
             // state back to the snapshot state: a forward diff from the base
@@ -3516,16 +3738,17 @@ pub mod gitundo {
             // would never work.
             let patch_name = format!("{id}.patch");
             let patch_path = self.state_dir.join(&patch_name);
-            let diff = self.git_bytes(
-                "diff",
-                &[
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    head_sha.as_str(),
-                    snap_sha.as_str(),
-                    "--",
-                ],
-            )?;
+            let mut diff_args = vec![
+                "--no-ext-diff",
+                "--no-textconv",
+                head_sha.as_str(),
+                snap_sha.as_str(),
+                "--",
+            ];
+            if let Some(s) = scope {
+                diff_args.push(s);
+            }
+            let diff = self.git_bytes("diff", &diff_args)?;
             std::fs::write(&patch_path, &diff).map_err(|e| {
                 err(
                     "UNDO_WRITE",
@@ -3534,17 +3757,18 @@ pub mod gitundo {
                 )
             })?;
             let patch_hash = crate::sandbox_group::safewrite::fnv1a_hex(&diff);
-            let changed = self.git(
-                "diff",
-                &[
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-only",
-                    head_sha.as_str(),
-                    snap_sha.as_str(),
-                    "--",
-                ],
-            )?;
+            let mut changed_args = vec![
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                head_sha.as_str(),
+                snap_sha.as_str(),
+                "--",
+            ];
+            if let Some(s) = scope {
+                changed_args.push(s);
+            }
+            let changed = self.git("diff", &changed_args)?;
             let changed_files: Vec<String> = changed
                 .lines()
                 .map(|l| l.to_string())
@@ -3966,7 +4190,7 @@ pub mod gitundo {
         }
 
         #[test]
-        fn repo_root_confined_allows_inside_worktree_and_submodule_gitdirs_only() {
+        fn repo_root_confined_allows_linked_worktree_submodule_and_subdir() {
             let _guard = crate::sandbox::test_env_guard();
             let tmp = tempfile::tempdir().unwrap();
             let workspace = tmp.path().join("workspace");
@@ -4002,9 +4226,17 @@ pub mod gitundo {
                 std::fs::canonicalize(&linked).ok(),
                 "linked worktree gitdir/common dir inside the workspace root is allowed"
             );
-            assert!(
-                repo_root_confined(&linked, &linked).is_none(),
-                "a linked worktree whose gitdir lives outside its own workspace is rejected"
+            assert_eq!(
+                repo_root_confined(&linked, &linked).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&linked).ok(),
+                "linked worktree session rooted at the worktree allows the main repo gitdir/common dir"
+            );
+            let nested = main.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            assert_eq!(
+                repo_root_confined(&nested, &nested).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&main).ok(),
+                "subdirectory session resolves to the containing repo toplevel"
             );
 
             let parent = workspace.join("parent");
@@ -4041,7 +4273,13 @@ pub mod gitundo {
             );
             assert!(
                 repo_root_confined(&sub, &sub).is_none(),
-                "submodule gitdir outside the submodule workspace is rejected"
+                "an outside gitfile target without a matching core.worktree is rejected"
+            );
+            git(&sub, &["config", "core.worktree", sub.to_str().unwrap()]);
+            assert_eq!(
+                repo_root_confined(&sub, &sub).and_then(|p| std::fs::canonicalize(p).ok()),
+                std::fs::canonicalize(&sub).ok(),
+                "submodule session rooted at the submodule allows the parent repo gitdir"
             );
         }
     }
@@ -4164,24 +4402,13 @@ pub mod worktree {
                     let main =
                         main_worktree_with(&repo, Some(root)).unwrap_or_else(|| repo.clone());
                     let main_canon = std::fs::canonicalize(&main).unwrap_or(main);
-                    let root_canon = std::fs::canonicalize(root).map_err(|e| {
+                    std::fs::canonicalize(root).map_err(|e| {
                         err(
                             "WORKTREE_ROOT",
                             format!("workspace root {}: {e}", root.display()),
                             "check the workspace path",
                         )
                     })?;
-                    if main_canon != root_canon && !main_canon.starts_with(&root_canon) {
-                        return Err(err(
-                            "WORKTREE_ESCAPE",
-                            format!(
-                                "repository main worktree {} is outside workspace {}",
-                                main_canon.display(),
-                                root.display()
-                            ),
-                            "use a repository inside the workspace",
-                        ));
-                    }
                     main_canon
                 }
                 None => main_worktree(&repo).unwrap_or_else(|| repo.clone()),
@@ -4206,8 +4433,9 @@ pub mod worktree {
                 let parent = canonical.parent().unwrap_or(&canonical);
                 root = parent.join(".pantheon-worktrees").join(&namespace);
             }
+            let repo_canon = std::fs::canonicalize(&repo).unwrap_or(repo);
             Ok(Self {
-                repo: canonical,
+                repo: repo_canon,
                 root,
                 workspace_root,
             })
