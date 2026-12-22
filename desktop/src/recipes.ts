@@ -87,7 +87,7 @@ export function mountRecipes(root: HTMLElement, host: RecipesHost): void {
         editing = null; await reload(recipe.name); message = 'Saved.'; draw();
       } else if (action === 'recipe-delete' && selected) {
         await host.call('recipes_delete', { projectId: host.projectId, scope: selected.scope ?? 'project', name: selected.name });
-        selected = null; message = 'Deleted.'; await reload(); message = 'Deleted.'; draw();
+        selected = null; await reload(); message = 'Deleted.'; draw();
       } else if (action === 'recipe-run' && plan && !busy) {
         busy = true; draw();
         const messages = plan.messages;

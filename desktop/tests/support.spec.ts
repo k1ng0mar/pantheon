@@ -123,7 +123,7 @@ test('Settings shows an About section with the version and GitHub links', async 
   await settings.getByRole('tab', { name: 'About & updates', exact: true }).click();
   const about = settings.locator('.settings-about');
   await expect(about).toBeVisible();
-  await expect(about.locator('.settings-about-version')).toHaveText('Version Preview');
+  await expect(about.locator('.settings-about-version')).toHaveText('Version Preview · Pantheon desktop');
   const urls = await about.locator('[data-action="open-url"]').evaluateAll(nodes => nodes.map(node => (node as HTMLElement).dataset.url));
   expect(urls).toEqual(expect.arrayContaining([
     'https://github.com/k1ng0mar/pantheon',

@@ -50,6 +50,10 @@ test('custom CSS cannot load anything or escape its style element', () => {
   assert.doesNotMatch(css, /evil\.test|@import|<\/style|expression\(/i);
   assert.match(css, /url\(data:image\/png;base64,AAAA\)/);
   assert.match(normalize({ type: 'custom', html: '<p>x</p>', css: '.x{background:url(/local.png)}' }).css, /background:none/);
+  // Escaped spellings are the same tokens to the browser, so they must be the same to the scrubber.
+  for (const escaped of ['.x{background:u\\72l(https://evil.test/e.png)}', '.x{background:\\75 rl(https://evil.test/e.png)}', '@\\69 mport url(https://evil.test/x.css);']) {
+    assert.doesNotMatch(scrubCss(escaped), /evil\.test/i, escaped);
+  }
 });
 
 test('custom state keeps only simple keys and text values', () => {

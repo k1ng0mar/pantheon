@@ -3,7 +3,9 @@ import { resolve } from 'node:path';
 import { root, version, releaseTag, json, cargoLockVersion } from './common.mjs';
 
 const next = version(process.argv[2]);
-for (const path of ['package.json', 'package-lock.json', 'src-tauri/tauri.conf.json', 'mobile/package.json', 'mobile/app.json', 'mobile/package-lock.json']) {
+// Every manifest that carries the release version, including the npx installer (`npx pantheon
+// --version` reads it) and the mobile app's lockfile.
+for (const path of ['package.json', 'package-lock.json', 'src-tauri/tauri.conf.json', 'mobile/package.json', 'mobile/app.json', 'mobile/package-lock.json', 'packages/npx/package.json']) {
   const absolute = resolve(root, path);
   const value = await json(absolute);
   if (path.endsWith('app.json')) value.expo.version = next;

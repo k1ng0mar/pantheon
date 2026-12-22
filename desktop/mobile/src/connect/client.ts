@@ -360,7 +360,7 @@ async function listModels(deviceId: string, provider: string, force = false): Pr
 
 /** Starts a task on the host (repo OR projectId) and watches it. */
 async function startTask(deviceId: string, params: StartParams): Promise<string> {
-  if (!params.repo === !params.projectId) throw new Error('Choose a repository or a project.');
+  if (Boolean(params.repo) === Boolean(params.projectId)) throw new Error('Choose a repository or a project.');
   const { sessionId } = await call<{ sessionId: string }>(deviceId, 'task.start', params, START_TIMEOUT_MS);
   watch(deviceId, [sessionId]);
   patch(s => ({ live: { ...s.live, [taskKey(deviceId, sessionId)]: { ...idleLive(), status: 'running', activity: 'Starting' } } }));
