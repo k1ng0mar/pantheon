@@ -10,7 +10,7 @@ fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<O
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
+    let mut child = crate::sandbox::terminal::spawn_with_retry(&mut cmd)?;
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
@@ -2186,18 +2186,16 @@ pub mod lsp {
                     cmd
                 }
             };
-            let mut child = cmd
-                .stdin(Stdio::piped())
+            cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
-                    err(
-                        "LSP_SPAWN",
-                        format!("spawn {program}: {e}"),
-                        "the language server binary is missing or not on PATH",
-                    )
-                })?;
+                .stderr(Stdio::piped());
+            let mut child = crate::sandbox::terminal::spawn_with_retry(&mut cmd).map_err(|e| {
+                err(
+                    "LSP_SPAWN",
+                    format!("spawn {program}: {e}"),
+                    "the language server binary is missing or not on PATH",
+                )
+            })?;
             let stdout = child.stdout.take().ok_or_else(|| {
                 err(
                     "LSP_STDOUT",
