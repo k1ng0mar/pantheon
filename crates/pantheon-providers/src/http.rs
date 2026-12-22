@@ -305,6 +305,35 @@ pub fn install_policies_from_config(cfg: &pantheon_api::config::Config) {
     pantheon_api::config::set_admin_policy(cfg.admin.clone());
 }
 
+/// Link-local and cloud-metadata destinations are never valid provider
+/// endpoints, even when egress policy is Off: a redirect or configured
+/// endpoint must not reach instance credentials.
+fn is_link_local_or_metadata_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        h.as_str(),
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "169.254.169.254"
+            | "fd00:ec2::254"
+            | "100.100.100.200"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unicast_link_local()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+            }
+        };
+    }
+    false
+}
+
 /// Check whether `host` is permitted by the policy.
 fn egress_allows_host(host: &str) -> bool {
     let policy = egress_policy();
@@ -352,6 +381,12 @@ pub fn validate_url(url: &str) -> Result<(), PantheonError> {
         Some(h) if !h.is_empty() => h,
         _ => return Err(err("PROVIDER_URL", format!("no host in URL: {url}"))),
     };
+    if is_link_local_or_metadata_host(host) {
+        return Err(err(
+            "PROVIDER_URL",
+            format!("{host} is a link-local or metadata address"),
+        ));
+    }
     if !egress_allows_host(host) {
         return Err(err(
             "EGRESS_BLOCKED",

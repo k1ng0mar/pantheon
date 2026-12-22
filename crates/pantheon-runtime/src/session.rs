@@ -3745,7 +3745,7 @@ impl Session {
                     name: "corrupt memory-backend.toml".into(),
                     options: Default::default(),
                 };
-                eprintln!("{}", pantheon_memory::unavailable_message(&sel, &e));
+                log_warn!("{}", pantheon_memory::unavailable_message(&sel, &e));
                 (None, sel.name)
             }
             Ok(memory_selection) => {
@@ -3753,7 +3753,7 @@ impl Session {
                 let memory = match pantheon_memory::open_selected(data_dir) {
                     Ok(mem) => Some(mem),
                     Err(e) => {
-                        eprintln!(
+                        log_warn!(
                             "{}",
                             pantheon_memory::unavailable_message(&memory_selection, &e)
                         );
@@ -11570,11 +11570,16 @@ fn vision_tool_run(
                 }
             })
             .unwrap_or_else(|| format!("PANTHEON_KEY_{}", vision_provider.to_uppercase()));
-        secrets
-            .inject(&provider_env)
-            .ok()
-            .flatten()
-            .or_else(|| secrets.inject("PANTHEON_API_KEY").ok().flatten())
+        let own = secrets.inject(&provider_env).ok().flatten();
+        let same = pantheon_providers::catalog::canonical_provider_id(&vision_provider)
+            == pantheon_providers::catalog::canonical_provider_id(&policy.default.provider);
+        own.or_else(|| {
+            if same {
+                secrets.inject("PANTHEON_API_KEY").ok().flatten()
+            } else {
+                None
+            }
+        })
     };
     let timeout_secs = policy
         .auxiliary(&AuxiliaryKind::Vision)

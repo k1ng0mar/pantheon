@@ -334,6 +334,7 @@ pub fn build_sandboxed(
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
                 }
+                push_hidden_masks_under_writable(&mut cmd, profile);
 
                 if profile.drop_capabilities {
                     cmd.arg("--unshare-user");
@@ -394,6 +395,7 @@ pub fn build_sandboxed(
                 for writable in &profile.writable_paths {
                     cmd.arg("--bind").arg(writable).arg(writable);
                 }
+                push_hidden_masks_under_writable(&mut cmd, profile);
                 // Seccomp goes inside the sandbox: bwrap loads the BPF program from
                 // an fd and applies it to the payload after its own setup. Installing
                 // the filter in the wrapper's pre_exec denies the mount/pivot_root/
@@ -846,6 +848,39 @@ fn push_hidden_masks(cmd: &mut Command, profile: &SandboxProfile, cwd: &str, pro
                     }
                 }
             }
+        }
+    }
+}
+
+/// A writable bind re-exposes its whole subtree, including masks that were
+/// placed inside it before the bind (e.g. the workspace's `.git/config` and
+/// `.git/hooks`). Re-apply the hidden-path masks that fall inside any
+/// writable path after those binds, so write protection wins for secrets,
+/// git config and hooks while plugin work dirs inside the data dir stay
+/// writable.
+fn push_hidden_masks_under_writable(cmd: &mut Command, profile: &SandboxProfile) {
+    let writable: Vec<std::path::PathBuf> = profile
+        .writable_paths
+        .iter()
+        .filter_map(|w| std::fs::canonicalize(w).ok())
+        .collect();
+    if writable.is_empty() {
+        return;
+    }
+    for hidden in &profile.hidden_paths {
+        let Ok(real) = std::fs::canonicalize(hidden) else {
+            continue;
+        };
+        if real == std::path::Path::new("/") {
+            continue;
+        }
+        if !writable.iter().any(|w| real.starts_with(w)) {
+            continue;
+        }
+        if real.is_dir() {
+            cmd.arg("--tmpfs").arg(&real);
+        } else {
+            cmd.arg("--ro-bind").arg("/dev/null").arg(&real);
         }
     }
 }

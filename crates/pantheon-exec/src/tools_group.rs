@@ -53,26 +53,92 @@ fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<O
     })
 }
 
-/// Build a host `git` command that cannot execute repo-controlled hooks,
-/// fsmonitor, pager or ssh commands. The model can write `.git/config` and
-/// `.git/hooks` inside the workspace, and these tools run outside the shell
-/// sandbox, so every host git call pins these settings on the command line.
-fn host_git(repo: &std::path::Path, args: &[&str]) -> std::io::Result<Output> {
+/// Filter drivers configured in the repository (or inherited config), so
+/// host git can neutralize every one of them before touching the worktree.
+/// A repo-controlled `.gitattributes` can select any driver by name; the
+/// driver itself lives in `.git/config`, so enumerating the config and
+/// overriding each driver's clean/smudge/process commands is what stops a
+/// planted filter from executing outside the sandbox.
+fn configured_filter_drivers(repo: &std::path::Path) -> std::io::Result<Vec<String>> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.sshCommand=false",
-            "-c",
-            "core.pager=cat",
-        ])
-        .args(args)
+        .args(["config", "--name-only", "--get-regexp", "^filter\\."])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1");
+    let out = output_with_timeout(cmd, Duration::from_secs(5))?;
+    if !out.status.success() {
+        if out.status.code() == Some(1) && out.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(std::io::Error::other(format!(
+            "git config: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let mut drivers: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(rest) = line
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("filter."))
+            .map(|_| &line[7..])
+        else {
+            continue;
+        };
+        let Some((driver, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if !driver.is_empty() && !drivers.iter().any(|d| d == driver) {
+            drivers.push(driver.to_string());
+        }
+    }
+    Ok(drivers)
+}
+
+/// Build a host `git` command that cannot execute repo-controlled hooks,
+/// fsmonitor, pager, ssh, credential helpers, filters or gpg. The model can
+/// write `.git/config` and `.git/hooks` inside the workspace, and these tools
+/// run outside the shell sandbox, so every host git call pins these settings
+/// on the command line.
+fn host_git(repo: &std::path::Path, args: &[&str]) -> std::io::Result<Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+        "-c",
+        "gpg.program=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    for driver in configured_filter_drivers(repo)? {
+        cmd.arg("-c")
+            .arg(format!("filter.{driver}.clean="))
+            .arg("-c")
+            .arg(format!("filter.{driver}.smudge="))
+            .arg("-c")
+            .arg(format!("filter.{driver}.process="))
+            .arg("-c")
+            .arg(format!("filter.{driver}.required=false"));
+    }
+    cmd.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_ASKPASS", "false")
+        .env("SSH_ASKPASS", "false");
     output_with_timeout(cmd, HOST_GIT_TIMEOUT)
 }
 
@@ -2077,7 +2143,10 @@ pub mod lsp {
                 // the didOpen/initialize payload.
                 Vec::new(),
             )),
-            "python" => Some(("python3".into(), vec!["-m".into(), "pylsp".into()])),
+            "python" => Some((
+                "python3".into(),
+                vec!["-P".into(), "-m".into(), "pylsp".into()],
+            )),
             "typescript" | "javascript" => {
                 Some(("typescript-language-server".into(), vec!["--stdio".into()]))
             }
@@ -3231,6 +3300,8 @@ pub mod gitundo {
                 "commit",
                 &[
                     "--allow-empty",
+                    "--no-verify",
+                    "--no-gpg-sign",
                     "-m",
                     &format!("pantheon undo {label}"),
                     "--quiet",
@@ -3259,7 +3330,16 @@ pub mod gitundo {
             // would never work.
             let patch_name = format!("{id}.patch");
             let patch_path = self.state_dir.join(&patch_name);
-            let diff = self.git_bytes("diff", &[head_sha.as_str(), snap_sha.as_str(), "--"])?;
+            let diff = self.git_bytes(
+                "diff",
+                &[
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    head_sha.as_str(),
+                    snap_sha.as_str(),
+                    "--",
+                ],
+            )?;
             std::fs::write(&patch_path, &diff).map_err(|e| {
                 err(
                     "UNDO_WRITE",
@@ -3270,7 +3350,14 @@ pub mod gitundo {
             let patch_hash = crate::sandbox_group::safewrite::fnv1a_hex(&diff);
             let changed = self.git(
                 "diff",
-                &["--name-only", head_sha.as_str(), snap_sha.as_str(), "--"],
+                &[
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    head_sha.as_str(),
+                    snap_sha.as_str(),
+                    "--",
+                ],
             )?;
             let changed_files: Vec<String> = changed
                 .lines()
@@ -3547,6 +3634,7 @@ pub mod gitundo {
 
         #[test]
         fn restore_reapplies_the_snapshot_patch() {
+            let _guard = crate::sandbox::test_env_guard();
             let tmp = tempfile::tempdir().unwrap();
             let (repo, undo) = dirty_repo(tmp.path());
             let point = undo.snapshot("before batch").unwrap();
@@ -3562,6 +3650,7 @@ pub mod gitundo {
 
         #[test]
         fn restore_refuses_a_diverged_tree_and_keeps_hand_edits() {
+            let _guard = crate::sandbox::test_env_guard();
             let tmp = tempfile::tempdir().unwrap();
             let (repo, undo) = dirty_repo(tmp.path());
             let point = undo.snapshot("before batch").unwrap();
@@ -3578,6 +3667,51 @@ pub mod gitundo {
             assert_eq!(
                 std::fs::read(repo.join("hand.txt")).unwrap(),
                 b"hand added\n"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn host_git_neutralizes_repo_filters_hooks_and_gpg() {
+            use std::os::unix::fs::PermissionsExt;
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(&repo, &["config", "user.name", "test"]);
+            git(&repo, &["config", "user.email", "test@example.com"]);
+            std::fs::write(repo.join("a.txt"), b"base\n").unwrap();
+            git(&repo, &["add", "a.txt"]);
+            git(&repo, &["commit", "-qm", "base"]);
+
+            let sentinel = tmp.path().join("ran");
+            let script = format!("sh -c 'touch {}; cat'", sentinel.display());
+            git(&repo, &["config", "filter.evil.clean", &script]);
+            git(&repo, &["config", "filter.evil.smudge", &script]);
+            git(&repo, &["config", "filter.evil.required", "true"]);
+            git(&repo, &["config", "commit.gpgsign", "true"]);
+            std::fs::write(repo.join(".gitattributes"), b"* filter=evil\n").unwrap();
+            let hook = repo.join(".git/hooks/pre-commit");
+            std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", sentinel.display())).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(repo.join("a.txt"), b"changed\n").unwrap();
+
+            let add = host_git(&repo, &["add", "-A"]).unwrap();
+            assert!(
+                add.status.success(),
+                "host git add: {}",
+                String::from_utf8_lossy(&add.stderr)
+            );
+            let commit = host_git(&repo, &["commit", "-qm", "snap"]).unwrap();
+            assert!(
+                commit.status.success(),
+                "host git commit: {}",
+                String::from_utf8_lossy(&commit.stderr)
+            );
+            assert!(
+                !sentinel.exists(),
+                "repo clean filter or hook executed outside the sandbox"
             );
         }
     }
@@ -4075,6 +4209,7 @@ locked reason
 
         #[test]
         fn create_list_remove_round_trip() {
+            let _guard = crate::sandbox::test_env_guard();
             let tmp = tempfile::tempdir().expect("tempdir");
             let repo = tmp.path().join("repo");
             std::fs::create_dir_all(&repo).expect("mkdir");

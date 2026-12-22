@@ -1834,7 +1834,7 @@ pub mod http {
                 method: method.to_string(),
             }
         } else {
-            McpError::Framing(format!("bad json response: {e}"))
+            McpError::Framing(format!("bad json response: {}", scrub_urls(&e.to_string())))
         }
     }
 
@@ -1984,7 +1984,10 @@ pub mod http {
                                 return Err(McpError::Closed);
                             }
                             Ok(StreamMsg::Error(e)) => {
-                                return Err(McpError::Framing(format!("sse stream: {e}")));
+                                return Err(McpError::Framing(format!(
+                                    "sse stream: {}",
+                                    scrub_urls(&e)
+                                )));
                             }
                             Err(RecvTimeoutError::Timeout) => {
                                 return Err(McpError::Timeout {
@@ -1995,10 +1998,10 @@ pub mod http {
                         }
                     };
                     let post_url = resolve_endpoint(url, &endpoint).ok_or_else(|| {
-                        McpError::Framing(format!(
+                        McpError::Framing(scrub_urls(&format!(
                             "sse endpoint {endpoint:?} is not same-origin with {url:?}; \
                              refusing to send auth headers there"
-                        ))
+                        )))
                     })?;
                     (post_url, Some(rx))
                 }
@@ -2241,7 +2244,7 @@ pub mod http {
                     }
                     Ok(StreamMsg::Error(e)) => {
                         self.dead = true;
-                        return Err(McpError::Framing(format!("sse stream: {e}")));
+                        return Err(McpError::Framing(format!("sse stream: {}", scrub_urls(&e))));
                     }
                     Ok(StreamMsg::Endpoint(_)) => continue,
                     Ok(StreamMsg::Message(v)) => match classify(&v) {
@@ -2513,7 +2516,7 @@ pub mod http {
                 method: method.to_string(),
             }
         } else {
-            McpError::Framing(format!("sse stream: {e}"))
+            McpError::Framing(format!("sse stream: {}", scrub_urls(e)))
         }
     }
 

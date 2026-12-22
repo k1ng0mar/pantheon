@@ -691,11 +691,16 @@ impl VideoClient {
                 }
             })
             .unwrap_or_else(|| format!("PANTHEON_KEY_{}", target.provider.to_uppercase()));
-        let api_key = secrets
-            .inject(&provider_env)
-            .ok()
-            .flatten()
-            .or_else(|| secrets.inject("PANTHEON_API_KEY").ok().flatten());
+        let own = secrets.inject(&provider_env).ok().flatten();
+        let same = catalog::canonical_provider_id(&target.provider)
+            == catalog::canonical_provider_id(&policy.default.provider);
+        let api_key = own.or_else(|| {
+            if same {
+                secrets.inject("PANTHEON_API_KEY").ok().flatten()
+            } else {
+                None
+            }
+        });
         Self::new(target, api_key).with_policy_and_secrets(policy, secrets)
     }
 

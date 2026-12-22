@@ -470,17 +470,21 @@ fn confine_source(
 ) -> Result<PathBuf, pantheon_api::error::PantheonError> {
     let path = Path::new(value);
     let Some(root) = workspace_root else {
+        crate::tools::refuse_authority(Some(data_dir), path)?;
         return Ok(path.to_path_buf());
     };
-    if let Ok(p) = pantheon_exec::confine::confine(path, root) {
-        return Ok(p);
-    }
-    pantheon_exec::confine::confine(path, data_dir).map_err(|_| {
-        perr(
-            "IMAGE_BAD_SOURCE",
-            format!("source {value:?} is outside the workspace and data dir"),
-        )
-    })
+    let resolved = if let Ok(p) = pantheon_exec::confine::confine(path, root) {
+        p
+    } else {
+        pantheon_exec::confine::confine(path, data_dir).map_err(|_| {
+            perr(
+                "IMAGE_BAD_SOURCE",
+                format!("source {value:?} is outside the workspace and data dir"),
+            )
+        })?
+    };
+    crate::tools::refuse_authority(Some(data_dir), &resolved)?;
+    Ok(resolved)
 }
 
 /// Base64 bytes we are willing to put in one request body. fal's gateway

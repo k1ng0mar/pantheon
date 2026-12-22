@@ -1315,6 +1315,42 @@ pub mod builtins {
         shell_profile_for(network, backend, profile)
     }
 
+    /// Git metadata paths the shell must not write: the repository config
+    /// (hooks, filters, sshCommand, gpg) and hooks dir, including the real
+    /// gitdir resolved from a linked worktree's `.git` file.
+    fn git_authority_paths(workspace: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let dotgit = workspace.join(".git");
+        if dotgit.is_dir() {
+            out.push(dotgit.join("config"));
+            out.push(dotgit.join("hooks"));
+        } else if dotgit.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&dotgit) {
+                if let Some(rest) = text.trim().strip_prefix("gitdir:") {
+                    let gitdir = PathBuf::from(rest.trim());
+                    let gitdir = if gitdir.is_absolute() {
+                        gitdir
+                    } else {
+                        workspace.join(gitdir)
+                    };
+                    out.push(gitdir.join("config"));
+                    out.push(gitdir.join("hooks"));
+                    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+                        let common = PathBuf::from(common.trim());
+                        let common = if common.is_absolute() {
+                            common
+                        } else {
+                            gitdir.join(common)
+                        };
+                        out.push(common.join("config"));
+                        out.push(common.join("hooks"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Pure form, for tests: the backend and profile are arguments, so
     /// no globals or env reads are involved.
     pub fn shell_profile_for(
@@ -1367,6 +1403,12 @@ pub mod builtins {
         // resolve against session root, not process cwd. read the root here so
         // a worktree move takes effect on the next call.
         let cwd = workspace.path().to_string_lossy().to_string();
+        for path in git_authority_paths(&workspace.path()) {
+            let text = path.to_string_lossy().into_owned();
+            if !profile.hidden_paths.contains(&text) {
+                profile.hidden_paths.push(text);
+            }
+        }
         // docs promise shell writes stay confined to the workspace, but a real
         // bwrap binds the host root read-only and mounts a private /tmp.
         // without this bind every file write fails on a real sandbox host and
@@ -3385,9 +3427,8 @@ pub mod format {
             }
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             let kill_tree = |child: &mut std::process::Child| {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                if let Some(group) = pantheon_exec::process::ProcessGroup::new(child.id() as i32) {
+                    group.terminate(Duration::ZERO);
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -6666,6 +6707,7 @@ pub mod safewrite_tools {
                 root.join(path)
             };
             crate::tools::refuse_authority(data_dir, &resolved)?;
+            crate::tools::refuse_git_metadata(&resolved)?;
         }
         Ok(())
     }

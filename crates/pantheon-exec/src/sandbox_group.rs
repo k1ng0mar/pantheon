@@ -64,10 +64,10 @@ pub mod confine {
             "~/.bash_profile".into(),
             "~/.profile".into(),
             "~/.gitconfig".into(),
-            ".git/hooks/**".into(),
-            "**/.git/hooks/**".into(),
-            ".git/config".into(),
-            "**/.git/config".into(),
+            ".git".into(),
+            ".git/**".into(),
+            "**/.git".into(),
+            "**/.git/**".into(),
             ".cargo/config.toml".into(),
             "**/.cargo/config.toml".into(),
             ".envrc".into(),
@@ -4324,7 +4324,7 @@ pub mod supervisor {
         fn configure_command(
             cmd: &mut Command,
             manifest: &PluginManifest,
-            data_dir: &Path,
+            work_dir: &Path,
             env_allowlist: &[String],
             secrets: Option<&pantheon_secrets::SecretsBroker>,
         ) {
@@ -4352,9 +4352,16 @@ pub mod supervisor {
                 }
             }
             // Pantheon-provided vars MUST come after env_clear() - the clear
-            // wipes everything set before it.
+            // wipes everything set before it. Both point at the plugin's own
+            // work dir, never the whole data dir: under the Direct fallback
+            // the child runs on the host, so a broader path would expose
+            // `.env`, config and ledgers.
             cmd.env("PANTHEON_PLUGIN_NAME", &manifest.name)
-                .env("PANTHEON_DATA_DIR", data_dir.to_string_lossy().to_string());
+                .env(
+                    "PANTHEON_PLUGIN_WORK",
+                    work_dir.to_string_lossy().to_string(),
+                )
+                .env("PANTHEON_DATA_DIR", work_dir.to_string_lossy().to_string());
         }
 
         /// Call one tool. Blocks up to the supervisor timeout. On timeout the

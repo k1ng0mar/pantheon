@@ -1740,24 +1740,13 @@ pub mod skills {
             ));
         }
         // https alone still lets a prompt-injected model point git at a
-        // loopback/LAN/metadata host: require a public host name or address.
-        let host = repo_url
-            .strip_prefix("https://")
-            .and_then(|rest| rest.split(['/', '?', '#']).next())
-            .map(|authority| authority.rsplit('@').next().unwrap_or(authority))
-            .map(|hostport| {
-                if let Some(rest) = hostport.strip_prefix('[') {
-                    rest.split(']').next().unwrap_or("").to_string()
-                } else {
-                    hostport.split(':').next().unwrap_or("").to_string()
-                }
-            })
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if host.is_empty() || !crate::skills_group::skills_scan::host_is_public(&host) {
+        // loopback/LAN/metadata host: reuse the import guard, which rejects
+        // credentials, non-public literals and every DNS answer that is not
+        // public (not just the literal host string).
+        if let Err(e) = guard_import_url(repo_url) {
             return Err(serr(
                 "SKILL_REPO_URL",
-                format!("repo host {host:?} must be a public host, got {repo_url}"),
+                format!("repo URL rejected: {}", e.cause),
             ));
         }
         // A per-call directory: a pid-only name is shared by concurrent imports in
@@ -3132,39 +3121,6 @@ pub mod skills_scan {
         pub recommendation: String,
         pub safe_to_install: bool,
         pub findings: Vec<String>,
-    }
-
-    /// Whether a URL host is a public name or address (not loopback, private,
-    /// link-local, unspecified or a `.local`/`.internal` name).
-    pub(crate) fn host_is_public(host: &str) -> bool {
-        if host == "localhost"
-            || host.ends_with(".localhost")
-            || host.ends_with(".local")
-            || host.ends_with(".internal")
-        {
-            return false;
-        }
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            return match ip {
-                std::net::IpAddr::V4(v4) => {
-                    !(v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
-                        || v4.is_broadcast())
-                }
-                std::net::IpAddr::V6(v6) => {
-                    !(v6.is_loopback() || v6.is_unspecified())
-                        && !v6.to_ipv4_mapped().is_some_and(|v4| {
-                            v4.is_loopback()
-                                || v4.is_private()
-                                || v4.is_link_local()
-                                || v4.is_unspecified()
-                        })
-                }
-            };
-        }
-        true
     }
 
     /// Find the SkillSpector binary.

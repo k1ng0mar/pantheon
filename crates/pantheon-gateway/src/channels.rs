@@ -78,8 +78,14 @@ pub mod channel {
     }
 
     /// Register `scope` under a short random id and return `verb:<id>` for a
-    /// button payload. Reuses an existing id for the same scope.
+    /// button payload. Reuses an existing id for the same scope. Scopes that
+    /// already fit Telegram's 64-byte callback_data limit keep the legacy
+    /// `verb:<scope>` form; longer ones are shortened to `verb:<id>`.
     pub fn approval_callback_id(verb: &str, scope: &str) -> String {
+        let legacy = format!("{verb}:{scope}");
+        if legacy.len() <= 64 {
+            return legacy;
+        }
         use rand::Rng;
         let mut map = lock(approval_scopes());
         if let Some((id, _)) = map.iter().find(|(_, s)| s.as_str() == scope) {
@@ -1278,7 +1284,7 @@ pub mod discord {
                 .post(&url)
                 .header("Authorization", auth.as_str())
                 .send_json(body)
-                .map_err(|e| ChannelError::new("DISCORD_HTTP", e.to_string()))?;
+                .map_err(|e| ChannelError::new("DISCORD_HTTP", ureq_kind(&e)))?;
             if resp.status().as_u16() >= 400 {
                 return Err(ChannelError::from_ureq("DISCORD_HTTP", &resp));
             }

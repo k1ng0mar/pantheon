@@ -1474,9 +1474,19 @@ pub mod service {
         )
     }
 
-    /// Quote one systemd unit value: double-quoted, with backslash, quote,
-    /// `%` (specifier) and `$` (variable expansion) escaped.
+    /// Quote one systemd unit value only when it needs quoting: plain paths
+    /// and `KEY=value` assignments stay readable, while whitespace, quotes,
+    /// backslashes, `%` specifiers and `$` expansions are double-quoted and
+    /// escaped.
     fn systemd_quote(s: &str) -> String {
+        if !s.is_empty()
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | '=')
+            })
+        {
+            return s.to_string();
+        }
         let mut out = String::with_capacity(s.len() + 2);
         out.push('"');
         for c in s.chars() {

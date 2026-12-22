@@ -1221,6 +1221,10 @@ pub mod agui_serve {
             .trim()
             .to_ascii_lowercase();
         match base.as_str() {
+            "text/plain" => "text/plain",
+            "text/markdown" => "text/markdown",
+            "text/csv" => "text/csv",
+            "application/json" => "application/json",
             "image/png" => "image/png",
             "image/jpeg" | "image/jpg" => "image/jpeg",
             "image/gif" => "image/gif",
