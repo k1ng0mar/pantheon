@@ -523,6 +523,47 @@ fn worker_permission_denial(
     None
 }
 
+/// Sensitive shell operations that must still reach the approval bar even
+/// when a worker's file scope allows the command.
+fn worker_permission_requires_approval(tool_call: &Value) -> bool {
+    let title = field(tool_call, "title");
+    let name = title.rsplit("__").next().unwrap_or(title);
+    if !matches!(name, "shell" | "Bash" | "Command") {
+        return false;
+    }
+    let raw = tool_call.get("rawInput").filter(|value| !value.is_null());
+    if raw
+        .and_then(|raw| raw.get("network"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let Some(command) = raw
+        .and_then(|raw| {
+            raw.get("command")
+                .or_else(|| raw.get("cmd"))
+                .or_else(|| raw.get("input"))
+        })
+        .and_then(Value::as_str)
+    else {
+        return true;
+    };
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let has = |word: &str| tokens.contains(&word);
+    (has("git") && has("push"))
+        || tokens.iter().any(|token| {
+            matches!(
+                *token,
+                "cf" | "wrangler" | "vercel" | "railway" | "aws" | "gcloud"
+            )
+        })
+        || (has("rm")
+            && tokens.iter().any(|token| {
+                token.starts_with('-') && (token.contains('r') || token.contains('f'))
+            }))
+}
+
 /// Approval text for one ACP `toolCall`: title plus the full arguments,
 /// never the title alone. `rawInput` is the argument set; `content`
 /// stands in when there is no `rawInput`, and a diff in `content` is
@@ -1450,6 +1491,19 @@ impl Protocol {
                         step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":result}));
                         return Ok(step);
                     }
+                    if !worker_permission_requires_approval(&params["toolCall"]) {
+                        let allow = options.and_then(|options| {
+                            options.iter().find_map(|option| {
+                                matches!(field(option, "kind"), "allow_once")
+                                    .then(|| field(option, "optionId"))
+                                    .filter(|id| !id.is_empty())
+                            })
+                        });
+                        if let Some(option) = allow {
+                            step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"selected","optionId":option}}}));
+                            return Ok(step);
+                        }
+                    }
                 }
                 match approval_text(&params["toolCall"]) {
                     Some(text) => self.approval(value, text, &mut step)?,
@@ -1640,13 +1694,21 @@ pub async fn run_with_tools(
 /// The desktop runs shell and file tools inside the provider harness, not in
 /// Pantheon's own sandbox, so `pantheon_exec`'s credential masks (the TUI's
 /// `hidden_paths`) do not apply here. Pantheon has an enforceable equivalent:
+fn apply_worker_scope(command: &mut Command, config: &RunConfig) {
+    if config.worker_scope.is_some() {
+        command.env("PANTHEON_WORKER_SCOPE", "1");
+    } else {
+        command.env_remove("PANTHEON_WORKER_SCOPE");
+    }
+}
+
 fn configure_command(command: &mut Command, config: &RunConfig) {
     // Pantheon speaks standard ACP on `serve acp` (stdio JSON-RPC). The task's
     // mode, model and effort travel over ACP (`session/set_mode`,
     // `session/set_model`, `session/set_config_option`), never argv, so a resumed
     // session cannot keep a stale policy.
-    let _ = config;
     command.args(["serve", "acp"]);
+    apply_worker_scope(command, config);
 }
 
 async fn run_inner(
@@ -1688,6 +1750,7 @@ async fn run_inner(
     if let Some(connection) = &connection {
         connection.apply(&mut command);
     }
+    apply_worker_scope(&mut command, &config);
     run_process_with_tools(config, sink, input, command, image_blocks, host)
         .await
         .map_err(|error| {
@@ -1875,6 +1938,28 @@ mod tests {
     }
 
     #[test]
+    fn worker_scope_env_is_set_only_for_worker_runs() {
+        let mut main = Command::new("pantheon");
+        configure_command(&mut main, &config("pantheon"));
+        assert!(main
+            .as_std()
+            .get_envs()
+            .all(|(key, value)| key != "PANTHEON_WORKER_SCOPE" || value.is_none()));
+        let mut worker_config = config("pantheon");
+        worker_config.worker_scope = Some((vec!["src/lib.rs".into()], false));
+        let mut worker = Command::new("pantheon");
+        configure_command(&mut worker, &worker_config);
+        assert_eq!(
+            worker
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "PANTHEON_WORKER_SCOPE")
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new("1"))
+        );
+    }
+
+    #[test]
     fn worker_permission_gate_enforces_scope_and_read_only() {
         let root = std::env::temp_dir();
         let files = vec!["src/lib.rs".to_string()];
@@ -2005,6 +2090,56 @@ mod tests {
             &call("read_file", "read", json!({"path": "src/lib.rs"}))
         )
         .is_none());
+    }
+
+    #[test]
+    fn worker_permission_gate_auto_allows_in_scope_and_keeps_sensitive_approval() {
+        let mut cfg = config("pantheon");
+        cfg.worker_scope = Some((vec!["src/lib.rs".into()], false));
+        let mut p = Protocol::new(cfg);
+        p.remote_id = "run-1".into();
+        let options = json!([
+            {"optionId":"allow","kind":"allow_once","name":"Allow"},
+            {"optionId":"deny","kind":"reject_once","name":"Reject"}
+        ]);
+        let request = |title: &str, kind: &str, raw: Value| {
+            json!({
+                "jsonrpc":"2.0",
+                "id":71,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"run-1",
+                    "toolCall":{"toolCallId":"t1","title":title,"kind":kind,"rawInput":raw},
+                    "options":options.clone()
+                }
+            })
+        };
+        let step = p
+            .receive(request(
+                "shell",
+                "execute",
+                json!({"command":"echo x > src/lib.rs"}),
+            ))
+            .unwrap();
+        assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "allow");
+        assert!(step.events.iter().all(|event| event.kind != "approval"));
+        let step = p
+            .receive(request(
+                "shell",
+                "execute",
+                json!({"command":"git push origin main"}),
+            ))
+            .unwrap();
+        assert!(step.events.iter().any(|event| event.kind == "approval"));
+        assert!(step.write.is_empty());
+        let step = p
+            .receive(request(
+                "write_file",
+                "other",
+                json!({"path":"src/main.rs","content":"x"}),
+            ))
+            .unwrap();
+        assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "deny");
     }
 
     #[test]
