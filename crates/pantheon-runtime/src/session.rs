@@ -5397,6 +5397,16 @@ impl Session {
             .unwrap_or(Duration::from_secs(30))
     }
 
+    /// Worker-scope mode: when the desktop spawns `pantheon serve acp` for a
+    /// write worker it sets `PANTHEON_WORKER_SCOPE`; every mutating tool call
+    /// must then park for the ACP client's permission handler instead of
+    /// running under the session's policy or permission mode.
+    fn worker_scope_enabled() -> bool {
+        std::env::var("PANTHEON_WORKER_SCOPE")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    }
+
     /// Plan-mode classification with `skill_exec` awareness.
     ///
     /// Every other tool keeps the name-based
@@ -6779,7 +6789,19 @@ Extracted:
         cap: &pantheon_api::capability::Capability,
     ) -> Result<pantheon_agent::GateOutcome, PantheonError> {
         use pantheon_api::capability::Decision;
-        let mut decision = loop_.policy.check(cap);
+        let policy_decision = loop_.policy.check(cap);
+        // Worker scope forces every otherwise-permitted mutating call to park
+        // for the ACP client's permission handler; policy Deny/Forbidden stay
+        // absolute.
+        if Self::worker_scope_enabled()
+            && self.tool_is_mutating(call_name, call_args)
+            && !matches!(policy_decision, Decision::Deny | Decision::Forbidden)
+        {
+            return Ok(pantheon_agent::GateOutcome::NeedsApproval {
+                capability: cap.clone(),
+            });
+        }
+        let mut decision = policy_decision;
         if decision == Decision::Approval && self.session_granted(cap) {
             decision = Decision::Allow;
         }
@@ -12499,6 +12521,197 @@ mod session_grant_tests {
         let net = Capability::Other("shell.network".into());
         s.remember_session_grants(std::slice::from_ref(&net));
         assert!(!s.session_granted(&net));
+    }
+}
+
+#[cfg(test)]
+mod worker_scope_tests {
+    use super::*;
+    use pantheon_api::capability::Capability;
+    use pantheon_api::model::{DefaultModel, FallbackChain, ModelPolicy, ReasoningLevel};
+
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct WorkerScopeEnv;
+    impl WorkerScopeEnv {
+        fn set(value: &str) -> Self {
+            std::env::set_var("PANTHEON_WORKER_SCOPE", value);
+            Self
+        }
+    }
+    impl Drop for WorkerScopeEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("PANTHEON_WORKER_SCOPE");
+        }
+    }
+
+    struct VecSink;
+    impl pantheon_agent::EventSink for VecSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    struct NoopRunner;
+    impl pantheon_agent::ToolRunner for NoopRunner {
+        fn run(&self, _name: &str, _args: &str) -> Result<String, PantheonError> {
+            Ok(String::new())
+        }
+    }
+
+    fn session(policy: Policy) -> (Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::new(
+            dir.path().to_path_buf(),
+            policy,
+            ModelPolicy {
+                reasoning_budget: None,
+                reasoning: ReasoningLevel::default(),
+                default: DefaultModel {
+                    provider: "local".into(),
+                    model: "default".into(),
+                    key_env: None,
+                },
+                fallbacks: FallbackChain { fallbacks: vec![] },
+                auxiliaries: vec![],
+            },
+            SecretsBroker::from_system_env(),
+        )
+        .expect("session");
+        (session, dir)
+    }
+
+    fn test_loop<'a>(sink: &'a VecSink, runner: &'a NoopRunner, policy: Policy) -> AgentLoop<'a> {
+        AgentLoop {
+            run_id: "worker-scope-run".into(),
+            policy,
+            budget: Budget::default(),
+            sink,
+            tools: runner,
+            spawner: None,
+            swarm_ctx: None,
+            judge: None,
+            cancel: None,
+            depth: 0,
+        }
+    }
+
+    fn gate(
+        session: &Session,
+        loop_: &AgentLoop<'_>,
+        tool: &str,
+        args: &str,
+        cap: Capability,
+    ) -> Result<pantheon_agent::GateOutcome, PantheonError> {
+        session.gate_with_mode(loop_, "worker-scope-run", tool, args, &cap)
+    }
+
+    #[test]
+    fn worker_scope_forces_approval_for_mutating_calls() {
+        let _env = ENV_GUARD.lock().expect("env guard");
+        let policy = Policy::baseline();
+        let (session, _dir) = session(policy.clone());
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let loop_ = test_loop(&sink, &runner, policy);
+        // Baseline allows shell/write; AllowAll would normally clear any approval.
+        session.set_permission_mode(PermissionMode::AllowAll);
+        let scope = WorkerScopeEnv::set("1");
+        for (tool, args, cap) in [
+            (
+                "shell",
+                r#"{"command":"echo hi"}"#,
+                Capability::ShellExecute,
+            ),
+            (
+                "write_file",
+                r#"{"path":"a.txt","content":"x"}"#,
+                Capability::FilesystemWrite,
+            ),
+            (
+                "edit_file",
+                r#"{"path":"a.txt","old":"x","new":"y"}"#,
+                Capability::FilesystemWrite,
+            ),
+            ("mcp__server__tool", r#"{}"#, Capability::McpUnclassified),
+        ] {
+            let outcome = gate(&session, &loop_, tool, args, cap).expect("gate");
+            assert!(
+                matches!(outcome, pantheon_agent::GateOutcome::NeedsApproval { .. }),
+                "{tool} must park for approval under worker scope, got {outcome:?}"
+            );
+        }
+        let read = gate(
+            &session,
+            &loop_,
+            "read_file",
+            r#"{"path":"a.txt"}"#,
+            Capability::FilesystemRead,
+        )
+        .expect("gate");
+        assert!(
+            matches!(read, pantheon_agent::GateOutcome::Allow),
+            "read-only tool must not park under worker scope: {read:?}"
+        );
+        drop(scope);
+        for (tool, args, cap) in [
+            (
+                "shell",
+                r#"{"command":"echo hi"}"#,
+                Capability::ShellExecute,
+            ),
+            (
+                "write_file",
+                r#"{"path":"a.txt","content":"x"}"#,
+                Capability::FilesystemWrite,
+            ),
+        ] {
+            let outcome = gate(&session, &loop_, tool, args, cap).expect("gate");
+            assert!(
+                matches!(outcome, pantheon_agent::GateOutcome::Allow),
+                "{tool} must auto-allow when worker scope is unset, got {outcome:?}"
+            );
+        }
+        let _blank = WorkerScopeEnv::set("   ");
+        let outcome = gate(
+            &session,
+            &loop_,
+            "shell",
+            r#"{"command":"echo hi"}"#,
+            Capability::ShellExecute,
+        )
+        .expect("gate");
+        assert!(
+            matches!(outcome, pantheon_agent::GateOutcome::Allow),
+            "blank worker scope must behave as unset: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn worker_scope_keeps_policy_deny_and_forbidden() {
+        let _env = ENV_GUARD.lock().expect("env guard");
+        let policy = Policy::baseline().deny(Capability::ShellExecute);
+        let (session, _dir) = session(policy.clone());
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let loop_ = test_loop(&sink, &runner, policy);
+        let _scope = WorkerScopeEnv::set("1");
+        let err = gate(
+            &session,
+            &loop_,
+            "shell",
+            r#"{"command":"echo hi"}"#,
+            Capability::ShellExecute,
+        )
+        .expect_err("policy deny must remain absolute");
+        assert_eq!(err.code, "CAP_DENIED");
+        let err = gate(
+            &session,
+            &loop_,
+            "write_file",
+            r#"{"path":"a.txt","content":"x"}"#,
+            Capability::Other("filesystem.authority".into()),
+        )
+        .expect_err("forbidden capability must remain forbidden");
+        assert_eq!(err.code, "CAP_FORBIDDEN");
     }
 }
 
