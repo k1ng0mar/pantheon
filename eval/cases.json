@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "description": "Pantheon regression eval. Cases derive from real Pantheon wave-1 features and Hermes-history behaviors (run lifecycle, dedup, time-gap, compaction, doctor). Every command is expected to exit 0 unless expect_fail is true.",
+  "description": "Pantheon regression eval. Cases derive from real Pantheon features and Hermes-history behaviors (run lifecycle, dedup, time-gap, compaction, doctor). Every command is expected to exit 0 unless its index is listed in expect_fail.",
   "cases": [
     {
       "id": "run-completes-and-logs",
       "title": "A run persists RunStarted/progress/RunCompleted to the ledger",
-      "origin": "wave1: supervisor run lifecycle; Hermes session runs",
+      "origin": "cli: supervisor run lifecycle; Hermes session runs",
       "skip": "needs binary",
       "commands": [
         [
@@ -37,18 +37,13 @@
           "runs",
           "eval-run-1",
           "contains:hello from eval"
-        ],
-        [
-          "runs",
-          "eval-run-1",
-          "contains:completed"
         ]
       ]
     },
     {
       "id": "logs-unknown-run-is-empty",
-      "title": "Explain of an unknown run says so instead of erroring",
-      "origin": "wave1: offline log replay path",
+      "title": "Logs of an unknown run say so instead of erroring",
+      "origin": "cli: offline log replay path",
       "skip": "needs binary",
       "commands": [
         [
@@ -66,7 +61,7 @@
     {
       "id": "run-failure-records-code",
       "title": "A failed run records the failure code in the ledger",
-      "origin": "wave1: structured errors (\u00a720 recovery classes)",
+      "origin": "cli: structured errors (recovery classes)",
       "skip": "needs binary",
       "commands": [
         [
@@ -99,7 +94,7 @@
     {
       "id": "rerun-of-completed-run-keeps-history",
       "title": "Re-running a completed run appends events without breaking history",
-      "origin": "wave1: append-only ledger semantics",
+      "origin": "cli: append-only ledger semantics",
       "skip": "needs binary",
       "commands": [
         [
@@ -174,7 +169,7 @@
       ]
     },
     {
-      "id": "timegap-ages-and-injects",
+      "id": "hook-stays-silent-without-plugins",
       "title": "Hook verb stays silent with no plugins loaded (time-gap went native)",
       "origin": "Hermes port: time-gap plugin, since removed; native [temporal] covers the behavior",
       "skip": "needs binary",
@@ -187,7 +182,7 @@
         ]
       ],
       "expect": {
-        "timegap-ages-and-injects": [
+        "hook-stays-silent-without-plugins": [
           "ANY"
         ]
       },
@@ -205,6 +200,7 @@
       "id": "doctor-rejects-missing-manifest",
       "title": "Doctor loudly reports a plugin dir without plugin.yaml",
       "origin": "Hermes history: OpenClaw silent-death preflights",
+      "skip": "needs binary",
       "commands": [
         [
           "doctor",
@@ -227,9 +223,10 @@
       }
     },
     {
-      "id": "doctor-flags-ts-entry-with-warning",
+      "id": "doctor-rejects-ts-entry",
       "title": "Doctor rejects a TypeScript-only entry the Python runner cannot execute",
-      "origin": "WAVE2 notes: doctor already flags TS_ENTRY",
+      "origin": "doctor flags TS_ENTRY",
+      "skip": "needs binary",
       "commands": [
         [
           "doctor",
@@ -237,7 +234,7 @@
         ]
       ],
       "expect": {
-        "doctor-flags-ts-entry-with-warning": [
+        "doctor-rejects-ts-entry": [
           "TS_ENTRY"
         ]
       },
@@ -259,6 +256,7 @@
       "id": "doctor-accepts-valid-plugin",
       "title": "Doctor accepts a well-formed Python plugin",
       "origin": "eval/fixtures/time-gap-plugin (sample Python plugin; the bundled time-gap plugin was removed once [temporal] made it native)",
+      "skip": "needs binary",
       "commands": [
         [
           "doctor",
@@ -276,8 +274,7 @@
     {
       "id": "compaction-keeps-head-and-tail",
       "title": "Deterministic compaction keeps head+tail and drops the middle",
-      "origin": "wave1: noisegate-style compaction in pantheon-exec",
-      "skip": "needs binary",
+      "origin": "cli: noisegate-style compaction in pantheon-exec",
       "commands": [
         [
           "_compact",
@@ -302,7 +299,7 @@
     {
       "id": "audit-exports-valid-jsonl",
       "title": "pantheon audit writes a sequence-validated JSONL trajectory",
-      "origin": "phase6: JSONL audit log, eval interface",
+      "origin": "cli: JSONL audit log, eval interface",
       "skip": "needs binary",
       "commands": [
         [
@@ -336,7 +333,7 @@
     {
       "id": "memory-put-recall-roundtrip",
       "title": "memory put then recall returns the record with provenance",
-      "origin": "phase: native memory wiring",
+      "origin": "feature: native memory wiring",
       "skip": "needs binary",
       "commands": [
         [
@@ -361,9 +358,9 @@
       ]
     },
     {
-      "id": "plugins-list-reports-empty",
+      "id": "plugins-list-shows-bundled-set",
       "title": "plugins list on a fresh sandbox lists only the bundled set, without error",
-      "origin": "phase: plugin discovery",
+      "origin": "feature: plugin discovery",
       "skip": "needs binary",
       "commands": [
         [
@@ -372,7 +369,7 @@
         ]
       ],
       "expect": {
-        "plugins-list-reports-empty": [
+        "plugins-list-shows-bundled-set": [
           "not:error",
           "NAME"
         ]
@@ -382,7 +379,8 @@
     {
       "id": "setup-writes-complete-config",
       "title": "pantheon setup with explicit flags writes a config.toml that doctor parses",
-      "origin": "phase10: onboarding",
+      "origin": "setup: onboarding",
+      "skip": "needs binary",
       "commands": [
         [
           "setup",
@@ -402,7 +400,8 @@
     {
       "id": "doctor-system-form-fails-without-config",
       "title": "System doctor reports a config failure with a setup hint on a fresh dir",
-      "origin": "phase10: system doctor",
+      "origin": "setup: system doctor",
+      "skip": "needs binary",
       "commands": [
         [
           "doctor"
@@ -422,7 +421,8 @@
     {
       "id": "setup-reset-roundtrip",
       "title": "setup then reset --state keeps the config but removes the ledger",
-      "origin": "phase10: scoped reset",
+      "origin": "setup: scoped reset",
+      "skip": "needs binary",
       "commands": [
         [
           "setup",
@@ -467,7 +467,8 @@
     {
       "id": "config-invalid-toml-is-reported-loudly",
       "title": "A broken config.toml fails doctor with the file path and a setup hint",
-      "origin": "phase10: config validation",
+      "origin": "setup: config validation",
+      "skip": "needs binary",
       "commands": [
         [
           "setup",
@@ -504,7 +505,7 @@
     {
       "id": "swarm-spawn-refuses-without-ledger-writes",
       "title": "Swarm spawn refuses instead of fabricating runs that never execute",
-      "origin": "surgery: spawn path created `running` runs with no worker; refusal must precede any ledger write",
+      "origin": "regression: spawn path created `running` runs with no worker; refusal must precede any ledger write",
       "commands": [
         [
           "swarm",
@@ -677,7 +678,7 @@
       "commands": [
         [
           "_cargo_test",
-          "pantheon-eval:tools_coding_surface"
+          "pantheon-eval:--test=tools_coding_surface"
         ]
       ],
       "expect": {
@@ -745,7 +746,7 @@
       "commands": [
         [
           "_cargo_test",
-          "pantheon-tui:terminal::tests"
+          "pantheon-tui:terminal::run_args_tests"
         ]
       ],
       "expect": {

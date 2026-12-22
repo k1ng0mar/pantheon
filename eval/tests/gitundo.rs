@@ -6,14 +6,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-fn tempdir() -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "pantheon_gitundo_{}_{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().expect("tempdir")
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -42,28 +36,31 @@ fn init_repo(dir: &Path) {
 
 #[test]
 fn repo_root_finds_git_repo() {
-    let d = tempdir();
+    let dir = tempdir();
+    let d = dir.path();
     let _ = std::fs::write(d.join("x"), "1");
-    init_repo(&d);
-    let root = repo_root(&d).expect("should find a repo");
+    init_repo(d);
+    let root = repo_root(d).expect("should find a repo");
     assert!(root.exists());
 
     // A plain directory with no repo returns None.
-    let empty = tempdir();
+    let empty_dir = tempdir();
+    let empty = empty_dir.path();
     let _ = std::fs::write(empty.join("y"), "1");
     std::thread::sleep(Duration::from_millis(5));
-    assert!(repo_root(&empty).is_none(), "non-repo should be None");
+    assert!(repo_root(empty).is_none(), "non-repo should be None");
 }
 
 #[test]
 fn snapshot_then_restore_roundtrip() {
-    let d = tempdir();
+    let dir = tempdir();
+    let d = dir.path();
     std::fs::write(d.join("base.txt"), "original\n").unwrap();
     std::fs::write(d.join("old.txt"), "stay\n").unwrap();
-    init_repo(&d);
+    init_repo(d);
 
     let state = d.join("state");
-    let undo = GitUndo::new(state.clone(), d.clone()).expect("init");
+    let undo = GitUndo::new(state.clone(), d.to_path_buf()).expect("init");
 
     // 1. Pre-batch the tree already has pending work (uncommitted). The
     //    snapshot captures this exact dirty state so it can be restored.
@@ -103,7 +100,7 @@ fn snapshot_then_restore_roundtrip() {
 
     // 4. Back at the base the patch was cut against, restore applies it
     //    and the tree returns to the snapshot state.
-    git(&d, &["checkout", "--", "base.txt", "old.txt"]);
+    git(d, &["checkout", "--", "base.txt", "old.txt"]);
     std::fs::remove_file(d.join("new.txt")).unwrap();
     let res = undo.restore(&point).expect("restore at base");
     assert!(res.via_patch, "clean base must take the patch path");
@@ -117,12 +114,13 @@ fn snapshot_then_restore_roundtrip() {
 
 #[test]
 fn list_and_delete_undo_points() {
-    let d = tempdir();
+    let dir = tempdir();
+    let d = dir.path();
     std::fs::write(d.join("a"), "1\n").unwrap();
-    init_repo(&d);
+    init_repo(d);
 
     let state = d.join("state");
-    let undo = GitUndo::new(state.clone(), d.clone()).expect("init");
+    let undo = GitUndo::new(state.clone(), d.to_path_buf()).expect("init");
     std::fs::write(d.join("a"), "1\n2\n").unwrap();
     let p1 = undo.snapshot("one").expect("snapshot 1");
     std::thread::sleep(Duration::from_millis(10));
@@ -145,12 +143,13 @@ fn list_and_delete_undo_points() {
 
 #[test]
 fn corrupt_patch_is_rejected() {
-    let d = tempdir();
+    let dir = tempdir();
+    let d = dir.path();
     std::fs::write(d.join("a"), "1\n").unwrap();
-    init_repo(&d);
+    init_repo(d);
 
     let state = d.join("state");
-    let undo = GitUndo::new(state.clone(), d.clone()).expect("init");
+    let undo = GitUndo::new(state.clone(), d.to_path_buf()).expect("init");
     std::fs::write(d.join("a"), "1\n2\n").unwrap();
     let point = undo.snapshot("x").expect("snapshot");
 

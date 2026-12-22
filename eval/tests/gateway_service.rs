@@ -15,6 +15,14 @@ use pantheon_gateway::{
 use pantheon_scheduler::{cron::civil_from_ms, Job, ScheduleKind, ScheduledJob};
 use std::path::{Path, PathBuf};
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn sched_job(id: &str, kind: ScheduleKind, last_run: Option<i64>) -> ScheduledJob {
     let mut job = Job::new(id, kind, "agent");
     job.id = id.to_string();
@@ -54,6 +62,7 @@ fn env_with_bins(bins: &Path, systemd_dir: &Path, launchd_dir: &Path) -> Install
 
 #[test]
 fn detect_prefers_systemd_then_cron_then_none() {
+    let _env = env_lock();
     let root = tempdir("detect");
     let bins = root.join("bins");
     let sysd = root.join("systemd");
@@ -79,6 +88,7 @@ fn detect_prefers_systemd_then_cron_then_none() {
 
 #[test]
 fn systemd_install_is_idempotent() {
+    let _env = env_lock();
     let root = tempdir("systemd");
     let bins = root.join("bins");
     let sysd = root.join("systemd");
@@ -117,6 +127,7 @@ fn systemd_install_is_idempotent() {
 
 #[test]
 fn cron_install_merges_idempotently() {
+    let _env = env_lock();
     let root = tempdir("cron");
     let bins = root.join("bins");
     let sysd = root.join("systemd");
@@ -179,6 +190,7 @@ fn cron_install_merges_idempotently() {
 
 #[test]
 fn cron_install_fails_closed_when_crontab_cannot_run() {
+    let _env = env_lock();
     // The install must distinguish "no crontab yet" from "crontab is
     // broken/absent". The dangerous case is the latter: the pre-fix code
     // `unwrap_or_default()`-ed *every* read failure, so a `crontab` that
@@ -233,6 +245,7 @@ fn cron_install_fails_closed_when_crontab_cannot_run() {
 
 #[test]
 fn unavailable_manager_fails_open_with_manual_line() {
+    let _env = env_lock();
     let root = tempdir("none");
     let bins = root.join("bins");
     let sysd = root.join("systemd");
@@ -255,6 +268,7 @@ fn unavailable_manager_fails_open_with_manual_line() {
 
 #[test]
 fn renderers_carry_identity_and_paths() {
+    let _env = env_lock();
     let exe = PathBuf::from("/usr/local/bin/pantheon");
     let data = PathBuf::from("/home/u/.local/share/pantheon");
     let unit = render_systemd_unit(&exe, &data);
@@ -276,6 +290,7 @@ fn renderers_carry_identity_and_paths() {
 
 #[test]
 fn merge_crontab_replaces_owned_line_only() {
+    let _env = env_lock();
     let line = "@reboot /bin/pantheon gateway run # pantheon-gateway";
     let existing = "0 5 * * * backup\n@reboot /bin/pantheon gateway run # pantheon-gateway\n";
     let merged = merge_crontab(existing, line);
@@ -292,6 +307,7 @@ fn merge_crontab_replaces_owned_line_only() {
 
 #[test]
 fn status_without_install_reports_absent() {
+    let _env = env_lock();
     let root = tempdir("status");
     let bins = root.join("bins");
     let sysd = root.join("systemd");
@@ -306,6 +322,7 @@ fn status_without_install_reports_absent() {
 
 #[test]
 fn status_sees_installed_unit_file() {
+    let _env = env_lock();
     let root = tempdir("status2");
     let bins = root.join("bins");
     let sysd = root.join("systemd");
@@ -325,6 +342,7 @@ fn status_sees_installed_unit_file() {
 
 #[test]
 fn queue_summary_counts_and_next_fire() {
+    let _env = env_lock();
     // Fixed clock: 2026-09-28 00:00:00 UTC.
     let now: i64 = 1_790_467_200_000;
     let jobs = vec![
@@ -369,12 +387,14 @@ fn queue_summary_counts_and_next_fire() {
 
 #[test]
 fn queue_summary_empty_queue() {
+    let _env = env_lock();
     let s = queue_summary(&[], 1_790_467_200_000);
     assert_eq!(s, "0 active, 0 due now");
 }
 
 #[test]
 fn next_fire_ms_is_consistent_with_due() {
+    let _env = env_lock();
     let now: i64 = 1_790_467_200_000;
     // Cron: next fire must be a minute the expression actually selects.
     let job = Job::new(
@@ -426,6 +446,7 @@ fn next_fire_ms_is_consistent_with_due() {
 
 #[test]
 fn notifier_detection_from_explicit_path() {
+    let _env = env_lock();
     let root = tempdir("notify");
     let bins = root.join("bins");
     std::fs::create_dir_all(&bins).unwrap();
@@ -443,6 +464,7 @@ fn notifier_detection_from_explicit_path() {
 
 #[test]
 fn osascript_argv_escapes_correctly() {
+    let _env = env_lock();
     let cmd = command_for(&Notifier::Osascript, "say \"hi\" \\ now", "body").unwrap();
     let args: Vec<String> = cmd
         .get_args()
@@ -458,6 +480,7 @@ fn osascript_argv_escapes_correctly() {
 
 #[test]
 fn powershell_argv_escapes_single_quotes() {
+    let _env = env_lock();
     let cmd = command_for(&Notifier::PowerShell, "it's", "don't").unwrap();
     let args: Vec<String> = cmd
         .get_args()
@@ -473,6 +496,7 @@ fn powershell_argv_escapes_single_quotes() {
 
 #[test]
 fn notify_send_argv_shape() {
+    let _env = env_lock();
     let bin = PathBuf::from("/usr/bin/notify-send");
     let cmd = command_for(&Notifier::NotifySend(bin), "t", "b").unwrap();
     let args: Vec<String> = cmd
@@ -487,6 +511,7 @@ fn notify_send_argv_shape() {
 
 #[test]
 fn escaping_helpers() {
+    let _env = env_lock();
     assert_eq!(escape_applescript("a\"b\\c"), "a\\\"b\\\\c");
     assert_eq!(escape_powershell("it's"), "it''s");
     assert!(command_for(&Notifier::None, "t", "b").is_none());
@@ -494,6 +519,7 @@ fn escaping_helpers() {
 
 #[test]
 fn desktop_notify_without_notifier_is_err_not_panic() {
+    let _env = env_lock();
     // With an empty PATH there is no notifier on any platform; the call
     // must return Err, never panic. (PATH is process-global, so scope the
     // mutation to this test and restore afterwards.)

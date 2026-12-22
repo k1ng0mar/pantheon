@@ -1,6 +1,7 @@
 [toolchain]
-# A true pin: CI (dtolnay/rust-toolchain@v1 with no toolchain input)
-# reads this file, so local and CI resolve the same rustfmt/clippy.
+# A true pin: local cargo/rustup reads this file, and every CI workflow passes
+# the same channel explicitly to dtolnay/rust-toolchain@v1, so local and CI
+# resolve the same rustfmt/clippy.
 # Without it, a new stable's rustfmt reformats silently and the fmt gate
 # goes red (audit F9).
 #

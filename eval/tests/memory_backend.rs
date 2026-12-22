@@ -8,8 +8,17 @@ use pantheon_memory::{
     load_selection, open_selected, save_selection, write_via, LayerKind, Proposal,
 };
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn plugin_factory_reads_url_from_selection_options() {
+    let _env = env_lock();
     let r = BackendRegistry::with_defaults();
     let sel = BackendSelection {
         name: "honcho-cloud".into(),
@@ -29,6 +38,7 @@ fn plugin_factory_reads_url_from_selection_options() {
 
 #[test]
 fn bridge_factory_env_fallback_resolution_order() {
+    let _env = env_lock();
     // options.url > PANTHEON_MEMORY_<NAME>_URL > config error (no entry
     // ships a default URL anymore: no vendor speaks Pantheon's protocol).
     const ENV: &str = "PANTHEON_MEMORY_BYTEROVER_URL";
@@ -83,6 +93,7 @@ fn bridge_factory_env_fallback_resolution_order() {
 
 #[test]
 fn bridge_backends_fail_closed_without_config() {
+    let _env = env_lock();
     // The docs audit (2026-09-29) removed every vendor default URL: no
     // vendor speaks Pantheon's /v1/memory protocol, so every bridge
     // backend fails closed with MEM_BACKEND_CONFIG until a thin-bridge
@@ -97,6 +108,7 @@ fn bridge_backends_fail_closed_without_config() {
 
 #[test]
 fn catalog_is_native_first_then_alphabetical() {
+    let _env = env_lock();
     let r = BackendRegistry::with_defaults();
     let names: Vec<String> = r.catalog().iter().map(|b| b.name.clone()).collect();
     assert_eq!(names[0], "native");
@@ -108,6 +120,7 @@ fn catalog_is_native_first_then_alphabetical() {
 
 #[test]
 fn selection_round_trips_through_toml() {
+    let _env = env_lock();
     let dir = std::env::temp_dir().join(format!(
         "pantheon-sel-{}-{:x}",
         std::process::id(),
@@ -132,6 +145,7 @@ fn selection_round_trips_through_toml() {
 
 #[test]
 fn open_selected_defaults_to_markdown_on_a_fresh_dir() {
+    let _env = env_lock();
     let dir = std::env::temp_dir().join(format!(
         "pantheon-opensel-{}-{:x}",
         std::process::id(),
@@ -171,6 +185,7 @@ fn open_selected_defaults_to_markdown_on_a_fresh_dir() {
 
 #[test]
 fn open_selected_keeps_an_existing_database() {
+    let _env = env_lock();
     let dir = std::env::temp_dir().join(format!(
         "pantheon-opensel-legacy-{}-{:x}",
         std::process::id(),

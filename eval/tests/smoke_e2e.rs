@@ -9,19 +9,7 @@
 //! endpoints are trusted config, so a local HTTP server is enough. A
 //! green fake-provider test proves the wiring, the ledger, the approval
 //! gates and the resume machinery - it is NEVER a live-provider proof.
-//! Live-provider proof is blocked-by-credential until a key is supplied;
-//! see the credential list at the end of the sweep report.
-//!
-//! Browser/search corrections baked into the suite (2026-10-28):
-//! - Camofox needs NO API key (local build; only a proxy password when a
-//!   proxy is used). Steel is the hosted/keyed one and is NOT recommended.
-//! - Recommended browser backend is GSD (default): it needs `gsd-browser`
-//!   on PATH + Chrome/Chromium on the host + the local
-//!   `GSD_BROWSER_VAULT_KEY` vault value - not a provider API key.
-//! - Recommended search provider is TinyFish: `TINYFISH_API_KEY` from the
-//!   free dashboard, sent as `X-API-Key`. Exa/Tavily are not primary.
-//! - NVIDIA is an OpenAI-compatible custom provider; its rate limits are
-//!   deliberate and covered by explicit 429 smoke cases below.
+//! Live-provider proof is blocked-by-credential until a key is supplied.
 
 #[path = "support.rs"]
 mod support;
@@ -213,6 +201,8 @@ fn tool_provider_command(command: &str, final_text: &str) -> Handler {
 // Session helpers
 // ---------------------------------------------------------------------------
 
+static SANDBOX_FALLBACK: std::sync::Once = std::sync::Once::new();
+
 fn fake_session(data_dir: &Path, port: u16, policy: Policy) -> Session {
     // Opt-in only for this smoke test; the sandbox boundary is separately
     // covered by the sandbox_runner/tools_builtins suites.
@@ -222,7 +212,9 @@ fn fake_session(data_dir: &Path, port: u16, policy: Policy) -> Session {
     // gate included: plugin hooks ignore the env fallback by design,
     // only a configured direct backend propagates to them) and the
     // approval/config wiring under test could never be proven end to end.
-    std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+    SANDBOX_FALLBACK.call_once(|| {
+        std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+    });
     pantheon_exec::sandbox::apply_terminal_config(
         pantheon_exec::sandbox::TerminalBackend::Direct,
         pantheon_exec::sandbox::TerminalProfile::Workspace,

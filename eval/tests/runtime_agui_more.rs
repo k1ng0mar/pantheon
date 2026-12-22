@@ -20,6 +20,14 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn test_cfg(data_dir: PathBuf) -> AguiServeConfig {
     AguiServeConfig {
         data_dir,
@@ -71,6 +79,7 @@ fn buffered(resp: Response) -> (u16, &'static str, Vec<u8>) {
 
 #[test]
 fn mount_claims_agui_paths_and_root_only() {
+    let _env = env_lock();
     let (m, _dir) = mount();
     for p in [
         "/",
@@ -93,6 +102,7 @@ fn mount_claims_agui_paths_and_root_only() {
 
 #[test]
 fn root_serves_the_token_injected_ui() {
+    let _env = env_lock();
     let (m, _dir) = mount();
     for p in ["/", "/agui", "/agui/"] {
         let (status, ctype, body) = buffered(m.handle(&req("GET", p, "")));
@@ -105,6 +115,7 @@ fn root_serves_the_token_injected_ui() {
 
 #[test]
 fn hostile_token_cannot_break_out_of_script() {
+    let _env = env_lock();
     // A hostile token (e.g. hand-set via env) must not terminate the
     // <script> block or inject JS. Driven through the public mount so the
     // escaping contract is tested where it is actually served.
@@ -136,6 +147,7 @@ fn hostile_token_cannot_break_out_of_script() {
 
 #[test]
 fn unknown_agui_route_is_404_json() {
+    let _env = env_lock();
     let (m, _dir) = mount();
     for (method, path) in [
         ("GET", "/agui/nope"),
@@ -151,6 +163,7 @@ fn unknown_agui_route_is_404_json() {
 
 #[test]
 fn stream_with_run_is_raw_non_chunked() {
+    let _env = env_lock();
     // Wire behavior: connection-close terminated, NOT chunked.
     let (m, _dir) = mount();
     match m.handle(&req("GET", "/agui/stream?run=x", "")) {
@@ -163,6 +176,7 @@ fn stream_with_run_is_raw_non_chunked() {
 
 #[test]
 fn live_voice_route_takes_over_the_socket() {
+    let _env = env_lock();
     let (m, _dir) = mount();
     match m.handle(&req("GET", "/agui/voice/live", "")) {
         Response::Takeover { .. } => {}
@@ -172,6 +186,7 @@ fn live_voice_route_takes_over_the_socket() {
 
 #[test]
 fn blob_route_requires_a_valid_signature() {
+    let _env = env_lock();
     // GenUI signing is fail-closed since the CLI cluster: signer()
     // is None without a configured secret. This test supplies a
     // test-only secret so it can mint a valid signature.
@@ -201,6 +216,7 @@ fn blob_route_requires_a_valid_signature() {
 
 #[test]
 fn thread_mapping_persists_and_prefers_explicit() {
+    let _env = env_lock();
     let dir = tempfile::tempdir().unwrap();
     let sup = pantheon_runtime::Supervisor::open(dir.path().to_path_buf()).unwrap();
     sup.start_run("r1").unwrap();
@@ -228,12 +244,14 @@ fn thread_mapping_persists_and_prefers_explicit() {
 
 #[test]
 fn snapshot_frames_is_empty_for_an_unknown_run() {
+    let _env = env_lock();
     let dir = tempfile::tempdir().unwrap();
     assert!(snapshot_frames(dir.path(), "no-such-run", "", 0).is_empty());
 }
 
 #[test]
 fn serve_hint_uses_configured_port() {
+    let _env = env_lock();
     let dir = tempfile::tempdir().unwrap();
     let d = dispatcher_for_with_hint(dir.path().to_path_buf(), 43219);
     let req = pantheon_runtime::rpc::Request {

@@ -9,8 +9,17 @@ use pantheon_runtime::agui::*;
 use pantheon_runtime::rpc::{Dispatcher, Id, Request};
 use serde_json::{json, Value};
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn send_grant_deny_frames_round_trip() {
+    let _env = env_lock();
     let dir = std::env::temp_dir().join(format!("pantheon-agui-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let d = dispatcher_for(dir.clone());
@@ -42,6 +51,7 @@ fn send_grant_deny_frames_round_trip() {
 
 #[test]
 fn parked_run_refuses_send_until_grant() {
+    let _env = env_lock();
     let dir = std::env::temp_dir().join(format!("pantheon-agui2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let d = dispatcher_for(dir.clone());
@@ -71,6 +81,7 @@ fn parked_run_refuses_send_until_grant() {
 
 #[test]
 fn scoped_denial_keeps_run_active() {
+    let _env = env_lock();
     let dir = std::env::temp_dir().join(format!("pantheon-agui-deny-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let d = dispatcher_for(dir.clone());
@@ -97,6 +108,7 @@ fn scoped_denial_keeps_run_active() {
 
 #[test]
 fn scoped_denial_keeps_other_approval_pending() {
+    let _env = env_lock();
     let dir = std::env::temp_dir().join(format!("pantheon-agui-multi-deny-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let sup = pantheon_runtime::Supervisor::open(dir).unwrap();
@@ -122,6 +134,7 @@ fn scoped_denial_keeps_other_approval_pending() {
 
 #[test]
 fn artifact_put_returns_a_signed_reference() {
+    let _env = env_lock();
     // Signing is fail-closed without a configured secret; this test
     // supplies a test-only one so artifact.put can mint its reference.
     std::env::set_var("PANTHEON_GENUI_SECRET", "test-genui-secret");

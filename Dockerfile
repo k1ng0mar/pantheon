@@ -12,7 +12,7 @@
 # empty every time and loses all of that.
 
 # ---- build -------------------------------------------------------------------
-FROM rust:1.99.1-bookworm AS build
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
 
 # rquickjs (Code Mode) shells out to clang for its bindgen step; the rest is
 # plain C.
@@ -28,7 +28,6 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY eval ./eval
-COPY contrib ./contrib
 
 # Only the binary the runtime stage needs. `--locked` keeps the build
 # reproducible against the committed lockfile.
@@ -38,26 +37,31 @@ RUN cargo build --release --locked -p pantheon-tui --bin pantheon \
     && strip target/release/pantheon
 
 # ---- runtime -----------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+# Node 22 for the JS skill/plugin surfaces. Debian bookworm's own `nodejs`
+# package is Node 18, EOL upstream since 2025-04-30; take the binary from the
+# official Node 22 image (bookworm-slim already carries libstdc++6/libgcc-s1).
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node
+
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 RUN apt-get update \
     # bubblewrap is the sandbox the shell tool runs commands under; without it
     # every shell call is refused (fail-closed) unless the operator opts into
     # the unsandboxed fallback.
-    && apt-get install -y --no-install-recommends ca-certificates curl tini bubblewrap git nodejs python3 libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl tini bubblewrap git python3 libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin pantheon \
     && mkdir -p /data \
     && chown pantheon:pantheon /data && chmod 700 /data
 
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=build /src/target/release/pantheon /usr/local/bin/pantheon
 
 # The container has no interactive terminal; the CLI's own paths still work
 # (`docker exec -it pantheon pantheon doctor`), but the default command is the
 # server surface so `docker run` gives you a listening service.
 ENV PANTHEON_DATA_DIR=/data \
-    HOME=/home/pantheon \
-    RUST_BACKTRACE=1
+    HOME=/home/pantheon
 
 USER pantheon
 WORKDIR /home/pantheon
