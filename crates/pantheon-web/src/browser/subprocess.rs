@@ -236,83 +236,6 @@ fn response_url(v: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn response_url_reads_direct_and_state_urls() {
-        let direct = serde_json::json!({"url": "https://example.com/final"});
-        assert_eq!(
-            response_url(&direct).as_deref(),
-            Some("https://example.com/final")
-        );
-        let state = serde_json::json!({"state": {"url": "https://example.com/clicked"}});
-        assert_eq!(
-            response_url(&state).as_deref(),
-            Some("https://example.com/clicked")
-        );
-        assert_eq!(response_url(&serde_json::json!({"result": "ok"})), None);
-    }
-
-    #[test]
-    fn eval_result_url_reads_gsd_eval_shape() {
-        let v = serde_json::json!({"result": "http://127.0.0.1:8080/"});
-        assert_eq!(
-            eval_result_url(&v).as_deref(),
-            Some("http://127.0.0.1:8080/")
-        );
-        assert_eq!(eval_result_url(&serde_json::json!({"result": 1})), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn navigate_redirect_to_blocked_host_is_refused_and_daemon_stopped() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-gsd-guard-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("gsd-browser");
-        let log = dir.join("calls.log");
-        let body = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\n\
-             if [ \"$4\" = \"navigate\" ]; then\n\
-               printf '{{\"url\":\"http://example.com/\"}}'\n\
-             elif [ \"$4\" = \"eval\" ]; then\n\
-               printf '{{\"result\":\"http://169.254.169.254/latest/meta-data/\"}}'\n\
-             else\n\
-               printf '{{}}'\n\
-             fi\n",
-            log.display()
-        );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let backend = SubprocessBackend::new(&script);
-        let err = backend
-            .invoke(
-                &["navigate".into(), "http://example.com/".into()],
-                "guard-test",
-            )
-            .unwrap_err();
-        assert!(
-            matches!(err, BrowserError::BlockedUrl { .. }),
-            "unexpected error: {err}"
-        );
-        let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            calls.contains("daemon stop"),
-            "blocked redirect must tear the session down: {calls}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 impl BrowserBackend for SubprocessBackend {
     fn invoke(&self, argv: &[String], session: &str) -> Result<serde_json::Value, BrowserError> {
         let cmd = argv.first().map(String::as_str).unwrap_or("");
@@ -396,5 +319,82 @@ impl BrowserBackend for SubprocessBackend {
                 stderr: proc::snip(String::from_utf8_lossy(&out.stderr).trim(), 500),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_url_reads_direct_and_state_urls() {
+        let direct = serde_json::json!({"url": "https://example.com/final"});
+        assert_eq!(
+            response_url(&direct).as_deref(),
+            Some("https://example.com/final")
+        );
+        let state = serde_json::json!({"state": {"url": "https://example.com/clicked"}});
+        assert_eq!(
+            response_url(&state).as_deref(),
+            Some("https://example.com/clicked")
+        );
+        assert_eq!(response_url(&serde_json::json!({"result": "ok"})), None);
+    }
+
+    #[test]
+    fn eval_result_url_reads_gsd_eval_shape() {
+        let v = serde_json::json!({"result": "http://127.0.0.1:8080/"});
+        assert_eq!(
+            eval_result_url(&v).as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert_eq!(eval_result_url(&serde_json::json!({"result": 1})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn navigate_redirect_to_blocked_host_is_refused_and_daemon_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-gsd-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("gsd-browser");
+        let log = dir.join("calls.log");
+        let body = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n\
+             if [ \"$4\" = \"navigate\" ]; then\n\
+               printf '{{\"url\":\"http://example.com/\"}}'\n\
+             elif [ \"$4\" = \"eval\" ]; then\n\
+               printf '{{\"result\":\"http://169.254.169.254/latest/meta-data/\"}}'\n\
+             else\n\
+               printf '{{}}'\n\
+             fi\n",
+            log.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = SubprocessBackend::new(&script);
+        let err = backend
+            .invoke(
+                &["navigate".into(), "http://example.com/".into()],
+                "guard-test",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, BrowserError::BlockedUrl { .. }),
+            "unexpected error: {err}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("daemon stop"),
+            "blocked redirect must tear the session down: {calls}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

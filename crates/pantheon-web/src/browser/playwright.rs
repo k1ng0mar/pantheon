@@ -317,76 +317,6 @@ impl PlaywrightBackend {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_eval_url_handles_cli_output_shapes() {
-        assert_eq!(
-            parse_eval_url(&serde_json::json!("https://example.com/")).as_deref(),
-            Some("https://example.com/")
-        );
-        assert_eq!(
-            parse_eval_url(&serde_json::json!({"result": "https://example.com/r"})).as_deref(),
-            Some("https://example.com/r")
-        );
-        assert_eq!(
-            parse_eval_url(&serde_json::json!({"output": "\"https://example.com/o\""})).as_deref(),
-            Some("https://example.com/o")
-        );
-        assert_eq!(parse_eval_url(&serde_json::json!({"ok": true})), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn navigate_redirect_to_blocked_host_is_refused_and_session_closed() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-playwright-guard-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("playwright-cli");
-        let log = dir.join("calls.log");
-        let body = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\n\
-             case \"$3\" in\n\
-               eval) printf '\"http://169.254.169.254/latest/meta-data/\"' ;;\n\
-               close) printf '{{}}' ;;\n\
-               *) printf '{{\"ok\":true}}' ;;\n\
-             esac\n",
-            log.display()
-        );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let backend = PlaywrightBackend::new(PlaywrightConfig {
-            binary: Some(script),
-            timeout_secs: 5,
-        });
-        let err = backend
-            .invoke(
-                &["navigate".into(), "http://example.com/".into()],
-                "guard-test",
-            )
-            .unwrap_err();
-        assert!(
-            matches!(err, BrowserError::BlockedUrl { .. }),
-            "unexpected error: {err}"
-        );
-        let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            calls.contains("close"),
-            "blocked redirect must close the session: {calls}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 impl BrowserBackend for PlaywrightBackend {
     fn invoke(&self, argv: &[String], session: &str) -> Result<serde_json::Value, BrowserError> {
         let kind = invoke_kind(argv);
@@ -458,5 +388,75 @@ impl BrowserBackend for PlaywrightBackend {
         // Best-effort: a missing/closed CLI session is not an error.
         let _ = self.run_cli(session, &["close".to_string()]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_eval_url_handles_cli_output_shapes() {
+        assert_eq!(
+            parse_eval_url(&serde_json::json!("https://example.com/")).as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            parse_eval_url(&serde_json::json!({"result": "https://example.com/r"})).as_deref(),
+            Some("https://example.com/r")
+        );
+        assert_eq!(
+            parse_eval_url(&serde_json::json!({"output": "\"https://example.com/o\""})).as_deref(),
+            Some("https://example.com/o")
+        );
+        assert_eq!(parse_eval_url(&serde_json::json!({"ok": true})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn navigate_redirect_to_blocked_host_is_refused_and_session_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-playwright-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("playwright-cli");
+        let log = dir.join("calls.log");
+        let body = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n\
+             case \"$3\" in\n\
+               eval) printf '\"http://169.254.169.254/latest/meta-data/\"' ;;\n\
+               close) printf '{{}}' ;;\n\
+               *) printf '{{\"ok\":true}}' ;;\n\
+             esac\n",
+            log.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backend = PlaywrightBackend::new(PlaywrightConfig {
+            binary: Some(script),
+            timeout_secs: 5,
+        });
+        let err = backend
+            .invoke(
+                &["navigate".into(), "http://example.com/".into()],
+                "guard-test",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, BrowserError::BlockedUrl { .. }),
+            "unexpected error: {err}"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("close"),
+            "blocked redirect must close the session: {calls}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
