@@ -192,15 +192,18 @@ Ok "pantheon --version"
 # Runtime probe: bounded via a job so a hang reports as a timeout,
 # never as a failed install.
 Run "Runtime check"
-$job = Start-Job -ScriptBlock { param($b) & $b doctor | Out-Null; exit $LASTEXITCODE } -ArgumentList "$InstallDir/pantheon.exe"
+$job = Start-Job -ScriptBlock {
+    param($b)
+    & $b doctor *> $null
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE }
+} -ArgumentList "$InstallDir/pantheon.exe"
 $done = Wait-Job $job -Timeout $ProbeTimeoutSecs
 if ($done) {
-    $completed = $job.State -eq "Completed"
-    Receive-Job $job | Out-Null
+    $probeResult = Receive-Job $job -ErrorAction SilentlyContinue
     Remove-Job $job -Force
     # doctor exits non-zero when a provider key is missing: the normal
     # fresh-install state, a warning rather than a failure.
-    if ($completed) { Ok "Runtime check" }
+    if ($probeResult -and $probeResult.ExitCode -eq 0) { Ok "Runtime check" }
     else { Warn "Runtime check reported issues; run `pantheon doctor` for details" }
 } else {
     Remove-Job $job -Force
