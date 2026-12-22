@@ -385,7 +385,9 @@ pub struct BubblewrapProbe {
 
 /// A spawn error that can clear on its own: EINTR/EAGAIN/EMFILE/ENFILE and,
 /// on Unix, ETXTBSY (a sibling thread's fork briefly holding a freshly
-/// written stub's write fd makes exec fail with "Text file busy").
+/// written stub's write fd makes exec fail with "Text file busy"). On macOS
+/// posix_spawn reports EINVAL instead when exec'ing a script whose write fd
+/// is still open, so that is transient there too.
 pub(super) fn transient_spawn_error(e: &std::io::Error) -> bool {
     if matches!(
         e.kind(),
@@ -399,6 +401,12 @@ pub(super) fn transient_spawn_error(e: &std::io::Error) -> bool {
             e.raw_os_error(),
             Some(libc::EAGAIN | libc::EINTR | libc::EMFILE | libc::ENFILE | libc::ETXTBSY)
         ) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if e.raw_os_error() == Some(libc::EINVAL) {
             return true;
         }
     }
@@ -871,6 +879,20 @@ mod tests {
     fn transient_spawn_error_includes_text_file_busy() {
         let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY);
         assert!(transient_spawn_error(&busy));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transient_spawn_error_includes_macos_einval() {
+        let busy = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(transient_spawn_error(&busy));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn transient_spawn_error_does_not_treat_einval_as_transient() {
+        let invalid = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(!transient_spawn_error(&invalid));
     }
 
     #[cfg(unix)]
