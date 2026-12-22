@@ -1336,6 +1336,8 @@ pub mod builtins {
             push_unique(&mut out, dotgit.join("config.worktree"));
             push_unique(&mut out, dotgit.join("commondir"));
             push_unique(&mut out, dotgit.join("hooks"));
+            push_unique(&mut out, dotgit.join("objects"));
+            push_unique(&mut out, dotgit.join("refs"));
         } else if ft.is_file() || ft.is_symlink() {
             // A gitfile can point at an outside repo or set core.worktree to
             // one; hiding the gitfile itself stops the shell rewriting it.
@@ -1352,6 +1354,8 @@ pub mod builtins {
                     push_unique(&mut out, gitdir.join("config.worktree"));
                     push_unique(&mut out, gitdir.join("commondir"));
                     push_unique(&mut out, gitdir.join("hooks"));
+                    push_unique(&mut out, gitdir.join("objects"));
+                    push_unique(&mut out, gitdir.join("refs"));
                     if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
                         let common = PathBuf::from(common.trim());
                         let common = if common.is_absolute() {
@@ -1359,9 +1363,12 @@ pub mod builtins {
                         } else {
                             gitdir.join(common)
                         };
+                        let common = std::fs::canonicalize(&common).unwrap_or(common);
                         push_unique(&mut out, common.join("config"));
                         push_unique(&mut out, common.join("config.worktree"));
                         push_unique(&mut out, common.join("hooks"));
+                        push_unique(&mut out, common.join("objects"));
+                        push_unique(&mut out, common.join("refs"));
                     }
                 }
             }
@@ -2302,6 +2309,8 @@ pub mod builtins {
                 "{paths:?}"
             );
             assert!(paths.contains(&ws.join(".git/hooks")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/objects")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/refs")), "{paths:?}");
             assert!(
                 !paths.contains(&ws.join(".git")),
                 "a normal .git directory must stay usable: {paths:?}"
@@ -2309,8 +2318,10 @@ pub mod builtins {
 
             let linked = dir.path().join("linked");
             std::fs::create_dir_all(&linked).unwrap();
-            let gitdir = dir.path().join("main/.git/worktrees/wt");
+            let common = dir.path().join("main/.git");
+            let gitdir = common.join("worktrees/wt");
             std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
             std::fs::write(
                 linked.join(".git"),
                 format!("gitdir: {}\n", gitdir.display()),
@@ -2324,6 +2335,10 @@ pub mod builtins {
             assert!(paths.contains(&gitdir.join("config")), "{paths:?}");
             assert!(paths.contains(&gitdir.join("config.worktree")), "{paths:?}");
             assert!(paths.contains(&gitdir.join("hooks")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("objects")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("refs")), "{paths:?}");
+            assert!(paths.contains(&common.join("objects")), "{paths:?}");
+            assert!(paths.contains(&common.join("refs")), "{paths:?}");
         }
     }
 }

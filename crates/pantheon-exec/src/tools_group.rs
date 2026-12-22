@@ -244,14 +244,205 @@ fn gitdir_core_worktree(gitdir: &std::path::Path) -> Option<std::path::PathBuf> 
     value
 }
 
+fn is_regular_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
 /// A real git common dir has the repository's HEAD, config, object store and
 /// refs. A worktree gitdir or a model-created directory with only a
-/// `commondir` file does not.
+/// `commondir` file does not. Symlinked metadata is rejected here so a
+/// workspace-local fake repo cannot redirect writes to an outside repo.
 fn is_git_common_dir(dir: &std::path::Path) -> bool {
-    dir.join("HEAD").is_file()
-        && dir.join("config").is_file()
-        && dir.join("objects").is_dir()
-        && dir.join("refs").is_dir()
+    is_regular_file(&dir.join("HEAD"))
+        && is_regular_file(&dir.join("config"))
+        && is_real_dir(&dir.join("objects"))
+        && is_real_dir(&dir.join("refs"))
+}
+
+fn reject_symlinks_recursive(
+    root: &std::path::Path,
+    common: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("read git metadata {}: {e}", dir.display()),
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("read git metadata {}: {e}", dir.display()),
+                )
+            })?;
+            let path = entry.path();
+            let ft = entry.file_type().map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("stat git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if ft.is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata symlink {} is not allowed", path.display()),
+                ));
+            }
+            let canon = std::fs::canonicalize(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("resolve git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if !path_within(common, &canon) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "git metadata {} resolves outside common dir {}",
+                        canon.display(),
+                        common.display()
+                    ),
+                ));
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate every git metadata path that host git may write or read as
+/// authority. All existing paths must be non-symlinks and resolve inside the
+/// real common dir; object/ref/log/worktree trees must not contain symlinked
+/// directories or files that redirect writes outside.
+fn validate_git_metadata_paths(
+    gitdir: &std::path::Path,
+    common: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut bases = vec![common];
+    if gitdir != common {
+        bases.push(gitdir);
+    }
+    for base in bases {
+        for name in [
+            "objects",
+            "refs",
+            "logs",
+            "packed-refs",
+            "HEAD",
+            "index",
+            "config",
+            "config.worktree",
+            "hooks",
+            "commondir",
+            "gitdir",
+            "ORIG_HEAD",
+            "FETCH_HEAD",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "COMMIT_EDITMSG",
+            "worktrees",
+        ] {
+            let path = base.join(name);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git metadata symlink {} is not allowed", path.display()),
+                ));
+            }
+            let canon = std::fs::canonicalize(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("resolve git metadata {}: {e}", path.display()),
+                )
+            })?;
+            if !path_within(common, &canon) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "git metadata {} resolves outside common dir {}",
+                        canon.display(),
+                        common.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let objects = common.join("objects");
+    if is_real_dir(&objects) {
+        let entries = std::fs::read_dir(&objects).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("read git objects {}: {e}", objects.display()),
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("read git objects {}: {e}", objects.display()),
+                )
+            })?;
+            let path = entry.path();
+            let ft = entry.file_type().map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("stat git objects {}: {e}", path.display()),
+                )
+            })?;
+            if ft.is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("git object path symlink {} is not allowed", path.display()),
+                ));
+            }
+            let canon = std::fs::canonicalize(&path).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("resolve git objects {}: {e}", path.display()),
+                )
+            })?;
+            if !path_within(common, &canon) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "git object path {} resolves outside common dir {}",
+                        canon.display(),
+                        common.display()
+                    ),
+                ));
+            }
+        }
+        for sub in ["pack", "info"] {
+            let path = objects.join(sub);
+            if is_real_dir(&path) {
+                reject_symlinks_recursive(&path, common)?;
+            }
+        }
+    }
+    for name in ["refs", "logs", "worktrees"] {
+        let path = common.join(name);
+        if is_real_dir(&path) {
+            reject_symlinks_recursive(&path, common)?;
+        }
+    }
+    Ok(())
 }
 
 /// A linked worktree's `.git` gitfile points at the main repository's
@@ -274,9 +465,9 @@ fn is_linked_worktree_gitdir(
     if gitdir.parent() != Some(worktrees_canon.as_path()) {
         return false;
     }
-    if !gitdir.join("HEAD").is_file()
-        || !gitdir.join("gitdir").is_file()
-        || !gitdir.join("commondir").is_file()
+    if !is_regular_file(&gitdir.join("HEAD"))
+        || !is_regular_file(&gitdir.join("gitdir"))
+        || !is_regular_file(&gitdir.join("commondir"))
     {
         return false;
     }
@@ -459,6 +650,7 @@ fn discover_git_confined(
             ));
         }
     }
+    validate_git_metadata_paths(&gitdir, &common)?;
     if let Some(worktree) = gitdir_core_worktree(&gitdir) {
         let worktree = std::fs::canonicalize(&worktree).map_err(|e| {
             std::io::Error::new(
@@ -4360,6 +4552,178 @@ pub mod gitundo {
                 !main_ref.status.success(),
                 "outside repo gained refs/heads/main"
             );
+        }
+
+        #[cfg(unix)]
+        fn init_outside_repo(tmp: &Path) -> PathBuf {
+            let outside = tmp.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            git(&outside, &["init", "-q"]);
+            git(&outside, &["config", "user.email", "test@example.com"]);
+            git(&outside, &["config", "user.name", "test"]);
+            std::fs::write(outside.join("secret.txt"), b"secret\n").unwrap();
+            git(&outside, &["add", "-A"]);
+            git(&outside, &["commit", "-qm", "outside"]);
+            outside
+        }
+
+        #[cfg(unix)]
+        fn outside_repo_state(outside: &Path) -> (String, String, String) {
+            let run = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(outside)
+                    .args(args)
+                    .output()
+                    .expect("spawn git");
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
+            (
+                run(&["rev-parse", "HEAD"]),
+                run(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+                run(&["count-objects", "-v"]),
+            )
+        }
+
+        #[cfg(unix)]
+        fn assert_fake_repo_rejected(repo: &Path, workspace: &Path, outside: &Path, state: &Path) {
+            let before = outside_repo_state(outside);
+            assert!(
+                repo_root_confined(repo, workspace).is_none(),
+                "fake repo with symlinked objects/refs must be rejected"
+            );
+            assert!(
+                host_git_confined(repo, &["add", "-A", "--", "."], Some(workspace)).is_err(),
+                "host git add must refuse symlinked objects/refs"
+            );
+            assert!(
+                host_git_confined(
+                    repo,
+                    &[
+                        "commit",
+                        "--allow-empty",
+                        "--no-verify",
+                        "--no-gpg-sign",
+                        "-m",
+                        "x",
+                    ],
+                    Some(workspace),
+                )
+                .is_err(),
+                "host git commit must refuse symlinked objects/refs"
+            );
+            assert!(
+                GitUndo::new_confined(
+                    state.to_path_buf(),
+                    repo.to_path_buf(),
+                    workspace.to_path_buf()
+                )
+                .is_err(),
+                "gitundo must refuse symlinked objects/refs"
+            );
+            assert!(
+                crate::tools_group::worktree::WorktreeManager::new_confined(
+                    repo,
+                    state.to_path_buf(),
+                    workspace
+                )
+                .is_err(),
+                "worktree tools must refuse symlinked objects/refs"
+            );
+            assert_eq!(
+                outside_repo_state(outside),
+                before,
+                "outside repo was modified"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_normal_repo_symlinked_objects_refs() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let fake = workspace.join("fake");
+            let gitdir = fake.join(".git");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/objects"), gitdir.join("objects"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/refs"), gitdir.join("refs")).unwrap();
+            std::fs::write(fake.join("x.txt"), b"x\n").unwrap();
+            assert_fake_repo_rejected(&fake, &workspace, &outside, &tmp.path().join("state"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_linked_common_symlinked_objects_refs() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let common = workspace.join("fakecommon");
+            let gitdir = common.join("worktrees/evil");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                common.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/objects"), common.join("objects"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/refs"), common.join("refs")).unwrap();
+            std::fs::write(gitdir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                gitdir.join("gitdir"),
+                format!("{}\n", workspace.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", gitdir.display()),
+            )
+            .unwrap();
+            assert_fake_repo_rejected(&workspace, &workspace, &outside, &tmp.path().join("state"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn repo_root_confined_rejects_fake_submodule_symlinked_objects_refs() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = init_outside_repo(tmp.path());
+            let workspace = tmp.path().join("workspace");
+            let evil = workspace.join("evil");
+            std::fs::create_dir_all(&evil).unwrap();
+            std::fs::write(evil.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                evil.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {}\n",
+                    workspace.display()
+                ),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/objects"), evil.join("objects")).unwrap();
+            std::os::unix::fs::symlink(outside.join(".git/refs"), evil.join("refs")).unwrap();
+            std::fs::write(
+                workspace.join(".git"),
+                format!("gitdir: {}\n", evil.display()),
+            )
+            .unwrap();
+            assert_fake_repo_rejected(&workspace, &workspace, &outside, &tmp.path().join("state"));
         }
 
         #[test]
