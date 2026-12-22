@@ -2597,6 +2597,7 @@ dependencies = [
  "pantheon-scheduler",
  "pantheon-secrets",
  "pantheon-storage",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "toml",
@@ -2767,6 +2768,7 @@ dependencies = [
 name = "pantheon-tools"
 version = "1.1.3"
 dependencies = [
+ "libc",
  "pantheon-api",
  "pantheon-design",
  "pantheon-exec",

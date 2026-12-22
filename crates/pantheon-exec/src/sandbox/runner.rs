@@ -498,11 +498,18 @@ fn docker_command(
         let gid = unsafe { libc::getgid() };
         cmd.arg("-u").arg(format!("{uid}:{gid}"));
     }
+    // `--mount` avoids the `-v host:container` colon ambiguity; the CSV form
+    // cannot carry commas or newlines, so fail closed when the path has one.
+    if cwd.contains([',', '\n', '\r', '"']) {
+        return None;
+    }
     let writable = profile.writable_paths.iter().any(|p| p == cwd);
     if writable {
-        cmd.arg("-v").arg(format!("{cwd}:{cwd}"));
+        cmd.arg("--mount")
+            .arg(format!("type=bind,source={cwd},target={cwd}"));
     } else {
-        cmd.arg("-v").arg(format!("{cwd}:{cwd}:ro"));
+        cmd.arg("--mount")
+            .arg(format!("type=bind,source={cwd},target={cwd},readonly"));
         cmd.arg("--read-only");
     }
     cmd.arg("-w").arg(cwd);
@@ -517,6 +524,12 @@ fn docker_command(
     cmd.arg(program);
     cmd.args(args);
     Some(cmd)
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The `ssh` argv for one terminal command: a single remote string, so
@@ -545,6 +558,11 @@ fn ssh_command(
     let ssh = find_binary("ssh")?;
     let mut remote = format!("cd {} &&", shell_quote(cwd));
     for (k, v) in extra_env {
+        // An env var name is not a quoted word: reject anything that is not
+        // a plain shell identifier so it cannot break out of the assignment.
+        if !valid_env_name(k) {
+            continue;
+        }
         remote.push_str(&format!(" {}={}", k, shell_quote(v)));
     }
     remote.push(' ');
@@ -2103,7 +2121,7 @@ mod sandbox_escape_tests {
     /// A stub `docker`: `info` and `image inspect` succeed, `run`
     /// strips the docker options and the image, then executes the
     /// remaining program locally.
-    const DOCKER_STUB: &str = "#!/bin/sh\nif [ \"$1\" = \"info\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ]; then exit 0; fi\nshift\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -u|-v|-w|--tmpfs|--network|-e) shift 2 ;;\n    --rm|--read-only) shift ;;\n    *) break ;;\n  esac\ndone\nshift\nexec \"$@\"\n";
+    const DOCKER_STUB: &str = "#!/bin/sh\nif [ \"$1\" = \"info\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ]; then exit 0; fi\nshift\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -u|-v|-w|--tmpfs|--network|-e|--mount) shift 2 ;;\n    --rm|--read-only) shift ;;\n    *) break ;;\n  esac\ndone\nshift\nexec \"$@\"\n";
 
     /// A stub `ssh`: a probe (`true` as the last argument) succeeds,
     /// anything else is executed as a remote command locally.
@@ -2201,7 +2219,11 @@ mod sandbox_escape_tests {
         assert!(args.contains(&"none".to_string()), "args: {args:?}");
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "-v" && w[1] == format!("{cwd}:{cwd}")),
+                .any(|w| {
+                    w[0] == "--mount"
+                        && w[1]
+                            == format!("type=bind,source={cwd},target={cwd}")
+                }),
             "workspace must be mounted writable: {args:?}"
         );
         assert!(

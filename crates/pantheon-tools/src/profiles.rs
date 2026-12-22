@@ -8,8 +8,9 @@
 //! Two profiles today:
 //! * `full` (default) - every group the config enabled.
 //! * `safe` - read-only surface: file reads, search, memory reads, skills,
-//!   `ask_user`, `load_tools`, and `schedule` *listing*. No shell, no writes,
-//!   no browser, no delegation, no plugins.
+//!   `ask_user`, `load_tools`, `schedule` *listing*, and `web_search`. No
+//!   shell, no writes, no browser, no delegation, no plugins, and no
+//!   OAuth/API tools (their `NetworkOutbound` capability also covers writes).
 
 use crate::tools::ToolRegistry;
 use pantheon_api::capability::Capability;
@@ -49,8 +50,7 @@ pub fn allows(profile: Profile, capability: &Capability) -> bool {
         Profile::Safe => match capability {
             Capability::FilesystemRead
             | Capability::MemoryRead
-            | Capability::GitRead
-            | Capability::NetworkOutbound => true,
+            | Capability::GitRead => true,
             Capability::Other(name) => name == "load_tools" || name == "schedule",
             _ => false,
         },
@@ -67,8 +67,13 @@ pub fn apply(reg: &mut ToolRegistry, profile: Profile) {
     // call). The base capability alone is not enough to call it safe, so the
     // safe profile keeps only the two host-mediated dynamic tools.
     const SAFE_DYNAMIC: [&str; 2] = ["schedule", "load_tools"];
+    // `web_search` is the one read-only network tool; every other
+    // `NetworkOutbound` tool (the OAuth API wrappers) can POST/DELETE.
+    const SAFE_NETWORK: [&str; 1] = ["web_search"];
     reg.retain(|name, cap, dynamic| {
-        if !allows(profile, cap) {
+        let allowed = allows(profile, cap)
+            || (matches!(cap, Capability::NetworkOutbound) && SAFE_NETWORK.contains(&name));
+        if !allowed {
             return false;
         }
         !dynamic || SAFE_DYNAMIC.contains(&name)

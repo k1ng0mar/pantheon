@@ -413,12 +413,27 @@ pub mod agui {
             // the canceled status.
             let worker_run = run_id.clone();
             let worker_reason = reason.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
                 let _ = sup.finish_cancel(&worker_run, &worker_reason);
+                let _ = done_tx.send(());
             });
             // Don't wait for termination; reply as soon as intent is durable.
-            // A stuck TERM escalates to KILL.
-            std::mem::forget(worker);
+            // A stuck TERM escalates to KILL. Give the worker a short bounded
+            // window, then hand the handle to a reaper thread that joins it
+            // instead of leaking a detached thread.
+            if done_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .is_ok()
+            {
+                let _ = worker.join();
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("agui-cancel-reaper".into())
+                    .spawn(move || {
+                        let _ = worker.join();
+                    });
+            }
             Ok(json!({
                 "run_id": run_id,
                 "canceled": true,
@@ -426,6 +441,9 @@ pub mod agui {
             }))
         }
     }
+
+    /// Upper bound on a signed `/agui/blob` URL lifetime: a day.
+    const MAX_BLOB_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
     struct PutArtifact {
         data_dir: PathBuf,
@@ -506,6 +524,11 @@ pub mod agui {
             let ttl = sg.ttl_ms.unwrap_or(3_600_000);
             if ttl <= 0 {
                 return Err(RpcError::invalid_params("ttl_ms must be positive"));
+            }
+            if ttl > MAX_BLOB_TTL_MS {
+                return Err(RpcError::invalid_params(
+                    "ttl_ms must not exceed 86400000 (24h)",
+                ));
             }
             let base = self.default_base.clone();
             let Some(secret) = crate::agui_serve::genui_secret_for(&self.data_dir) else {
@@ -1187,24 +1210,35 @@ pub mod agui_serve {
     }
 
     /// `Response::Buffered` needs a `&'static str` content type; artifact mimes
-    /// are caller-supplied at `put_artifact` time, so map the generative-UI
-    /// set to static literals and fall back to octet-stream.
-    /// Intern an artifact MIME as `&'static str`: `Response` needs a static
-    /// content type, but artifact mimes are caller-supplied (genui RPC) and the
-    /// old server passed them through verbatim. The cache bounds the leak to
-    /// one entry per distinct mime ever served.
+    /// are caller-supplied at `put_artifact` time, so map only a fixed
+    /// allowlist of inert media types to static literals and fall back to
+    /// octet-stream. Nothing caller-supplied is ever served as HTML/JS/SVG.
     fn blob_content_type(mime: &str) -> &'static str {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
-        > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&s) = cache.get(mime) {
-            return s;
+        let base = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "image/png" => "image/png",
+            "image/jpeg" | "image/jpg" => "image/jpeg",
+            "image/gif" => "image/gif",
+            "image/webp" => "image/webp",
+            "image/avif" => "image/avif",
+            "image/bmp" => "image/bmp",
+            "audio/mpeg" | "audio/mp3" => "audio/mpeg",
+            "audio/wav" | "audio/x-wav" | "audio/wave" => "audio/wav",
+            "audio/ogg" => "audio/ogg",
+            "audio/webm" => "audio/webm",
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "audio/mp4",
+            "audio/flac" | "audio/x-flac" => "audio/flac",
+            "video/mp4" => "video/mp4",
+            "video/webm" => "video/webm",
+            "video/quicktime" => "video/quicktime",
+            "application/pdf" => "application/pdf",
+            _ => "application/octet-stream",
         }
-        let leaked: &'static str = Box::leak(mime.to_string().into_boxed_str());
-        cache.insert(mime.to_string(), leaked);
-        leaked
     }
     /// GenUI signing secret from the environment: `PANTHEON_GENUI_SECRET`
     /// when set and non-empty, else `None`. There is deliberately no
@@ -1282,7 +1316,6 @@ pub mod agui_serve {
                 path.display()
             );
             pantheon_api::logging::warn("genui", &msg);
-            eprintln!("{msg}");
         }
         Some(secret.to_vec())
     }
@@ -1312,7 +1345,13 @@ pub mod agui_serve {
                 status: 200,
                 content_type: blob_content_type(&artifact.mime),
                 body: artifact.bytes,
-                extra_headers: Vec::new(),
+                extra_headers: vec![
+                    ("Content-Disposition", "attachment".to_string()),
+                    (
+                        "Content-Security-Policy",
+                        "default-src 'none'; sandbox".to_string(),
+                    ),
+                ],
             },
             Ok(None) => json(404, br#"{"error":"no such artifact"}"#),
             Err(_) => json(500, br#"{"error":"artifact read failed"}"#),
@@ -1985,8 +2024,8 @@ pub mod desktop_takeover {
         // file; the summary is for humans and tool results.
         let mut joined = parts.join(", ");
         const MAX: usize = 600;
-        if joined.len() > MAX {
-            joined.truncate(MAX);
+        if joined.chars().count() > MAX {
+            joined = joined.chars().take(MAX).collect();
             joined.push_str("...");
         }
         format!("controlled the desktop for {dur}: {joined}")

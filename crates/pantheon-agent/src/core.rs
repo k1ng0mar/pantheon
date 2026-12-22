@@ -712,10 +712,48 @@ pub mod subagent {
         state: SubagentState,
     }
 
+    /// Parent key for top-level spawns that carry no parent id, so their
+    /// per-parent budget is accounted explicitly instead of under "".
+    const ROOT_PARENT: &str = "<root>";
+
+    /// Settled children kept for later status/wait/read calls. Older settled
+    /// entries are pruned on spawn so a long session's registry stays bounded.
+    const MAX_RETAINED_SETTLED: usize = 64;
+
     struct RegistryState {
         children: HashMap<String, ChildEntry>,
         order: Vec<String>,
         spawned_by_parent: HashMap<String, u32>,
+    }
+
+    /// Drop the oldest settled children until at most `keep` remain.
+    fn prune_settled(state: &mut RegistryState, keep: usize) {
+        let settled: Vec<String> = state
+            .order
+            .iter()
+            .filter(|id| {
+                state
+                    .children
+                    .get(*id)
+                    .map(|c| {
+                        c.state
+                            .0
+                            .lock()
+                            .map(|s| s.0 != SubagentStatus::Working)
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if settled.len() <= keep {
+            return;
+        }
+        let drop_n = settled.len() - keep;
+        for id in settled.into_iter().take(drop_n) {
+            state.children.remove(&id);
+            state.order.retain(|o| o != &id);
+        }
     }
 
     /// Threaded in-process [`SubagentSpawner`]: each child runs its work
@@ -771,7 +809,9 @@ pub mod subagent {
                 ),
                 ));
             }
+            let parent = if parent.is_empty() { ROOT_PARENT } else { parent };
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            prune_settled(&mut state, MAX_RETAINED_SETTLED);
             let live = state
                 .children
                 .values()
@@ -896,21 +936,16 @@ pub mod subagent {
 
         fn subagent_status(&self, handle: &str) -> Result<SubagentStatus, PantheonError> {
             let st = self.entry_state(handle)?;
-            st.0.lock()
-                .map(|s| s.0)
-                .map_err(|_| derr("SWARM_REGISTRY", "registry lock poisoned".into()))
+            let status = st.0.lock().unwrap_or_else(|e| e.into_inner()).0;
+            Ok(status)
         }
 
         fn subagent_wait(&self, handle: &str) -> Result<String, PantheonError> {
             let st = self.entry_state(handle)?;
             let (lock, cvar) = &*st;
-            let mut guard = lock
-                .lock()
-                .map_err(|_| derr("SWARM_REGISTRY", "registry lock poisoned".into()))?;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             while guard.1.is_none() {
-                guard = cvar
-                    .wait(guard)
-                    .map_err(|_| derr("SWARM_REGISTRY", "wait interrupted".into()))?;
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             match guard.1.clone().expect("checked above") {
                 Ok(text) => Ok(text),

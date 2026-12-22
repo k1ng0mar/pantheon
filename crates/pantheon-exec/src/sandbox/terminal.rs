@@ -384,34 +384,49 @@ pub struct BubblewrapProbe {
 }
 
 fn run_with_timeout(program: &str, args: &[&str], secs: u64) -> Option<(bool, String)> {
+    use std::io::Read;
     let mut child = std::process::Command::new(program)
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .ok()?;
-    // std has no wait_timeout: a waiter thread owns the child and the
-    // pipes, the main thread gives up after `secs` and the child is
-    // left to the waiter (it exits when its pipes close on drop).
-    let (tx, rx) = std::sync::mpsc::channel();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    std::thread::spawn(move || {
+    let out_h = std::thread::spawn(move || {
         let mut out_text = String::new();
-        let mut err_text = String::new();
         if let Some(mut o) = stdout {
-            use std::io::Read;
             let _ = o.read_to_string(&mut out_text);
         }
+        out_text
+    });
+    let err_h = std::thread::spawn(move || {
+        let mut err_text = String::new();
         if let Some(mut e) = stderr {
-            use std::io::Read;
             let _ = e.read_to_string(&mut err_text);
         }
-        let status = child.wait().ok();
-        let _ = tx.send((status, out_text, err_text));
+        err_text
     });
-    let (status, stdout, stderr) = rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()?;
-    let status = status?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // Timed out (or wait failed): kill the child instead of
+            // leaking it to a detached waiter thread.
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_h.join();
+                let _ = err_h.join();
+                return None;
+            }
+        }
+    };
+    let stdout = out_h.join().unwrap_or_default();
+    let stderr = err_h.join().unwrap_or_default();
     Some((status.success(), format!("{stdout}{stderr}")))
 }
 

@@ -15,7 +15,7 @@ use crate::{anthropic, openai};
 use pantheon_agent::TurnOutcome;
 use pantheon_api::error::{Layer, PantheonError};
 use pantheon_api::message::Message;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 /// Upper bound for one SSE event's accumulated `data:` payload.
@@ -822,7 +822,9 @@ impl ChatTransport for HttpTransport {
             on_payload(&payload)?;
             Ok(false)
         };
-        for line in reader.lines() {
+        let mut reader = reader;
+        let mut line = String::new();
+        loop {
             if let Some(cancel) = &req.cancel {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(perr(
@@ -835,7 +837,28 @@ impl ChatTransport for HttpTransport {
             // Cooperative cancel is checked per line, not per turn. HttpTransport
             // receives cancel via the on_payload closure in adapters.
             // Adapters already thread their own cancel from TurnOptions.
-            let line = line.map_err(|e| perr("PROVIDER_READ", e.to_string(), true))?;
+            //
+            // Bound one line: `BufRead::lines()` grows a String until the
+            // newline arrives, so a server streaming a single endless line
+            // would grow memory without limit before the event cap below
+            // ever runs.
+            line.clear();
+            let n = {
+                let mut limited = (&mut reader).take(MAX_SSE_EVENT_BYTES as u64 + 1);
+                limited
+                    .read_line(&mut line)
+                    .map_err(|e| perr("PROVIDER_READ", e.to_string(), true))?
+            };
+            if n == 0 {
+                break;
+            }
+            if line.len() > MAX_SSE_EVENT_BYTES {
+                return Err(perr(
+                    "PROVIDER_STREAM_TOO_LARGE",
+                    format!("one streamed line exceeded {MAX_SSE_EVENT_BYTES} bytes"),
+                    false,
+                ));
+            }
             let line = line.trim_end_matches('\r');
             if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
                 // Blank line / comment / event tag ends the current event.

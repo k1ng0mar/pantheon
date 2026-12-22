@@ -1724,12 +1724,26 @@ pub mod http {
         if endpoint.contains("://") || endpoint.starts_with("//") {
             return (origin(endpoint)? == base_origin).then(|| endpoint.to_string());
         }
+        if endpoint.is_empty() {
+            return None;
+        }
         if let Some(path) = endpoint.strip_prefix('/') {
-            Some(format!("{base_origin}/{path}"))
-        } else if endpoint.is_empty() {
-            None
+            // Root-relative per RFC 3986: replaces the base path entirely.
+            return Some(format!("{base_origin}/{path}"));
+        }
+        // Path-relative: resolve against the base URL's directory, not its
+        // origin, so a server mounted at /api/mcp stays under /api/.
+        let rest = base.split_once("://")?.1;
+        let path_and_more = &rest[rest.find('/').unwrap_or(rest.len())..];
+        let base_path = path_and_more.split(['?', '#']).next().unwrap_or("");
+        let dir = match base_path.rfind('/') {
+            Some(i) => &base_path[..=i],
+            None => "/",
+        };
+        if dir.ends_with('/') {
+            Some(format!("{base_origin}{dir}{endpoint}"))
         } else {
-            Some(format!("{base_origin}/{endpoint}"))
+            Some(format!("{base_origin}{dir}/{endpoint}"))
         }
     }
 
@@ -1754,13 +1768,40 @@ pub mod http {
             .new_agent()
     }
 
+    /// Strip userinfo and query/fragment from any http(s) URL in a
+    /// transport error before it reaches logs or tool output.
+    fn scrub_urls(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(pos) = rest.find("://") {
+            out.push_str(&rest[..pos + 3]);
+            let after = &rest[pos + 3..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';')
+                })
+                .unwrap_or(after.len());
+            let url = &after[..end];
+            let url = match url.split_once('@') {
+                Some((_, host)) => host,
+                None => url,
+            };
+            let url = url.split(['?', '#']).next().unwrap_or(url);
+            let url = url.trim_end_matches(['.', ':']);
+            out.push_str(url);
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn ureq_err(e: ureq::Error, method: &str) -> McpError {
         if is_timeout_error(&e) {
             McpError::Timeout {
                 method: method.to_string(),
             }
         } else {
-            McpError::Io(format!("http: {e}"))
+            McpError::Io(format!("http: {}", scrub_urls(&e.to_string())))
         }
     }
 
@@ -1890,9 +1931,13 @@ pub mod http {
                 HttpTransport::Streamable => (url.to_string(), None),
                 HttpTransport::Sse => {
                     let stream_agent = http_agent(SSE_STREAM_TIMEOUT);
-                    let resp = stream_agent
+                    let mut req = stream_agent
                         .get(url)
-                        .header("Accept", "text/event-stream")
+                        .header("Accept", "text/event-stream");
+                    for (k, v) in headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    let resp = req
                         .call()
                         .map_err(|e| ureq_err(e, "sse connect"))?;
                     if resp.status().as_u16() >= 400 {
@@ -2843,6 +2888,20 @@ pub mod manager {
             && spec.client_id == canonical.client_id
             && spec.writable == canonical.writable
             && spec.network == canonical.network
+    }
+
+    /// Whether an operator approval record exists for this exact spec
+    /// content hash (including the legacy network-off hash for stdio
+    /// servers). A name match alone is not consent: a changed command/URL
+    /// reusing an approved name must be re-approved.
+    pub fn binding_is_approved(spec: &McpServerSpec, store: &ApprovalStore) -> bool {
+        approval_hashes(spec)
+            .map(|hashes| {
+                hashes
+                    .iter()
+                    .any(|h| store.is_approved_for_hash(&spec.name, h))
+            })
+            .unwrap_or(false)
     }
 
     /// The name-collision attack shape: `name` borrows a bundled recipe
@@ -5002,6 +5061,15 @@ pub mod manager {
                     "goto_address",
                     Some(crate::rea_audit::REA_PINNED_VERSION),
                 ),
+                Capability::BinaryTrace
+            );
+            assert_eq!(
+                resolve_tool_capability_for_version(
+                    &empty(),
+                    "rea",
+                    "list_unknowns",
+                    Some(crate::rea_audit::REA_PINNED_VERSION),
+                ),
                 Capability::FilesystemRead
             );
             assert_eq!(
@@ -5950,7 +6018,8 @@ pub mod oauth {
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .unwrap_or("");
-        if !target.starts_with("/callback") {
+        let callback_path = target.split('?').next().unwrap_or("");
+        if callback_path != "/callback" {
             let _ = respond(&stream, 404, "Not found.");
             return Ok(None);
         }
@@ -6196,18 +6265,21 @@ pub mod oauth {
     }
 
     fn open_browser(url: &str) {
+        // Only open ordinary web URLs, and never through a shell: the URL
+        // comes from a server's auth metadata.
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.chars().any(|c| c.is_control())
+        {
+            return;
+        }
         #[cfg(target_os = "macos")]
-        let prog = "open";
+        let result = std::process::Command::new("open").arg(url).spawn();
         #[cfg(target_os = "windows")]
-        let prog = "cmd";
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let prog = "xdg-open";
-        #[cfg(target_os = "windows")]
-        let result = std::process::Command::new(prog)
-            .args(["/c", "start", "", url])
+        let result = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn();
-        #[cfg(not(target_os = "windows"))]
-        let result = std::process::Command::new(prog).arg(url).spawn();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let result = std::process::Command::new("xdg-open").arg(url).spawn();
         let _ = result;
     }
 
@@ -6377,7 +6449,7 @@ pub mod rea {
         #[test]
         fn static_tools_are_filesystem_read() {
             let m = rea_tool_capabilities();
-            for tool in ["goto_address", "list_unknowns"] {
+            for tool in ["list_unknowns", "frida_session_status", "get_evidence_bundle"] {
                 assert_eq!(
                     m.get(&(REA_SERVER_NAME.to_string(), tool.to_string())),
                     Some(&Capability::FilesystemRead),
@@ -6393,6 +6465,7 @@ pub mod rea {
                 "capture_process_scenario",
                 "gdb_console",
                 "instrument_with_frida",
+                "goto_address",
             ] {
                 assert_eq!(
                     m.get(&(REA_SERVER_NAME.to_string(), tool.to_string())),
@@ -6518,15 +6591,17 @@ pub mod rea_audit {
     /// Derive the tier from an effect bitmask.
     ///
     /// Exec if the tool runs foreign code, or launches a process into a target
-    /// it mutates. Write if it mutates the target, filesystem, or device, or
-    /// can discard data. Read otherwise.
+    /// it mutates. Write if it mutates the target, filesystem, device, REA
+    /// session, or UI state, or can discard data. Read otherwise.
     pub fn tier_from_mask(mask: u32) -> ReaTier {
         let exec = mask & FLAG_EXECUTES_FOREIGN_CODE != 0
             || (mask & FLAG_LAUNCHES_PROCESS != 0) && (mask & FLAG_MUTATES_TARGET != 0);
         let write = mask & FLAG_MUTATES_TARGET != 0
             || mask & FLAG_WRITES_FILESYSTEM != 0
             || mask & FLAG_MUTATES_DEVICE != 0
-            || mask & FLAG_MAY_DISCARD_DATA != 0;
+            || mask & FLAG_MAY_DISCARD_DATA != 0
+            || mask & FLAG_MUTATES_SESSION != 0
+            || mask & FLAG_CHANGES_UI_STATE != 0;
         if exec {
             ReaTier::Exec
         } else if write {
@@ -6601,7 +6676,7 @@ pub mod rea_audit {
         ReaTool {
             name: "compare_bundles",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "cutter_command",
@@ -6621,7 +6696,7 @@ pub mod rea_audit {
         ReaTool {
             name: "decompile_jeb_item",
             mask: 0x2c0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "evaluate_reconstruction_coverage",
@@ -6676,12 +6751,12 @@ pub mod rea_audit {
         ReaTool {
             name: "get_navigation_context",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "goto_address",
             mask: 0x380,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "identify_flutter_build",
@@ -6691,37 +6766,37 @@ pub mod rea_audit {
         ReaTool {
             name: "import_evidence_bundle",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_client",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_device",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_display",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_package",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_window",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_address_context",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_android_class",
@@ -6741,7 +6816,7 @@ pub mod rea_audit {
         ReaTool {
             name: "inspect_apktool_client",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_artifact",
@@ -6771,12 +6846,12 @@ pub mod rea_audit {
         ReaTool {
             name: "inspect_jeb_client",
             mask: 0x2c0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_native_api",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_packet_capture",
@@ -6826,7 +6901,7 @@ pub mod rea_audit {
         ReaTool {
             name: "inspect_with_objdump",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "install_adb_package",
@@ -6841,32 +6916,32 @@ pub mod rea_audit {
         ReaTool {
             name: "list_adb_devices",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_directory",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_features",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_packages",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_processes",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_services",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_cutter_sessions",
@@ -6886,7 +6961,7 @@ pub mod rea_audit {
         ReaTool {
             name: "list_jeb_units",
             mask: 0x2c0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_unknowns",
@@ -6916,12 +6991,12 @@ pub mod rea_audit {
         ReaTool {
             name: "open_binary",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "open_jeb_project",
             mask: 0xc0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "pull_adb_file",
@@ -6941,17 +7016,17 @@ pub mod rea_audit {
         ReaTool {
             name: "read_adb_logcat",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "read_adb_setting",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "record_unknown",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "recover_javascript_sources",
@@ -6961,7 +7036,7 @@ pub mod rea_audit {
         ReaTool {
             name: "resolve_adb_packages",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "resume_frida_session",
@@ -6976,7 +7051,7 @@ pub mod rea_audit {
         ReaTool {
             name: "rizin_debug_session_status",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "search_android_classes",
@@ -7026,7 +7101,7 @@ pub mod rea_audit {
         ReaTool {
             name: "start_gdb_session",
             mask: 0xa0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "start_rizin_debug_session",
@@ -7046,12 +7121,12 @@ pub mod rea_audit {
         ReaTool {
             name: "trace_call_path",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "trace_feature",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "trace_web_module_imports",
@@ -7081,7 +7156,7 @@ pub mod rea_audit {
         ReaTool {
             name: "update_unknown",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "verify_unknown_resolution",
@@ -7163,8 +7238,9 @@ pub mod rea_audit {
             );
             assert_eq!(
                 tier_from_mask(FLAG_ACCESSES_NETWORK | FLAG_MUTATES_SESSION),
-                ReaTier::Read
+                ReaTier::Write
             );
+            assert_eq!(tier_from_mask(FLAG_CHANGES_UI_STATE), ReaTier::Write);
             assert_eq!(tier_from_mask(0), ReaTier::Read);
         }
 
@@ -7196,16 +7272,20 @@ pub mod rea_audit {
                     );
                 }
             }
-            assert_eq!(external_read, 26);
+            assert_eq!(external_read, 4);
             for tool in [
                 "start_gdb_session",
                 "inspect_adb_device",
                 "list_cutter_sessions",
+                "goto_address",
+                "trace_call_path",
+                "binary_session",
+                "list_frida_devices",
             ] {
                 let key = (REA_SERVER_NAME.to_string(), tool.to_string());
                 assert_eq!(m.get(&key), Some(&Capability::BinaryTrace), "tool {tool}");
             }
-            for tool in ["goto_address", "list_unknowns", "trace_call_path"] {
+            for tool in ["list_unknowns", "frida_session_status", "get_evidence_bundle"] {
                 let key = (REA_SERVER_NAME.to_string(), tool.to_string());
                 assert_eq!(
                     m.get(&key),

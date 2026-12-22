@@ -1,3 +1,81 @@
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+/// Wall-clock bound for host-side git invocations.
+const HOST_GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Run a command with piped output, a wall-clock bound, and a kill on timeout.
+fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Output> {
+    use std::io::Read;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {timeout:?}"),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Build a host `git` command that cannot execute repo-controlled hooks,
+/// fsmonitor, pager or ssh commands. The model can write `.git/config` and
+/// `.git/hooks` inside the workspace, and these tools run outside the shell
+/// sandbox, so every host git call pins these settings on the command line.
+fn host_git(repo: &std::path::Path, args: &[&str]) -> std::io::Result<Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "core.pager=cat",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    output_with_timeout(cmd, HOST_GIT_TIMEOUT)
+}
+
 pub mod cloudflare {
     //! Cloudflare command classification for `cf` CLI invocations.
     //!
@@ -401,20 +479,17 @@ pub mod cloudflare {
         // - `cf cli search "<anything>"`: the whole query is free text.
         // - `cf help <topic>` / `cf complete <shell>`: the trailing word is a help
         //   topic or shell name, not an operation.
-        // Scoped to these shapes: matching any path word of search/help/complete would
-        // let `cf kv namespace delete search` - deleting a namespace named "search" -
-        // ride the read tier with no approval.
-        if refs
+        // Checked on the RAW tokens directly after `cf`: a value-taking global
+        // flag the classifier does not know (e.g. `--config help`) consumes the
+        // meta word, so `cf --config help dns records delete` must not read as
+        // Read. Only the literal first token can be a meta command.
+        let raw: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        if raw
             .first()
-            .map(|p| p.eq_ignore_ascii_case("help"))
-            .unwrap_or(false)
-            || refs
-                .first()
-                .map(|p| p.eq_ignore_ascii_case("complete"))
-                .unwrap_or(false)
-            || (refs.len() >= 2
-                && refs[0].eq_ignore_ascii_case("cli")
-                && refs[1].eq_ignore_ascii_case("search"))
+            .is_some_and(|p| p.eq_ignore_ascii_case("help") || p.eq_ignore_ascii_case("complete"))
+            || (raw.len() >= 2
+                && raw[0].eq_ignore_ascii_case("cli")
+                && raw[1].eq_ignore_ascii_case("search"))
         {
             return CfOp::Read;
         }
@@ -1082,9 +1157,38 @@ pub mod http {
         Ok(Fetched { status, body })
     }
 
+    /// Reserve a fresh private temp file (0600, O_EXCL) so a predictable
+    /// name or a planted symlink can never redirect curl's output.
+    fn private_temp_file(prefix: &str) -> Option<PathBuf> {
+        use std::io::Write;
+        let seq = CURL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "pantheon-{prefix}-{}-{nanos:x}-{seq}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).ok()?;
+        let _ = f.flush();
+        Some(path)
+    }
+
     /// Fallback GET via the `curl` CLI: argv-only (no shell), the URL as a
     /// single argv after `--`. Returns `None` when curl is not installed so
     /// the caller can report the original failure instead.
+    ///
+    /// Redirects are followed here, one hop at a time, with the same SSRF
+    /// guard as skill import (http(s) only, public host, no credentials);
+    /// curl itself never follows a redirect.
     fn curl_get(
         url: &str,
         timeout: Duration,
@@ -1092,72 +1196,97 @@ pub mod http {
         user_agent: &str,
     ) -> Option<Result<Fetched, GetError>> {
         let curl = find_curl()?;
-        let seq = CURL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tag = format!("pantheon-curl-{}-{seq}", std::process::id());
-        let dir = std::env::temp_dir();
-        let hdr_path = dir.join(format!("{tag}.hdr"));
-        let body_path = dir.join(format!("{tag}.body"));
-        let out = std::process::Command::new(&curl)
-            .args([
-                "-sS",
-                "-L",
-                // http(s) only, on the first request and every redirect:
-                // without this the fallback would follow a redirect to
-                // file:// or gopher:// (audit SEC-12).
-                "--proto",
-                "=http,https",
-                "--proto-redir",
-                "=http,https",
-                "--max-redirs",
-                "5",
-                "--max-time",
-                &timeout.as_secs().max(1).to_string(),
-                "--max-filesize",
-                &(max_bytes + 1).to_string(),
-                "-A",
-                user_agent,
-                "--dump-header",
-                hdr_path.to_str()?,
-                "--output",
-                body_path.to_str()?,
-                "--",
-                url,
-            ])
-            .output()
-            .ok();
-        // Always clean up the temp files, success or not.
-        let hdr = std::fs::read(&hdr_path).unwrap_or_default();
-        let _ = std::fs::remove_file(&hdr_path);
-        let body = std::fs::read(&body_path).unwrap_or_default();
-        let _ = std::fs::remove_file(&body_path);
-        let out = out?;
-        if out.status.code() == Some(63) {
-            // CURLE_FILESIZE_EXCEEDED: the cap tripped inside curl.
-            return Some(Err(GetError::TooLarge));
+        let mut current = url.to_string();
+        for _hop in 0..=5 {
+            if let Err(e) = crate::skills_group::skills::guard_import_url(&current) {
+                return Some(Err(GetError::Transport(fetch_error_message(
+                    &current,
+                    &e.cause,
+                ))));
+            }
+            let hdr_path = private_temp_file("curl-hdr")?;
+            let body_path = private_temp_file("curl-body")?;
+            let out = std::process::Command::new(&curl)
+                .args([
+                    "-sS",
+                    "--proto",
+                    "=http,https",
+                    "--max-time",
+                    &timeout.as_secs().max(1).to_string(),
+                    "--max-filesize",
+                    &(max_bytes + 1).to_string(),
+                    "-A",
+                    user_agent,
+                    "--dump-header",
+                    hdr_path.to_str()?,
+                    "--output",
+                    body_path.to_str()?,
+                    "--",
+                    &current,
+                ])
+                .output()
+                .ok();
+            // Always clean up the temp files, success or not.
+            let hdr = std::fs::read(&hdr_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&hdr_path);
+            let body = std::fs::read(&body_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&body_path);
+            let out = out?;
+            if out.status.code() == Some(63) {
+                // CURLE_FILESIZE_EXCEEDED: the cap tripped inside curl.
+                return Some(Err(GetError::TooLarge));
+            }
+            let status = parse_status(&hdr);
+            if let Some(code @ 300..=399) = status {
+                let location = header_value(&hdr, "location");
+                if let Some(loc) = location {
+                    current =
+                        crate::skills_group::skills::resolve_redirect(&current, &loc);
+                    continue;
+                }
+                return Some(Err(GetError::Status(code)));
+            }
+            return match (out.status.success(), status) {
+                (true, Some(code @ 200..=299)) => {
+                    if body.len() as u64 > max_bytes {
+                        Some(Err(GetError::TooLarge))
+                    } else {
+                        Some(Ok(Fetched { status: code, body }))
+                    }
+                }
+                (_, Some(code)) => Some(Err(GetError::Status(code))),
+                _ => {
+                    let detail = String::from_utf8_lossy(&out.stderr);
+                    let detail: String = detail
+                        .trim()
+                        .lines()
+                        .last()
+                        .unwrap_or("curl failed")
+                        .chars()
+                        .take(200)
+                        .collect();
+                    Some(Err(GetError::Transport(fetch_error_message(&current, &detail))))
+                }
+            };
         }
-        let status = parse_status(&hdr);
-        match (out.status.success(), status) {
-            (true, Some(code @ 200..=299)) => {
-                if body.len() as u64 > max_bytes {
-                    Some(Err(GetError::TooLarge))
-                } else {
-                    Some(Ok(Fetched { status: code, body }))
+        Some(Err(GetError::Transport(fetch_error_message(
+            url,
+            "too many redirects",
+        ))))
+    }
+
+    /// Last `Location:` header value from a `--dump-header` file.
+    fn header_value(hdr: &[u8], name: &str) -> Option<String> {
+        let text = String::from_utf8_lossy(hdr);
+        let mut found = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(name) {
+                    found = Some(v.trim().to_string());
                 }
             }
-            (_, Some(code)) => Some(Err(GetError::Status(code))),
-            _ => {
-                let detail = String::from_utf8_lossy(&out.stderr);
-                let detail: String = detail
-                    .trim()
-                    .lines()
-                    .last()
-                    .unwrap_or("curl failed")
-                    .chars()
-                    .take(200)
-                    .collect();
-                Some(Err(GetError::Transport(fetch_error_message(url, &detail))))
-            }
         }
+        found
     }
 
     static CURL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1950,14 +2079,11 @@ pub mod lsp {
             )),
             "python" => Some((
                 "python3".into(),
-                vec!["-m".into(), "python-lsp-server".into()],
+                vec!["-m".into(), "pylsp".into()],
             )),
             "typescript" | "javascript" => Some((
-                "node".into(),
-                vec![
-                    "node_modules/typescript-language-server/lib/cli.mjs".into(),
-                    "--stdio".into(),
-                ],
+                "typescript-language-server".into(),
+                vec!["--stdio".into()],
             )),
             "go" => Some((
                 "gopls".into(),
@@ -3015,9 +3141,11 @@ pub mod gitundo {
     //! This complements `safewrite`: use it when a task touches many files
     //! and you want "undo everything since the last checkpoint" without
     //! replaying per-file operations.
+    use super::host_git;
     use pantheon_api::error::{Layer, PantheonError};
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
+    #[cfg(test)]
     use std::process::Command;
 
     /// Git undo ref namespace, isolated from user refs.
@@ -3175,7 +3303,7 @@ pub mod gitundo {
         /// snapshot tree out over the working dir, then `clean -fd`) would
         /// overwrite hand edits and delete hand-added untracked files.
         pub fn restore(&self, point: &UndoPoint) -> Result<UndoRestore, PantheonError> {
-            let patch_full = self.state_dir.join(&point.patch_path);
+            let patch_full = self.safe_patch_path(&point.patch_path)?;
             let raw = std::fs::read(&patch_full).map_err(|e| {
                 err(
                     "UNDO_READ",
@@ -3243,13 +3371,51 @@ pub mod gitundo {
             Ok(out)
         }
 
+        /// A manifest's `patch_path` must be a plain file name inside the
+        /// state dir: a model-written manifest must not steer reads/deletes
+        /// outside it.
+        fn safe_patch_path(&self, patch_path: &str) -> Result<PathBuf, PantheonError> {
+            let p = std::path::Path::new(patch_path);
+            let mut comps = p.components();
+            let single = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+                && comps.next().is_none();
+            if !single {
+                return Err(err(
+                    "UNDO_BAD_MANIFEST",
+                    format!("undo patch path {patch_path:?} must be a plain file name"),
+                    "take a fresh snapshot",
+                ));
+            }
+            Ok(self.state_dir.join(p))
+        }
+
         /// Delete one undo point and its ref.
         pub fn delete(&self, point: &UndoPoint) -> Result<(), PantheonError> {
+            if !point.ref_name.starts_with(UNDO_REF_PREFIX)
+                || point.ref_name.contains("..")
+                || point
+                    .ref_name
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(err(
+                    "UNDO_BAD_MANIFEST",
+                    format!("undo ref {:?} is not a pantheon undo ref", point.ref_name),
+                    "take a fresh snapshot",
+                ));
+            }
             let _ = self.git_raw("update-ref", &["-d", point.ref_name.as_str()]);
-            let manifest = self.state_dir.join(format!("{}.json", point.id));
-            let _ = std::fs::remove_file(&manifest);
-            let patch = self.state_dir.join(&point.patch_path);
-            let _ = std::fs::remove_file(&patch);
+            if point
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                let manifest = self.state_dir.join(format!("{}.json", point.id));
+                let _ = std::fs::remove_file(&manifest);
+            }
+            if let Ok(patch) = self.safe_patch_path(&point.patch_path) {
+                let _ = std::fs::remove_file(&patch);
+            }
             Ok(())
         }
 
@@ -3282,11 +3448,10 @@ pub mod gitundo {
 
         /// Run a git subcommand, returning raw stdout bytes. Fails hard.
         fn git_bytes(&self, head: &str, rest: &[&str]) -> Result<Vec<u8>, PantheonError> {
-            let out = Command::new("git")
-                .current_dir(&self.repo_dir)
-                .arg(head)
-                .args(rest)
-                .output()
+            let mut args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
+            args.push(head);
+            args.extend_from_slice(rest);
+            let out = host_git(&self.repo_dir, &args)
                 .map_err(|e| {
                     err(
                         "UNDO_GIT",
@@ -3309,12 +3474,10 @@ pub mod gitundo {
 
         /// Run a git subcommand without hard-failing; return success + stderr.
         fn git_raw(&self, head: &str, rest: &[&str]) -> GitResult {
-            let Ok(out) = Command::new("git")
-                .current_dir(&self.repo_dir)
-                .arg(head)
-                .args(rest)
-                .output()
-            else {
+            let mut args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
+            args.push(head);
+            args.extend_from_slice(rest);
+            let Ok(out) = host_git(&self.repo_dir, &args) else {
                 return GitResult {
                     success: false,
                     stderr: "spawn git failed".to_string(),
@@ -3337,12 +3500,7 @@ pub mod gitundo {
     /// Convenience: a git repo must exist at `repo_dir` for undo to work.
     /// Returns the repo root when one is found, or `None` (undo is a no-op).
     pub fn repo_root(repo_dir: &Path) -> Option<PathBuf> {
-        let out = Command::new("git")
-            .current_dir(repo_dir)
-            .arg("rev-parse")
-            .arg("--show-toplevel")
-            .output()
-            .ok()?;
+        let out = host_git(repo_dir, &["rev-parse", "--show-toplevel"]).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -3444,9 +3602,11 @@ pub mod worktree {
     //! in the `pantheon/<name>` namespace, so `worktree remove` can identify
     //! its own branches and never touches the user's branch naming.
 
+    use super::host_git;
     use pantheon_api::error::{Layer, PantheonError};
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
+    #[cfg(test)]
     use std::process::Command;
 
     use crate::sandbox_group::safewrite::fnv1a_hex;
@@ -3759,11 +3919,7 @@ pub mod worktree {
         }
 
         fn git_status(&self, args: &[&str]) -> Option<std::process::Output> {
-            Command::new("git")
-                .current_dir(&self.repo)
-                .args(args)
-                .output()
-                .ok()
+            host_git(&self.repo, args).ok()
         }
     }
 
@@ -3771,11 +3927,7 @@ pub mod worktree {
     /// repository's primary working tree. Returns `None` when git cannot
     /// report one (then the caller falls back to the current root).
     fn main_worktree(repo: &Path) -> Option<PathBuf> {
-        let out = Command::new("git")
-            .current_dir(repo)
-            .args(["worktree", "list", "--porcelain"])
-            .output()
-            .ok()?;
+        let out = host_git(repo, &["worktree", "list", "--porcelain"]).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -4067,11 +4219,17 @@ pub mod process {
                     libc::killpg(group.pgid, SIGKILL);
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             {
-                // Non-Unix implementations use the process id as the group id.
-                // The caller still has to provide a valid child pid; no shell is
-                // spawned here.
+                // Windows has no `kill -KILL`: terminate the whole process tree.
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &group.pgid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
                 let _ = std::process::Command::new("kill")
                     .args(["-KILL", &group.pgid.to_string()])
                     .status();

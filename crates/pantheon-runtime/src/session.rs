@@ -3869,7 +3869,8 @@ impl Session {
         // here (not per turn) so terminal events - emitted after `chat_turn`
         // returns - still reach `on_session_end`. Each fire is queued onto a
         // worker thread by the dispatcher, so this never blocks the emit path.
-        let hooks = Arc::new(load_mgr(&data_dir, &policy));
+        let project_root = std::env::current_dir().unwrap_or_else(|_| data_dir.clone());
+        let hooks = Arc::new(load_mgr(&data_dir, &policy, &project_root));
         let hook_dispatcher =
             Arc::new(pantheon_extensions::HookDispatcher::new(Arc::clone(&hooks)));
         let hook_observer = {
@@ -3917,9 +3918,7 @@ impl Session {
             mcp_config: Mutex::new(McpToolConfig::default()),
             computer_config: Mutex::new(ComputerToolConfig::default()),
             tools_enablement: Mutex::new(ToolEnablement::default()),
-            workspace_root: Mutex::new(
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            ),
+            workspace_root: Mutex::new(project_root),
             workspace: Arc::new(pantheon_api::workspace::WorkspaceRoot::from_cwd()),
             pty_manager: std::sync::OnceLock::new(),
             mcp_manager: std::sync::Arc::new(pantheon_mcp::manager::McpManager::new(
@@ -4930,15 +4929,29 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let entries = self.supervisor.replay(run_id)?;
-        // (ui_id, call_id) parks, in request order.
-        let mut requested: Vec<(String, String)> = Vec::new();
-        // (ui_id, revision, node_id, action_id) submissions.
-        let mut submissions: Vec<(String, u64, String, String)> = Vec::new();
+        // (ui_id, call_id, request_index, park_revision) parks, in request order.
+        let mut requested: Vec<(String, String, usize, u64)> = Vec::new();
+        // (ui_id, revision, node_id, action_id, submitted_index) submissions.
+        let mut submissions: Vec<(String, u64, String, String, usize)> = Vec::new();
         let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for e in &entries {
+        let mut revisions: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for (idx, e) in entries.iter().enumerate() {
             match &e.event {
+                Event::UiContent { ui_id, .. } => {
+                    revisions.insert(ui_id.clone(), 0);
+                }
+                Event::UiUpdated {
+                    ui_id, revision, ..
+                } => {
+                    revisions.insert(ui_id.clone(), *revision);
+                }
                 Event::UiActionRequested { ui_id, call_id, .. } => {
-                    requested.push((ui_id.clone(), call_id.clone()));
+                    requested.push((
+                        ui_id.clone(),
+                        call_id.clone(),
+                        idx,
+                        *revisions.get(ui_id).unwrap_or(&0),
+                    ));
                 }
                 Event::UiActionSubmitted {
                     ui_id,
@@ -4952,6 +4965,7 @@ impl Session {
                         *revision,
                         node_id.clone(),
                         action_id.clone(),
+                        idx,
                     ));
                 }
                 Event::ToolCompleted { call_id, .. } => {
@@ -4961,15 +4975,30 @@ impl Session {
             }
         }
         let mut settled = 0;
-        for (ui_id, call_id) in &requested {
+        for (ui_id, call_id, req_idx, req_rev) in &requested {
             if completed.contains(call_id) {
                 continue;
             }
+            // Only submissions for this park count: a submission must come
+            // after its UiActionRequested, before any newer park for the same
+            // document, and target the revision the park was published at.
+            // An earlier park's approval must not settle a later
+            // never-answered park.
+            let next_req = requested
+                .iter()
+                .filter(|(u, _, i, _)| u == ui_id && i > req_idx)
+                .map(|(_, _, i, _)| *i)
+                .min()
+                .unwrap_or(usize::MAX);
             // The decision for this document, if any, classified at its
             // pinned revision.
             let mut decision: Option<bool> = None;
-            for (s_ui, s_rev, s_node, s_action) in &submissions {
-                if s_ui != ui_id {
+            for (s_ui, s_rev, s_node, s_action, s_idx) in &submissions {
+                if s_ui != ui_id
+                    || *s_idx < *req_idx
+                    || *s_idx > next_req
+                    || *s_rev != *req_rev
+                {
                     continue;
                 }
                 let approved = match self.ui_document_at_revision(run_id, s_ui, *s_rev)? {
@@ -5862,7 +5891,11 @@ impl Session {
             return Ok(());
         };
         for message in agent.inbox()? {
-            agent.collaboration().settle_message(&message.message_id)?;
+            // Same CAS as deliver_agent_message: a concurrent drain that
+            // already settled this id wins and we skip it.
+            if !agent.collaboration().settle_message(&message.message_id)? {
+                continue;
+            }
             self.supervisor.emit(Event::AgentMessageDelivered {
                 run_id: run_id.into(),
                 message_id: message.message_id.clone(),
@@ -6249,11 +6282,36 @@ impl Session {
                 }
             })
             .unwrap_or_else(|| format!("PANTHEON_KEY_{}", provider.to_uppercase()));
-        self.secrets
-            .inject(&provider_env)
+        let own = self.secrets.inject(&provider_env).ok().flatten();
+        if own.is_some() {
+            return own;
+        }
+        // Same-provider exception only: PANTHEON_API_KEY belongs to the
+        // default provider and must never be sent to a different provider's
+        // endpoint (the chain's no-cross-provider invariant).
+        let default_provider = self.policy_snapshot().default.provider;
+        let same = pantheon_providers::catalog::canonical_provider_id(provider)
+            == pantheon_providers::catalog::canonical_provider_id(&default_provider);
+        if same {
+            self.secrets.inject("PANTHEON_API_KEY").ok().flatten()
+        } else {
+            None
+        }
+    }
+
+    /// Surface profile for this session: `[tools] profile = "safe"` (or
+    /// PANTHEON_TOOL_PROFILE) drops mutating tools from the registry.
+    fn tool_profile(&self) -> pantheon_tools::profiles::Profile {
+        let from_env = std::env::var("PANTHEON_TOOL_PROFILE")
             .ok()
-            .flatten()
-            .or_else(|| self.secrets.inject("PANTHEON_API_KEY").ok().flatten())
+            .and_then(|v| pantheon_tools::profiles::Profile::parse(&v));
+        let from_cfg = pantheon_api::config::Config::load(self.supervisor.data_dir())
+            .ok()
+            .and_then(|c| c.tools.and_then(|t| t.profile))
+            .and_then(|p| pantheon_tools::profiles::Profile::parse(&p));
+        from_env
+            .or(from_cfg)
+            .unwrap_or(pantheon_tools::profiles::Profile::Full)
     }
 
     /// Resolution mirrors the title generator: the `[judge]` section when
@@ -6427,10 +6485,12 @@ Raw results:
                 }
             }
         }
-        // MCP synthesis: large tool results get a bounded note. MCP
-        // tools register with bare names (no server prefix), so the
-        // trigger keys off the configured slot plus result size only.
-        if result.chars().count() > 6000 {
+        // MCP synthesis: large MCP tool results get a bounded note.
+        // MCP servers project their tools as `mcp_<server>_<tool>`;
+        // local file/terminal/shell results are never sent to the aux
+        // model.
+        let is_mcp_tool = tool.starts_with("mcp_");
+        if is_mcp_tool && result.chars().count() > 6000 {
             if let Some(client) = self.build_mcp_synthesis(run_id) {
                 if let Ok(note) = client.summarize(tool, &result) {
                     return note;
@@ -6439,7 +6499,7 @@ Raw results:
         }
         // Extraction: pull typed fields out of large results and append
         // them, so dates, amounts and errors survive bounding.
-        if result.chars().count() > 4000 {
+        if is_mcp_tool && result.chars().count() > 4000 {
             if let Some(client) = self.build_extraction(run_id) {
                 let fields = [
                     "date".to_string(),
@@ -6675,10 +6735,10 @@ Extracted:
                 match self.always_grants.lock() {
                     Ok(mut store) => {
                         if let Err(e) = store.grant_in(tool, args, &self.approval_workspace()) {
-                            eprintln!("pantheon: could not persist the approval: {e}");
+                            log_warn!("pantheon: could not persist the approval: {e}");
                         }
                     }
-                    Err(_) => eprintln!("pantheon: could not record the approval"),
+                    Err(_) => log_warn!("pantheon: could not record the approval"),
                 }
             }
         }
@@ -6871,14 +6931,21 @@ Extracted:
                 data_dir: Some(self.supervisor.data_dir().to_path_buf()),
                 shell_child_hook: Some(shell_child_hook),
                 // Cloudflare token injection: the hook resolves through
-                // the secrets broker per call, only for `cf` commands,
-                // and only when `[cloudflare].enabled`. Empty = no
-                // injection (the integration is off or unresolvable).
+                // the secrets broker per call, only for `cf` commands.
+                // Empty = no injection (token unset or unresolvable).
                 shell_env_hook: Some(std::sync::Arc::new({
-                    let _session_self = self as *const Session as usize;
+                    let secrets = self.secrets.clone();
                     move |cmd: &str| {
-                        let _ = cmd;
-                        Vec::new()
+                        if !pantheon_exec::cloudflare::is_cf_command(cmd) {
+                            return Vec::new();
+                        }
+                        match secrets.resolve("CLOUDFLARE_API_TOKEN") {
+                            Ok(Some(token)) => vec![(
+                                "CLOUDFLARE_API_TOKEN".to_string(),
+                                token.expose().to_string(),
+                            )],
+                            _ => Vec::new(),
+                        }
                     }
                 })),
                 formatter: formatter.clone(),
@@ -6943,7 +7010,7 @@ Extracted:
                 &mut reg,
                 SafewriteOptions {
                     state_dir: safewrite_dir,
-                    workspace_root: Some(workspace_root),
+                    workspace_root: Some(workspace_root.clone()),
                     data_dir: Some(self.supervisor.data_dir().to_path_buf()),
                     formatter,
                 },
@@ -6970,15 +7037,17 @@ Extracted:
         // install directory, which is exactly the durable residue this mode
         // promises not to create.
         if !self.supervisor.is_ephemeral() {
-            pantheon_tools::image_tool::register(
+            pantheon_tools::image_tool::register_with_root(
                 &mut reg,
                 self.supervisor.data_dir().to_path_buf(),
+                Some(workspace_root.clone()),
             );
             // High-resolution pass as its own action: enlarging is a different
             // intent from making, and the redraw can alter fine detail.
-            pantheon_tools::image_tool::register_upscale(
+            pantheon_tools::image_tool::register_upscale_with_root(
                 &mut reg,
                 self.supervisor.data_dir().to_path_buf(),
+                Some(workspace_root.clone()),
             );
         }
         // Structured UI: the agent-facing `render_ui` capture tool. Always
@@ -6994,15 +7063,30 @@ Extracted:
         let n_builtin = reg.names().len();
         if tools.code_intel {
             let undo_state = self.supervisor.state_dir().join("git_undo");
-            pantheon_tools::gitundo_tools::register_gitundo(&mut reg, undo_state);
-            pantheon_tools::lsp_tools::register_lsp(&mut reg);
-            pantheon_tools::worktree_tools::register_worktrees(
+            pantheon_tools::gitundo_tools::register_gitundo_with(
                 &mut reg,
-                self.supervisor.state_dir().to_path_buf(),
+                pantheon_tools::gitundo_tools::GitUndoOptions {
+                    state_dir: undo_state,
+                    repo_dir: Some(workspace_root.clone()),
+                    workspace_root: Some(workspace_root.clone()),
+                },
             );
-            pantheon_tools::codegraph_tools::register_codegraph(
+            pantheon_tools::lsp_tools::register_lsp_with(
+                &mut reg,
+                pantheon_tools::lsp_tools::LspOptions {
+                    workspace_root: Some(workspace_root.clone()),
+                    ..Default::default()
+                },
+            );
+            pantheon_tools::worktree_tools::register_worktrees_with_root(
                 &mut reg,
                 self.supervisor.state_dir().to_path_buf(),
+                Some(workspace_root.clone()),
+            );
+            pantheon_tools::codegraph_tools::register_codegraph_with_root(
+                &mut reg,
+                self.supervisor.state_dir().to_path_buf(),
+                Some(workspace_root.clone()),
             );
         }
         let n_codeintel = reg.names().len() - n_builtin;
@@ -7024,7 +7108,7 @@ Extracted:
         if tools.skills {
             let skill_list = pantheon_exec::skills::discover_skills_enabled(
                 self.supervisor.data_dir(),
-                &std::env::current_dir().unwrap_or_else(|_| self.supervisor.data_dir().clone()),
+                &workspace_root,
                 &extra_roots,
             );
             pantheon_tools::skill_tools::register_skill_tools(&mut reg, skill_list.clone());
@@ -7658,7 +7742,7 @@ Extracted:
         // Plugins & MCP group toggle: off means no plugin is even
         // discovered, let alone spawned.
         if self.tools_on(pantheon_api::config::ToolGroup::Plugins) {
-            let project_root = std::env::current_dir().unwrap_or_else(|_| dd.clone());
+            let project_root = self.workspace_root();
             let mut discovered = pantheon_exec::plugins::discover_plugins(dd, &project_root);
             discovered.dedup_by(|a, b| a.root == b.root);
             // Bundled plugins: the config file is the single enablement
@@ -7707,7 +7791,7 @@ Extracted:
                 // pinned open fd. A symlink swap between verification and
                 // exec fails closed with PLUGIN_TAMPERED instead of running
                 // unapproved bytes.
-                match pantheon_exec::supervisor::PluginSupervisor::spawn_verified(
+                match pantheon_exec::supervisor::PluginSupervisor::spawn_verified_with_secrets(
                     plugin,
                     dd,
                     timeout,
@@ -7715,6 +7799,7 @@ Extracted:
                     // `[secrets].plugin_env_allowlist` cross into the plugin
                     // child; everything else fails closed.
                     self.secrets.plugin_env_allowlist(),
+                    Some(&self.secrets),
                 ) {
                     Ok(mut sup) => {
                         let label = format!("plugin:{}", plugin.manifest.name);
@@ -8257,18 +8342,7 @@ Extracted:
         // entirely, so an untrusted origin is never offered a shell. Applied
         // before `load_tools` snapshots the available names, so the model
         // cannot discover what the profile withheld.
-        let profile = {
-            let from_env = std::env::var("PANTHEON_TOOL_PROFILE")
-                .ok()
-                .and_then(|v| pantheon_tools::profiles::Profile::parse(&v));
-            let from_cfg = pantheon_api::config::Config::load(self.supervisor.data_dir())
-                .ok()
-                .and_then(|c| c.tools.and_then(|t| t.profile))
-                .and_then(|p| pantheon_tools::profiles::Profile::parse(&p));
-            from_env
-                .or(from_cfg)
-                .unwrap_or(pantheon_tools::profiles::Profile::Full)
-        };
+        let profile = self.tool_profile();
         pantheon_tools::profiles::apply(&mut reg, profile);
         // Auto tool loading: start each turn with the core set plus
         // whatever the model loaded in earlier turns. Empty loaded
@@ -10927,12 +11001,26 @@ impl Session {
         run_id: &str,
     ) -> Result<Option<(String, String)>, PantheonError> {
         let entries = self.supervisor.replay(run_id)?;
-        let mut requested: Vec<(String, String)> = Vec::new();
-        let mut submissions: Vec<(String, u64, String, String)> = Vec::new();
-        for e in &entries {
+        let mut requested: Vec<(String, String, usize, u64)> = Vec::new();
+        let mut submissions: Vec<(String, u64, String, String, usize)> = Vec::new();
+        let mut revisions: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for (idx, e) in entries.iter().enumerate() {
             match &e.event {
+                Event::UiContent { ui_id, .. } => {
+                    revisions.insert(ui_id.clone(), 0);
+                }
+                Event::UiUpdated {
+                    ui_id, revision, ..
+                } => {
+                    revisions.insert(ui_id.clone(), *revision);
+                }
                 Event::UiActionRequested { ui_id, call_id, .. } => {
-                    requested.push((ui_id.clone(), call_id.clone()));
+                    requested.push((
+                        ui_id.clone(),
+                        call_id.clone(),
+                        idx,
+                        *revisions.get(ui_id).unwrap_or(&0),
+                    ));
                 }
                 Event::UiActionSubmitted {
                     ui_id,
@@ -10946,13 +11034,17 @@ impl Session {
                         *revision,
                         node_id.clone(),
                         action_id.clone(),
+                        idx,
                     ));
                 }
                 _ => {}
             }
         }
-        let mut decided: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (ui_id, revision, node_id, action_id) in &submissions {
+        // A submission decides the latest park for its document that came
+        // before it in the ledger; an earlier park's approval never
+        // decides a later park on the same ui_id.
+        let mut decided: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (ui_id, revision, node_id, action_id, s_idx) in &submissions {
             // Classify against the exact revision the submission
             // targeted; a later revision may have redefined the action.
             let is_decision = match self.ui_document_at_revision(run_id, ui_id, *revision)? {
@@ -10962,13 +11054,20 @@ impl Session {
                 None => false,
             };
             if is_decision {
-                decided.insert(ui_id.clone());
+                if let Some((_, _, req_idx, _)) = requested
+                    .iter()
+                    .rev()
+                    .find(|(u, _, i, rev)| u == ui_id && i < s_idx && rev == revision)
+                {
+                    decided.insert(*req_idx);
+                }
             }
         }
         Ok(requested
             .into_iter()
             .rev()
-            .find(|(ui_id, _)| !decided.contains(ui_id)))
+            .find(|(_, _, idx, _)| !decided.contains(idx))
+            .map(|(ui_id, call_id, _, _)| (ui_id, call_id)))
     }
 
     /// The document for a ui_id at an exact revision, from the ledger.
@@ -11180,14 +11279,53 @@ impl Session {
                     args: recorded_args,
                     provenance: provenance.clone(),
                 })?;
-                let (reg, _) = self.build_tool_registry();
-                let outcome = reg.execute_gated(&policy_snapshot, tool, &args);
+                let (mut reg, _) = self.build_tool_registry();
+                // Same surface and runtime gates as the normal tool path:
+                // the safe profile drops tools, Plan mode refuses mutating
+                // calls, the Bot Screen gate parks computer use, and
+                // extension pre-tool hooks can deny.
+                pantheon_tools::profiles::apply(&mut reg, self.tool_profile());
+                let gate_refusal = if self.mode() == AgentMode::Plan
+                    && self.tool_is_mutating(tool, &args)
+                {
+                    Some(PLAN_MODE_REFUSAL.to_string())
+                } else if let Some(reason) =
+                    desktop_takeover_gate(self.supervisor.data_dir(), tool)
+                {
+                    Some(reason)
+                } else {
+                    let verdict = self.hooks.fire_gate(
+                        pantheon_extensions::Hook::PreToolCall,
+                        run_id,
+                        "runtime",
+                        [
+                            ("tool".to_string(), tool.clone()),
+                            ("args".to_string(), args.clone()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    );
+                    match verdict {
+                        pantheon_extensions::GateDecision::Deny { reason, .. } => {
+                            Some(format!("[blocked by extension policy] {reason}"))
+                        }
+                        _ => None,
+                    }
+                };
+                let outcome = match &gate_refusal {
+                    Some(reason) => Err(deny("UI_TOOL_DENIED", reason.clone())),
+                    None => reg.execute_gated(&policy_snapshot, tool, &args),
+                };
                 // Gate refusals (unknown tool, capability denial) are a
                 // UI-layer rejection, not a tool result. Anything else -
                 // including a tool that ran and failed - is the action's
                 // result, exactly like the normal tool path.
                 let denied_code = match &outcome {
-                    Err(e) if e.code == "TOOL_DENIED" || e.code == "TOOL_UNKNOWN" => {
+                    Err(e)
+                        if e.code == "TOOL_DENIED"
+                            || e.code == "TOOL_UNKNOWN"
+                            || e.code == "UI_TOOL_DENIED" =>
+                    {
                         Some(e.code.clone())
                     }
                     _ => None,
@@ -11229,7 +11367,11 @@ impl Session {
                 // to the tool-approval flow). The message tells the
                 // model the supported alternatives.
                 if let Some(code) = denied_code {
-                    let detail = if code == "TOOL_UNKNOWN" {
+                    let detail = if code == "UI_TOOL_DENIED" {
+                        gate_refusal
+                            .clone()
+                            .unwrap_or_else(|| "tool call refused by runtime policy".to_string())
+                    } else if code == "TOOL_UNKNOWN" {
                         format!("tool '{tool}' is not in the registry")
                     } else if reg.required_capabilities(tool, &args).iter().any(|c| {
                         self.policy_snapshot_caps().check(c)
@@ -11333,8 +11475,8 @@ fn tool_result_text(out: Result<String, PantheonError>) -> String {
 fn first_sentence(text: &str) -> String {
     let end = text.find(". ").map(|i| i + 1).unwrap_or(text.len());
     let s = text[..end].trim();
-    if s.len() > 160 {
-        format!("{}…", &s[..157])
+    if s.chars().count() > 160 {
+        format!("{}…", s.chars().take(157).collect::<String>())
     } else {
         s.to_string()
     }
@@ -11386,7 +11528,10 @@ fn vision_tool_run(
             "pass an absolute path to an image under the session data dir",
         )
     })?;
-    if !canon.starts_with(data_dir) {
+    let data_dir_canon = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    if !canon.starts_with(&data_dir_canon) {
         return Err(tool_err(
             "VISION_TOOL_PATH",
             format!("image path escapes the session data dir: {path}"),
@@ -11505,7 +11650,10 @@ fn video_tool_run(
             "pass an absolute path to a video under the session data dir",
         )
     })?;
-    if !canon.starts_with(data_dir) {
+    let data_dir_canon = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    if !canon.starts_with(&data_dir_canon) {
         return Err(tool_err(
             "VIDEO_TOOL_PATH",
             format!("video path escapes the session data dir: {path}"),
@@ -11566,7 +11714,11 @@ fn video_tool_run(
 
 /// Load extension plugins from the default extension dir. Fail-open:
 /// a missing or unreadable dir means zero plugins, never an error.
-fn load_mgr(data_dir: &std::path::Path, policy: &Policy) -> pantheon_extensions::ExtensionManager {
+fn load_mgr(
+    data_dir: &std::path::Path,
+    policy: &Policy,
+    project_root: &std::path::Path,
+) -> pantheon_extensions::ExtensionManager {
     // The session's capability policy gates every plugin spawn through
     // the sandbox enforcement bridge (deny/approval at the gate, the
     // enforcement's sandbox profile when allowed).
@@ -11575,9 +11727,10 @@ fn load_mgr(data_dir: &std::path::Path, policy: &Policy) -> pantheon_extensions:
     )
     // Explicit data dir: deriving it as `ext_dir.parent()` is wrong
     // under a custom PANTHEON_EXT_DIR and silently disabled bundled
-    // hooks. The project root is the cwd the session runs in.
+    // hooks. The project root is the session workspace root captured at
+    // open, not a re-read of process cwd.
     .with_data_dir(data_dir.to_path_buf())
-    .with_project_root(std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+    .with_project_root(project_root.to_path_buf());
     let dir = std::env::var("PANTHEON_EXT_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| data_dir.join("extensions"));
@@ -11588,10 +11741,10 @@ fn load_mgr(data_dir: &std::path::Path, policy: &Policy) -> pantheon_extensions:
     // Surface load failures at session start: a typo'd plugin.yaml
     // must not masquerade as "no plugins".
     for err in mgr.load_errors() {
-        eprintln!("warning: extension load: {err}");
+        log_warn!("warning: extension load: {err}");
     }
     for conflict in mgr.conflicts() {
-        eprintln!("warning: extension load: {conflict}");
+        log_warn!("warning: extension load: {conflict}");
     }
     mgr
 }

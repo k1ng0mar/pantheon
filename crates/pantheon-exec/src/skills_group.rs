@@ -1,3 +1,14 @@
+/// Best-effort warning for skill discovery/seeding: never panics on a
+/// closed stderr and feeds the agent log when one is installed.
+pub(crate) fn warn_skill(msg: &str) {
+    if pantheon_api::logging::installed() {
+        pantheon_api::logging::warn("skills", msg);
+    } else {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{msg}");
+    }
+}
+
 pub mod skills {
     //! Skill discovery: `SKILL.md` files with YAML frontmatter are the
     //! capability contract (ECC/OpenMausBot pattern). Each skill is a named,
@@ -405,7 +416,8 @@ pub mod skills {
 
     /// Validate an npx package spec: `^[a-z0-9][a-z0-9._/-]*(@[a-z0-9._-]+)?$`.
     ///
-    /// Rejects URLs, scopes, and shell metacharacters. The spec is passed to
+    /// Rejects URLs and shell metacharacters; an optional `@scope/name` is
+    /// accepted. The spec is passed to
     /// `npx` as a single argv element (never shell-interpolated), but npx
     /// itself resolves it over the network, so the accepted shape stays
     /// narrow on purpose.
@@ -1453,7 +1465,7 @@ pub mod skills {
     /// configured and local DNS fails, the proxy resolves remotely, so
     /// resolution failure alone does not block; literal/name checks
     /// still apply on every hop.
-    fn guard_import_url(url: &str) -> Result<(), PantheonError> {
+    pub(crate) fn guard_import_url(url: &str) -> Result<(), PantheonError> {
         let bad = |why: &str| serr("SKILL_FETCH_SSRF", format!("{url}: {why}"));
         let (scheme, rest) = url
             .split_once("://")
@@ -1561,7 +1573,7 @@ pub mod skills {
 
     /// Resolve a redirect `Location` against the current URL (absolute,
     /// scheme-relative, root-relative, and path-relative forms).
-    fn resolve_redirect(base: &str, location: &str) -> String {
+    pub(crate) fn resolve_redirect(base: &str, location: &str) -> String {
         let loc = location.trim();
         if loc.contains("://") {
             return loc.to_string();
@@ -1725,6 +1737,27 @@ pub mod skills {
             return Err(serr(
                 "SKILL_REPO_URL",
                 format!("repo must be an https:// URL, got {repo_url}"),
+            ));
+        }
+        // https alone still lets a prompt-injected model point git at a
+        // loopback/LAN/metadata host: require a public host name or address.
+        let host = repo_url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .map(|authority| authority.rsplit('@').next().unwrap_or(authority))
+            .map(|hostport| {
+                if let Some(rest) = hostport.strip_prefix('[') {
+                    rest.split(']').next().unwrap_or("").to_string()
+                } else {
+                    hostport.split(':').next().unwrap_or("").to_string()
+                }
+            })
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if host.is_empty() || !crate::skills_group::skills_scan::host_is_public(&host) {
+            return Err(serr(
+                "SKILL_REPO_URL",
+                format!("repo host {host:?} must be a public host, got {repo_url}"),
             ));
         }
         // A per-call directory: a pid-only name is shared by concurrent imports in
@@ -2697,7 +2730,7 @@ pub mod skills {
                 // import_skill_dir already staged, scan-gated and
                 // published (or refused an existing skill).
                 Ok(p) => out.push((name, p)),
-                Err(e) => eprintln!("skill {}: {e}", dir.display()),
+                Err(e) => crate::skills_group::warn_skill(&format!("skill {}: {e}", dir.display())),
             }
         }
         Ok(out)
@@ -3101,6 +3134,39 @@ pub mod skills_scan {
         pub findings: Vec<String>,
     }
 
+    /// Whether a URL host is a public name or address (not loopback, private,
+    /// link-local, unspecified or a `.local`/`.internal` name).
+    pub(crate) fn host_is_public(host: &str) -> bool {
+        if host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+        {
+            return false;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return match ip {
+                std::net::IpAddr::V4(v4) => {
+                    !(v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_broadcast())
+                }
+                std::net::IpAddr::V6(v6) => {
+                    !(v6.is_loopback() || v6.is_unspecified())
+                        && !v6.to_ipv4_mapped().is_some_and(|v4| {
+                            v4.is_loopback()
+                                || v4.is_private()
+                                || v4.is_link_local()
+                                || v4.is_unspecified()
+                        })
+                }
+            };
+        }
+        true
+    }
+
     /// Find the SkillSpector binary.
     fn skillspector_bin() -> Result<String, PantheonError> {
         if let Ok(bin) = std::env::var("PANTHEON_SKILLSPECTOR_BIN") {
@@ -3136,7 +3202,8 @@ pub mod skills_scan {
             .to_str()
             .ok_or_else(|| serr("SKILL_SCAN_DIR", "skill dir is not UTF-8".to_string()))?;
 
-        let out = Command::new(&bin)
+        // Bounded scan: a hung scanner must not hang skill import/manage.
+        let mut child = Command::new(&bin)
             .args([
                 "scan",
                 dir_str,
@@ -3145,8 +3212,52 @@ pub mod skills_scan {
                 "json",
                 "--fail-on-incomplete",
             ])
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| serr("SKILL_SCAN_SPAWN", e.to_string()))?;
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        let out_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(p) = out_pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(p) = err_pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(serr(
+                        "SKILL_SCAN_TIMEOUT",
+                        "skillspector timed out after 60s".to_string(),
+                    ));
+                }
+                Err(e) => return Err(serr("SKILL_SCAN_WAIT", e.to_string())),
+            }
+        };
+        let out = std::process::Output {
+            status,
+            stdout: out_thread.join().unwrap_or_default(),
+            stderr: err_thread.join().unwrap_or_default(),
+        };
 
         if out.status.code() == Some(2) {
             return Err(serr(
@@ -3615,7 +3726,11 @@ pub mod bundled_skills {
         for f in bundled.files {
             // Defense in depth: the registry is generated from our own tree,
             // but a `..` here must never escape the skill dir.
-            if f.path.split('/').any(|s| s.is_empty() || s == "..") {
+            if f
+                .path
+                .split(['/', '\\'])
+                .any(|s| s.is_empty() || s == ".." || s.contains('\\'))
+            {
                 return Err(serr(
                     "SKILL_SEED_PATH",
                     format!("bundled file path escapes: {:?}", f.path),
@@ -3623,7 +3738,7 @@ pub mod bundled_skills {
             }
             let target: PathBuf = f
                 .path
-                .split('/')
+                .split(['/', '\\'])
                 .fold(dir.to_path_buf(), |p, seg| p.join(seg));
             let hash = simple_hash(f.content);
             if !target.exists() {
@@ -3804,7 +3919,10 @@ pub mod bundled_skills {
                     // A failed seed must not take the session down: log-and-
                     // continue, discovery still sees whatever is on disk.
                     Err(e) => {
-                        eprintln!("bundled skill '{}' failed to seed: {e}", s.dir_name);
+                        crate::skills_group::warn_skill(&format!(
+                            "bundled skill '{}' failed to seed: {e}",
+                            s.dir_name
+                        ));
                         (s.dir_name.to_string(), SeedOutcome::KeptUserCopy)
                     }
                 }

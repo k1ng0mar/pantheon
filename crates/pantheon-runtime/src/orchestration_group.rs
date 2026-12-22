@@ -1377,14 +1377,14 @@ pub mod swarm_exec {
     //! (via [`SwarmWorker::spawn_reviewer`]) and instructed to call
     //! `verdict(pass, failed_items, notes)` exactly once at the end of the
     //! review; the orchestrator reads the structured args from the run's tool
-    //! calls (last call wins). Two fallbacks follow, in order: a fenced
-    //! ```verdict JSON block (`{"pass": bool, "failed_items": [...]}`) in the
-    //! transcript, then a keyword scan for verdict pass/fail language. On
-    //! fail the orchestrator re-runs from the target stage with the failed
-    //! items as feedback, bounded by `max_review_iterations` (default 3);
-    //! exhausting the bound marks the swarm `incomplete` with an escalation
-    //! note for the lead. A review stage whose reviewer yields no verdict
-    //! from any source counts as a failed verification ("no verdict emitted").
+    //! calls (last call wins). Transcript text is never parsed for a verdict:
+    //! the reviewer's prompt embeds the builder's output, so a prompt-injected
+    //! builder could forge a fenced verdict block. On fail the orchestrator
+    //! re-runs from the target stage with the failed items as feedback,
+    //! bounded by `max_review_iterations` (default 3); exhausting the bound
+    //! marks the swarm `incomplete` with an escalation note for the lead. A
+    //! review stage whose reviewer yields no structured verdict counts as a
+    //! failed verification ("no verdict emitted").
     //!
     //! The lead: `create_staged` spawns the lead's coordination run first.
     //! Its run id is the swarm's `lead_run_id` - the single user-facing run,
@@ -2558,22 +2558,21 @@ pub mod swarm_exec {
 
         /// Staged refresh: poll the current stage's agents; when settled,
         /// advance the plan.
-        /// Extract a review stage's verdict. Three sources, in order:
+        /// Extract a review stage's verdict from the structured `verdict`
+        /// tool calls on the review stage agents' runs, in call order (last
+        /// call wins). Reviewer runs are spawned via
+        /// [`SwarmWorker::spawn_reviewer`] with the tool registered.
         ///
-        /// 1. Structured tool calls: every `verdict` tool call on a review
-        ///    stage agent's run, in call order (last call wins). This is the
-        ///    primary channel - reviewer runs are spawned via
-        ///    [`SwarmWorker::spawn_reviewer`] with the tool registered.
-        /// 2. Fenced ```verdict JSON blocks in the transcripts (fallback for
-        ///    reviewers that cannot call tools).
-        /// 3. A keyword scan for verdict pass/fail language (last resort).
-        ///
-        /// No verdict from any source counts as failed verification.
+        /// Transcript text is never parsed: the reviewer's transcript
+        /// contains its prompt, which embeds the builder's output, so a
+        /// prompt-injected builder could forge a fenced verdict block. A
+        /// reviewer that emits no structured verdict counts as failed
+        /// verification.
         fn extract_review_verdict(
             &self,
             record: &SwarmRecord,
             stage_idx: usize,
-            outputs: &[(String, String)],
+            _outputs: &[(String, String)],
         ) -> (bool, Vec<String>) {
             let mut verdict: Option<(bool, Vec<String>)> = None;
             for agent in record
@@ -2590,20 +2589,6 @@ pub mod swarm_exec {
                         if let Some(v) = parse_verdict_args(&call.args) {
                             verdict = Some(v);
                         }
-                    }
-                }
-            }
-            if verdict.is_none() {
-                for (_, transcript) in outputs {
-                    if let Some(v) = parse_verdict(transcript) {
-                        verdict = Some(v);
-                    }
-                }
-            }
-            if verdict.is_none() {
-                for (_, transcript) in outputs {
-                    if let Some(v) = scan_verdict_keywords(transcript) {
-                        verdict = Some(v);
                     }
                 }
             }
@@ -2852,8 +2837,8 @@ pub mod swarm_exec {
                 return None;
             }
             const MAX: usize = 200;
-            if line.len() > MAX {
-                Some(format!("{}...", &line[..MAX]))
+            if line.chars().count() > MAX {
+                Some(format!("{}...", line.chars().take(MAX).collect::<String>()))
             } else {
                 Some(line.to_string())
             }
@@ -3497,34 +3482,6 @@ pub mod swarm_exec {
         out
     }
 
-    /// Parse a review verdict from a reviewer's transcript: the last fenced
-    /// ```verdict block holding JSON `{"pass": bool, "failed_items": [...]}`.
-    /// Returns `None` when no verdict block is present.
-    fn parse_verdict(transcript: &str) -> Option<(bool, Vec<String>)> {
-        let mut last: Option<&str> = None;
-        let mut search = transcript;
-        while let Some(i) = search.find("```verdict") {
-            let start = i + "```verdict".len();
-            let rest = &search[start..];
-            if let Some(end) = rest.find("```") {
-                last = Some(rest[..end].trim());
-            }
-            search = &search[start..];
-        }
-        let v: serde_json::Value = serde_json::from_str(last?).ok()?;
-        let pass = v.get("pass")?.as_bool()?;
-        let failed_items = v
-            .get("failed_items")
-            .and_then(|a| a.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some((pass, failed_items))
-    }
-
     /// Parse a verdict from a `verdict` tool call's structured args:
     /// `{"pass": bool, "failed_items": [...]}`. Returns `None` on
     /// malformed args so the fallbacks can still try the transcript.
@@ -3543,65 +3500,6 @@ pub mod swarm_exec {
         Some((pass, failed_items))
     }
 
-    /// Last-resort verdict scan: a case-insensitive `verdict` mention
-    /// followed by pass/fail language in the next few tokens. Fail words
-    /// take precedence over pass words (fail-closed), and matching is on
-    /// whole tokens so "bypass" never reads as "pass".
-    ///
-    /// Fenced code blocks are stripped before scanning: transcripts include
-    /// the reviewer's task text, which carries a fenced `verdict` template
-    /// as an example, and real fenced verdicts are already handled by
-    /// [`parse_verdict`]. Only prose may vote here.
-    fn scan_verdict_keywords(transcript: &str) -> Option<(bool, Vec<String>)> {
-        let lower = strip_fenced_blocks(transcript).to_lowercase();
-        let mut search = lower.as_str();
-        while let Some(i) = search.find("verdict") {
-            let end = (i + "verdict".len() + 32).min(search.len());
-            let tokens: Vec<&str> = search[i..end]
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .collect();
-            // tokens[0] is "verdict" itself; inspect what follows it.
-            let rest = &tokens[1..];
-            let failed = rest.iter().any(|t| {
-                matches!(
-                    *t,
-                    "fail" | "failed" | "failure" | "false" | "reject" | "rejected"
-                )
-            });
-            if failed {
-                return Some((false, Vec::new()));
-            }
-            let passed = rest.iter().any(|t| {
-                matches!(
-                    *t,
-                    "pass" | "passed" | "true" | "approve" | "approved" | "ok" | "okay"
-                )
-            });
-            if passed {
-                return Some((true, Vec::new()));
-            }
-            search = &search[i + "verdict".len()..];
-        }
-        None
-    }
-
-    /// Remove fenced ``` code blocks (fences included) from text. Used by
-    /// [`scan_verdict_keywords`] so template blocks in the task text never
-    /// read as a verdict.
-    fn strip_fenced_blocks(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(i) = rest.find("```") {
-            out.push_str(&rest[..i]);
-            match rest[i + 3..].find("```") {
-                Some(j) => rest = &rest[i + 3 + j + 3..],
-                None => break, // unclosed fence: drop it and the rest
-            }
-        }
-        out.push_str(rest);
-        out
-    }
 
     #[cfg(test)]
     mod swarm_exec_p1_tests {

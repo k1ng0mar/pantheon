@@ -40,11 +40,23 @@ fn perr(code: &str, cause: String) -> pantheon_api::error::PantheonError {
 /// without an upscale route does not advertise `scale`. A model that never
 /// sees a knob it cannot use stops asking for it.
 pub fn register(reg: &mut ToolRegistry, data_dir: PathBuf) {
+    register_with_root(reg, data_dir, None);
+}
+
+/// Register with a workspace root: local `source`/`references` paths are
+/// confined to the workspace or the data dir. `None` (standalone/test use)
+/// leaves them unconfined.
+pub fn register_with_root(
+    reg: &mut ToolRegistry,
+    data_dir: PathBuf,
+    workspace_root: Option<PathBuf>,
+) {
     let schema = schema_for(&data_dir);
+    let root = workspace_root;
     reg.register_with(
         schema,
         Capability::MediaGenerate,
-        move |args| run(args, &data_dir),
+        move |args| run_with_root(args, &data_dir, root.as_deref()),
         None,
     );
 }
@@ -226,7 +238,16 @@ fn safe_stem(name: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn run(args: &str, data_dir: &Path) -> Result<String, pantheon_api::error::PantheonError> {
+    run_with_root(args, data_dir, None)
+}
+
+fn run_with_root(
+    args: &str,
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<String, pantheon_api::error::PantheonError> {
     let v: Value = serde_json::from_str(args).map_err(|e| perr("IMAGE_ARGS", e.to_string()))?;
     let prompt = v
         .get("prompt")
@@ -285,11 +306,11 @@ fn run(args: &str, data_dir: &Path) -> Result<String, pantheon_api::error::Panth
     .unwrap_or(INLINE_BUDGET_ENCODED);
     let mut source_images = Vec::new();
     if let Some(src) = v.get("source").and_then(Value::as_str) {
-        source_images.push(inline_source_with(src, budget)?);
+        source_images.push(inline_source_with(src, budget, data_dir, workspace_root)?);
     }
     if let Some(refs) = v.get("references").and_then(Value::as_array) {
         for r in refs.iter().filter_map(Value::as_str) {
-            source_images.push(inline_source_with(r, budget)?);
+            source_images.push(inline_source_with(r, budget, data_dir, workspace_root)?);
         }
     }
     let started = std::time::Instant::now();
@@ -437,7 +458,29 @@ pub fn record_generation(
 /// existing data URIs pass through; anything else is refused.
 #[cfg(test)]
 fn inline_source(value: &str) -> Result<String, pantheon_api::error::PantheonError> {
-    inline_source_with(value, INLINE_BUDGET_ENCODED)
+    inline_source_with(value, INLINE_BUDGET_ENCODED, &std::env::temp_dir(), None)
+}
+
+/// Confine a local source path to the workspace or the data dir when a root
+/// is configured; `None` (standalone/test use) keeps the raw path.
+fn confine_source(
+    value: &str,
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<PathBuf, pantheon_api::error::PantheonError> {
+    let path = Path::new(value);
+    let Some(root) = workspace_root else {
+        return Ok(path.to_path_buf());
+    };
+    if let Ok(p) = pantheon_exec::confine::confine(path, root) {
+        return Ok(p);
+    }
+    pantheon_exec::confine::confine(path, data_dir).map_err(|_| {
+        perr(
+            "IMAGE_BAD_SOURCE",
+            format!("source {value:?} is outside the workspace and data dir"),
+        )
+    })
 }
 
 /// Base64 bytes we are willing to put in one request body. fal's gateway
@@ -450,6 +493,8 @@ const INLINE_BUDGET_FAL: usize = 3 * 1024 * 1024;
 fn inline_source_with(
     value: &str,
     encoded_budget: usize,
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
 ) -> Result<String, pantheon_api::error::PantheonError> {
     let v = value.trim();
     if v.is_empty() {
@@ -474,8 +519,8 @@ fn inline_source_with(
             format!("unsupported source reference: {v}"),
         ));
     }
-    let path = Path::new(v);
-    let bytes = std::fs::read(path).map_err(|e| perr("IMAGE_BAD_SOURCE", format!("{v}: {e}")))?;
+    let path = confine_source(v, data_dir, workspace_root)?;
+    let bytes = std::fs::read(&path).map_err(|e| perr("IMAGE_BAD_SOURCE", format!("{v}: {e}")))?;
     // base64 grows by 4/3: keep the encoded size inside the budget.
     let encoded = bytes.len() / 3 * 4 + 4;
     if encoded > encoded_budget {
@@ -526,6 +571,17 @@ fn sweep_old_images(data_dir: &Path, keep_days: Option<u64>) {
 /// enlarging an image is a different intent from making one, and the pass is a
 /// creative redraw that can change fine detail.
 pub fn register_upscale(reg: &mut ToolRegistry, data_dir: PathBuf) {
+    register_upscale_with_root(reg, data_dir, None);
+}
+
+/// Register the upscale tool with a workspace root for local `source`
+/// confinement (see [`register_with_root`]).
+pub fn register_upscale_with_root(
+    reg: &mut ToolRegistry,
+    data_dir: PathBuf,
+    workspace_root: Option<PathBuf>,
+) {
+    let root = workspace_root;
     let cfg = Config::load(&data_dir).ok();
     let can_fal = cfg.as_ref().is_some_and(|c| {
         c.image_providers
@@ -561,14 +617,18 @@ pub fn register_upscale(reg: &mut ToolRegistry, data_dir: PathBuf) {
             }),
         },
         Capability::MediaGenerate,
-        move |args| run_upscale(args, &data_dir),
+        move |args| run_upscale_with_root(args, &data_dir, root.as_deref()),
         None,
     );
 }
 
 pub const UPSCALE_NAME: &str = "upscale";
 
-fn run_upscale(args: &str, data_dir: &Path) -> Result<String, pantheon_api::error::PantheonError> {
+fn run_upscale_with_root(
+    args: &str,
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<String, pantheon_api::error::PantheonError> {
     let v: Value = serde_json::from_str(args).map_err(|e| perr("IMAGE_ARGS", e.to_string()))?;
     let source = v
         .get("source")
@@ -577,6 +637,14 @@ fn run_upscale(args: &str, data_dir: &Path) -> Result<String, pantheon_api::erro
         .filter(|s| !s.is_empty())
         .ok_or_else(|| perr("IMAGE_NO_SOURCE", "`source` is required".into()))?
         .to_string();
+    let lower = source.to_ascii_lowercase();
+    let source = if lower.starts_with("data:") || lower.starts_with("http://") || lower.starts_with("https://") {
+        source
+    } else {
+        confine_source(&source, data_dir, workspace_root)?
+            .to_string_lossy()
+            .into_owned()
+    };
     let scale = v.get("scale").and_then(Value::as_f64).unwrap_or(2.0);
     let prompt = v
         .get("prompt")
