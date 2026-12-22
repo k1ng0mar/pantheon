@@ -2795,6 +2795,8 @@ mod spawn_retry_tests {
             std::thread::sleep(Duration::from_millis(50));
             drop(writer);
         });
+        // Low carries no rlimits: macOS rejects RLIMIT_AS with EINVAL, which
+        // would mask the open-write-fd spawn race this test exercises.
         let mut profile = crate::SandboxLevel::Low.profile();
         profile.boundary = crate::sandbox::ExecutionBoundary::InProcess;
         let out = run_sandboxed_with_spawn_hook_and_env(
