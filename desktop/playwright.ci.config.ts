@@ -22,9 +22,12 @@ import base from './playwright.config';
 //
 // Repairing a spec means updating its expectations to the app as it is now,
 // then removing it from this list. Do not delete a spec to make CI green.
-// provider-settings and remote left this list on 2026-12-22: both passed clean when run
-// alone against master, so the "stale provider list" reason they carried was out of date.
-// colors.spec.ts was partly repaired (its first three tests now state the current design).
+// Four specs left this list on 2026-12-22 by passing clean when run alone against this branch:
+// provider-settings (7 tests), remote (5), design-canvas (4) and skills-library (5). design-studio
+// joined the suite at the same time. colors.spec.ts was partly repaired (three of its four tests
+// now state the current design) and stays listed for the two that remain.
+// tests/ci-config.test.mjs keeps this list honest: every entry must be a real spec file that the
+// local suite also runs, and must carry its reason on its own line.
 
 export default defineConfig({
   ...base,
@@ -41,36 +44,31 @@ export default defineConfig({
   // Deleted with the panels they covered. Kept out of CI so an old name in
   // the local suite cannot silently re-enable a stale spec.
   testIgnore: [
-    // — drift: the spec needs its expectations updated to the current app
-    '**/architect.spec.ts',      // 19 failing: opens the team from the old "Open workers" trigger
-    '**/simulator.spec.ts',      // 14 failing
-    '**/ui.spec.ts',             // 13 failing
-    '**/bots.spec.ts',           // 11 failing: drives the old Bots window layout
-    '**/attachments.spec.ts',    // 2 failing
-    '**/steering.spec.ts',       // 2 failing
-    '**/settings.spec.ts',       // 1 failing: never sees Settings open once the model-catalog stub throws
-    '**/team-profiles.spec.ts',  // 1 failing
-    '**/compact-menus.spec.ts',  // 1 failing
-    '**/generative-ui.spec.ts',  // 1 failing
-    '**/message-actions.spec.ts',// 1 failing
-    '**/colors.spec.ts',         // 2 of 4 failing: the preview drops imported themes on reload
-    // tests/design-studio.spec.ts is not in playwright.config.ts's testMatch: it fails both of
-    // its tests (no artboard opens by itself, and its fake host has no design_studio_asset), so
-    // enabling it would only turn the local suite red.
-    '**/design-canvas.spec.ts',  // not verified: the device dropped the run before this file finished
-    '**/skills-library.spec.ts', // not verified: the device dropped the run before this file finished
-    '**/wallpaper-settings.spec.ts', // not verified: the device dropped the run before this file finished
-    '**/slash-commands.spec.ts', // 1 failing
-    // — slow: timed out on a shared runner rather than failing on a wrong expectation
-    '**/agent-teams.spec.ts',
-    '**/browser.spec.ts',
-    '**/cloud-agents.spec.ts',
-    '**/external-links.spec.ts',
-    '**/layout-preferences.spec.ts',
-    '**/sketch.spec.ts',
-    '**/streaming.spec.ts',
-    '**/vm.spec.ts',
+    // — drift: the spec asserts something the app no longer has
+    '**/architect.spec.ts',       // 19 failing: still opens the team from the old "Open workers" trigger
+    '**/simulator.spec.ts',       // 14 failing: panel text and controls moved
+    '**/ui.spec.ts',              // 13 failing: layout and label assertions from before the redesign
+    '**/bots.spec.ts',            // 11 failing: drives the old Bots window, not the settings modal
+    '**/attachments.spec.ts',     // 2 failing: composer attachment markup changed
+    '**/steering.spec.ts',        // 2 failing: status wording differs
+    '**/settings.spec.ts',        // 1 failing: never sees Settings open once its model-catalog stub throws
+    '**/team-profiles.spec.ts',   // 1 failing: team profile row layout changed
+    '**/compact-menus.spec.ts',   // 1 failing: menu row heights changed
+    '**/generative-ui.spec.ts',   // 1 failing: a rendered view's text changed
+    '**/message-actions.spec.ts', // 1 failing: action labels changed
+    '**/slash-commands.spec.ts',  // 1 failing: command list contents changed
+    '**/colors.spec.ts',          // 2 of 4: the preview holds imported themes in memory only, so they vanish on reload
+    '**/wallpaper-settings.spec.ts', // 1 failing: a keyboard-changed preference never reaches CSS; needs >4 min alone
+    // — slow: passed alone, timed out on a shared runner
+    '**/agent-teams.spec.ts',     // slow: loads a model catalog before it asserts anything
+    '**/browser.spec.ts',         // slow: waits on the native guest view
+    '**/cloud-agents.spec.ts',    // slow: provisions a sandbox-shaped fixture
+    '**/external-links.spec.ts',  // slow: opens real external windows
+    '**/layout-preferences.spec.ts', // slow: drags a splitter across several viewports
+    '**/sketch.spec.ts',          // slow: pointer-drag sketching
+    '**/streaming.spec.ts',       // slow: streams a long reply through the Markdown engine
+    '**/vm.spec.ts',              // slow: draws VM frames on a canvas
     // — flaky: two runs of the same file give different failures
-    '**/overlay.spec.ts',
+    '**/overlay.spec.ts',         // flaky: depends on the launcher window's timing
   ],
 });

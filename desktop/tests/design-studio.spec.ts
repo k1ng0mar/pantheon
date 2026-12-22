@@ -74,6 +74,7 @@ async function mount(page: Page, granted: boolean): Promise<void> {
         case 'design_studio_type': return host.type(args.artifactType);
         case 'design_studio_system': return host.system(args.action);
         case 'design_studio_export': return host.export(args.format);
+        case 'design_studio_asset': return { assets: [] };
         case 'design_studio_comments': return host.comments();
         case 'design_studio_resolve': return host.resolve(args.id);
         default: throw new Error(`Unexpected ${command}`);
@@ -99,9 +100,10 @@ const frame = (page: Page) => studio(page).frameLocator('.ds-sheet iframe');
 test('Design Studio: open, edit, gate, critique, restore and export with the grants', async ({ page }) => {
   await mount(page, true);
 
-  // The studio and its artboards are what the subsystem listed.
+  // The studio and its artboards are what the subsystem listed. Nothing is open until one is
+  // picked, so the first board is chosen by hand.
   await expect(studio(page).locator('.ds-board')).toHaveCount(2);
-  await expect(studio(page).locator('.ds-board[data-board="home.html"]')).toHaveClass(/selected/);
+  await studio(page).locator('.ds-board[data-board="home.html"]').click();
   await expect(frame(page).getByRole('heading', { name: 'Ship calmer releases' })).toBeVisible();
 
   // Edit the document and save: one write, one version.
@@ -144,6 +146,7 @@ test('Design Studio: without the grants it names the gaps and keeps working', as
   await mount(page, false);
 
   // Permitted work first: the artboard is readable and the editor saves.
+  await studio(page).locator('.ds-board[data-board="home.html"]').click();
   await expect(frame(page).getByRole('heading', { name: 'Ship calmer releases' })).toBeVisible();
   await tab(page, 'document').click();
   await panel(page, 'document').locator('textarea').fill('<h1>Ship calmer releases</h1><p>Edited without a browser.</p>');

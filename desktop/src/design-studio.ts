@@ -205,7 +205,8 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
     for (const [name, boards] of groups) {
       rows.push(`<p class="ds-group">${escape(name || 'Default studio')}</p>`);
       for (const board of boards) {
-        const active = state?.name === board.name && state?.studio === board.studio;
+        // An artboard with no studio lists under the default one, so compare the normalised names.
+        const active = state?.name === board.name && (state?.studio ?? '') === (board.studio ?? '');
         rows.push(`<button type="button" class="ds-board${active ? ' selected' : ''}" data-board="${escape(board.name)}" data-studio="${escape(board.studio)}">${icon('sketch')}<span>${escape(board.name)}</span></button>`);
       }
     }
