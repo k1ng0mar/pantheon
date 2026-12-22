@@ -4177,27 +4177,116 @@ pub mod setup_providers {
     const DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub(crate) fn detect_binary(detect_cmd: &str) -> bool {
-        detect_cmd
-            .trim()
-            .split("&&")
-            .all(|part| part.split("||").any(|alt| probe_atom(alt.trim())))
+        let cmd = detect_cmd.trim();
+        if cmd.is_empty() {
+            return false;
+        }
+        split_top_level(cmd, "&&").iter().all(|part| {
+            split_top_level(part, "||")
+                .iter()
+                .any(|alt| eval_probe(alt.trim()))
+        })
     }
 
-    fn probe_atom(atom: &str) -> bool {
+    enum Probe {
+        Path(String),
+        TestX(String),
+        Argv(Vec<String>),
+        FindFile {
+            roots: Vec<String>,
+            max_depth: usize,
+            name: String,
+            want_file: bool,
+        },
+    }
+
+    fn eval_probe(atom: &str) -> bool {
+        match parse_probe(atom) {
+            Some(Probe::Path(bin)) => detect_binary_name(&bin),
+            Some(Probe::TestX(path)) => executable_file(&expand_home(&path)),
+            Some(Probe::Argv(argv)) => run_probe_argv(&argv),
+            Some(Probe::FindFile {
+                roots,
+                max_depth,
+                name,
+                want_file,
+            }) => find_matches(&roots, max_depth, &name, want_file),
+            None => false,
+        }
+    }
+
+    fn parse_probe(atom: &str) -> Option<Probe> {
         if atom.is_empty() {
-            return false;
+            return None;
         }
         if let Some(rest) = atom.strip_prefix("command -v ") {
             let bin = rest.trim().trim_matches('"').trim_matches('\'');
-            return detect_binary_name(bin);
+            if bin.is_empty() {
+                return None;
+            }
+            return Some(Probe::Path(bin.to_string()));
         }
         if let Some(rest) = atom.strip_prefix("test -x ") {
             let raw = rest.trim().trim_matches('"').trim_matches('\'');
-            return executable_file(&expand_home(raw));
+            if raw.is_empty() {
+                return None;
+            }
+            return Some(Probe::TestX(raw.to_string()));
         }
-        let Some(argv) = split_argv(atom) else {
-            return false;
-        };
+        if atom.starts_with("find ") && atom.contains('|') {
+            return parse_find_pipe(atom);
+        }
+        let argv = split_argv(atom)?;
+        if argv.is_empty() {
+            return None;
+        }
+        Some(Probe::Argv(argv))
+    }
+
+    fn parse_find_pipe(atom: &str) -> Option<Probe> {
+        let (find_part, grep_part) = atom.split_once('|')?;
+        let grep_part = grep_part.trim();
+        if !(grep_part == "grep -q ." || grep_part.starts_with("grep -q ")) {
+            return None;
+        }
+        let argv = split_argv(find_part.trim())?;
+        if argv.first().map(String::as_str) != Some("find") {
+            return None;
+        }
+        let mut roots: Vec<String> = Vec::new();
+        let mut max_depth = usize::MAX;
+        let mut name: Option<String> = None;
+        let mut want_file = false;
+        let mut i = 1;
+        while i < argv.len() {
+            match argv[i].as_str() {
+                "-maxdepth" => {
+                    i += 1;
+                    max_depth = argv.get(i)?.parse().ok()?;
+                }
+                "-name" => {
+                    i += 1;
+                    name = Some(argv.get(i)?.clone());
+                }
+                "-type" => {
+                    i += 1;
+                    want_file = argv.get(i).map(String::as_str) == Some("f");
+                }
+                arg if arg.starts_with('-') => {}
+                arg if arg.contains(">/dev/null") => {}
+                arg => roots.push(arg.to_string()),
+            }
+            i += 1;
+        }
+        Some(Probe::FindFile {
+            roots,
+            max_depth,
+            name: name?,
+            want_file,
+        })
+    }
+
+    fn run_probe_argv(argv: &[String]) -> bool {
         let Some((program, args)) = argv.split_first() else {
             return false;
         };
@@ -4225,6 +4314,133 @@ pub mod setup_providers {
                 Err(_) => return false,
             }
         }
+    }
+
+    fn find_matches(roots: &[String], max_depth: usize, pattern: &str, want_file: bool) -> bool {
+        roots.iter().any(|root| {
+            let expanded = expand_home(root);
+            walk_match(
+                std::path::Path::new(&expanded),
+                0,
+                max_depth,
+                pattern,
+                want_file,
+            )
+        })
+    }
+
+    fn walk_match(
+        path: &std::path::Path,
+        depth: usize,
+        max_depth: usize,
+        pattern: &str,
+        want_file: bool,
+    ) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.is_file() {
+            return want_file && name_matches(path, pattern);
+        }
+        if !meta.is_dir() || depth >= max_depth {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                if want_file && name_matches(&p, pattern) {
+                    return true;
+                }
+            } else if ft.is_dir() && walk_match(&p, depth + 1, max_depth, pattern, want_file) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn name_matches(path: &std::path::Path, pattern: &str) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        wildcard_match(name, pattern)
+    }
+
+    fn wildcard_match(text: &str, pattern: &str) -> bool {
+        let t: Vec<char> = text.chars().collect();
+        let p: Vec<char> = pattern.chars().collect();
+        let (mut ti, mut pi) = (0usize, 0usize);
+        let (mut star, mut mark) = (None::<usize>, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                ti += 1;
+                pi += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    fn split_top_level(cmd: &str, sep: &str) -> Vec<String> {
+        let mut sep_chars = sep.chars();
+        let first = sep_chars.next().unwrap_or('\0');
+        let second = sep_chars.next().unwrap_or('\0');
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut chars = cmd.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+                cur.push(ch);
+                continue;
+            }
+            if ch == first && chars.peek() == Some(&second) {
+                chars.next();
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            cur.push(ch);
+        }
+        out.push(cur);
+        out
+    }
+
+    #[cfg(test)]
+    fn detect_cmd_supported(detect_cmd: &str) -> bool {
+        let cmd = detect_cmd.trim();
+        if cmd.is_empty() {
+            return false;
+        }
+        split_top_level(cmd, "&&").iter().all(|part| {
+            split_top_level(part, "||")
+                .iter()
+                .all(|alt| parse_probe(alt.trim()).is_some())
+        })
     }
 
     fn expand_home(raw: &str) -> String {
@@ -4840,6 +5056,77 @@ pub mod setup_providers {
                 "command -v missing-a-xyz || command -v missing-b-xyz"
             ));
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn every_production_detect_cmd_parses_without_a_shell() {
+            let mut cmds: Vec<String> = Vec::new();
+            for row in websearch_providers()
+                .into_iter()
+                .chain(browser_providers())
+                .chain(stt_providers())
+                .chain(tts_providers())
+                .chain(computer_providers())
+            {
+                if let ProviderKind::Local { local } = row.kind {
+                    cmds.push(local.detect_cmd);
+                }
+            }
+            assert!(!cmds.is_empty(), "expected local providers");
+            for cmd in &cmds {
+                assert!(detect_cmd_supported(cmd), "unsupported detect_cmd: {cmd}");
+            }
+            let camoufox = cmds
+                .iter()
+                .find(|c| c.contains("import camoufox"))
+                .expect("camofox probe must be present");
+            let find_atom = camoufox
+                .split("&&")
+                .nth(1)
+                .expect("camofox has find probe")
+                .trim();
+            match parse_probe(find_atom) {
+                Some(Probe::FindFile {
+                    roots,
+                    max_depth,
+                    name,
+                    want_file,
+                }) => {
+                    assert_eq!(max_depth, 3);
+                    assert_eq!(name, "camoufox*");
+                    assert!(want_file);
+                    assert!(roots.iter().any(|r| r.contains(".cache/camoufox")));
+                }
+                _ => panic!("camofox find probe did not parse: {find_atom}"),
+            }
+        }
+
+        #[test]
+        fn camofox_cache_probe_matches_files_within_depth_three() {
+            let home =
+                std::env::temp_dir().join(format!("pantheon-camoufox-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            let root = home.join(".cache").join("camoufox");
+            std::fs::create_dir_all(root.join("a/b")).unwrap();
+            let roots = vec![root.to_string_lossy().to_string()];
+            assert!(!find_matches(&roots, 3, "camoufox*", true));
+            std::fs::write(root.join("a/b/camoufox-bin"), b"x").unwrap();
+            assert!(find_matches(&roots, 3, "camoufox*", true));
+            let cmd = format!(
+                "find \"{}\" -maxdepth 3 -name 'camoufox*' -type f 2>/dev/null | grep -q .",
+                root.display()
+            );
+            assert!(detect_binary(&cmd));
+            let deep_root = home.join("deep/camoufox");
+            std::fs::create_dir_all(deep_root.join("a/b/c")).unwrap();
+            std::fs::write(deep_root.join("a/b/c/camoufox-deep"), b"x").unwrap();
+            assert!(!find_matches(
+                &[deep_root.to_string_lossy().to_string()],
+                3,
+                "camoufox*",
+                true
+            ));
+            let _ = std::fs::remove_dir_all(&home);
         }
     }
 }

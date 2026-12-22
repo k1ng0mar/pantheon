@@ -496,9 +496,15 @@ fn handle_conn(
     let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut chunk = [0u8; 4096];
     loop {
+        if stop.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+            return (false, false);
+        }
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                if stop.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+                    return (false, false);
+                }
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.contains(&b'\n') {
                     break;
@@ -632,6 +638,34 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn slow_client_is_released_when_the_holder_stops() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let stop = AtomicBool::new(false);
+        let invoke = |_: &[String]| Ok(serde_json::json!({}));
+        let stop_fn = || Ok(());
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let stop_ref = &stop;
+            let invoke_ref = &invoke;
+            let stop_fn_ref = &stop_fn;
+            let worker = scope
+                .spawn(move || handle_conn(server, "token", invoke_ref, stop_fn_ref, stop_ref));
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let (authenticated, close) = worker.join().unwrap();
+            assert!(!authenticated && !close);
+        });
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "slow client held the worker past the stop flag: {:?}",
+            start.elapsed()
+        );
     }
 
     #[cfg(unix)]
