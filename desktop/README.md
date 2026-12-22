@@ -7,16 +7,16 @@ agent and launches none.
 
 ## Build
 
-Node ≥ 20, Rust stable, Tauri 2 system deps (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`).
+Node 22.12 or later, Rust stable, Tauri 2 system deps (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`).
 
 ```sh
 npm install
 npm run tauri dev
 ```
 
-Needs a Pantheon binary on PATH, at `~/projects/pantheon/target/release/pantheon`, or at `~/.local/bin/pantheon`.
+Needs a Pantheon binary on `PATH`, in `target/release/pantheon` of a source checkout, or at `~/.local/bin/pantheon`.
 
-`npm run build` produces `.deb` / `.rpm` / `.AppImage`.
+`npm run build` type-checks and builds the frontend assets; `npm run package` builds the installers (Tauri `tauri build`; `npm run package:fast` uses the faster `fast-release` profile).
 
 ## Permissions and sandbox
 
@@ -27,13 +27,14 @@ this (`src-tauri/src/providers/acp.rs`):
 
 | Mode | What Pantheon does |
 | --- | --- |
-| Standard | Applies Pantheon's `build` mode and shows every approval the runtime asks for in the approval bar. |
-| Accept edits | Same, and edit calls are answered without asking. |
+| Ask first | Applies Pantheon's `build` mode and shows every approval the runtime asks for in the approval bar. |
 | Plan mode | `session/set_mode plan`: Pantheon's host-enforced read-only posture. Edits and commands are declined, not merely unapproved. |
 | Full access | Answers every permission request itself. Pantheon's own tool selection can still leave an operation on ask or forbid it, so this removes prompts, not the runtime's gate. |
 
-`src/approval-modes.ts` is the UI copy for those modes. This build has no
-agent-reviewed mode, so offering `review` made every pick fail at launch.
+`src/approval-modes.ts` is the UI copy for those modes. Older tasks saved with
+`auto` (Accept edits) or `review` (Approve for me) show those choices disabled
+with a reason: Pantheon has no edit-approval mode and no agent-reviewed
+approvals.
 
 What is not covered:
 
@@ -46,4 +47,4 @@ What is not covered:
 
 ## License
 
-See `LICENSE`.
+This is a fork of PandaCode ([github.com/aicodeking/pandacode](https://github.com/aicodeking/pandacode)). See [LICENSE](LICENSE).

@@ -46,7 +46,7 @@ thing. References that do not resolve are left as typed.
 In Board view, **Import from GitHub** lists up to fifty open issues with their
 labels. Filter by *Assigned to me*, a label, or a search. Selected issues become
 **Pending** tasks in the board's project: the issue title, its body followed by
-the issue URL, the default agent, and full access. Nothing runs until you start
+the issue URL, the default agent and model, and Ask first permissions. Nothing runs until you start
 a task. Issues already linked to a task in that project are marked *On board*
 and cannot be imported twice; if the linked task has not started and the issue
 changed, **Update task** refreshes its title and description in place. Import is

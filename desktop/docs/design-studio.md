@@ -113,7 +113,7 @@ HTML, the brief and the gate's findings go to the `[verify]` provider. To keep
 the document local, review it with the gate alone.
 
 An asset search sends the query, and a fetch reads the one file the operator
-picked. Neither records a hit: a candidate is discoverable, and a licence or
+picked. Neither records a licence: a candidate is discoverable, and a licence or
 credit is only ever what the source stated.
 
 No key enters the document, the staged copy or Chrome's arguments. The critic's
