@@ -256,3 +256,38 @@ fn subdirectory_workspace_snapshot_is_scoped_to_workspace() {
         "outside\n"
     );
 }
+
+#[test]
+fn empty_subdirectory_workspace_snapshot_succeeds() {
+    let dir = tempdir();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "sub/ignored.txt\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "ignore"]);
+
+    let workspace = repo.join("sub");
+    let state = dir.path().join("state");
+    let undo = GitUndo::new_confined(state, workspace.clone(), workspace.clone())
+        .expect("confined subdirectory undo");
+
+    std::fs::write(repo.join("README.md"), "outside\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    let point = undo.snapshot("empty").expect("empty snapshot");
+    assert!(point.changed_files.is_empty());
+    let status = git(&repo, &["status", "--porcelain"]);
+    assert!(
+        status.contains("M  README.md"),
+        "outside staged change must be preserved: {status}"
+    );
+    let res = undo.restore(&point).expect("restore empty snapshot");
+    assert_eq!(res.restored_files, 0);
+
+    std::fs::write(workspace.join("ignored.txt"), "ignored\n").unwrap();
+    let point = undo
+        .snapshot("ignored only")
+        .expect("ignored-only snapshot");
+    assert!(point.changed_files.is_empty());
+    undo.restore(&point).expect("restore ignored-only snapshot");
+}

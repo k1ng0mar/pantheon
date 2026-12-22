@@ -244,15 +244,42 @@ fn gitdir_core_worktree(gitdir: &std::path::Path) -> Option<std::path::PathBuf> 
     value
 }
 
+/// A real git common dir has the repository's HEAD, config, object store and
+/// refs. A worktree gitdir or a model-created directory with only a
+/// `commondir` file does not.
+fn is_git_common_dir(dir: &std::path::Path) -> bool {
+    dir.join("HEAD").is_file()
+        && dir.join("config").is_file()
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir()
+}
+
 /// A linked worktree's `.git` gitfile points at the main repository's
 /// `worktrees/<name>` gitdir, which lives outside the linked worktree. Accept
-/// that gitdir only when it points back at this worktree and its `commondir`
-/// resolves to the common dir git reported.
+/// that gitdir only when it is a direct child of the common dir's `worktrees`
+/// directory, points back at this worktree, and its `commondir` resolves to
+/// the common dir git reported.
 fn is_linked_worktree_gitdir(
     toplevel: &std::path::Path,
     gitdir: &std::path::Path,
     common: &std::path::Path,
 ) -> bool {
+    if !is_git_common_dir(common) {
+        return false;
+    }
+    let worktrees = common.join("worktrees");
+    let Ok(worktrees_canon) = std::fs::canonicalize(&worktrees) else {
+        return false;
+    };
+    if gitdir.parent() != Some(worktrees_canon.as_path()) {
+        return false;
+    }
+    if !gitdir.join("HEAD").is_file()
+        || !gitdir.join("gitdir").is_file()
+        || !gitdir.join("commondir").is_file()
+    {
+        return false;
+    }
     let dotgit = toplevel.join(".git");
     let Some(target) = gitfile_target(toplevel) else {
         return false;
@@ -282,18 +309,19 @@ fn is_linked_worktree_gitdir(
     let Ok(common_canon) = std::fs::canonicalize(&common_path) else {
         return false;
     };
-    common_canon == common && common.is_dir()
+    common_canon == common
 }
 
 /// A submodule's gitdir lives under the parent repository's `.git/modules`
 /// and records `core.worktree` pointing back at the submodule checkout. Accept
-/// it only when that worktree resolves to this repository's toplevel.
+/// it only when it is a real git dir and that worktree resolves to this
+/// repository's toplevel.
 fn is_submodule_gitdir(
     toplevel: &std::path::Path,
     gitdir: &std::path::Path,
     common: &std::path::Path,
 ) -> bool {
-    if gitdir != common {
+    if gitdir != common || !is_git_common_dir(gitdir) {
         return false;
     }
     let Some(target) = gitfile_target(toplevel) else {
@@ -3686,46 +3714,80 @@ pub mod gitundo {
             };
             let _ = self.git_raw("add", &add_args);
             let message = format!("pantheon undo {label}");
-            let commit_args: Vec<&str> = match scope {
-                Some(s) => vec![
-                    "--only",
-                    "--allow-empty",
-                    "--no-verify",
-                    "--no-gpg-sign",
-                    "-m",
-                    &message,
-                    "--quiet",
-                    "--",
-                    s,
-                ],
-                None => vec![
-                    "--allow-empty",
-                    "--no-verify",
-                    "--no-gpg-sign",
-                    "-m",
-                    &message,
-                    "--quiet",
-                ],
-            };
-            let commit = self.git_raw("commit", &commit_args);
-            if !commit.success {
-                return Err(err(
-                    "UNDO_COMMIT",
-                    format!("git commit failed: {}", commit.stderr),
-                    "inspect the repo state; the index may be empty or broken",
-                ));
-            }
-            let snap_sha = self.git("rev-parse", &["HEAD"])?;
-            let _ = self.git_raw("update-ref", &[ref_name.as_str(), &snap_sha]);
-            // Undo the side commit without touching the working tree. A
-            // scoped snapshot must also leave staged changes outside the
-            // workspace untouched in the index.
-            if let Some(s) = scope {
-                let _ = self.git_raw("reset", &["--soft", head_sha.as_str()]);
-                let _ = self.git_raw("reset", &["--mixed", head_sha.as_str(), "--", s]);
+            let snap_sha = if let Some(s) = scope {
+                let no_changes = self
+                    .git_raw("diff", &["--cached", "--quiet", "--", s])
+                    .success;
+                if no_changes {
+                    // An empty or ignored-only workspace has no pathspec for
+                    // `git commit --only`; create an empty side commit with
+                    // the current HEAD tree instead, leaving the index alone.
+                    let tree = self.git("rev-parse", &["HEAD^{tree}"])?;
+                    self.git(
+                        "commit-tree",
+                        &[tree.as_str(), "-p", head_sha.as_str(), "-m", &message],
+                    )
+                    .map_err(|e| {
+                        err(
+                            "UNDO_COMMIT",
+                            format!("git commit-tree failed: {e}"),
+                            "inspect the repo state; the index may be empty or broken",
+                        )
+                    })?
+                } else {
+                    let commit = self.git_raw(
+                        "commit",
+                        &[
+                            "--only",
+                            "--allow-empty",
+                            "--no-verify",
+                            "--no-gpg-sign",
+                            "-m",
+                            &message,
+                            "--quiet",
+                            "--",
+                            s,
+                        ],
+                    );
+                    if !commit.success {
+                        return Err(err(
+                            "UNDO_COMMIT",
+                            format!("git commit failed: {}", commit.stderr),
+                            "inspect the repo state; the index may be empty or broken",
+                        ));
+                    }
+                    let snap_sha = self.git("rev-parse", &["HEAD"])?;
+                    // Undo the side commit without touching the working tree.
+                    // A scoped snapshot must also leave staged changes outside
+                    // the workspace untouched in the index.
+                    let _ = self.git_raw("reset", &["--soft", head_sha.as_str()]);
+                    let _ = self.git_raw("reset", &["--mixed", head_sha.as_str(), "--", s]);
+                    snap_sha
+                }
             } else {
+                let commit = self.git_raw(
+                    "commit",
+                    &[
+                        "--allow-empty",
+                        "--no-verify",
+                        "--no-gpg-sign",
+                        "-m",
+                        &message,
+                        "--quiet",
+                    ],
+                );
+                if !commit.success {
+                    return Err(err(
+                        "UNDO_COMMIT",
+                        format!("git commit failed: {}", commit.stderr),
+                        "inspect the repo state; the index may be empty or broken",
+                    ));
+                }
+                let snap_sha = self.git("rev-parse", &["HEAD"])?;
                 let _ = self.git_raw("reset", &["--mixed", head_sha.as_str()]);
-            }
+                snap_sha
+            };
+            let _ = self.git_raw("update-ref", &[ref_name.as_str(), &snap_sha]);
 
             // Store the patch that moves the working tree from its current
             // state back to the snapshot state: a forward diff from the base
@@ -3814,6 +3876,16 @@ pub mod gitundo {
                     ),
                     "undo point is corrupt; take a fresh snapshot",
                 ));
+            }
+
+            // An empty snapshot (empty/ignored-only workspace) has no patch
+            // to apply; restoring it is a no-op.
+            if raw.is_empty() {
+                return Ok(UndoRestore {
+                    undo_id: point.id.clone(),
+                    restored_files: 0,
+                    via_patch: true,
+                });
             }
 
             // Fast path: the tree is still where the patch was cut, so
@@ -4186,6 +4258,107 @@ pub mod gitundo {
             assert!(
                 repo_root_confined(&repo, &workspace).is_none(),
                 "core.worktree pointing outside the workspace must be rejected"
+            );
+        }
+
+        #[test]
+        fn repo_root_confined_rejects_fake_linked_worktree_gitdir() {
+            let _guard = crate::sandbox::test_env_guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            git(&outside, &["init", "-q"]);
+            git(&outside, &["config", "user.email", "test@example.com"]);
+            git(&outside, &["config", "user.name", "test"]);
+            std::fs::write(outside.join("secret.txt"), b"secret\n").unwrap();
+            git(&outside, &["add", "-A"]);
+            git(&outside, &["commit", "-qm", "outside"]);
+            let git_out = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(&outside)
+                    .args(args)
+                    .output()
+                    .expect("spawn git");
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
+            let outside_head = git_out(&["rev-parse", "HEAD"]).trim().to_string();
+            let outside_refs = git_out(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+
+            let workspace = tmp.path().join("workspace");
+            let nested = workspace.join("nested");
+            let evil = nested.join("evil");
+            std::fs::create_dir_all(&evil).unwrap();
+            std::fs::write(nested.join(".git"), format!("gitdir: {}\n", evil.display())).unwrap();
+            std::fs::write(
+                evil.join("gitdir"),
+                format!("{}\n", nested.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(
+                evil.join("commondir"),
+                format!("{}\n", outside.join(".git").display()),
+            )
+            .unwrap();
+            std::fs::write(evil.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                evil.join("config"),
+                b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap();
+            std::fs::write(nested.join("x.txt"), b"x\n").unwrap();
+
+            assert!(
+                repo_root_confined(&nested, &workspace).is_none(),
+                "a workspace-local fake linked gitdir whose commondir escapes must be rejected"
+            );
+            assert!(
+                host_git_confined(&nested, &["add", "-A", "--", "."], Some(&workspace)).is_err(),
+                "host git must refuse the fake linked gitdir"
+            );
+            assert!(
+                GitUndo::new_confined(tmp.path().join("state"), nested.clone(), workspace.clone())
+                    .is_err(),
+                "gitundo must refuse the fake linked gitdir"
+            );
+            assert!(
+                crate::tools_group::worktree::WorktreeManager::new_confined(
+                    &nested,
+                    tmp.path().join("state"),
+                    &workspace
+                )
+                .is_err(),
+                "worktree tools must refuse the fake linked gitdir"
+            );
+
+            assert_eq!(
+                git_out(&["rev-parse", "HEAD"]).trim(),
+                outside_head,
+                "outside repo HEAD changed"
+            );
+            assert_eq!(
+                git_out(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+                outside_refs,
+                "outside repo refs changed"
+            );
+            let status = Command::new("git")
+                .current_dir(&outside)
+                .args(["status", "--porcelain"])
+                .output()
+                .expect("spawn git status");
+            assert!(status.status.success());
+            assert!(
+                String::from_utf8_lossy(&status.stdout).is_empty(),
+                "outside repo worktree changed: {}",
+                String::from_utf8_lossy(&status.stdout)
+            );
+            let main_ref = Command::new("git")
+                .current_dir(&outside)
+                .args(["show-ref", "--verify", "--quiet", "refs/heads/main"])
+                .output()
+                .expect("spawn git show-ref");
+            assert!(
+                !main_ref.status.success(),
+                "outside repo gained refs/heads/main"
             );
         }
 
