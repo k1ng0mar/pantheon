@@ -2970,6 +2970,8 @@ print(json.dumps(result))
                 libc::killpg(child_pid as libc::pid_t, libc::SIGKILL);
             }
         }
+        #[cfg(not(unix))]
+        let _ = (child_pid, group_leader);
         let _ = child.kill();
         let _ = child.wait();
     }

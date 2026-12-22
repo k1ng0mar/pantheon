@@ -1102,7 +1102,7 @@ pub mod ledger {
                     }
                     _ => None,
                 };
-                let status = if has_pending_approval(&conn, &run_id, resolved_scope)? {
+                let status = if has_pending_approval(conn, run_id, resolved_scope)? {
                     "awaiting_approval"
                 } else {
                     "running"

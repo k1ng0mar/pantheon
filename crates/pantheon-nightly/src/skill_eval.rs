@@ -158,6 +158,7 @@ impl Sandbox {
                 "pantheon-skill-eval-{name}-{}-{nanos}-{attempt}",
                 std::process::id()
             ));
+            #[allow(unused_mut)]
             let mut b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

@@ -2404,6 +2404,7 @@ pub mod replay {
         for _ in 0..8 {
             let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let dir = base.join(format!("{kind}-{label}-{}-{seq}", std::process::id()));
+            #[allow(unused_mut)]
             let mut b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
