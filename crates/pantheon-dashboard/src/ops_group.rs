@@ -206,7 +206,7 @@ pub mod approvals {
                 let mode = supervisor
                     .ledger_run_mode(&run_id)
                     .unwrap_or_else(|_| crate::runs::DEFAULT_RUN_MODE.to_string());
-                if let Err(e) = spawn_pantheon(&[
+                match spawn_pantheon(&[
                     "run",
                     "--taskID",
                     run_id.as_str(),
@@ -216,16 +216,19 @@ pub mod approvals {
                     "--mode",
                     mode.as_str(),
                 ]) {
-                    // The decision above is already recorded, but without
-                    // a resume turn the run sits in "running" forever - so
-                    // a spawn failure is a 500, not an ok:true that hides
-                    // it. The message says the decision landed, so the
-                    // operator knows a retry must resume, not re-decide.
-                    return err_json(
-                        500,
-                        "SPAWN",
-                        &format!("approval recorded but resume turn failed to start: {e}"),
-                    );
+                    Ok(pid) => app.register_turn_child(&run_id, pid),
+                    Err(e) => {
+                        // The decision above is already recorded, but without
+                        // a resume turn the run sits in "running" forever - so
+                        // a spawn failure is a 500, not an ok:true that hides
+                        // it. The message says the decision landed, so the
+                        // operator knows a retry must resume, not re-decide.
+                        return err_json(
+                            500,
+                            "SPAWN",
+                            &format!("approval recorded but resume turn failed to start: {e}"),
+                        );
+                    }
                 }
             }
         }
@@ -2247,7 +2250,7 @@ pub mod runs {
                         let mode = sup
                             .ledger_run_mode(run_id)
                             .unwrap_or_else(|_| DEFAULT_RUN_MODE.to_string());
-                        if let Err(e) = crate::spawn_pantheon(&[
+                        match crate::spawn_pantheon(&[
                             "run",
                             "--taskID",
                             run_id,
@@ -2257,11 +2260,14 @@ pub mod runs {
                             "--mode",
                             mode.as_str(),
                         ]) {
-                            return err_json(
-                                500,
-                                "SPAWN",
-                                &format!("run resumed but turn failed to start: {e}"),
-                            );
+                            Ok(pid) => app.register_turn_child(run_id, pid),
+                            Err(e) => {
+                                return err_json(
+                                    500,
+                                    "SPAWN",
+                                    &format!("run resumed but turn failed to start: {e}"),
+                                );
+                            }
                         }
                     }
                 }
@@ -3203,7 +3209,7 @@ pub mod runs {
         let first = prompt.lines().next().unwrap_or("").trim();
         let redacted = redact(first);
         let mut label: String = redacted.chars().take(61).collect();
-        if redacted.chars().count() > 64 {
+        if redacted.chars().count() > 61 {
             label.push_str("...");
         }
         if label.is_empty() {
@@ -4576,36 +4582,42 @@ pub mod logs {
 
     fn parse_since(s: &str) -> Option<i64> {
         let t = s.trim().to_lowercase();
-        let (num, unit) = t.split_at(t.len().saturating_sub(1));
+        let mut chars = t.chars();
+        let unit = chars.next_back()?;
+        let num = chars.as_str();
         let n: i64 = num.trim().parse().ok()?;
         let secs = match unit {
-            "s" => n,
-            "m" => n * 60,
-            "h" => n * 3600,
-            "d" => n * 86_400,
+            's' => n,
+            'm' => n.checked_mul(60)?,
+            'h' => n.checked_mul(3600)?,
+            'd' => n.checked_mul(86_400)?,
             _ => return None,
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        Some(now - secs * 1000)
+        Some(now.saturating_sub(secs.checked_mul(1000)?))
     }
 
     /// Read the whole file, keep matching lines, return the last `tail`.
     fn tail_lines(path: &PathBuf, f: &Filter, tail: usize) -> Result<Vec<String>, String> {
-        let mut text = String::new();
-        std::fs::File::open(path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?
-            .read_to_string(&mut text)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        let kept: Vec<String> = text
-            .lines()
-            .filter(|l| keep(l, f))
-            .map(str::to_string)
-            .collect();
-        let start = kept.len().saturating_sub(tail);
-        Ok(kept[start..].to_vec())
+        use std::io::BufRead;
+        let file =
+            std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut kept: std::collections::VecDeque<String> =
+            std::collections::VecDeque::with_capacity(tail.min(1024));
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
+            if tail == 0 || !keep(&line, f) {
+                continue;
+            }
+            if kept.len() == tail {
+                kept.pop_front();
+            }
+            kept.push_back(line);
+        }
+        Ok(kept.into())
     }
 
     /// `GET /api/logs?source=agent|errors|gateway&level=&tail=200&grep=&since=`

@@ -319,6 +319,13 @@ pub mod plugins {
             if meta.kind != kind {
                 return bad_json("kind mismatch for quarantined plugin");
             }
+            if meta.name != name {
+                return err_json(
+                    409,
+                    "PLUGIN_APPROVE",
+                    "quarantine metadata names a different plugin",
+                );
+            }
             match plugin_import::read_scan_verdict(&app.data_dir, name).as_deref() {
                 Some("malicious") => {
                     return err_json(
@@ -1318,7 +1325,7 @@ pub mod plugin_import {
                 .checked_add(extra_len)
                 .and_then(|x| x.checked_add(comment_len))
                 .ok_or_else(|| bad("entry size overflow"))?;
-            if entry_end > data.len() {
+            if entry_end > cd_end {
                 return Err(bad("entry runs past the central directory"));
             }
             let name = String::from_utf8_lossy(&data[name_start..name_end]).into_owned();
@@ -1735,8 +1742,8 @@ pub mod plugin_import {
         Ok(DetectedPlugin {
             kind: "hook",
             name,
-            version,
-            description,
+            version: version.to_string(),
+            description: description.to_string(),
             capabilities,
             declared_env: Vec::new(),
             capability_names: Vec::new(),
@@ -1806,13 +1813,14 @@ pub mod plugin_import {
     /// Convert an OpenClaw plugin (`openclaw.plugin.json`, `{id, meta.name,
     /// meta.description, meta.version, ...}`) into a Pantheon hook plugin.
     ///
-    /// Field mapping mirrors the Claude Code converter:
-    /// - `meta.name` (fallback: `id`) → plugin.yaml `name` (sanitized to
-    ///   lowercase `[a-z0-9-_]`, ≤64 chars; required)
-    /// - `meta.description` → `description`
-    /// - `meta.version` → `version` (default `"0.0.0"`)
-    /// - `meta.author` (string or `{meta.name}`) → `author`
-    /// - `meta.license` → `license`
+    /// Field mapping mirrors the Claude Code converter; each field is read
+    /// from `meta.*` when present, falling back to the top level:
+    /// - `meta.name` (fallback: `name`, then `id`) → plugin.yaml `name`
+    ///   (sanitized to lowercase `[a-z0-9-_]`, ≤64 chars; required)
+    /// - `meta.description` (fallback: `description`) → `description`
+    /// - `meta.version` (fallback: `version`) → `version` (default `"0.0.0"`)
+    /// - `meta.author` (fallback: `author`; string or `{name}`) → `author`
+    /// - `meta.license` (fallback: `license`) → `license`
     /// - `commands` / `agents` / `skills` (arrays) → `openclaw-*`
     ///   capability counters
     /// - `hooks` (object of event → handler, or array) → event names kept
@@ -1828,17 +1836,28 @@ pub mod plugin_import {
         let v: serde_json::Value = serde_json::from_slice(&raw)
             .map_err(|e| ImportError::BadRequest(format!("openclaw.plugin.json: {e}")))?;
 
-        let name_raw = v
-            .get("name")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.trim().is_empty())
+        let meta = v.get("meta");
+        let field = |key: &str| -> Option<&str> {
+            meta.and_then(|m| m.get(key))
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    v.get(key)
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                })
+        };
+        let name_raw = field("name")
             .or_else(|| v.get("id").and_then(|x| x.as_str()))
             .unwrap_or("");
         let name = sanitize_plugin_name(name_raw)?;
-        let description = manifest_str(&v, "description", "");
-        let version = manifest_str(&v, "version", "0.0.0");
-        let author = manifest_author(&v);
-        let license = manifest_str(&v, "license", "");
+        let description = field("description").unwrap_or("");
+        let version = field("version").unwrap_or("0.0.0");
+        let author = meta
+            .map(manifest_author)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| manifest_author(&v));
+        let license = field("license").unwrap_or("");
 
         let mut capabilities: Vec<String> = Vec::new();
         let mut raw_hooks: Vec<String> = Vec::new();
@@ -1878,10 +1897,10 @@ pub mod plugin_import {
             root,
             ConvertedMeta {
                 name: &name,
-                version: &version,
-                description: &description,
+                version,
+                description,
                 author: &author,
-                license: &license,
+                license,
                 provides_hooks: &[],
                 raw_hooks: &raw_hooks,
             },
@@ -1910,8 +1929,8 @@ pub mod plugin_import {
         Ok(DetectedPlugin {
             kind: "hook",
             name,
-            version,
-            description,
+            version: version.to_string(),
+            description: description.to_string(),
             capabilities,
             declared_env: Vec::new(),
             capability_names: Vec::new(),
@@ -2551,6 +2570,9 @@ pub mod plugin_import {
     /// Promote a quarantined plugin into its live dir on approval. The scan
     /// report and import meta travel with it as an audit trail.
     pub fn promote_from_quarantine(data_dir: &Path, meta: &ImportMeta) -> Result<(), String> {
+        if check_plugin_name(&meta.name).is_err() {
+            return Err(format!("unsafe plugin name {:?}", meta.name));
+        }
         let src = quarantine_dir(data_dir).join(&meta.name);
         if !src.is_dir() {
             return Err("quarantined plugin disappeared".into());
@@ -2951,8 +2973,19 @@ pub mod plugin_import {
         // Stage under .staging/; always cleaned up (rename moves it away on success).
         let stage_root = staging_dir(data_dir);
         std::fs::create_dir_all(&stage_root).map_err(|e| ImportError::Io(e.to_string()))?;
-        let stage = stage_root.join(format!("import-{}-{}", now_unix(), std::process::id()));
-        std::fs::create_dir_all(&stage).map_err(|e| ImportError::Io(e.to_string()))?;
+        // Unique per import: two imports in the same process and second must
+        // not share (and delete) one another's staging directory.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let stage = stage_root.join(format!(
+            "import-{}-{}-{}",
+            now_unix(),
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir(&stage).map_err(|e| ImportError::Io(e.to_string()))?;
 
         let result = run_import_staged(data_dir, &stage, &bytes, kind, source, &source_ref);
         let _ = std::fs::remove_dir_all(&stage);

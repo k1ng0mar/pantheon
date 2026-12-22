@@ -1015,7 +1015,11 @@ pub fn input(app: &App, req: &Request) -> Response {
         let line = result.lines().next().unwrap_or("ok");
         const MAX: usize = 300;
         if line.len() > MAX {
-            format!("{}...", &line[..MAX])
+            let mut end = MAX;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &line[..end])
         } else {
             line.to_string()
         }
@@ -1100,18 +1104,7 @@ pub fn release(app: &App, req: &Request) -> Response {
 /// so it can parse the WS handshake itself - same trick `browser.rs` (and
 /// live voice) uses.
 fn ws_head(req: &Request) -> Vec<u8> {
-    let qs: Vec<String> = req.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let target = if qs.is_empty() {
-        req.path.clone()
-    } else {
-        format!("{}?{}", req.path, qs.join("&"))
-    };
-    let mut head = format!("{} {target} HTTP/1.1\r\n", req.method);
-    for (k, v) in &req.headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("\r\n");
-    head.into_bytes()
+    crate::web_group::util::ws_head_bytes(req)
 }
 
 /// `GET /api/desktop/stream?fps=<1-10>`: WebSocket upgrade, binary

@@ -28,25 +28,65 @@ fn new_id(prefix: &str) -> String {
     )
 }
 
-/// One JSON document per store in the data dir, written atomically.
+/// Serializes read-modify-write cycles on the JSON stores. Each mutating
+/// handler takes this guard before reading and holds it through the write,
+/// so two concurrent requests cannot lose one another's update.
+fn store_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Serializes corrupt-store preservation against writers: a read-only
+/// handler may notice a corrupt file while another request holds
+/// `store_lock`, so re-check and rename under this lock instead of racing
+/// a fresh valid write.
+fn corrupt_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One JSON document per store in the data dir, written atomically. A file
+/// that does not parse is preserved aside as `<name>.corrupt-<ms>` rather
+/// than silently discarded, and reads report the empty default.
 fn store_read(app: &App, name: &str) -> serde_json::Value {
-    std::fs::read_to_string(app.data_dir.join(name))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!([]))
+    let path = app.data_dir.join(name);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return serde_json::json!([]),
+    };
+    match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let _guard = corrupt_lock();
+            // Re-check under the lock: another reader may have moved the
+            // corrupt file, or a writer may have replaced it with valid JSON.
+            let still_corrupt = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).err())
+                .is_some();
+            if still_corrupt {
+                let backup = app.data_dir.join(format!(
+                    "{name}.corrupt-{}-{}",
+                    now_ms(),
+                    std::process::id()
+                ));
+                let _ = std::fs::rename(&path, &backup);
+                eprintln!(
+                    "mobile store {name} is corrupt ({e}); preserved at {}",
+                    backup.display()
+                );
+            }
+            serde_json::json!([])
+        }
+    }
 }
 
 fn store_write(app: &App, name: &str, value: &serde_json::Value) -> Result<(), Response> {
-    std::fs::create_dir_all(&app.data_dir)
-        .map_err(|e| err_json(500, "STORE", &format!("create data dir: {e}")))?;
-    let tmp = app.data_dir.join(format!(".{name}.tmp"));
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(value).unwrap_or_default(),
-    )
-    .map_err(|e| err_json(500, "STORE", &format!("write {name}: {e}")))?;
-    std::fs::rename(&tmp, app.data_dir.join(name))
-        .map_err(|e| err_json(500, "STORE", &format!("rename {name}: {e}")))
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| err_json(500, "STORE", &format!("encode {name}: {e}")))?;
+    let _guard = corrupt_lock();
+    crate::web_group::util::atomic_write(&app.data_dir.join(name), &text)
+        .map_err(|e| err_json(500, "STORE", &format!("write {name}: {e}")))
 }
 
 fn store_list(app: &App, name: &str) -> Vec<serde_json::Value> {
@@ -295,14 +335,20 @@ pub fn memory_graph(app: &App, req: &Request) -> Response {
         }));
         kinds.push(kind);
     }
+    // Same-kind pairing is quadratic; cap the edge list so a large
+    // namespace cannot make one GET allocate without bound.
+    const MAX_EDGES: usize = 1000;
     let mut edges = Vec::new();
-    for i in 0..pairs.len() {
+    'outer: for i in 0..pairs.len() {
         for j in (i + 1)..pairs.len() {
             if kinds[i].is_some() && kinds[i] == kinds[j] {
                 edges.push(serde_json::json!({
                     "from": pairs[i].0, "to": pairs[j].0,
                     "why": format!("both {}", kinds[i].clone().unwrap_or_default()),
                 }));
+                if edges.len() >= MAX_EDGES {
+                    break 'outer;
+                }
             }
         }
     }
@@ -320,6 +366,7 @@ pub fn commitments_list(app: &App) -> Response {
 }
 
 pub fn commitments_create(app: &App, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -352,6 +399,7 @@ pub fn commitments_create(app: &App, req: &Request) -> Response {
 }
 
 pub fn commitments_update(app: &App, id: &str, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -373,6 +421,7 @@ pub fn commitments_update(app: &App, id: &str, req: &Request) -> Response {
 }
 
 pub fn commitments_delete(app: &App, id: &str) -> Response {
+    let _guard = store_lock();
     let mut all = store_list(app, COMMITMENTS);
     let before = all.len();
     all.retain(|c| c["id"] != id);
@@ -388,6 +437,7 @@ pub fn commitments_delete(app: &App, id: &str) -> Response {
 /// A habit check-in: same UTC day twice counts once, consecutive days
 /// extend the streak, a gap restarts it at one.
 pub fn commitments_checkin(app: &App, id: &str) -> Response {
+    let _guard = store_lock();
     let mut all = store_list(app, COMMITMENTS);
     let Some(record) = all.iter_mut().find(|c| c["id"] == id) else {
         return err_json(404, "NOT_FOUND", "no such commitment");
@@ -423,6 +473,7 @@ pub fn rooms_list(app: &App) -> Response {
 }
 
 pub fn rooms_create(app: &App, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -469,6 +520,7 @@ pub fn rooms_get(app: &App, id: &str) -> Response {
 }
 
 pub fn rooms_delete(app: &App, id: &str) -> Response {
+    let _guard = store_lock();
     let mut all = store_list(app, ROOMS);
     let before = all.len();
     all.retain(|r| r["id"] != id);
@@ -484,6 +536,7 @@ pub fn rooms_delete(app: &App, id: &str) -> Response {
 /// Post to a room. `@name` mentions route to those members; `@all` to
 /// everyone; naming nobody routes by the room's who-answers rule.
 pub fn rooms_post(app: &App, id: &str, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -558,6 +611,7 @@ pub fn project_meta_get(app: &App, name: &str) -> Response {
 }
 
 pub fn project_meta_put(app: &App, name: &str, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -609,6 +663,7 @@ pub fn sharing_get(app: &App) -> Response {
 }
 
 pub fn sharing_put(app: &App, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -655,6 +710,7 @@ pub fn sharing_put(app: &App, req: &Request) -> Response {
 }
 
 pub fn device_data_post(app: &App, category: &str, req: &Request) -> Response {
+    let _guard = store_lock();
     if !CATEGORIES.contains(&category) {
         return err_json(404, "NOT_FOUND", "unknown sharing category");
     }
@@ -751,6 +807,7 @@ pub fn device_commands_list(app: &App) -> Response {
 /// the queue; a failure is recorded so the agent can see it failed instead
 /// of the command silently vanishing.
 pub fn device_commands_ack(app: &App, id: &str, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -787,6 +844,7 @@ pub fn device_commands_ack(app: &App, id: &str, req: &Request) -> Response {
 /// Drop finished commands so the queue cannot grow without bound. Called on
 /// the read path, the same way expired device data is purged on read.
 pub fn device_commands_prune(app: &App) {
+    let _guard = store_lock();
     let mut store = store_read(app, DEVICE_COMMANDS);
     let Some(obj) = store.as_object_mut() else {
         return;
@@ -838,6 +896,7 @@ pub fn devices_list(app: &App) -> Response {
 }
 
 pub fn devices_register(app: &App, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,
@@ -892,6 +951,7 @@ pub fn devices_register(app: &App, req: &Request) -> Response {
 }
 
 pub fn devices_delete(app: &App, id: &str) -> Response {
+    let _guard = store_lock();
     let mut all = store_list(app, DEVICES);
     let before = all.len();
     all.retain(|d| d["id"] != id);
@@ -992,6 +1052,7 @@ pub fn checkpoint_diff(app: &App, id: &str, req: &Request) -> Response {
 }
 
 pub fn checkpoint_keep_file(app: &App, id: &str, req: &Request) -> Response {
+    let _guard = store_lock();
     let body = match body_json(req) {
         Ok(b) => b,
         Err(r) => return r,

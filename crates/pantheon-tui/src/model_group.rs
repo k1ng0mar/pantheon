@@ -1582,7 +1582,10 @@ pub mod model {
                 crate::model_catalog::merge_model_rows(&curated_rows, &live)
             }
             Err(e) => {
-                eprintln!("  fetch failed: {e:?}");
+                eprintln!(
+                    "  fetch failed: {}",
+                    crate::sanitize::strip_control(&format!("{e:?}"))
+                );
                 if !curated_rows.is_empty() {
                     println!("  falling back to {} cataloged models", curated_rows.len());
                 }
@@ -3548,13 +3551,20 @@ pub mod ollama {
         let url = format!("{}/models", base_url.trim_end_matches('/'));
         let mut models = Vec::new();
         let reachable;
-        match std::process::Command::new("curl")
-            .args(["-s", "--max-time", "5", &url])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent();
+        match agent.get(&url).call() {
+            Ok(resp) => {
                 reachable = true;
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                let body = resp.into_body().read_to_string().unwrap_or_default();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
                     if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
                         for m in arr {
                             if let Some(id) = m.get("id").and_then(|i| i.as_str()) {
@@ -3564,7 +3574,7 @@ pub mod ollama {
                     }
                 }
             }
-            _ => {
+            Err(_) => {
                 reachable = false;
             }
         }
@@ -3617,23 +3627,24 @@ pub mod ollama {
             "tool_choice": "required",
             "max_tokens": 50
         });
-        let out = match std::process::Command::new("curl")
-            .args([
-                "-s",
-                "--max-time",
-                "10",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body.to_string(),
-                &url,
-            ])
-            .output()
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent();
+        let out = match agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send_json(&body)
         {
-            Ok(o) if o.status.success() => o.stdout,
-            _ => return false,
+            Ok(resp) => resp.into_body().read_to_string().unwrap_or_default(),
+            Err(_) => return false,
         };
-        let v: serde_json::Value = match serde_json::from_slice(&out) {
+        let v: serde_json::Value = match serde_json::from_str(&out) {
             Ok(v) => v,
             Err(_) => return false,
         };
@@ -4143,7 +4154,7 @@ pub mod setup_providers {
         // either way; `skipped` marks it unusable until installed.
         if let Some((_, cmd)) = answer.options.iter().find(|(k, _)| k == "cmd") {
             let bin = cmd.split_whitespace().next().unwrap_or("");
-            if !bin.is_empty() && !detect_binary(&format!("command -v {bin} || test -x {bin}")) {
+            if !bin.is_empty() && !detect_binary_name(bin) {
                 println!(
                     "pantheon: {bin} is not on PATH - install it, then rerun `pantheon doctor`"
                 );
@@ -4153,8 +4164,11 @@ pub mod setup_providers {
         Some(answer)
     }
 
-    /// Shell out to check a `detect_cmd`; exit 0 = present. The command
-    /// comes from provider metadata, not user input.
+    /// Evaluate a `detect_cmd` without a shell: `A || B` (any hold) and
+    /// `A && B` (all hold), where an atom is a `command -v <name>` PATH
+    /// lookup, a `test -x <path>` check, or a direct argv command run with
+    /// the shared deadline. The command comes from provider metadata, not
+    /// user input; avoiding `sh -c` keeps it working on Windows too.
     ///
     /// Bounded by `DETECT_TIMEOUT`: a probe that hangs must not stall
     /// `doctor` or the wizard. A `python3 -m pip --version` once took ~9.5s
@@ -4163,9 +4177,121 @@ pub mod setup_providers {
     const DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub(crate) fn detect_binary(detect_cmd: &str) -> bool {
-        let mut child = match std::process::Command::new("sh")
-            .arg("-c")
-            .arg(detect_cmd)
+        let cmd = detect_cmd.trim();
+        if cmd.is_empty() {
+            return false;
+        }
+        split_top_level(cmd, "&&").iter().all(|part| {
+            split_top_level(part, "||")
+                .iter()
+                .any(|alt| eval_probe(alt.trim()))
+        })
+    }
+
+    enum Probe {
+        Path(String),
+        TestX(String),
+        Argv(Vec<String>),
+        FindFile {
+            roots: Vec<String>,
+            max_depth: usize,
+            name: String,
+            want_file: bool,
+        },
+    }
+
+    fn eval_probe(atom: &str) -> bool {
+        match parse_probe(atom) {
+            Some(Probe::Path(bin)) => detect_binary_name(&bin),
+            Some(Probe::TestX(path)) => executable_file(&expand_home(&path)),
+            Some(Probe::Argv(argv)) => run_probe_argv(&argv),
+            Some(Probe::FindFile {
+                roots,
+                max_depth,
+                name,
+                want_file,
+            }) => find_matches(&roots, max_depth, &name, want_file),
+            None => false,
+        }
+    }
+
+    fn parse_probe(atom: &str) -> Option<Probe> {
+        if atom.is_empty() {
+            return None;
+        }
+        if let Some(rest) = atom.strip_prefix("command -v ") {
+            let bin = rest.trim().trim_matches('"').trim_matches('\'');
+            if bin.is_empty() {
+                return None;
+            }
+            return Some(Probe::Path(bin.to_string()));
+        }
+        if let Some(rest) = atom.strip_prefix("test -x ") {
+            let raw = rest.trim().trim_matches('"').trim_matches('\'');
+            if raw.is_empty() {
+                return None;
+            }
+            return Some(Probe::TestX(raw.to_string()));
+        }
+        if atom.starts_with("find ") && atom.contains('|') {
+            return parse_find_pipe(atom);
+        }
+        let argv = split_argv(atom)?;
+        if argv.is_empty() {
+            return None;
+        }
+        Some(Probe::Argv(argv))
+    }
+
+    fn parse_find_pipe(atom: &str) -> Option<Probe> {
+        let (find_part, grep_part) = atom.split_once('|')?;
+        let grep_part = grep_part.trim();
+        if !(grep_part == "grep -q ." || grep_part.starts_with("grep -q ")) {
+            return None;
+        }
+        let argv = split_argv(find_part.trim())?;
+        if argv.first().map(String::as_str) != Some("find") {
+            return None;
+        }
+        let mut roots: Vec<String> = Vec::new();
+        let mut max_depth = usize::MAX;
+        let mut name: Option<String> = None;
+        let mut want_file = false;
+        let mut i = 1;
+        while i < argv.len() {
+            match argv[i].as_str() {
+                "-maxdepth" => {
+                    i += 1;
+                    max_depth = argv.get(i)?.parse().ok()?;
+                }
+                "-name" => {
+                    i += 1;
+                    name = Some(argv.get(i)?.clone());
+                }
+                "-type" => {
+                    i += 1;
+                    want_file = argv.get(i).map(String::as_str) == Some("f");
+                }
+                arg if arg.starts_with('-') => {}
+                arg if arg.contains(">/dev/null") => {}
+                arg => roots.push(arg.to_string()),
+            }
+            i += 1;
+        }
+        Some(Probe::FindFile {
+            roots,
+            max_depth,
+            name: name?,
+            want_file,
+        })
+    }
+
+    fn run_probe_argv(argv: &[String]) -> bool {
+        let Some((program, args)) = argv.split_first() else {
+            return false;
+        };
+        let mut child = match std::process::Command::new(program)
+            .args(args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -4190,6 +4316,255 @@ pub mod setup_providers {
         }
     }
 
+    fn find_matches(roots: &[String], max_depth: usize, pattern: &str, want_file: bool) -> bool {
+        roots.iter().any(|root| {
+            let expanded = expand_home(root);
+            walk_match(
+                std::path::Path::new(&expanded),
+                0,
+                max_depth,
+                pattern,
+                want_file,
+            )
+        })
+    }
+
+    fn walk_match(
+        path: &std::path::Path,
+        depth: usize,
+        max_depth: usize,
+        pattern: &str,
+        want_file: bool,
+    ) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.is_file() {
+            return want_file && name_matches(path, pattern);
+        }
+        if !meta.is_dir() || depth >= max_depth {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                if want_file && name_matches(&p, pattern) {
+                    return true;
+                }
+            } else if ft.is_dir() && walk_match(&p, depth + 1, max_depth, pattern, want_file) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn name_matches(path: &std::path::Path, pattern: &str) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        wildcard_match(name, pattern)
+    }
+
+    fn wildcard_match(text: &str, pattern: &str) -> bool {
+        let t: Vec<char> = text.chars().collect();
+        let p: Vec<char> = pattern.chars().collect();
+        let (mut ti, mut pi) = (0usize, 0usize);
+        let (mut star, mut mark) = (None::<usize>, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                ti += 1;
+                pi += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    fn split_top_level(cmd: &str, sep: &str) -> Vec<String> {
+        let mut sep_chars = sep.chars();
+        let first = sep_chars.next().unwrap_or('\0');
+        let second = sep_chars.next().unwrap_or('\0');
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut chars = cmd.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+                cur.push(ch);
+                continue;
+            }
+            if ch == first && chars.peek() == Some(&second) {
+                chars.next();
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            cur.push(ch);
+        }
+        out.push(cur);
+        out
+    }
+
+    #[cfg(test)]
+    fn detect_cmd_supported(detect_cmd: &str) -> bool {
+        let cmd = detect_cmd.trim();
+        if cmd.is_empty() {
+            return false;
+        }
+        split_top_level(cmd, "&&").iter().all(|part| {
+            split_top_level(part, "||")
+                .iter()
+                .all(|alt| parse_probe(alt.trim()).is_some())
+        })
+    }
+
+    fn expand_home(raw: &str) -> String {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        raw.replace("${HOME}", &home).replace("$HOME", &home)
+    }
+
+    fn executable_file(path: &str) -> bool {
+        let p = std::path::Path::new(path);
+        let Ok(meta) = p.metadata() else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    fn split_argv(cmd: &str) -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut any = false;
+        for ch in cmd.chars() {
+            match quote {
+                Some(q) => {
+                    if ch == q {
+                        quote = None;
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                None => match ch {
+                    '\'' | '"' => {
+                        quote = Some(ch);
+                        any = true;
+                    }
+                    c if c.is_whitespace() => {
+                        if any || !cur.is_empty() {
+                            out.push(std::mem::take(&mut cur));
+                            any = false;
+                        }
+                    }
+                    c => {
+                        cur.push(c);
+                        any = true;
+                    }
+                },
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        if any || !cur.is_empty() {
+            out.push(cur);
+        }
+        Some(out)
+    }
+
+    fn run_install_cmd(install_cmd: &str) -> bool {
+        #[cfg(unix)]
+        {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(install_cmd)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", install_cmd])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = install_cmd;
+            false
+        }
+    }
+
+    /// Is a config-supplied binary name on PATH? Resolved in Rust (no shell),
+    /// so shell metacharacters are data and it works on Windows too.
+    pub(crate) fn detect_binary_name(bin: &str) -> bool {
+        let p = std::path::Path::new(bin);
+        if p.components().count() > 1 || p.is_absolute() {
+            return p.is_file();
+        }
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(bin);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                candidate
+                    .metadata()
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                candidate.is_file()
+                    || ["exe", "cmd", "bat", "com"]
+                        .iter()
+                        .any(|ext| dir.join(format!("{bin}.{ext}")).is_file())
+            }
+        })
+    }
+
     /// Install-or-skip for a missing local binary. Returns true when the
     /// binary is present afterwards (was already, or the install worked).
     fn offer_install(
@@ -4206,12 +4581,7 @@ pub mod setup_providers {
             return false;
         }
         println!("pantheon: running: {install_cmd}");
-        let ok = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(install_cmd)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = run_install_cmd(install_cmd);
         if ok && detect_binary(&local.detect_cmd) {
             println!("pantheon: {name} installed and detected");
             return true;
@@ -4660,6 +5030,103 @@ pub mod setup_providers {
             assert!(!detect_binary(
                 "command -v pantheon-definitely-not-a-binary-xyz"
             ));
+        }
+
+        #[test]
+        fn detect_binary_handles_test_x_and_direct_argv_without_shell() {
+            let dir = std::env::temp_dir().join(format!("pantheon-detect-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("probe-bin");
+            std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(detect_binary(&format!("test -x \"{}\"", exe.display())));
+            assert!(!detect_binary(&format!(
+                "test -x \"{}\"",
+                dir.join("missing").display()
+            )));
+            assert!(detect_binary(
+                "command -v sh || command -v definitely-missing-xyz"
+            ));
+            assert!(!detect_binary(
+                "command -v missing-a-xyz || command -v missing-b-xyz"
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn every_production_detect_cmd_parses_without_a_shell() {
+            let mut cmds: Vec<String> = Vec::new();
+            for row in websearch_providers()
+                .into_iter()
+                .chain(browser_providers())
+                .chain(stt_providers())
+                .chain(tts_providers())
+                .chain(computer_providers())
+            {
+                if let ProviderKind::Local { local } = row.kind {
+                    cmds.push(local.detect_cmd);
+                }
+            }
+            assert!(!cmds.is_empty(), "expected local providers");
+            for cmd in &cmds {
+                assert!(detect_cmd_supported(cmd), "unsupported detect_cmd: {cmd}");
+            }
+            let camoufox = cmds
+                .iter()
+                .find(|c| c.contains("import camoufox"))
+                .expect("camofox probe must be present");
+            let find_atom = camoufox
+                .split("&&")
+                .nth(1)
+                .expect("camofox has find probe")
+                .trim();
+            match parse_probe(find_atom) {
+                Some(Probe::FindFile {
+                    roots,
+                    max_depth,
+                    name,
+                    want_file,
+                }) => {
+                    assert_eq!(max_depth, 3);
+                    assert_eq!(name, "camoufox*");
+                    assert!(want_file);
+                    assert!(roots.iter().any(|r| r.contains(".cache/camoufox")));
+                }
+                _ => panic!("camofox find probe did not parse: {find_atom}"),
+            }
+        }
+
+        #[test]
+        fn camofox_cache_probe_matches_files_within_depth_three() {
+            let home =
+                std::env::temp_dir().join(format!("pantheon-camoufox-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            let root = home.join(".cache").join("camoufox");
+            std::fs::create_dir_all(root.join("a/b")).unwrap();
+            let roots = vec![root.to_string_lossy().to_string()];
+            assert!(!find_matches(&roots, 3, "camoufox*", true));
+            std::fs::write(root.join("a/b/camoufox-bin"), b"x").unwrap();
+            assert!(find_matches(&roots, 3, "camoufox*", true));
+            let cmd = format!(
+                "find \"{}\" -maxdepth 3 -name 'camoufox*' -type f 2>/dev/null | grep -q .",
+                root.display()
+            );
+            assert!(detect_binary(&cmd));
+            let deep_root = home.join("deep/camoufox");
+            std::fs::create_dir_all(deep_root.join("a/b/c")).unwrap();
+            std::fs::write(deep_root.join("a/b/c/camoufox-deep"), b"x").unwrap();
+            assert!(!find_matches(
+                &[deep_root.to_string_lossy().to_string()],
+                3,
+                "camoufox*",
+                true
+            ));
+            let _ = std::fs::remove_dir_all(&home);
         }
     }
 }
