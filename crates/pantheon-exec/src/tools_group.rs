@@ -4626,12 +4626,8 @@ pub mod gitundo {
                 "gitundo must refuse symlinked objects/refs"
             );
             assert!(
-                crate::tools_group::worktree::WorktreeManager::new_confined(
-                    repo,
-                    state.to_path_buf(),
-                    workspace
-                )
-                .is_err(),
+                crate::tools_group::worktree::WorktreeManager::new_confined(repo, state, workspace)
+                    .is_err(),
                 "worktree tools must refuse symlinked objects/refs"
             );
             assert_eq!(
