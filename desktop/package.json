@@ -45,17 +45,17 @@
     "docx-preview": "^0.4.1",
     "dompurify": "^3.5.1",
     "katex": "^0.19.1",
-    "marked": "^18.4.1",
+    "marked": "^18.4.2",
     "material-icon-theme": "5.41.0",
     "pdfjs-dist": "^6.5.438",
-    "read-excel-file": "^9.3.28",
+    "read-excel-file": "^9.3.29",
     "three": "^0.187.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
-    "@tauri-apps/cli": "^2.13.0",
+    "@playwright/test": "^1.66.1",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/three": "^0.187.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }
