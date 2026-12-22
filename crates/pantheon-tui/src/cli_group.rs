@@ -3942,8 +3942,7 @@ pub mod acp {
         match (outcome.and_then(|o| o.as_str()), option) {
             (Some("selected"), Some("allow_once")) => {
                 session
-                    .supervisor
-                    .grant(run_id, scope)
+                    .grant_approval(run_id, scope)
                     .map_err(|e| format!("grant: {e}"))?;
                 Ok(true)
             }
