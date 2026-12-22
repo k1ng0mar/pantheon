@@ -51,10 +51,10 @@ jobs:
       # One test at a time: each one owns a headless browser, and the recovery
       # test kills the browser its own process started.
       - name: render, measure, capture, recover
-        run: cargo test -p pantheon-web --test chrome_render -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked -p pantheon-web --test chrome_render -- --ignored --test-threads=1 --nocapture
       # The suite must still say those tests are ignored when Chrome is absent,
       # so a green `cargo test` never claims the renderer was verified.
       - name: the ordinary suite skips them
-        run: cargo test -p pantheon-web --test chrome_render 2>&1 | tee /tmp/ignored.log
+        run: cargo test --locked -p pantheon-web --test chrome_render 2>&1 | tee /tmp/ignored.log
       - name: and reports them as ignored
         run: grep -E '0 passed; 0 failed; [0-9]+ ignored' /tmp/ignored.log

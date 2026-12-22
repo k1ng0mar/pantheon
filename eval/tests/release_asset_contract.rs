@@ -256,11 +256,15 @@ fn updater_asset_format_matches_the_release_names() {
 fn release_publishes_the_helper_archive_the_updater_requests() {
     let workflow = read(".github/workflows/release.yml");
     assert!(
-        workflow.contains("helper_asset=\"pantheon-helper-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz\""),
+        workflow.contains("REF_NAME: ${{ github.ref_name }}"),
+        "the release tag must reach shell steps through env, never direct interpolation"
+    );
+    assert!(
+        workflow.contains("helper_asset=\"pantheon-helper-${REF_NAME}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz\""),
         "unix releases must publish the helper archive constructed by pantheon-helper"
     );
     assert!(
-        workflow.contains("$helperAsset = \"pantheon-helper-${{ github.ref_name }}-${{ matrix.os }}-${{ matrix.arch }}.zip\""),
+        workflow.contains("$helperAsset = \"pantheon-helper-$env:REF_NAME-${{ matrix.os }}-${{ matrix.arch }}.zip\""),
         "windows releases must publish the helper archive constructed by pantheon-helper"
     );
     assert!(
@@ -320,8 +324,12 @@ fn installers_install_the_helper_from_the_combined_archive() {
         "install.sh must look for pantheon-helper"
     );
     assert!(
-        sh.contains("cp \"$HELPER_SRC\" \"$BIN_DIR/pantheon-helper\""),
+        sh.contains("install_bin \"$HELPER_SRC\" \"$BIN_DIR/pantheon-helper\""),
         "install.sh must install the helper beside pantheon"
+    );
+    assert!(
+        sh.contains("mv -f \"$staged\" \"$dest\""),
+        "install.sh must swap binaries atomically"
     );
     let ps1 = read("install.ps1");
     assert!(

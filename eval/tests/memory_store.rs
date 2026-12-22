@@ -545,7 +545,7 @@ fn token_prefix_value_is_refused_on_write() {
             LayerKind::Agent,
             "nyx",
             "deploy",
-            "key is sk-abcdefgh12345678 done",
+            &format!("key is sk-{} done", "abcdefgh12345678"),
             "user",
         ),
         4096,

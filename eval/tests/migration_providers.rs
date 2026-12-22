@@ -86,17 +86,18 @@ fn an_explicit_anthropic_mode_survives() {
 
 #[test]
 fn a_literal_key_is_flagged_and_never_becomes_a_key_env() {
-    let yaml =
-        "providers:\n  leaky:\n    api: https://x.example\n    api_key: sk-realsecretvalue12345\n";
-    let p = parse_hermes_providers(yaml);
+    let token = format!("sk-{}{}", "realsecret", "value12345");
+    let yaml = "providers:\n  leaky:\n    api: https://x.example\n    api_key: __TOKEN__\n"
+        .replace("__TOKEN__", &token);
+    let p = parse_hermes_providers(&yaml);
     assert_eq!(p.len(), 1);
     let k = p[0].key_env.as_deref().unwrap();
     assert!(k.starts_with('<'), "a literal must be marked, got {k:?}");
-    assert!(!k.contains("sk-realsecretvalue12345"));
+    assert!(!k.contains(&token));
     // And the rendered section must not invent an env var for it.
     let out = render_custom_providers(&p);
     assert!(!out.contains("key_env ="), "{out}");
-    assert!(!out.contains("sk-realsecretvalue12345"));
+    assert!(!out.contains(&token));
     assert!(out.contains("pantheon provider add"), "{out}");
 }
 

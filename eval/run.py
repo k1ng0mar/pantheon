@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Pantheon eval harness (wave 3 seed, freebuff lane).
+"""Pantheon eval harness.
 
-Drives the real `pantheon` CLI against cases derived from Pantheon wave-1
-behavior and Hermes-history regressions, plus optional `cargo test` gates.
+Drives the real `pantheon` CLI against cases derived from Pantheon behavior
+and Hermes-history regressions, plus optional `cargo test` gates.
 Stdlib only; no dependencies.
 
 Each case runs in a fresh sandbox (PANTHEON_DATA_DIR + empty PANTHEON_EXT_DIR)
@@ -15,8 +15,13 @@ Usage:
   python3 eval/run.py --cargo-tests  # gate on `cargo test --workspace` first
 
 Case JSON shape (eval/cases.json):
-  commands : list of argv lists. First element "pantheon" subcommand, or the
-             special probe "_compact <file>" (deterministic compaction check).
+  commands : list of argv lists. First element "pantheon" subcommand, or a
+             harness probe:
+               "_compact <file>"      deterministic compaction check
+               "_audit_check <file>"  JSONL trajectory shape check
+               "_break_config <text>" write a broken config.toml into the sandbox
+               "_cargo_test <spec>"   run a Rust test: `<crate>:<filter>` or
+                                      `<crate>:--test=<target>`
   setup    : {"dirs": [...], "files": {name: content}} inside the case sandbox.
              Content "#GENERATE_LINES:N" expands to "line 0..N-1".
   expect   : {key: [assertions]} where key is "<case_id>" (command 0 stdout)
@@ -26,13 +31,16 @@ Case JSON shape (eval/cases.json):
     contains:X (default when prefixed with nothing), equals:X, exists:X,
     and any assertion prefixed "not:" inverts the match.
   expect_fail : indices of commands expected to exit non-zero.
-  skip     : reason string ("needs binary", "python3", ...) to skip the case.
+  skip     : reason string ("needs binary", "python3", "cargo") to skip the case.
+             Cases with CLI commands also skip automatically when the binary
+             is missing.
 Placeholders in args/paths: <TMP> = case sandbox dir.
 """
 
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -60,36 +68,53 @@ def find_python3():
     return shutil.which("python3")
 
 
+def needs_binary(case) -> bool:
+    """True when the case has a CLI command or post check that execs pantheon."""
+    for argv in case.get("commands", []):
+        if argv and not argv[0].startswith("_"):
+            return True
+    for post in case.get("post", []):
+        if not isinstance(post, list) or not post:
+            continue
+        if post[-1].startswith("exists:"):
+            continue
+        if post[0] and not post[0].startswith("_"):
+            return True
+    return False
+
+
 def skip_reason(case, bin_path, py3):
     why = case.get("skip")
-    if why == "needs binary" and bin_path is None:
+    if why == "needs binary":
+        return None if bin_path is not None else "pantheon binary not found (cargo build -p pantheon-tui)"
+    if why == "python3":
+        return None if py3 is not None else "python3 not found"
+    if why == "cargo":
+        return None if shutil.which("cargo") is not None else "cargo not found (these cases run a Rust integration test)"
+    if why:
+        return why  # any other string means skip for that reason
+    if bin_path is None and needs_binary(case):
         return "pantheon binary not found (cargo build -p pantheon-tui)"
-    if why == "needs binary" and bin_path is not None:
-        return None
-    if why == "python3" and py3 is None:
-        return "python3 not found"
-    if why == "python3" and py3 is not None:
-        return None
-    if why == "cargo" and shutil.which("cargo") is None:
-        return "cargo not found (these cases run a Rust integration test)"
-    if why == "cargo" and shutil.which("cargo") is not None:
-        return None
-    return why  # None means run; any other string means skip for that reason
+    return None  # None means run
 
 
 def run_cargo_test(spec: str) -> tuple[int, str, str]:
     """Run a Rust test as an eval case.
 
-    Spec is `<crate>:<filter>`, e.g. `pantheon-tools:lsp_tools::tests` or
-    `pantheon-eval:tools_coding_surface`. Some of the coding tools are pure
-    functions over a temp workspace; the tests beside them assert things a
-    stdout check cannot (that a denied edit left the file byte-identical), so
-    the case runs that test rather than a CLI invocation it would not
+    Spec is `<crate>:<filter>` (a substring of the test path), e.g.
+    `pantheon-tools:lsp_tools::tests`, or `<crate>:--test=<target>` to run
+    every test in one integration test target (e.g.
+    `pantheon-eval:--test=tools_coding_surface`). Some of the coding tools are
+    pure functions over a temp workspace; the tests beside them assert things
+    a stdout check cannot (that a denied edit left the file byte-identical),
+    so the case runs that test rather than a CLI invocation it would not
     meaningfully exercise.
     """
     crate, _, filter_expr = spec.partition(":")
-    argv = ["cargo", "test", "-p", crate]
-    if filter_expr:
+    argv = ["cargo", "test", "--locked", "-p", crate]
+    if filter_expr.startswith("--test="):
+        argv += ["--test", filter_expr[len("--test="):]]
+    elif filter_expr:
         argv.append(filter_expr)
     argv += ["--", "--nocapture"]
     try:
@@ -133,6 +158,8 @@ def audit_check(path: Path) -> tuple[bool, str]:
         if "seq" not in obj or "event" not in obj:
             return False, f"line {i} missing seq/event keys"
         seq = obj["seq"]
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            return False, f"line {i}: seq {seq!r} is not an integer"
         if last_seq is not None and seq <= last_seq:
             return False, f"line {i}: seq {seq} not greater than {last_seq}"
         last_seq = seq
@@ -199,14 +226,14 @@ def assertion_ok(assertion: str, stdout: str, sandbox: Path | None = None) -> bo
     return not ok if negated else ok
 
 
-def run_cmd(argv, env):
+def run_cmd(argv, env, timeout=CMD_TIMEOUT):
     try:
         p = subprocess.run(
-            argv, env=env, cwd=ROOT, capture_output=True, text=True, timeout=CMD_TIMEOUT
+            argv, env=env, cwd=ROOT, capture_output=True, text=True, timeout=timeout
         )
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
-        return 124, "", f"timeout after {CMD_TIMEOUT}s"
+        return 124, "", f"timeout after {timeout}s"
     except FileNotFoundError as e:
         return 127, "", str(e)
 
@@ -231,6 +258,9 @@ def run_case(case, bin_path, py3):
         for i, cmd in enumerate(case.get("commands", [])):
             if cmd and cmd[0] == "_cargo_test":
                 code, stdout, stderr = run_cargo_test(cmd[1])
+                passed = sum(
+                    int(n) for n in re.findall(r"test result: ok\. (\d+) passed", stdout)
+                )
                 # cargo's own summary line is the useful signal, not the whole
                 # build log; keep the tail so a failure names the test.
                 stdout = "\n".join(
@@ -238,13 +268,23 @@ def run_case(case, bin_path, py3):
                     for l in stdout.splitlines()
                     if l.startswith("test result:") or l.startswith("test ") and "FAILED" in l
                 )
+                if code == 0 and passed == 0:
+                    failures.append(
+                        f"cmd {i} ran 0 tests for {cmd[1]}; the filter matches nothing"
+                    )
             elif cmd and cmd[0] == "_compact":
-                path = Path(resolve(cmd[1], sandbox))
-                out = compact_output(path.read_text())
-                code, stdout, stderr = 0, out, ""
+                try:
+                    path = Path(resolve(cmd[1], sandbox))
+                    out = compact_output(path.read_text())
+                    code, stdout, stderr = 0, out, ""
+                except (OSError, UnicodeDecodeError) as e:
+                    code, stdout, stderr = 127, "", f"compact probe failed: {e}"
             elif cmd and cmd[0] == "_audit_check":
-                path = Path(resolve(cmd[1], sandbox))
-                ok, detail = audit_check(path)
+                try:
+                    path = Path(resolve(cmd[1], sandbox))
+                    ok, detail = audit_check(path)
+                except (OSError, UnicodeDecodeError) as e:
+                    ok, detail = False, f"audit check failed: {e}"
                 code = 0 if ok else 1
                 stdout, stderr = detail, "" if ok else detail
             elif cmd and cmd[0] == "_break_config":
@@ -318,9 +358,10 @@ def check_verbs(cases: list) -> list:
     import re
     import subprocess
 
-    exe = str(ROOT / "target" / "debug" / "pantheon")
-    if not os.path.exists(exe):
+    found = find_binary()
+    if found is None:
         return []  # binary not built yet; the cases will skip anyway
+    exe = str(found)
     known = set()
     # Authoritative source: the router's own verb table. Help text is a
     # rendering of it and cannot be parsed reliably - `pantheon --help`
@@ -384,7 +425,7 @@ def main():
     py3 = find_python3()
 
     if args.list:
-        for case in spec["cases"]:
+        for case in cases:
             why = skip_reason(case, bin_path, py3)
             status = f"SKIP ({why})" if why else "RUN"
             print(f"{case['id']:<40} {status}  - {case['title']}")
@@ -405,7 +446,11 @@ def main():
 
     if args.cargo_tests:
         t0 = time.time()
-        code, out, err = run_cmd(["cargo", "test", "--workspace", "--quiet"], dict(os.environ))
+        code, out, err = run_cmd(
+            ["cargo", "test", "--workspace", "--locked", "--quiet"],
+            dict(os.environ),
+            timeout=900,
+        )
         status = "pass" if code == 0 else "fail"
         results.append(("cargo-tests", status, f"exit {code} in {time.time()-t0:.0f}s"))
         if code != 0:

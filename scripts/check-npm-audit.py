@@ -18,6 +18,7 @@ LOCKFILE_DIRS = [
     "desktop/mobile",
     "desktop/relay",
     "desktop/website",
+    "crates/pantheon-exec/bundled-skills/app-designer",
     "crates/pantheon-exec/bundled-skills/web-designer",
 ]
 
@@ -79,6 +80,11 @@ def advisories(directory):
     except json.JSONDecodeError:
         print(f"::error::npm audit produced no JSON for {directory}")
         print(proc.stdout[-2000:])
+        print(proc.stderr[-2000:], file=sys.stderr)
+        return None
+    if not isinstance(report, dict) or report.get("error") or proc.returncode not in (0, 1):
+        print(f"::error::npm audit failed for {directory} (exit {proc.returncode})")
+        print(json.dumps(report.get("error", report) if isinstance(report, dict) else report)[:2000])
         print(proc.stderr[-2000:], file=sys.stderr)
         return None
     found = []

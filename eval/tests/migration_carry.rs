@@ -74,13 +74,15 @@ fn an_unsupported_transport_is_a_structured_error() {
 
 #[test]
 fn a_credential_header_is_flagged_but_never_copied() {
+    let token = format!("sk-{}{}", "realsecret", "value12345");
     let body = r#"{"mcpServers":{"a":{"url":"https://x/mcp",
-        "headers":{"Authorization":"Bearer sk-realsecretvalue12345"}}}}"#;
-    let s = parse_mcp_json(body).unwrap();
+        "headers":{"Authorization":"Bearer __TOKEN__"}}}}"#
+        .replace("__TOKEN__", &token);
+    let s = parse_mcp_json(&body).unwrap();
     assert!(s[0].needs_credentials);
     // The token must not appear anywhere in the serialized result.
     let json = serde_json::to_string(&s[0]).unwrap();
-    assert!(!json.contains("sk-realsecretvalue12345"), "{json}");
+    assert!(!json.contains(&token), "{json}");
     assert!(!json.contains("Bearer"), "{json}");
 }
 
@@ -100,7 +102,7 @@ fn looks_secret_rejects_non_secrets() {
     assert!(!looks_secret("https://example.com"));
     assert!(!looks_secret("${SOME_VAR}"));
     assert!(!looks_secret("short"));
-    assert!(looks_secret("Bearer sk-abcdefghijklmnop"));
+    assert!(looks_secret(&format!("Bearer sk-{}", "abcdefghijklmnop")));
     assert!(looks_secret("a1b2c3d4e5f6a7b8c9d0"));
 }
 
@@ -204,20 +206,22 @@ mcp_servers:
 
 #[test]
 fn a_literal_token_in_a_header_is_flagged_but_the_name_is_not_invented() {
+    let token = format!("sk-{}{}", "realsecret", "value12345");
     let yaml = r#"
 mcp_servers:
   leaky:
     url: https://x.example/mcp
     headers:
-      X-Api-Key: sk-realsecretvalue12345
-"#;
-    let c = parse_hermes_mcp(yaml);
+      X-Api-Key: __TOKEN__
+"#
+    .replace("__TOKEN__", &token);
+    let c = parse_hermes_mcp(&yaml);
     assert!(c[0].needs_credentials);
     // A literal token has no env var name to point at; inventing one would be
     // worse than reporting nothing.
     assert!(c[0].requires_env.is_empty());
     let json = serde_json::to_string(&c[0]).unwrap();
-    assert!(!json.contains("sk-realsecretvalue12345"), "{json}");
+    assert!(!json.contains(&token), "{json}");
 }
 
 #[test]
@@ -309,15 +313,17 @@ platform_toolsets:
 
 #[test]
 fn parses_env_names_without_exposing_values() {
+    let token = format!("sk-{}{}", "realsecret", "value12345");
     let body = "# comment\n\
-                OPENAI_API_KEY=sk-realsecretvalue12345\n\
+                OPENAI_API_KEY=__TOKEN__\n\
                 export EXPORTED_THING=abc\n\
                 EMPTY=\n\
                 YOUR_KEY_HERE=your_actual_key\n\
                 QUOTED=\"quotedvalue12345\"\n\
                 not a line\n\
-                1BAD=x\n";
-    let e = parse_env_names(body);
+                1BAD=x\n"
+        .replace("__TOKEN__", &token);
+    let e = parse_env_names(&body);
     let names: Vec<&str> = e.iter().map(|x| x.name.as_str()).collect();
     assert!(names.contains(&"OPENAI_API_KEY"));
     assert!(names.contains(&"EXPORTED_THING"));
@@ -451,6 +457,7 @@ fn same_named_transcripts_in_different_subdirs_do_not_collide() {
     assert_eq!(seen.len(), 3, "contents were overwritten: {seen:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlinked_transcript_is_not_followed() {
     let d = tmp("sess-symlink");

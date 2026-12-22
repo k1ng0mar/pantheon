@@ -115,12 +115,15 @@ fn tts_rows_cover_every_registry_backend() {
             // The legacy `openai` row reads its provider id from options.
             ("provider".to_string(), "openai".to_string()),
         ]);
+        let mut _stub_dir = None;
         if r.id == "piper-local" {
             // Piper resolves the voice to a real file: point it at a
             // temp stub so construction (not synthesis) is exercised.
-            let stub = std::env::temp_dir().join("pantheon-test-voice.onnx");
+            let dir = tempfile::tempdir().unwrap();
+            let stub = dir.path().join("pantheon-test-voice.onnx");
             std::fs::write(&stub, b"stub").unwrap();
             opts.insert("voice".to_string(), stub.to_string_lossy().into_owned());
+            _stub_dir = Some(dir);
         }
         pantheon_providers::voice::open_tts(&r.id, &opts, None)
             .unwrap_or_else(|e| panic!("tts row {} must construct: {}", r.id, e.cause));
