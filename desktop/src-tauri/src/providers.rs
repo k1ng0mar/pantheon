@@ -549,19 +549,68 @@ fn worker_permission_requires_approval(tool_call: &Value) -> bool {
     else {
         return true;
     };
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    let has = |word: &str| tokens.contains(&word);
-    (has("git") && has("push"))
-        || tokens.iter().any(|token| {
-            matches!(
-                *token,
-                "cf" | "wrangler" | "vercel" | "railway" | "aws" | "gcloud"
-            )
-        })
-        || (has("rm")
-            && tokens.iter().any(|token| {
-                token.starts_with('-') && (token.contains('r') || token.contains('f'))
-            }))
+    crate::architect::shell_command_requires_approval(command)
+}
+
+/// Positive allow-list for worker auto-approval. Only a shell command the
+/// scanner can verify entirely inside the worker's scope, or a write tool
+/// whose reported paths are all inside that scope, is answered without the
+/// approval bar. Everything else (unknown tools, unparseable shell, sensitive
+/// commands, missing paths) falls through to the approval bar.
+fn worker_permission_auto_allowed(
+    root: &Path,
+    files: &[String],
+    read_only: bool,
+    tool_call: &Value,
+) -> bool {
+    if read_only {
+        return false;
+    }
+    let title = field(tool_call, "title");
+    let name = title.rsplit("__").next().unwrap_or(title);
+    let kind = field(tool_call, "kind");
+    let raw = tool_call.get("rawInput").filter(|value| !value.is_null());
+    if matches!(name, "shell" | "Bash" | "Command") {
+        if worker_permission_requires_approval(tool_call) {
+            return false;
+        }
+        let Some(command) = raw
+            .and_then(|raw| {
+                raw.get("command")
+                    .or_else(|| raw.get("cmd"))
+                    .or_else(|| raw.get("input"))
+            })
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        return crate::architect::worker_shell_auto_allow_in(Some(root), files, command);
+    }
+    let write_tool = matches!(
+        name,
+        "write_file"
+            | "edit_file"
+            | "apply_files"
+            | "apply_staged"
+            | "stage_files"
+            | "checkpoint_files"
+            | "rollback_checkpoint"
+            | "rollback_seq"
+            | "delete_file"
+            | "remove_file"
+            | "move_file"
+            | "rename_file"
+            | "edit"
+            | "patch"
+    ) || matches!(kind, "edit" | "delete" | "move");
+    if write_tool {
+        let paths = permission_write_paths(tool_call, raw);
+        if paths.is_empty() {
+            return false;
+        }
+        return crate::architect::scope_allows_write_in(Some(root), files, false, Some(paths));
+    }
+    false
 }
 
 /// Approval text for one ACP `toolCall`: title plus the full arguments,
@@ -1491,7 +1540,12 @@ impl Protocol {
                         step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":result}));
                         return Ok(step);
                     }
-                    if !worker_permission_requires_approval(&params["toolCall"]) {
+                    if worker_permission_auto_allowed(
+                        &self.config.cwd,
+                        files,
+                        *read_only,
+                        &params["toolCall"],
+                    ) {
                         let allow = options.and_then(|options| {
                             options.iter().find_map(|option| {
                                 matches!(field(option, "kind"), "allow_once")
@@ -2140,6 +2194,214 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "deny");
+    }
+
+    #[test]
+    fn worker_permission_gate_requires_approval_for_unrecognized_mutating_tools() {
+        let mut cfg = config("pantheon");
+        cfg.worker_scope = Some((vec!["src/lib.rs".into()], false));
+        let mut p = Protocol::new(cfg);
+        p.remote_id = "run-1".into();
+        let options = json!([
+            {"optionId":"allow","kind":"allow_once","name":"Allow"},
+            {"optionId":"deny","kind":"reject_once","name":"Reject"}
+        ]);
+        let request = |title: &str, kind: &str, raw: Value| {
+            json!({
+                "jsonrpc":"2.0",
+                "id":71,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"run-1",
+                    "toolCall":{"toolCallId":"t1","title":title,"kind":kind,"rawInput":raw},
+                    "options":options.clone()
+                }
+            })
+        };
+        let calls = [
+            ("gitundo.restore", "other", json!({"id":"u1"})),
+            ("gitundo.snapshot", "other", json!({})),
+            ("gitundo.delete", "other", json!({"id":"u1"})),
+            ("worktree.create", "other", json!({"branch":"x"})),
+            (
+                "worktree.remove",
+                "other",
+                json!({"path":"../wt","force":true}),
+            ),
+            (
+                "skill_manage",
+                "other",
+                json!({"action":"create","name":"x"}),
+            ),
+            ("image/upscale", "other", json!({"path":"src/lib.rs"})),
+            ("memory_propose", "other", json!({"key":"k"})),
+            ("memory_forget", "other", json!({"key":"k"})),
+            ("memory_confirm", "other", json!({"key":"k"})),
+            ("vault_archive", "other", json!({"title":"t"})),
+            ("schedule", "other", json!({"cron":"* * * * *"})),
+            ("delegate", "other", json!({"task":"t"})),
+            ("delegate_async", "other", json!({"task":"t"})),
+            ("browser", "fetch", json!({"url":"https://example.com"})),
+            ("computer_use", "other", json!({"action":"click"})),
+            ("load_tools", "other", json!({"names":["x"]})),
+            ("oauth_connect", "other", json!({"provider":"x"})),
+            ("oauth_revoke", "other", json!({"provider":"x"})),
+            ("read_file", "read", json!({"path":"src/lib.rs"})),
+        ];
+        for (title, kind, raw) in calls {
+            let step = p.receive(request(title, kind, raw)).unwrap();
+            assert!(
+                step.events.iter().any(|event| event.kind == "approval"),
+                "{title} should reach the approval bar"
+            );
+            assert!(
+                step.write
+                    .iter()
+                    .all(|write| write["result"]["outcome"]["optionId"] != "allow"),
+                "{title} must not be auto-allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_permission_gate_keeps_sensitive_shell_commands_on_approval_bar() {
+        let call = |command: &str| json!({"title":"shell","kind":"execute","rawInput":{"command":command}});
+        for command in [
+            "/usr/bin/git push",
+            "/usr/local/bin/wrangler deploy",
+            "/usr/bin/cf pages deploy",
+            "/usr/bin/aws s3 rm",
+            "/usr/bin/gcloud app deploy",
+            "npx @railway/cli up",
+            "git \"push\"",
+            "git 'push'",
+            "g\"it\" push",
+            r"git pu\sh",
+            "env -S 'git push'",
+            "command /usr/bin/git push",
+            "sudo /usr/bin/git push",
+            "timeout 5 /usr/bin/git push",
+            "timeout /usr/bin/git push",
+            "npx wrangler@latest deploy",
+            "rm -R -F src/lib.rs",
+            "rm -R src/lib.rs",
+            "rm \"-r\" src/lib.rs",
+            "bash -c 'git push'",
+            "sh -c 'rm -rf /tmp/x'",
+            "bash -c 'wrangler deploy'",
+            "env -S 'rm -rf /tmp/x'",
+            "sudo -u root /usr/bin/git push",
+            "command git push",
+            "npx -y wrangler deploy",
+            "npm exec -- wrangler deploy",
+            "pnpm dlx wrangler deploy",
+            "yarn dlx wrangler deploy",
+            "bunx wrangler deploy",
+            "rm --recursive src/lib.rs",
+            "rm --force src/lib.rs",
+            "rm -Rf src/lib.rs",
+            "rm -fR src/lib.rs",
+        ] {
+            assert!(
+                worker_permission_requires_approval(&call(command)),
+                "expected approval for {command}"
+            );
+        }
+        for command in [
+            "ls -la src",
+            "echo x > src/lib.rs",
+            "git status",
+            "rm src/lib.rs",
+        ] {
+            assert!(
+                !worker_permission_requires_approval(&call(command)),
+                "expected no approval for {command}"
+            );
+        }
+        assert!(worker_permission_requires_approval(&json!({
+            "title":"shell","kind":"execute","rawInput":{"command":"ls","network":true}
+        })));
+        assert!(worker_permission_requires_approval(&json!({
+            "title":"shell","kind":"execute","rawInput":{}
+        })));
+    }
+
+    #[test]
+    fn worker_permission_gate_positive_allow_list_blocks_unknown_and_sensitive_shell() {
+        let options = json!([
+            {"optionId":"allow","kind":"allow_once","name":"Allow"},
+            {"optionId":"deny","kind":"reject_once","name":"Reject"}
+        ]);
+        let request = |title: &str, kind: &str, raw: Value| {
+            json!({
+                "jsonrpc":"2.0",
+                "id":71,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"run-1",
+                    "toolCall":{"toolCallId":"t1","title":title,"kind":kind,"rawInput":raw},
+                    "options":options.clone()
+                }
+            })
+        };
+        let mut whole = config("pantheon");
+        whole.worker_scope = Some((vec![], false));
+        let mut p = Protocol::new(whole);
+        p.remote_id = "run-1".into();
+        for command in [
+            "python3 script.py",
+            "bash -c 'ls'",
+            "bash -c 'git push'",
+            "sh -c 'rm -rf /tmp/x'",
+            "bash -c 'wrangler deploy'",
+            "/usr/bin/git push",
+            "npx @railway/cli up",
+            "rm -R src/lib.rs",
+        ] {
+            let step = p
+                .receive(request("shell", "execute", json!({"command": command})))
+                .unwrap();
+            assert!(
+                step.write
+                    .iter()
+                    .all(|write| write["result"]["outcome"]["optionId"] != "allow"),
+                "whole-checkout writer auto-allowed {command}"
+            );
+        }
+        for command in ["ls -la src", "echo x > src/lib.rs", "git status"] {
+            let step = p
+                .receive(request("shell", "execute", json!({"command": command})))
+                .unwrap();
+            assert_eq!(
+                step.write[0]["result"]["outcome"]["optionId"], "allow",
+                "whole-checkout writer should auto-allow {command}"
+            );
+        }
+        let mut scoped = config("pantheon");
+        scoped.worker_scope = Some((vec!["src/lib.rs".into()], false));
+        let mut p = Protocol::new(scoped);
+        p.remote_id = "run-1".into();
+        for command in ["rm -R src/lib.rs", "git push", "npx wrangler@latest deploy"] {
+            let step = p
+                .receive(request("shell", "execute", json!({"command": command})))
+                .unwrap();
+            assert!(
+                step.events.iter().any(|event| event.kind == "approval"),
+                "scoped writer should send {command} to approval"
+            );
+            assert!(
+                step.write.is_empty(),
+                "scoped writer auto-allowed {command}"
+            );
+        }
+        let step = p
+            .receive(request(
+                "shell",
+                "execute",
+                json!({"command": "echo x > src/lib.rs"}),
+            ))
+            .unwrap();
+        assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "allow");
     }
 
     #[test]

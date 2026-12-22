@@ -1449,6 +1449,7 @@ fn validate_files(files: &[String]) -> Result<()> {
 struct ShellWrites {
     targets: Vec<String>,
     unknown: bool,
+    sensitive: bool,
 }
 
 impl ShellWrites {
@@ -1790,6 +1791,9 @@ fn scan_git(rest: &[&str], scan: &mut ShellWrites) {
     let Some(subcommand) = rest.get(index).copied() else {
         return;
     };
+    if subcommand.eq_ignore_ascii_case("push") {
+        scan.sensitive = true;
+    }
     let args = &rest[index + 1..];
     match subcommand {
         "checkout" => scan_git_checkout(args, scan),
@@ -2076,6 +2080,159 @@ fn scan_rsync(rest: &[&str], scan: &mut ShellWrites) {
     }
 }
 
+fn is_sensitive_cloud_cli(command: &str) -> bool {
+    matches!(
+        command,
+        "cf" | "wrangler" | "vercel" | "railway" | "aws" | "gcloud"
+    )
+}
+
+fn package_spec_is_sensitive(spec: &str) -> bool {
+    let name = if spec.starts_with('@') {
+        match spec
+            .split_once('@')
+            .and_then(|(_, rest)| rest.split_once('@'))
+        {
+            Some((package, _)) => format!("@{package}"),
+            None => spec.to_string(),
+        }
+    } else {
+        spec.split('@').next().unwrap_or(spec).to_string()
+    };
+    let name = name.to_ascii_lowercase();
+    is_sensitive_cloud_cli(&name)
+        || name.contains("wrangler")
+        || name.contains("railway")
+        || name.contains("vercel")
+        || name.contains("cloudflare")
+        || name.contains("gcloud")
+        || name.contains("aws-cli")
+}
+
+fn package_runner_sensitive(command: &str, rest: &[&str], scan: &mut ShellWrites, depth: usize) {
+    let mut index = 0;
+    match command {
+        "npx" | "bunx" => {}
+        "npm" => {
+            let Some(position) = rest.iter().position(|token| matches!(*token, "exec" | "x"))
+            else {
+                return;
+            };
+            index = position + 1;
+        }
+        "pnpm" | "yarn" => {
+            let Some(position) = rest.iter().position(|token| *token == "dlx") else {
+                return;
+            };
+            index = position + 1;
+        }
+        _ => return,
+    }
+    let mut options_done = false;
+    while index < rest.len() {
+        let token = rest[index];
+        if !options_done && token == "--" {
+            options_done = true;
+            index += 1;
+            continue;
+        }
+        if !options_done && token.starts_with('-') && token != "-" {
+            if matches!(token, "--package" | "-p" | "--call" | "-c") {
+                if let Some(value) = rest.get(index + 1) {
+                    if matches!(token, "--package" | "-p") {
+                        if package_spec_is_sensitive(value) {
+                            scan.sensitive = true;
+                        }
+                    } else {
+                        scan_command(value, scan, depth + 1);
+                    }
+                }
+                index += 2;
+                continue;
+            }
+            if let Some(value) = token.strip_prefix("--package=") {
+                if package_spec_is_sensitive(value) {
+                    scan.sensitive = true;
+                }
+            } else if let Some(value) = token.strip_prefix("--call=") {
+                scan_command(value, scan, depth + 1);
+            }
+            index += 1;
+            continue;
+        }
+        if package_spec_is_sensitive(token) {
+            scan.sensitive = true;
+        }
+        return;
+    }
+}
+
+fn shell_inner_command<'a>(rest: &[&'a str]) -> Option<&'a str> {
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "--" {
+            return None;
+        }
+        if (token.starts_with('-') || token.starts_with('+')) && token != "-" {
+            if let Some(long) = token.strip_prefix("--") {
+                if matches!(long, "rcfile" | "init-file") {
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+                continue;
+            }
+            let cluster = &token[1..];
+            if cluster.contains('c') {
+                let mut next = index + 1;
+                if rest.get(next) == Some(&"--") {
+                    next += 1;
+                }
+                return rest.get(next).copied();
+            }
+            if cluster == "o" {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn rm_requires_approval(rest: &[&str]) -> bool {
+    let mut options_done = false;
+    for token in rest {
+        let token = *token;
+        if options_done {
+            continue;
+        }
+        if token == "--" {
+            options_done = true;
+            continue;
+        }
+        if let Some(long) = token.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            if name.eq_ignore_ascii_case("recursive") || name.eq_ignore_ascii_case("force") {
+                return true;
+            }
+            continue;
+        }
+        if token.starts_with('-')
+            && token != "-"
+            && token[1..]
+                .chars()
+                .any(|c| matches!(c, 'r' | 'R' | 'f' | 'F'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
     let mut args: Vec<&str> = Vec::new();
     let mut index = 0;
@@ -2352,7 +2509,15 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
                 scan.unknown = true;
             }
             if wrapper == "timeout" && start < args.len() {
-                start += 1;
+                let duration = args[start];
+                if duration
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == '.')
+                    || matches!(duration, "inf" | "infinity")
+                {
+                    start += 1;
+                }
             }
             continue;
         }
@@ -2371,6 +2536,12 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
         return;
     }
     let rest = &args[start + 1..];
+    if is_sensitive_cloud_cli(&command) {
+        scan.sensitive = true;
+    }
+    if matches!(command.as_str(), "npx" | "npm" | "pnpm" | "yarn" | "bunx") {
+        package_runner_sensitive(&command, rest, scan, depth);
+    }
     match command.as_str() {
         "sed" => scan_sed(rest, scan),
         "tee" => {
@@ -2437,6 +2608,9 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
             }
         }
         "rm" | "rmdir" | "unlink" | "shred" | "touch" | "mkdir" | "truncate" => {
+            if command == "rm" && rm_requires_approval(rest) {
+                scan.sensitive = true;
+            }
             let with_value: &[&str] = match command.as_str() {
                 "touch" => &["-d", "--date", "-t", "-r", "--reference"],
                 "truncate" => &["-s", "--size", "-r", "--reference"],
@@ -2471,11 +2645,17 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
             let joined = rest.join(" ");
             scan_command(&joined, scan, depth + 1);
         }
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "ash" | "mksh" => {
+            if let Some(inner) = shell_inner_command(rest) {
+                scan_command(inner, scan, depth + 1);
+            }
+            scan.unknown = true;
+        }
         "python" | "python3" | "node" | "nodejs" | "deno" | "bun" | "perl" | "ruby" | "php"
-        | "lua" | "sh" | "bash" | "zsh" | "dash" | "fish" | "pwsh" | "powershell" | "cmd"
-        | "osascript" | "expect" | "tclsh" | "wish" | "xargs" | "parallel" | "patch" | "awk"
-        | "gawk" | "mawk" | "nawk" | "make" | "gmake" | "ninja" | "source" | "." | "mktemp"
-        | "chroot" | "terminal_open" | "terminal_write" => scan.unknown = true,
+        | "lua" | "pwsh" | "powershell" | "cmd" | "osascript" | "expect" | "tclsh" | "wish"
+        | "xargs" | "parallel" | "patch" | "awk" | "gawk" | "mawk" | "nawk" | "make" | "gmake"
+        | "ninja" | "source" | "." | "mktemp" | "chroot" | "busybox" | "toybox"
+        | "terminal_open" | "terminal_write" => scan.unknown = true,
         _ if command.starts_with("python") => scan.unknown = true,
         _ => {}
     }
@@ -2614,6 +2794,32 @@ fn scan_shell_writes(command: &str) -> ShellWrites {
     let mut scan = ShellWrites::default();
     scan_command(command, &mut scan, 0);
     scan
+}
+
+pub(crate) fn shell_command_requires_approval(command: &str) -> bool {
+    scan_shell_writes(command).sensitive
+}
+
+/// Positive allow-list for a worker's shell call: the scanner must understand
+/// every command in the line (no unknown writes) and every write target must
+/// fall inside the worker's scope. Sensitive operations and unparseable
+/// commands stay with the approval bar.
+pub(crate) fn worker_shell_auto_allow_in(
+    root: Option<&Path>,
+    files: &[String],
+    command: &str,
+) -> bool {
+    if command.trim().is_empty() {
+        return false;
+    }
+    let scan = scan_shell_writes(command);
+    if scan.unknown || scan.sensitive {
+        return false;
+    }
+    if scan.targets.is_empty() {
+        return true;
+    }
+    scope_allows_write_in(root, files, false, Some(scan.targets))
 }
 
 /// Shell commands are not parsed into explicit write targets by the tool layer.

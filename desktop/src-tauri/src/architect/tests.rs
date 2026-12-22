@@ -3027,6 +3027,69 @@ fn worker_scope_closes_shell_wrapper_and_substitution_bypasses() {
     ));
 }
 
+#[test]
+fn worker_shell_sensitive_detection_uses_scanner_parsing() {
+    for command in [
+        "/usr/bin/git push",
+        "/usr/local/bin/wrangler deploy",
+        "/usr/bin/cf pages deploy",
+        "/usr/bin/aws s3 rm",
+        "/usr/bin/gcloud app deploy",
+        "npx @railway/cli up",
+        "npx wrangler@latest deploy",
+        "git \"push\"",
+        "git 'push'",
+        "g\"it\" push",
+        r"git pu\sh",
+        "env -S 'git push'",
+        "command /usr/bin/git push",
+        "sudo /usr/bin/git push",
+        "timeout 5 /usr/bin/git push",
+        "timeout /usr/bin/git push",
+        "rm -R -F src/lib.rs",
+        "rm -R src/lib.rs",
+        "rm \"-r\" src/lib.rs",
+        "rm --recursive src/lib.rs",
+        "rm --force src/lib.rs",
+        "bash -c 'git push'",
+        "sh -c 'rm -rf /tmp/x'",
+        "bash -c 'wrangler deploy'",
+    ] {
+        assert!(
+            shell_command_requires_approval(command),
+            "expected sensitive command: {command}"
+        );
+    }
+    for command in [
+        "ls -la src",
+        "echo x > src/lib.rs",
+        "git status",
+        "rm src/lib.rs",
+        "rm -- -r",
+    ] {
+        assert!(
+            !shell_command_requires_approval(command),
+            "expected non-sensitive command: {command}"
+        );
+    }
+    let files = vec!["src/lib.rs".to_string()];
+    assert!(worker_shell_auto_allow_in(
+        None,
+        &files,
+        "echo x > src/lib.rs"
+    ));
+    assert!(!worker_shell_auto_allow_in(
+        None,
+        &files,
+        "echo x > src/main.rs"
+    ));
+    assert!(!worker_shell_auto_allow_in(None, &files, "git push"));
+    assert!(!worker_shell_auto_allow_in(None, &files, "bash -c 'ls'"));
+    assert!(!worker_shell_auto_allow_in(None, &[], "python3 script.py"));
+    assert!(!worker_shell_auto_allow_in(None, &[], "bash -c 'ls'"));
+    assert!(worker_shell_auto_allow_in(None, &[], "ls -la src"));
+}
+
 #[cfg(unix)]
 #[test]
 fn worker_scope_rejects_symlink_escapes() {
