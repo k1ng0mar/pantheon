@@ -184,8 +184,8 @@ curl -fsSL https://raw.githubusercontent.com/k1ng0mar/pantheon/master/install.sh
 iwr https://raw.githubusercontent.com/k1ng0mar/pantheon/master/install.ps1 -useb | iex
 </code></pre>
 <p class="my-3 leading-relaxed">That downloads the program and puts it in <code>~/.local/bin</code>. Running it again later never wipes your settings.</p>
-<p class="my-3 leading-relaxed">The installer verifies the published <code>.sha256</code> file and the minisign signature, checked against the release key embedded in the installer. The checksum alone is only an integrity check: it comes from the same place as the archive, so it catches a corrupt download, not a malicious one; the signature is what proves authorship. <code>pantheon update</code> checks the same pinned key before it swaps the binary. Unsigned releases are refused. See <a href="https://github.com/k1ng0mar/pantheon/blob/master/docs/release-signing.md">release-signing.md</a> for the key and the install path if verification fails. Until a release is published, use the install command above or build from source.</p>
-<p class="my-3 leading-relaxed">Want to build it yourself? Clone the repo and run <code>cargo build --release</code>. It needs Rust, nothing else.</p>
+<p class="my-3 leading-relaxed">The installer verifies the published <code>.sha256</code> file and the minisign signature, checked against the release key embedded in the installer. The checksum alone is only an integrity check: it comes from the same place as the archive, so it catches a corrupt download, not a malicious one; the signature is what proves authorship. <code>pantheon update</code> checks the same pinned key before it swaps the binary. Unsigned releases are refused. See <a href="https://github.com/k1ng0mar/pantheon/blob/master/docs/release-signing.md">release-signing.md</a> for the key and the install path if verification fails.</p>
+<p class="my-3 leading-relaxed">Want to build it yourself? Clone the repo and run <code>cargo build --release</code>. It needs Rust plus a C toolchain, clang/libclang, cmake and perl for <code>rquickjs</code> bindgen (see the <a href="https://github.com/k1ng0mar/pantheon/blob/master/docs/README.md#start-using-it">README</a>).</p>
 <h2 id="sandboxing-by-platform" class="text-xl font-bold tracking-tight mt-10 mb-3">Sandboxing by platform</h2>
 <p class="my-3 leading-relaxed">The shell and skill tools request an isolation level, and the request fails closed when it cannot be met. What &quot;cannot be met&quot; means depends on the platform, so it is worth knowing before you let an agent run commands:</p>
 <table class="my-6"><thead><tr><th>Platform</th><th><code>High</code> (default)</th><th>What the fallback gives you</th></tr></thead><tbody>
@@ -207,7 +207,7 @@ pantheon setup
 pantheon setup --provider openai --model gpt-4o-mini \
  --api-key-env OPENAI_API_KEY
 </code></pre>
-<p class="my-3 leading-relaxed">Your API key itself is never stored in the config file. Only the *name* of the environment variable holding it. Set that variable before you run Pantheon:</p>
+<p class="my-3 leading-relaxed">Your API key itself is never stored in the config file. Only the <em>name</em> of the environment variable holding it. Set that variable before you run Pantheon:</p>
 <pre><code>
 export OPENAI_API_KEY=sk-...
 </code></pre>
@@ -249,7 +249,7 @@ pantheon doctor
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

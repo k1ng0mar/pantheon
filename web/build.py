@@ -76,9 +76,18 @@ def md_link_to_html(match: re.Match, src: str) -> str:
 
 def inline(text: str) -> str:
     text = html.escape(text)
+    code_spans: list[str] = []
+
+    def _code(m: re.Match) -> str:
+        code_spans.append(f"<code>{m.group(1)}</code>")
+        return f"\x00{len(code_spans) - 1}\x00"
+
+    text = re.sub(r"`([^`]+?)`", _code, text)
     text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
-    text = re.sub(r"`([^`]+?)`", r"<code>\1</code>", text)
+    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", text)
     text = re.sub(r"\[([^\]]+?)\]\(([^)]+?)\)", r'<a href="\2">\1</a>', text)
+    for i, span in enumerate(code_spans):
+        text = text.replace(f"\x00{i}\x00", span)
     return text
 
 

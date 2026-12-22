@@ -26,7 +26,7 @@ The `reasoning` setting is translated per provider (thinking budget on Anthropic
 
 ## Helper models
 
-Small models for specific background jobs. Each section has the same shape (`[compression]` additionally takes `target_percent`, documented below). Available sections: `[judge]`, `[compression]`, `[title_gen]`, `[embeddings]`, `[search_synthesis]`, `[vision]`, `[scheduled]`, `[mcp_synthesis]`, `[extraction]`, `[rerank]`, `[planner]`, `[repair]`, `[verify]`, `[reflect]`, `[consolidation]`.
+Small models for specific background jobs. Each section has the same shape (`[compression]` additionally takes `target_percent`, documented below). Available sections: `[judge]`, `[compression]`, `[title_gen]`, `[embeddings]`, `[search_synthesis]`, `[vision]`, `[video]`, `[scheduled]`, `[mcp_synthesis]`, `[extraction]`, `[rerank]`, `[planner]`, `[repair]`, `[verify]`, `[reflect]`, `[consolidation]`.
 
 Each section inherits from your main `[model]` unless you say otherwise:
 
@@ -383,7 +383,7 @@ Check status with `/voice` in the TUI. There is no microphone capture or
 speaker playback in the TUI - these backends move bytes for callers that
 already have audio (files, other surfaces), they don't record or play it.
 
-## Push notifications
+## Push and device sharing
 
 Registered phones (`/api/devices`) receive pushes through FCM or APNs
 once credentials exist. Secrets are named, never inlined: each
@@ -405,13 +405,13 @@ id instead of a push token, delivery stays `registered_only` and
 `GET /api/push/status` names what is missing. `POST /api/push/send`
 dispatches and reports each device's real outcome.
 
-Device-sharing retention (`30_days`, `90_days`, `session_only`,
-`until_deleted`) is enforced by the daily retention pass;
-`session_only` expires a day after receipt.
+Device-sharing retention (`7_days`, `30_days`, `90_days`, `session_only`,
+`until_deleted`) is set per category and enforced by the daily retention
+pass; `session_only` expires a day after receipt.
 
 ## Gateway
 
-Chat app tokens live in `<data_dir>/.env`, never in this file: `PANTHEON_DISCORD_TOKEN`, `PANTHEON_TELEGRAM_BOT_TOKEN`, plus the required `PANTHEON_GATEWAY_ALLOW` (who may talk to it). See [Channels](../user-guide/channels.md).
+Chat app tokens live in `<data_dir>/gateway.env`, never in this file: `PANTHEON_DISCORD_TOKEN` and `PANTHEON_TELEGRAM_BOT_TOKEN` (the setup wizard stores them there through the secrets broker; process environment variables win over the file). The required `PANTHEON_GATEWAY_ALLOW` (who may talk to it) comes from the process environment. `<data_dir>/.env` is for provider keys. See [Channels](../user-guide/channels.md).
 
 ## Web access
 
@@ -509,12 +509,15 @@ For a bundled plugin this entry wins over the plugin manifest's own `enabled` fl
 | Path | What it is |
 |---|---|
 | `config.toml` | This file (setup writes it, doctor checks it) |
-| `.env` | Your keys (`pantheon model` writes here), readable only by you |
+| `.env` | Provider keys (`pantheon model` writes here), readable only by you |
+| `gateway.env` | Chat app tokens (Discord, Telegram), readable only by you |
 | `ledger.db` | The record of everything that happened |
-| `memory.db` | What it remembers |
+| `memory.db` | SQLite memory store (kept when present) |
+| `MEMORY.md` | Markdown memory store (fresh installs) |
 | `memory-backend.toml` | Chosen memory backend |
 | `design.db` | Artboard versions, gate runs and slider values |
-| `extensions/` | Installed plugins |
+| `extensions/` | Hook plugins (bundled ones under `extensions/bundled/`) |
+| `plugins/` | Tool plugins (bundled ones under `plugins/bundled/`) |
 | `skills/` | Imported skills |
 | `design-systems/` | Imported design systems, one folder per name |
 | `agents/` | Agent personality files (`AGENTS.md`, `SOUL.md`) |

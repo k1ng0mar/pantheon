@@ -13,7 +13,7 @@
 
 Pantheon turns a model you choose into an agent you control. Connect a provider, give the agent tools, and put it to work on your own machine. It handles sessions, memory, permissions and recovery. You decide what the agent does and what it can touch.
 
-No cloud account. No server to keep alive. One binary and a config file in your home directory.
+No cloud account. No server to keep alive. One install and a config file in your home directory.
 
 ## Inside the app
 
@@ -114,7 +114,7 @@ The image runs as a non-root user, keeps everything under `/data`, and probes `/
 
 ## Under the hood
 
-Pantheon is a Rust workspace that ships as one binary. The runtime owns the session lifecycle, approvals, recovery and event ledger. Providers are replaceable. Tools, memory, plugins and the TUI sit at the edges. The architecture doc explains the crate boundaries and the decisions behind them: [docs/developer/architecture.md](docs/developer/architecture.md).
+Pantheon is a Rust workspace that ships as a CLI (`pantheon`) plus a small updater helper (`pantheon-helper`). The runtime owns the session lifecycle, approvals, recovery and event ledger. Providers are replaceable. Tools, memory, plugins and the TUI sit at the edges. The architecture doc explains the crate boundaries and the decisions behind them: [docs/developer/architecture.md](docs/developer/architecture.md).
 
 ```mermaid
 flowchart LR
@@ -160,4 +160,4 @@ See [docs/developer/contributing.md](docs/developer/contributing.md) for the wor
 
 ## License
 
-MIT, see [LICENSE](LICENSE), except where a subdirectory carries its own license, listed in [NOTICE](NOTICE). Pantheon Desktop under `desktop/` is a fork of PandaCode and carries the PandaCode license, MIT with an attribution requirement.
+MIT, see [LICENSE](LICENSE), except where a subdirectory carries its own license, listed in [NOTICE](NOTICE). Pantheon Desktop under `desktop/` carries the PandaCode license, MIT with an attribution requirement. This is a fork of PandaCode: https://github.com/aicodeking/pandacode.

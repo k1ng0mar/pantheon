@@ -178,8 +178,9 @@
 <p class="my-3 leading-relaxed">spelling (<code>runs</code>, <code>send</code>, <code>audit</code>, <code>mcp</code>, <code>worktree</code>, ...) still dispatches</p>
 <p class="my-3 leading-relaxed">as an alias. A typo exits with code 2 and a suggestion.</p>
 <blockquote>This page covers the verbs most scripts use. <code>pantheon --help</code> lists the</blockquote>
-<blockquote>full namespace set (<code>session</code>, <code>agent</code>, <code>tools</code>, <code>workspace</code>, <code>tasks</code>,</blockquote>
-<blockquote><code>desktop</code>, <code>serve</code>, <code>config</code>, <code>setup</code>, <code>doctor</code>, <code>maintenance</code>), and</blockquote>
+<blockquote>full namespace set (<code>run</code>, <code>session</code>, <code>memory</code>, <code>agent</code>, <code>tools</code>,</blockquote>
+<blockquote><code>workspace</code>, <code>tasks</code>, <code>desktop</code>, <code>serve</code>, <code>config</code>, <code>setup</code>, <code>doctor</code>,</blockquote>
+<blockquote><code>maintenance</code>, <code>auth</code>, <code>image</code>, <code>exec</code>, <code>token</code>, <code>link</code>, <code>open</code>), and</blockquote>
 <blockquote><code>pantheon &lt;namespace&gt; --help</code> lists that namespace&#x27;s subcommands.</blockquote>
 <h2 id="conventions" class="text-xl font-bold tracking-tight mt-10 mb-3">Conventions</h2>
 <ul class="list-disc pl-6 my-3 space-y-1">
@@ -321,7 +322,7 @@ pantheon pipeline RUN_ID --approve plan|review | --deny plan|review
 <tr><td><code>PANTHEON_RUN_LEASE_TTL_MS</code></td><td>Run ownership timeout (default 30000)</td></tr>
 <tr><td><code>PANTHEON_PIPELINE_EVAL</code></td><td><code>=1</code> turns on the strict pipeline checker</td></tr>
 <tr><td><code>PANTHEON_KEY_&lt;NAME&gt;</code></td><td>Backup keys (<code>k1,k2</code> rotate on 401/403/429)</td></tr>
-<tr><td><code>PANTHEON_&lt;AUX&gt;_PROVIDER</code> / <code>PANTHEON_&lt;AUX&gt;_MODEL</code></td><td>Helper model overrides (JUDGE, COMPRESSION, TITLEGEN, EMBEDDINGS, SEARCH_SYNTHESIS, VISION, SCHEDULED, MCP_SYNTHESIS)</td></tr>
+<tr><td><code>PANTHEON_&lt;AUX&gt;_PROVIDER</code> / <code>PANTHEON_&lt;AUX&gt;_MODEL</code></td><td>Helper model overrides (JUDGE, COMPRESSION, TITLEGEN, EMBEDDINGS, SEARCH_SYNTHESIS, VISION, VIDEO, SCHEDULED, MCP_SYNTHESIS, EXTRACTION, RERANK, PLANNER, REPAIR, VERIFY, REFLECTION, CONSOLIDATION, NIGHTLY)</td></tr>
 </tbody></table>
 </main>
 
@@ -340,7 +341,7 @@ pantheon pipeline RUN_ID --approve plan|review | --deny plan|review
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

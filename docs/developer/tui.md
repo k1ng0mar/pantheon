@@ -131,11 +131,11 @@ Removed from the surface: `/memory` (`/remember` covers it), `/policy`,
 | State | Screen |
 |---|---|
 | MODEL SWITCH | `model changed: haiku → opus · reason: complexity` |
-| FALLBACK | `⚠ opus unavailable → routing to gpt-5.6` |
+| FALLBACK | status line `routing: {model} unavailable, falling back to {provider}/{model}` (failure-only backup chain) |
 | MEMORY RECALL | `◇ Memory · recalled 7` with score list, provenance line |
 | MEMORY WRITE | one-liner `✓ memory stored: {topic}` |
 | CONFLICT | `⚠ memory conflict` two entries side by side, resolution prompt |
-| SANDBOX | tool card footer `sandbox: docker/pantheon-4f21` |
+| SANDBOX | setup prints `pantheon: sandbox: <boundary> (<profile>)`; a failed boundary reports `SANDBOX_UNAVAILABLE` |
 | ESCALATION | `⚠ agent requested access outside sandbox` → permission flow |
 | RESOURCES | /status panel: model, tokens in/out, context window; local: device, VRAM, tok/s |
 | ROUTER VIEW | /model browser: providers → models, search across both, ctx window per model |
@@ -145,8 +145,8 @@ Removed from the surface: `/memory` (`/remember` covers it), `/policy`,
 | State | Screen |
 |---|---|
 | PERMISSION REQUIRED | full-width `⚠ Permission required` card: command, consequence estimate, [Enter] allow · [Esc] deny · [d] details |
-| HALTED | "oh shit" screen: double-border block, whole-viewport takeover, [inspect] [allow once] [deny] |
-| COST GUARD | `⚠ estimated cost ~$2.40 · large swarm` confirm before spend |
+| HALTED | the permission card takes the keyboard until resolved: `Awaiting approval · <tool>` with the option list (Allow once, Allow for session, Always allow, Trust this tool, Deny) and ↑↓ move · enter confirm · esc deny |
+| COST | status bar shows the last reply cost; cost is tracked for statistics only, with no spending cap |
 | STEER | inject instruction mid-run → queued, shown as `→ steering: "..."` |
 | PAUSE/RESUME | `◐ paused · turn {n}` in status bar |
 

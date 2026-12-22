@@ -6,8 +6,9 @@ spelling (`runs`, `send`, `audit`, `mcp`, `worktree`, ...) still dispatches
 as an alias. A typo exits with code 2 and a suggestion.
 
 > This page covers the verbs most scripts use. `pantheon --help` lists the
-> full namespace set (`session`, `agent`, `tools`, `workspace`, `tasks`,
-> `desktop`, `serve`, `config`, `setup`, `doctor`, `maintenance`), and
+> full namespace set (`run`, `session`, `memory`, `agent`, `tools`,
+> `workspace`, `tasks`, `desktop`, `serve`, `config`, `setup`, `doctor`,
+> `maintenance`, `auth`, `image`, `exec`, `token`, `link`, `open`), and
 > `pantheon <namespace> --help` lists that namespace's subcommands.
 
 ## Conventions
@@ -175,4 +176,4 @@ preserves them for review. Both flags require a git checkout.
 | `PANTHEON_RUN_LEASE_TTL_MS` | Run ownership timeout (default 30000) |
 | `PANTHEON_PIPELINE_EVAL` | `=1` turns on the strict pipeline checker |
 | `PANTHEON_KEY_<NAME>` | Backup keys (`k1,k2` rotate on 401/403/429) |
-| `PANTHEON_<AUX>_PROVIDER` / `PANTHEON_<AUX>_MODEL` | Helper model overrides (JUDGE, COMPRESSION, TITLEGEN, EMBEDDINGS, SEARCH_SYNTHESIS, VISION, SCHEDULED, MCP_SYNTHESIS) |
+| `PANTHEON_<AUX>_PROVIDER` / `PANTHEON_<AUX>_MODEL` | Helper model overrides (JUDGE, COMPRESSION, TITLEGEN, EMBEDDINGS, SEARCH_SYNTHESIS, VISION, VIDEO, SCHEDULED, MCP_SYNTHESIS, EXTRACTION, RERANK, PLANNER, REPAIR, VERIFY, REFLECTION, CONSOLIDATION, NIGHTLY) |

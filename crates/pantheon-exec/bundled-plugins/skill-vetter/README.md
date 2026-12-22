@@ -5,8 +5,10 @@ to `/plugins` import-by-URL. Point it at a local directory (or an `http(s)`
 URL to a file/archive) and get a risk report with a `pass` / `review` /
 `block` verdict.
 
-Ships enabled: vetting is only useful if it can be reached before the install
-it is about. `[plugins.skill-vetter] enabled = false` turns it off.
+Ships disabled: vetting is only useful if it can be reached before the install
+it is about. Enable it with `pantheon plugins enable skill-vetter` (or
+`[plugins.skill-vetter] enabled = true`); `enabled = false` turns it off
+again.
 
 ## What it checks
 

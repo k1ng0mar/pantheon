@@ -201,7 +201,7 @@
 </ul>
 <h2 id="common-changes" class="text-xl font-bold tracking-tight mt-10 mb-3">Common changes</h2>
 <h3 id="adding-a-terminal-command" class="font-bold mt-6 mb-2">Adding a terminal command</h3>
-<p>1. Register the public route or legacy alias in <code>pantheon-tui/src/cli_surface.rs</code>, then add dispatch in <code>pantheon-tui/src/terminal.rs</code></p>
+<p>1. Register the public route or legacy alias in the <code>cli_surface</code> module in <code>pantheon-tui/src/cli_group.rs</code>, then add dispatch in <code>pantheon-tui/src/terminal.rs</code></p>
 <p>2. Implement the logic in the owning crate</p>
 <p>3. Add tests (<code>*_tests.rs</code>)</p>
 <p>4. Document it in <code>docs/reference/terminal.md</code></p>
@@ -237,7 +237,7 @@
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

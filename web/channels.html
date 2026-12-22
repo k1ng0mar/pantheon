@@ -226,13 +226,13 @@ profile = &quot;coder&quot;
 { &quot;audio&quot;: &quot;&lt;base64-encoded audio&gt;&quot;, &quot;language&quot;: &quot;en&quot;, &quot;prompt&quot;: &quot;...&quot; }
 </code></pre>
 <p class="my-3 leading-relaxed"><code>language</code> and <code>prompt</code> are optional hints. Decoded audio is capped at</p>
-<p class="my-3 leading-relaxed">1 MiB. Response: <code>{&quot;transcript&quot;: &quot;...&quot;, &quot;backend&quot;: &quot;&lt;provider&gt;&quot;}</code>.</p>
+<p class="my-3 leading-relaxed">25 MiB (<code>[limits] voice_audio_bytes</code>, default 26214400 bytes). Response: <code>{&quot;transcript&quot;: &quot;...&quot;, &quot;backend&quot;: &quot;&lt;provider&gt;&quot;}</code>.</p>
 <p class="my-3 leading-relaxed"><code>POST /agui/voice/speak</code> - text to speech:</p>
 <pre><code>
 { &quot;text&quot;: &quot;...&quot;, &quot;voice&quot;: &quot;...&quot;, &quot;format&quot;: &quot;wav&quot; }
 </code></pre>
 <p class="my-3 leading-relaxed"><code>voice</code> is optional (uses the configured default), <code>format</code> is one of</p>
-<p class="my-3 leading-relaxed"><code>wav</code> (default), <code>mp3</code>, <code>ogg</code>. Text is capped at 32 KiB. The response</p>
+<p class="my-3 leading-relaxed"><code>wav</code> (default), <code>mp3</code>, <code>ogg</code>. Text is capped at 64000 characters (<code>[limits] voice_text_chars</code>; see <a href="configuration.html#safety-caps-you-can-tune">Safety caps you can tune</a>). The response</p>
 <p class="my-3 leading-relaxed">body is the raw audio bytes with <code>audio/wav</code>, <code>audio/mpeg</code>, or</p>
 <p class="my-3 leading-relaxed"><code>audio/ogg</code>.</p>
 <p class="my-3 leading-relaxed">Error bodies are <code>{&quot;error&quot;: {&quot;code&quot;: &quot;...&quot;, &quot;message&quot;: &quot;...&quot;}}</code>:</p>
@@ -244,7 +244,7 @@ profile = &quot;coder&quot;
 <tr><td>502</td><td><code>voice_transcribe_failed</code> / <code>voice_tts_failed</code></td><td>the provider call failed</td></tr>
 <tr><td>504</td><td><code>voice_timeout</code></td><td>provider took longer than the request bound</td></tr>
 </tbody></table>
-<p class="my-3 leading-relaxed">See also: <a href="providers.html">Providers</a> for per-backend setup (<code>run pantheon setup</code> walks through each tool&#x27;s providers).</p>
+<p class="my-3 leading-relaxed">See also: <a href="providers.html">Providers</a> for per-backend setup (<code>pantheon setup</code> walks through each tool&#x27;s providers).</p>
 <h2 id="see-also" class="text-xl font-bold tracking-tight mt-10 mb-3">See also</h2>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><a href="sessions.html">Sessions</a>: the terminal app</li>
@@ -268,7 +268,7 @@ profile = &quot;coder&quot;
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

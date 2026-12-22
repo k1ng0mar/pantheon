@@ -31,7 +31,8 @@ Each directory holds **either**:
 - `plugin.yaml` - a **hook plugin** (extensions shape: `name`,
   `version`, `description`, `provides_hooks` and/or `hooks`). Fired
   per hook point as a child process with a scrubbed environment
-  (PATH only). Seeds to `<data_dir>/extensions/bundled/<name>/`.
+  (PATH plus `PANTHEON_DATA_DIR` when configured). Seeds to
+  `<data_dir>/extensions/bundled/<name>/`.
 
 A directory with both manifests is skipped with a build warning; a
 directory with neither is ignored.
@@ -66,10 +67,16 @@ wins over the manifest's own `enabled` flag.
 ## Trust
 
 A plugin is code Pantheon runs on the operator's machine. Tool
-plugins run with the operator's user privileges and no namespace
-sandbox. Hook plugins run behind the capability policy at the
-VeryHigh sandbox level whenever a policy is configured, and spawn
-directly only when no policy is configured. Bundled plugins are
-first-party (shipped in this repo, reviewed in-tree), so they skip
-the third-party approval store, but they do not skip enablement:
-enabling one is consent to run its code under that gate.
+plugins run as spawned runner processes sandboxed at the manifest
+level (`high` by default, `very_high` opt in) through immutable
+content-addressed staging plus `build_sandboxed_checked`: filesystem
+is read-only except the per-plugin work directory, network is denied
+unless the manifest declares it, and the spawn fails closed with
+`PLUGIN_SANDBOX_UNAVAILABLE` when the wrapper cannot initialize
+(there is no direct-spawn fallback unless the manifest opts in).
+Hook plugins run behind the capability policy at the VeryHigh sandbox
+level whenever a policy is configured, and spawn directly only when
+no policy is configured. Bundled plugins are first-party (shipped in
+this repo, reviewed in-tree), so they skip the third-party approval
+store, but they do not skip enablement: enabling one is consent to
+run its code under that gate.

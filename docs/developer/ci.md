@@ -64,9 +64,9 @@ this job is what makes the advisory state actually expire.
 `PANTHEON_BIN=target/debug/pantheon`. The harness is a stdlib-only
 regression suite over the real binary: 31 cases covering the run lifecycle,
 audit export, memory round-trip, plugin discovery, setup/config, swarm
-spawn refusal, and the send/gateway path. Fifteen of those cases carry
-`skip: "needs binary"`, so without the build step they never ran anywhere by
-default.
+spawn refusal, and the send/gateway path. Seventeen of those cases carry
+`skip: "needs binary"` (they run against the built CLI), and seven carry
+`skip: "cargo"` (they run a Rust integration test).
 
 **`desktop`** — typecheck, `npm run build`, and the desktop unit tests.
 `desktop/` is excluded from the Cargo workspace. GitHub only reads workflow
@@ -110,9 +110,11 @@ so a green build must not ship an installer that cannot install.
 
 ## Playwright UI coverage
 
-`desktop/playwright.config.ts` is the full local suite: 69 spec files.
+`desktop/playwright.config.ts` is the full local suite: 71 spec files on
+disk, 70 of them listed in `testMatch` (`design-studio.spec.ts` is not
+listed, so it runs in neither the local nor the CI suite).
 `desktop/playwright.ci.config.ts` imports it and subtracts the specs in
-its `testIgnore`. CI runs 42 files, 330 tests.
+its `testIgnore`. CI runs 43 files, 330 tests.
 
 The 27 excluded specs are not deleted. They stay in the local suite so the work
 to repair them stays visible, and each one is listed in `testIgnore` with the
@@ -138,7 +140,7 @@ repair, and neither is raising the per-test timeout to hide a hang.
 
 ## Design Studio coverage
 
-Two suites, both permanent, and neither is evidence for the other.
+Two checks, and neither is evidence for the other.
 
 **`design-render.yml`** — the rendered half of the design gate against a real
 Chrome. `crates/pantheon-web/tests/chrome_render.rs` is all `#[ignore]`, so the
@@ -152,15 +154,17 @@ ignored, which is what keeps "no browser needed" from drifting into "verified
 without one". It is outside `ci.yml` on purpose: a browser test that flakes
 must not block every unrelated change.
 
-**`desktop ui tests`** — `desktop/tests/design-studio.spec.ts` drives the
-actual workspace, not the mounting: a studio and an artboard, an edit saved as
-a version, a gate run over measured widths, the critic's P0, a restore as a new
-version, and a PDF export, then the same studio with no grants, where the
-writes and the html and zip exports work while `render-unverified`,
-`DESIGN_NO_CRITIC` and `DESIGN_EXPORT_UNAVAILABLE` are reported as the gaps
-they are. Both halves stay: the granted one is what proves the renderer and the
-critic are wired, and the ungranted one is what proves the permission
-boundary.
+**`desktop/tests/design-studio.spec.ts`** — drives the actual workspace, not
+the mounting: a studio and an artboard, an edit saved as a version, a gate run
+over measured widths, the critic's P0, a restore as a new version, and a PDF
+export, then the same studio with no grants, where the writes and the html and
+zip exports work while `render-unverified`, `DESIGN_NO_CRITIC` and
+`DESIGN_EXPORT_UNAVAILABLE` are reported as the gaps they are. Both halves
+stay: the granted one is what proves the renderer and the critic are wired, and
+the ungranted one is what proves the permission boundary. The spec is not
+listed in `playwright.config.ts`'s `testMatch`, so neither the local suite nor
+CI runs it today; it needs to be added to `testMatch` or repaired before it
+counts as coverage.
 
 ## Not covered yet
 

@@ -21,25 +21,6 @@ Core rules:
 
 - Dial light by default. Correctness, security, fail closed behavior, fmt, clippy, and tests always win over style.
 
-## File merges and folder consolidation
-
-Use when collapsing many files in one crate into umbrella files, as with provider adapters or gateway groups.
-
-Procedure:
-- Inventory the crate first. Read lib.rs mod and pub use lines, grep for `use crate::` and `crate::` refs across the crate to map shared state before writing any replacement file.
-- Keep public re exports in lib.rs pointing at the new groups so external callers that used `pantheon_providers::embeddings` or `pantheon_gateway::http` still compile.
-- Merge with submods (`pub mod anthropic { ... }` inside adapters.rs), not flat concatenation. Flat concat creates duplicate imports, duplicate test modules, and duplicate constants, and rustfmt plus cargo check both fail.
-- Always re-read the crate after a merge attempt before retrying. Revert with `git checkout -- crates/<name>/src/lib.rs crates/<name>/src/*.rs` and remove the generated group file, because a half applied script corrupts further retries.
-- Fix in file references as part of the same commit: `crate::gemini::` to `crate::adapters::gemini::`, `crate::answer_line::` to `crate::auxiliary::answer_line::`, and similar for each group. Grep the crate for remaining `crate::` paths after the first pass.
-- Leave modules with `#[path]` attributes alone only if you are doing a script merge. For a surgical merge, inline the pointed-at test file as a `#[cfg(test)] mod tests { ... }` block inside the wrapped module instead, because adjusting the path with `../` fails when the intermediate directory does not exist on disk. See safe-refactor for the full surgical procedure.
-- Crates with shared crate helpers in lib.rs (dashboard, runtime, api, tui, secrets, storage, nightly) need surgical merges, one leaf file at a time with the build kept green after each step, not script merges. They are attainable, just slower and higher risk than leaf crates. See safe-refactor.
-
-Pitfalls:
-- Do not merge `plugins.rs` with its build support path by script. The `#[path]` attr resolves relative to the new group folder and misses the file.
-- Do not merge a file that declares `mod tests;` with a path attribute by script without updating the path in the same edit. The test module will be missing and cargo check fails.
-- Do not patch `PluginManifest` initializers by regex across eval tests. Use precise per file patches and re run `cargo check -p pantheon-eval --all-targets` before commit. Over broad patches broke eval tests twice.
-- Ignore `cargo check` exit code when the command is piped through `tail` or `head`. Rerun without the pipe to get the real exit code, the output is auto truncated anyway.
-
 ## Ideal State
 - Every commit pushed after humanizing has a short one-line subject in the style the repo's own `git log --format=%s -40` shows, verified with `git show -s --format=%B HEAD` before push.
 - A multi-part change lands as a sequence of logical incremental commits, each with its own short subject, rather than one bulk squash.

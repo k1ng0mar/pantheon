@@ -245,6 +245,7 @@
 <p>8. Migration keeps provenance; anything unmappable is archived, not dropped.</p>
 <h2 id="crate-map" class="text-xl font-bold tracking-tight mt-10 mb-3">Crate map</h2>
 <table class="my-6"><thead><tr><th>Crate</th><th>Role</th></tr></thead><tbody>
+<tr><td><code>pantheon</code></td><td>Public façade: re-exports every library crate under one namespace for embedders</td></tr>
 <tr><td><code>pantheon-api</code></td><td>Events, errors, capabilities, model policy, identifiers, config document, plugin approval, agent profiles, nightly protocol (bottom leaf)</td></tr>
 <tr><td><code>pantheon-storage</code></td><td>The record, claims, leases, session search</td></tr>
 <tr><td><code>pantheon-runtime</code></td><td>Supervisor, recovery, sessions, Runtime API (<code>serve</code>/<code>rpc</code>), swarm coordination</td></tr>
@@ -262,7 +263,11 @@
 <tr><td><code>pantheon-mcp</code></td><td>Token → capability projection</td></tr>
 <tr><td><code>pantheon-migration</code></td><td>Source importers, foreign-plugin compat adapter</td></tr>
 <tr><td><code>pantheon-dashboard</code></td><td>Web control plane (config editor, schedules, logs)</td></tr>
+<tr><td><code>pantheon-doctor</code></td><td>Diagnostics engine behind <code>pantheon doctor</code> and <code>GET /api/health</code></td></tr>
+<tr><td><code>pantheon-nightly</code></td><td>Nightly self-improvement pass: ledger scan, proposals, eval/replay gating, approvals</td></tr>
 <tr><td><code>pantheon-tui</code></td><td>Terminal application: interactive session + non-interactive commands</td></tr>
+<tr><td><code>pantheon-helper</code></td><td>Self-update handoff binary: downloads, verifies and swaps the main binary</td></tr>
+<tr><td><code>pantheon-release-verify</code></td><td>Release-signature verification (minisign) for <code>pantheon update</code></td></tr>
 </tbody></table>
 <h2 id="see-also" class="text-xl font-bold tracking-tight mt-10 mb-3">See also</h2>
 <ul class="list-disc pl-6 my-3 space-y-1">
@@ -286,7 +291,7 @@
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

@@ -199,7 +199,7 @@ pantheon --profile zeus   # -p zeus and --agent zeus work too
 <p class="my-3 leading-relaxed">The child runs as that agent, with its own personality and memory, and hands back what it found. It never makes up a result: if it gets stuck waiting for permission or runs out of budget, it reports a clear error instead of going quiet.</p>
 <p class="my-3 leading-relaxed">There are safety rails: delegation can only nest so deep (configurable, default 2), and too much at once is refused rather than allowed to spiral.</p>
 <p class="my-3 leading-relaxed">Every spawned child gets a self-contained briefing: its own identity, its persona and instruction files inlined verbatim (nothing arrives as a bare path it may or may not read), your active <code>/goal</code>, and a fixed result contract. The child reports back in a machine-parseable envelope - <code>status</code> (<code>completed</code>, <code>partial</code>, <code>failed</code>, or <code>unknown</code>), files changed, a summary of what it actually did, its decisions, open questions, and follow-ups. Free-text replies that skip the envelope degrade to <code>unknown</code> and are never treated as done.</p>
-<p class="my-3 leading-relaxed">Optionally, add a <code>[verify]</code> section to your config and each child&#x27;s claimed result is checked by a separate adversarial model before you see it: the verifier assumes the goal was *not* achieved and must be convinced otherwise. A falsified claim fails the delegation outright; an inconclusive one is marked unverified, never accepted as complete. Verification is opt-in - without <code>[verify]</code> there is no verifier and results arrive with no verification mark. See <a href="configuration.html">Configuration</a> for the section shape.</p>
+<p class="my-3 leading-relaxed">Optionally, add a <code>[verify]</code> section to your config and each child&#x27;s claimed result is checked by a separate adversarial model before you see it: the verifier assumes the goal was <em>not</em> achieved and must be convinced otherwise. A falsified claim fails the delegation outright; an inconclusive one is marked unverified, never accepted as complete. Verification is opt-in - without <code>[verify]</code> there is no verifier and results arrive with no verification mark. See <a href="configuration.html">Configuration</a> for the section shape.</p>
 <pre><code>
 pantheon swarm status [&lt;id&gt;] | list   # see past collaborations (read-only)
 pantheon swarm &lt;N&gt; &quot;&lt;task&gt;&quot;            # spawn N anonymous subagents for a task
@@ -238,7 +238,7 @@ pantheon swarm &lt;N&gt; &quot;&lt;task&gt;&quot; --roles nyx,zeus  # or run as 
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

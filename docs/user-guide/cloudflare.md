@@ -1,19 +1,19 @@
 # Cloudflare
 
-Pantheon integrates Cloudflare through three official channels, no
+Pantheon integrates Cloudflare through four official channels, no
 Pantheon-specific CLI surface:
 
 | Channel | What it provides | Where it lives |
 |---|---|---|
 | cf CLI | The whole Cloudflare API (3,000+ operations), JSON by default, `cf cli search` for command discovery | The `shell` tool, classified by Pantheon's capability hook |
 | cf-ops plugin | A bundled tool plugin exposing `cf_read` / `cf_write` / `cf_destroy` through the plugin protocol | `[plugins]` section, bundled catalog |
-| Remote MCP | `cloudflare-docs` (public, no auth) bundled; the account servers (OAuth) documented but not bundled | `[mcp.servers]`, the `enable_mcp` tool |
+| Remote MCP | `cloudflare-docs` (public, no auth) and `cloudflare` (per-user browser OAuth) bundled; the domain-specific servers (bindings, builds, observability, ...) documented but not bundled | `[mcp.servers]`, the `enable_mcp` tool |
 | Official skills | Cloudflare's own skill library (workers, wrangler, durable-objects, agents-sdk, ...) | Imported on request from github.com/cloudflare/skills |
 
 ## Setup
 
 There is no `pantheon cloudflare` command and no `[cloudflare]` config
-section: Cloudflare is reached entirely through the three channels above,
+section: Cloudflare is reached entirely through the four channels above,
 so there is nothing Pantheon-specific to configure. In particular:
 
 - **cf CLI** — install it yourself (`npm install -g cf`, Node 22+) and
@@ -21,7 +21,7 @@ export `CLOUDFLARE_API_TOKEN`. Pantheon classifies `cf` invocations by
 capability (`cloudflare.write` / `cloudflare.destroy` park for approval)
 and scrubs everything else from the child environment.
 - **cf-ops plugin** — bundled but disabled by default; enable it with
-`pantheon extensions approve cf-ops` (or the `/plugins` screen).
+`pantheon plugins enable cf-ops` (or the `/plugins` screen).
 - **Cloudflare skills** — import them explicitly through the skills path
 (`pantheon skills import <source>`); nothing is cloned automatically.
 
@@ -70,9 +70,10 @@ report the observed result.
 
 ## The cf-ops plugin
 
-Ships in the bundled catalog, off by default like every bundled plugin.
-Enable in `[plugins]` or through the agent's `enable_plugin` tool (which
-needs approval). It runs `cf` as exec argv, never a shell string, caps
+Ships in the bundled catalog, off by default (only `noisegate`,
+`security-guidance` and `harness` ship on). Enable in `[plugins]` or
+through the agent's `enable_plugin` tool (which needs approval). It runs
+`cf` as exec argv, never a shell string, caps
 output at 512 KiB, times out at 120 s, and passes cf's own error text
 through on failure. No secrets live in the plugin: it inherits the same
 env injection the shell tool gets.
@@ -82,13 +83,13 @@ env injection the shell tool gets.
 `cloudflare-docs` is bundled and public: documentation lookups with no
 authentication. Enable it like any bundled server.
 
-The account servers (`cloudflare` at mcp.cloudflare.com, plus bindings,
-builds, observability) use per-user browser OAuth. Pantheon's HTTP MCP
-transport supports header authentication (`headers` in
-`[mcp.servers.<name>]`, values `env:NAME` resolve at load) but does not
-implement the OAuth authorization-code flow. Until it does, those
-servers are reachable through the cf CLI with an API token, which covers
-the same API surface.
+The account server `cloudflare` (mcp.cloudflare.com) is bundled too and
+signs in with per-user browser OAuth; the domain-specific servers
+(bindings, builds, observability, ...) are documented in the same
+catalog. Pantheon's HTTP MCP transport supports OAuth (`auth = "oauth"`
+in `[mcp.servers.<name>]`, signed in through `pantheon mcp login <name>`)
+and header authentication (`headers`, values `env:NAME` resolve at load);
+see [MCP](mcp.md).
 
 ## Official skills
 
@@ -106,12 +107,12 @@ declare no capabilities, so an import adds knowledge, not permissions.
 Implemented and tested: classification (12 tests incl. a live-verified
 surface table), capability gating, token injection through the sandbox,
 the cf-ops plugin (live-smoked against a real account), the
-cloudflare-docs bundled MCP row, header auth on remote MCP entries,
-config section with round-trip test, doctor section, skills import.
+cloudflare-docs bundled MCP row, header and OAuth auth on remote MCP
+entries, and skills import.
 
-Not implemented: OAuth inside the MCP transport, a native Rust REST
-client, wrangler-specific tooling beyond what cf delegates internally,
-and a generic multi-provider framework.
+Not implemented: a native Rust REST client, wrangler-specific tooling
+beyond what cf delegates internally, and a generic multi-provider
+framework.
 
 ## Troubleshooting
 
