@@ -1,6 +1,7 @@
 // PDF, Word and spreadsheet files in a file tab. Loaded only when one is opened: each format's
 // library is its own chunk. Everything renders locally; nothing is fetched.
 import './office-viewer.css';
+import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { escape } from './dom';
 import { checkUnzippedSize } from './zip-limit';
 
@@ -34,7 +35,8 @@ export async function renderOffice(host: HTMLElement, kind: OfficeKind, bytes: A
 
 async function renderPdf(viewer: HTMLElement, bytes: ArrayBuffer): Promise<() => void> {
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  pdfjs.GlobalWorkerOptions.workerSrc = new URL('../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs', import.meta.url).href;
+  // A bundled asset, not a path into node_modules: the worker ships with the app.
+  pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
   // pdf.js hands the buffer to its worker, so it gets a copy and the tab keeps the original.
   // No annotation layer is drawn, so links and scripts in the PDF stay inert.
   const task = pdfjs.getDocument({ data: new Uint8Array(bytes.slice(0)), enableXfa: false });

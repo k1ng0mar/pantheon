@@ -86,13 +86,17 @@ import { isChatProject, NO_PROJECT } from './chats';
 type WorkspaceView = 'conversation' | 'board' | 'github' | 'design';
 type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean };
 type Stream = { text: string; retainedMessageKey?: string; tools: LiveTool[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; contextUsage?: ContextUsage; usageReport?: { inputTokens: number; outputTokens: number; totalTokens: number; costUsd: number }; documents?: Map<string, { spec: string; revision: number }> };
+/** A stored preference, or '' when storage is unavailable; the workspace still starts without it. */
+function storedPreference(key: string): string {
+  try { return localStorage.getItem(key) ?? ''; } catch { return ''; }
+}
 const state = {
   projects: [] as Project[], sessions: [] as Session[], providers: [] as Provider[],
   projectId: '', sessionId: '', messages: [] as Message[], messagesLoading: false, messagesError: '', streams: new Map<string, Stream>(),
-  view: (({ board: 'board', github: 'github' } as Record<string, 'board' | 'github'>)[localStorage.getItem('pantheon.view') ?? ''] ?? 'conversation') as WorkspaceView, boardPanel: false,
-  sidebarCollapsed: localStorage.getItem('pantheon.sidebarCollapsed') === 'true',
+  view: (({ board: 'board', github: 'github' } as Record<string, 'board' | 'github'>)[storedPreference('pantheon.view')] ?? 'conversation') as WorkspaceView, boardPanel: false,
+  sidebarCollapsed: storedPreference('pantheon.sidebarCollapsed') === 'true',
   query: '', archived: false, inspector: false, inspectorTab: 'files' as 'changes' | 'files' | 'search' | 'browser' | 'pull' | 'simulator' | 'vm' | 'design',
-  projectFilter: localStorage.getItem('pantheon.projectFilter') ?? '', collapsedFolders: readCollapsed(localStorage, 'pantheon.collapsedFolders'), expandedFolders: new Set<string>(),
+  projectFilter: storedPreference('pantheon.projectFilter'), collapsedFolders: readCollapsed({ getItem: storedPreference }, 'pantheon.collapsedFolders'), expandedFolders: new Set<string>(),
   /** Follow-ups typed while an agent works, per task, in delivery order; mirrored from native storage. */
   queues: new Map<string, QueuedMessage[]>(), queueHolds: new Map<string, HoldReason>(), queueEditing: '', queueBusy: new Set<string>(),
   git: null as GitStatus | null, jj: null as JjStatus | null, files: [] as FileEntry[], openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
