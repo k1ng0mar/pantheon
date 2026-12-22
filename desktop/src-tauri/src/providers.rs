@@ -127,6 +127,9 @@ pub struct RunConfig {
     /// Validated per-task settings applied before any new turn.
     /// Only native-validated, managed screenshot paths; never arbitrary web content.
     pub images: Vec<PathBuf>,
+    /// Team worker file scope `(files, read_only)`; `None` for the architect and
+    /// ordinary tasks. Used to gate native ACP permission requests.
+    pub worker_scope: Option<(Vec<String>, bool)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -362,6 +365,150 @@ fn output_json(value: &Value, limit: usize) -> String {
 }
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
+}
+
+fn push_permission_path(paths: &mut Vec<String>, path: &str) {
+    if !path.is_empty() && path.len() <= 4096 && !paths.iter().any(|existing| existing == path) {
+        paths.push(path.to_string());
+    }
+}
+
+fn permission_write_paths(tool_call: &Value, raw: Option<&Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(locations) = tool_call["locations"].as_array() {
+        for location in locations {
+            if let Some(path) = location["path"].as_str() {
+                push_permission_path(&mut paths, path);
+            }
+        }
+    }
+    let Some(raw) = raw else {
+        return paths;
+    };
+    for key in [
+        "path",
+        "file_path",
+        "notebook_path",
+        "old_path",
+        "new_path",
+        "target",
+        "destination",
+        "source",
+        "from",
+        "to",
+    ] {
+        if let Some(path) = raw[key].as_str() {
+            push_permission_path(&mut paths, path);
+        }
+    }
+    for key in ["paths", "files"] {
+        if let Some(items) = raw[key].as_array() {
+            for item in items {
+                if let Some(path) = item.as_str() {
+                    push_permission_path(&mut paths, path);
+                } else if let Some(path) = item["path"].as_str() {
+                    push_permission_path(&mut paths, path);
+                }
+            }
+        }
+    }
+    if let Some(edits) = raw["edits"].as_array() {
+        for edit in edits {
+            if let Some(path) = edit["path"].as_str() {
+                push_permission_path(&mut paths, path);
+            }
+        }
+    }
+    paths
+}
+
+/// Gate native runtime tool calls for a team worker from the ACP permission
+/// request. The runtime executes `shell`, `write_file`, `edit_file`, and
+/// `terminal_*` itself; this is the desktop's enforcement point for them.
+fn worker_permission_denial(
+    root: &Path,
+    files: &[String],
+    read_only: bool,
+    tool_call: &Value,
+) -> Option<String> {
+    let title = field(tool_call, "title");
+    let name = title.rsplit("__").next().unwrap_or(title);
+    let kind = field(tool_call, "kind");
+    let raw = tool_call.get("rawInput").filter(|value| !value.is_null());
+    let shell = matches!(name, "shell" | "Bash" | "Command") || name.starts_with("terminal_");
+    if shell {
+        if read_only {
+            return Some("This is a read-only assignment; it cannot run shell commands.".into());
+        }
+        if matches!(name, "terminal_open" | "terminal_write") {
+            return Some(format!(
+                "This worker may only write its assigned files: {}",
+                files.join(", ")
+            ));
+        }
+        if name.starts_with("terminal_") {
+            return None;
+        }
+        let Some(raw) = raw else {
+            return Some(
+                "This worker's shell command could not be verified against its assigned files."
+                    .into(),
+            );
+        };
+        if !crate::architect::scope_allows_shell_writes_in(Some(root), files, false, "shell", raw) {
+            return Some(format!(
+                "This worker may only write its assigned files: {}",
+                files.join(", ")
+            ));
+        }
+        return None;
+    }
+    let write_tool = matches!(
+        name,
+        "write_file"
+            | "edit_file"
+            | "apply_files"
+            | "apply_staged"
+            | "stage_files"
+            | "checkpoint_files"
+            | "rollback_checkpoint"
+            | "rollback_seq"
+            | "delete_file"
+            | "remove_file"
+            | "move_file"
+            | "rename_file"
+            | "edit"
+            | "patch"
+    ) || matches!(kind, "edit" | "delete" | "move");
+    if write_tool {
+        if read_only {
+            return Some("This is a read-only assignment; it cannot edit files.".into());
+        }
+        let paths = permission_write_paths(tool_call, raw);
+        if paths.is_empty() {
+            return Some(format!(
+                "This worker's {name} call does not report its target paths, so it cannot be verified against its assigned files."
+            ));
+        }
+        if !crate::architect::scope_allows_write_in(Some(root), files, false, Some(paths)) {
+            return Some(format!(
+                "This worker may only edit its assigned files: {}",
+                files.join(", ")
+            ));
+        }
+        return None;
+    }
+    if matches!(kind, "execute") {
+        if read_only {
+            return Some(format!(
+                "This is a read-only assignment; it cannot use {name}."
+            ));
+        }
+        return Some(format!(
+            "This worker cannot run {name}: its write targets cannot be verified against its assigned files."
+        ));
+    }
+    None
 }
 
 /// Approval text for one ACP `toolCall`: title plus the full arguments,
@@ -1267,6 +1414,31 @@ impl Protocol {
                     step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":{"outcome":{"outcome":"cancelled"}}}));
                     return Ok(step);
                 }
+                if let Some((files, read_only)) = &self.config.worker_scope {
+                    if let Some(reason) = worker_permission_denial(
+                        &self.config.cwd,
+                        files,
+                        *read_only,
+                        &params["toolCall"],
+                    ) {
+                        step.events.push(self.event("status", reason, None));
+                        let reject = options.and_then(|options| {
+                            options.iter().find_map(|option| {
+                                matches!(field(option, "kind"), "reject_once" | "reject_always")
+                                    .then(|| field(option, "optionId"))
+                                    .filter(|id| !id.is_empty())
+                            })
+                        });
+                        let result = match reject {
+                            Some(option) => {
+                                json!({"outcome":{"outcome":"selected","optionId":option}})
+                            }
+                            None => json!({"outcome":{"outcome":"cancelled"}}),
+                        };
+                        step.write.push(json!({"jsonrpc":"2.0","id":value["id"],"result":result}));
+                        return Ok(step);
+                    }
+                }
                 match approval_text(&params["toolCall"]) {
                     Some(text) => self.approval(value, text, &mut step)?,
                     None => {
@@ -1686,7 +1858,127 @@ mod tests {
             instructions: String::new(),
             skill: None,
             images: Vec::new(),
+            worker_scope: None,
         }
+    }
+
+    #[test]
+    fn worker_permission_gate_enforces_scope_and_read_only() {
+        let root = std::env::temp_dir();
+        let files = vec!["src/lib.rs".to_string()];
+        let call = |title: &str, kind: &str, raw: Value| json!({"title": title, "kind": kind, "rawInput": raw});
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call(
+                "shell",
+                "execute",
+                json!({"command": "echo x > src/lib.rs"})
+            )
+        )
+        .is_none());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call(
+                "shell",
+                "execute",
+                json!({"command": "echo x > /etc/secret"})
+            )
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            true,
+            &call("shell", "execute", json!({"command": "ls"}))
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call(
+                "write_file",
+                "other",
+                json!({"path": "src/lib.rs", "content": "x"})
+            )
+        )
+        .is_none());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call(
+                "write_file",
+                "other",
+                json!({"path": "src/main.rs", "content": "x"})
+            )
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            true,
+            &call(
+                "write_file",
+                "other",
+                json!({"path": "src/lib.rs", "content": "x"})
+            )
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call("apply_staged", "edit", json!({"stage_id": "s"}))
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call(
+                "apply_files",
+                "edit",
+                json!({"edits": [{"path": "src/lib.rs", "content": "x"}]})
+            )
+        )
+        .is_none());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call(
+                "apply_files",
+                "edit",
+                json!({"edits": [{"path": "src/main.rs", "content": "x"}]})
+            )
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            true,
+            &call("terminal_open", "execute", json!({}))
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call("terminal_open", "execute", json!({}))
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            true,
+            &call("read_file", "read", json!({"path": "src/lib.rs"}))
+        )
+        .is_none());
     }
 
     #[test]
@@ -1907,6 +2199,7 @@ mod tests {
                 instructions: String::new(),
                 skill: None,
                 images: Vec::new(),
+                worker_scope: None,
             };
             let mut task = tokio::spawn(run(cfg, sink, receiver));
             let outcome = match tokio::time::timeout(Duration::from_secs(90), &mut task).await {

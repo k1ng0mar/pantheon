@@ -2959,6 +2959,11 @@ fn worker_scope_closes_shell_wrapper_and_substitution_bypasses() {
         "rsync -a src/lib.rs /tmp/out",
         "make",
         "source ./script.sh",
+        "env -S 'rm /etc/secret'",
+        "env -Srm /etc/secret",
+        "sudo -e /etc/secret",
+        "sudoedit /etc/secret",
+        "sudo -i",
     ] {
         assert!(
             !scope_allows_shell_writes(&files, false, "Bash", &bash(command)),
@@ -3007,4 +3012,93 @@ fn worker_scope_closes_shell_wrapper_and_substitution_bypasses() {
             &serde_json::json!({"path": "src/main.rs"})
         )
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_scope_rejects_symlink_escapes() {
+    let dir = std::env::temp_dir().join(format!("pantheon-scope-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "ok").unwrap();
+    std::fs::write(dir.join("outside.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(dir.join("outside.txt"), dir.join("src/link.rs")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", dir.join("src/escape.rs")).unwrap();
+    let files = vec![
+        "src/lib.rs".to_string(),
+        "src/link.rs".to_string(),
+        "src/escape.rs".to_string(),
+    ];
+    assert!(scope_allows_write_in(
+        Some(&dir),
+        &files,
+        false,
+        Some(vec!["src/lib.rs".into()])
+    ));
+    assert!(!scope_allows_write_in(
+        Some(&dir),
+        &files,
+        false,
+        Some(vec!["src/link.rs".into()])
+    ));
+    assert!(!scope_allows_write_in(
+        Some(&dir),
+        &files,
+        false,
+        Some(vec!["src/escape.rs".into()])
+    ));
+    assert!(!scope_allows_shell_writes_in(
+        Some(&dir),
+        &files,
+        false,
+        "shell",
+        &serde_json::json!({"command": "echo x > src/link.rs"})
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_host_tools_are_gated_for_read_only_and_scoped_writers() {
+    let files = vec!["src/lib.rs".to_string()];
+    let empty = serde_json::json!({});
+    for name in [
+        "pantheon_run_project",
+        "pantheon_design_write",
+        "pantheon_vm_exec",
+        "pantheon_vm_control",
+        "pantheon_cloud_cli",
+        "pantheon_simulator_control",
+        "pantheon_bot_notify",
+        "pantheon_jev_test",
+    ] {
+        assert!(
+            host_tool_scope_denial(None, &files, true, name, &empty).is_some(),
+            "read-only worker should not use {name}"
+        );
+    }
+    for name in [
+        "pantheon_design_list",
+        "pantheon_vm_list",
+        "pantheon_preview_file",
+        "pantheon_title",
+        "pantheon_track_files",
+    ] {
+        assert!(
+            host_tool_scope_denial(None, &files, true, name, &empty).is_none(),
+            "read-only worker should keep {name}"
+        );
+    }
+    assert!(host_tool_scope_denial(
+        None,
+        &files,
+        false,
+        "pantheon_design_write",
+        &serde_json::json!({"name": "board", "html": "<p>x</p>"})
+    )
+    .is_some());
+    assert!(host_tool_scope_denial(None, &files, false, "pantheon_cloud_cli", &empty).is_some());
+    assert!(host_tool_scope_denial(None, &[], false, "pantheon_cloud_cli", &empty).is_none());
+    assert!(host_tool_scope_denial(None, &files, false, "pantheon_design_list", &empty).is_none());
+    assert!(
+        host_tool_scope_denial(None, &files, false, "pantheon_dispatch_workers", &empty).is_some()
+    );
 }

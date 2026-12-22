@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1071,13 +1072,28 @@ pub(crate) fn catalog() -> Vec<Value> {
         tool("finish_team","Finish after every worker completed or was explicitly abandoned, and you reviewed the result. Explain any intentionally excluded work in the summary.",json!({"summary":{"type":"string","maxLength":6000}}),&["summary"]),
     ]
 }
+pub(crate) fn worker_scope_in(
+    store: &Store,
+    session_id: &str,
+    admission: &Admission,
+) -> Option<(Vec<String>, bool)> {
+    let team = load(store, &admission.parent).ok()??;
+    if team.generation != admission.generation || !active(&team.status) {
+        return None;
+    }
+    team.workers
+        .iter()
+        .find(|worker| worker.session_id == session_id)
+        .map(|worker| (worker.files.clone(), worker.read_only))
+}
+
 pub fn host(
     app: tauri::AppHandle,
     session_id: String,
     stopped: Arc<AtomicBool>,
     admission: &Admission,
 ) -> Option<ToolHost> {
-    let (actor, scope) = {
+    let (actor, scope, root) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().ok()?;
         let team = load(&store, &admission.parent).ok()??;
@@ -1089,7 +1105,16 @@ pub fn host(
             .iter()
             .find(|worker| worker.session_id == session_id)
             .map(|worker| (worker.files.clone(), worker.read_only));
-        (coordination::Actor::resolve(&team, &session_id)?, scope)
+        let root = store.session(&session_id).ok().and_then(|session| {
+            store
+                .workspace_root(&session.project_id, Some(&session_id))
+                .ok()
+        });
+        (
+            coordination::Actor::resolve(&team, &session_id)?,
+            scope,
+            root,
+        )
     };
     let generation = admission.generation;
     let parent = admission.parent.clone();
@@ -1100,12 +1125,13 @@ pub fn host(
         tools,
         approval_tools: HashSet::new(),
         handler: Arc::new(move |name, args| {
-            let (app, sid, stopped, actor, scope) = (
+            let (app, sid, stopped, actor, scope, root) = (
                 app.clone(),
                 parent.clone(),
                 stopped.clone(),
                 actor.clone(),
                 scope.clone(),
+                root.clone(),
             );
             Box::pin(async move {
                 if stopped.load(Ordering::SeqCst) {
@@ -1144,7 +1170,13 @@ pub fn host(
                     Ok(result)
                 } else {
                     if let Some((files, read_only)) = &scope {
-                        if !scope_allows_shell_writes(files, *read_only, &name, &args) {
+                        if !scope_allows_shell_writes_in(
+                            root.as_deref(),
+                            files,
+                            *read_only,
+                            &name,
+                            &args,
+                        ) {
                             return Err(if *read_only {
                                 "This is a read-only assignment; it cannot run shell commands."
                                     .into()
@@ -1158,7 +1190,7 @@ pub fn host(
                             });
                         }
                         let paths = crate::providers::tool_write_paths_value(&name, &args);
-                        if !scope_allows_write(files, *read_only, paths) {
+                        if !scope_allows_write_in(root.as_deref(), files, *read_only, paths) {
                             return Err(format!(
                                 "This worker may only edit its assigned files: {}",
                                 files.join(", ")
@@ -1170,6 +1202,194 @@ pub fn host(
             })
         }),
     })
+}
+
+/// Gate every host tool call for a team worker, including tools added by the
+/// outer wrappers (design, VM, deploy, preview, bots, simulator, Jev). Read-only
+/// workers lose write/execute tools from the advertised catalog and are denied
+/// them in the handler; scoped writers are checked for host tools that write
+/// into the checkout.
+pub(crate) fn with_worker_scope(
+    host: Option<ToolHost>,
+    app: tauri::AppHandle,
+    session_id: String,
+    admission: Option<&Admission>,
+) -> Option<ToolHost> {
+    let (scope, root) = match admission {
+        Some(admission) => {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().ok();
+            let scope = store
+                .as_ref()
+                .and_then(|store| worker_scope_in(store, &session_id, admission));
+            let root = store.as_ref().and_then(|store| {
+                store.session(&session_id).ok().and_then(|session| {
+                    store
+                        .workspace_root(&session.project_id, Some(&session_id))
+                        .ok()
+                })
+            });
+            (scope, root)
+        }
+        None => (None, None),
+    };
+    let Some((files, read_only)) = scope else {
+        return host;
+    };
+    let Some(inner) = host else {
+        return None;
+    };
+    let mut tools = inner.tools.clone();
+    let mut approval_tools = inner.approval_tools.clone();
+    if read_only {
+        tools.retain(|spec| {
+            let name = spec["name"].as_str().unwrap_or_default();
+            !host_tool_write_or_execute(name)
+        });
+        let kept: HashSet<&str> = tools
+            .iter()
+            .filter_map(|spec| spec["name"].as_str())
+            .collect();
+        approval_tools.retain(|name| kept.contains(name.as_str()));
+    }
+    Some(ToolHost {
+        tools,
+        approval_tools,
+        handler: Arc::new(move |name, args| {
+            let inner = inner.clone();
+            let files = files.clone();
+            let root = root.clone();
+            Box::pin(async move {
+                if let Some(reason) =
+                    host_tool_scope_denial(root.as_deref(), &files, read_only, &name, &args)
+                {
+                    return Err(reason);
+                }
+                (inner.handler)(name, args).await
+            })
+        }),
+    })
+}
+
+fn host_tool_write_or_execute(name: &str) -> bool {
+    let short = name.strip_prefix("pantheon_").unwrap_or(name);
+    short.starts_with("terminal_")
+        || matches!(
+            short,
+            "run_project"
+                | "design_write"
+                | "design_resolve"
+                | "vm_control"
+                | "vm_exec"
+                | "vm_manage"
+                | "simulator_control"
+                | "simulator_manage"
+                | "cloud_cli"
+                | "bot_remember"
+                | "bot_forget"
+                | "bot_schedule"
+                | "bot_cancel_schedule"
+                | "bot_notify"
+                | "jev_test"
+                | "jev_cancel"
+                | "shell"
+                | "write_file"
+                | "edit_file"
+                | "apply_files"
+                | "apply_staged"
+                | "stage_files"
+                | "checkpoint_files"
+                | "rollback_checkpoint"
+                | "rollback_seq"
+                | "delete_file"
+                | "remove_file"
+                | "move_file"
+                | "rename_file"
+                | "edit"
+                | "patch"
+                | "create_task"
+                | "start_task"
+                | "send_message"
+                | "queue_message"
+                | "steer_task"
+                | "interrupt_task"
+                | "rename_task"
+                | "pin_task"
+                | "archive_task"
+                | "set_task_stage"
+                | "create_worktree"
+                | "open_terminal"
+                | "open_browser"
+                | "browser_action"
+                | "browser_click"
+                | "browser_type"
+        )
+}
+
+fn host_tool_scope_denial(
+    root: Option<&Path>,
+    files: &[String],
+    read_only: bool,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    if name.starts_with("pantheon_team_")
+        || matches!(
+            name,
+            "pantheon_send_team_message"
+                | "pantheon_read_team_mailbox"
+                | "pantheon_checkpoint_worker"
+        )
+    {
+        return None;
+    }
+    if matches!(
+        name,
+        "pantheon_dispatch_workers"
+            | "pantheon_list_workers"
+            | "pantheon_read_worker"
+            | "pantheon_followup_worker"
+            | "pantheon_cancel_worker"
+            | "pantheon_finish_team"
+    ) {
+        return Some("This team role cannot use that tool.".into());
+    }
+    if read_only && host_tool_write_or_execute(name) {
+        return Some(format!(
+            "This is a read-only assignment; it cannot use {name}."
+        ));
+    }
+    if read_only {
+        return None;
+    }
+    let short = name.strip_prefix("pantheon_").unwrap_or(name);
+    match short {
+        "design_write" => {
+            let design = args.get("name").and_then(Value::as_str).unwrap_or("");
+            if design.is_empty()
+                || design.contains('/')
+                || design.contains('\\')
+                || design.contains("..")
+            {
+                return Some("This worker may only edit its assigned files.".into());
+            }
+            let path = format!(".pantheon/design/{design}");
+            if !scope_allows_write_in(root, files, false, Some(vec![path])) {
+                return Some(format!(
+                    "This worker may only edit its assigned files: {}",
+                    files.join(", ")
+                ));
+            }
+        }
+        "cloud_cli" | "run_project" if !files.is_empty() => {
+            return Some(format!(
+                "This worker may only write its assigned files: {}",
+                files.join(", ")
+            ));
+        }
+        _ => {}
+    }
+    None
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1911,6 +2131,9 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
             let wrapper = token;
             start += 1;
             let mut options_done = false;
+            let mut edit_mode = false;
+            let mut interactive = false;
+            let mut env_split: Option<String> = None;
             while start < args.len() {
                 let option = args[start];
                 if !options_done && option == "--" {
@@ -1919,11 +2142,41 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
                     continue;
                 }
                 if !options_done && option.starts_with('-') && option != "-" {
+                    if wrapper == "env" {
+                        let split = if option == "-S" || option == "--split-string" {
+                            let value = args.get(start + 1).copied();
+                            start += 2;
+                            value
+                        } else if let Some(value) = option.strip_prefix("--split-string=") {
+                            start += 1;
+                            Some(value)
+                        } else if let Some(value) = option.strip_prefix("-S") {
+                            start += 1;
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        if let Some(value) = split {
+                            env_split = Some(value.to_string());
+                            continue;
+                        }
+                    }
+                    if matches!(wrapper, "sudo" | "doas") {
+                        if option == "--edit"
+                            || (option.starts_with('-')
+                                && !option.starts_with("--")
+                                && option[1..].contains('e'))
+                        {
+                            edit_mode = true;
+                            start += 1;
+                            continue;
+                        }
+                        if matches!(option, "-i" | "--login" | "-s" | "--shell") {
+                            interactive = true;
+                        }
+                    }
                     let takes_value = match wrapper {
-                        "env" => matches!(
-                            option,
-                            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
-                        ),
+                        "env" => matches!(option, "-u" | "-C" | "--unset" | "--chdir"),
                         "sudo" | "doas" => matches!(
                             option,
                             "-u" | "-g"
@@ -1949,10 +2202,6 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
                         "timeout" => matches!(option, "-k" | "-s" | "--kill-after" | "--signal"),
                         _ => false,
                     };
-                    if wrapper == "env" && (option == "-S" || option.starts_with("--split-string"))
-                    {
-                        scan.unknown = true;
-                    }
                     start += if takes_value { 2 } else { 1 };
                     continue;
                 }
@@ -1961,6 +2210,31 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
                     continue;
                 }
                 break;
+            }
+            if let Some(value) = env_split {
+                let remaining = args[start..].join(" ");
+                let combined = if remaining.is_empty() {
+                    value
+                } else if value.is_empty() {
+                    remaining
+                } else {
+                    format!("{value} {remaining}")
+                };
+                if combined.trim().is_empty() {
+                    scan.unknown = true;
+                } else {
+                    scan_command(&combined, scan, depth + 1);
+                }
+                return;
+            }
+            if edit_mode {
+                for path in &args[start..] {
+                    scan.target(path);
+                }
+                return;
+            }
+            if interactive && start >= args.len() {
+                scan.unknown = true;
             }
             if wrapper == "timeout" && start < args.len() {
                 start += 1;
@@ -2069,6 +2343,11 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
         "curl" => scan_curl(rest, scan),
         "wget" => scan_wget(rest, scan),
         "git" => scan_git(rest, scan),
+        "sudoedit" => {
+            for path in positionals(rest, &[]) {
+                scan.target(path);
+            }
+        }
         "find" => scan_find(rest, scan, depth),
         "tar" => scan_tar(rest, scan),
         "unzip" => scan_unzip(rest, scan),
@@ -2227,7 +2506,8 @@ fn scan_shell_writes(command: &str) -> ShellWrites {
 /// `dd`, `curl -o`, `git checkout`, ...) so a scoped worker cannot edit outside
 /// its declared files through a shell. Read-only workers cannot run shell
 /// commands at all: any command could write, so the check fails closed.
-fn scope_allows_shell_writes(
+pub(crate) fn scope_allows_shell_writes_in(
+    root: Option<&Path>,
     files: &[String],
     read_only: bool,
     name: &str,
@@ -2258,13 +2538,83 @@ fn scope_allows_shell_writes(
     if scan.targets.is_empty() {
         return true;
     }
-    scope_allows_write(files, false, Some(scan.targets))
+    scope_allows_write_in(root, files, false, Some(scan.targets))
+}
+
+pub(crate) fn scope_allows_shell_writes(
+    files: &[String],
+    read_only: bool,
+    name: &str,
+    args: &serde_json::Value,
+) -> bool {
+    scope_allows_shell_writes_in(None, files, read_only, name, args)
+}
+
+fn normalize_scope_path(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let path = path.trim();
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('~')
+        || path.contains('$')
+        || path.contains('`')
+        || path.contains('\0')
+        || path.as_bytes().get(1) == Some(&b':')
+        || path.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+fn scope_matches(files: &[String], path: &str) -> bool {
+    if files.is_empty() {
+        return true;
+    }
+    let path = path.to_ascii_lowercase();
+    files.iter().any(|scope| {
+        let scope = scope.trim_end_matches('/').to_ascii_lowercase();
+        path == scope || path.starts_with(&format!("{scope}/"))
+    })
+}
+
+fn resolve_inside_root(root: &Path, path: &str) -> Option<String> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let mut current = root.clone();
+    for part in path.split('/') {
+        current.push(part);
+        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&current).ok()?;
+                if !target.starts_with(&root) {
+                    return None;
+                }
+                current = target;
+            }
+        }
+    }
+    if !current.starts_with(&root) {
+        return None;
+    }
+    let relative = current.strip_prefix(&root).ok()?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    if relative.is_empty() {
+        return None;
+    }
+    Some(relative)
 }
 
 /// A worker may only write inside its declared file scopes. An unknown write
 /// target (a shell command) stays with the provider's own approval rules;
 /// an explicit file tool target must match a declared file or directory.
-fn scope_allows_write(files: &[String], read_only: bool, paths: Option<Vec<String>>) -> bool {
+pub(crate) fn scope_allows_write_in(
+    root: Option<&Path>,
+    files: &[String],
+    read_only: bool,
+    paths: Option<Vec<String>>,
+) -> bool {
     let Some(paths) = paths else {
         return true;
     };
@@ -2272,30 +2622,30 @@ fn scope_allows_write(files: &[String], read_only: bool, paths: Option<Vec<Strin
         return false;
     }
     paths.iter().all(|path| {
-        let path = path.replace('\\', "/");
-        let path = path.trim();
-        let path = path.strip_prefix("./").unwrap_or(path);
-        let path = path.trim_end_matches('/');
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.starts_with('~')
-            || path.contains('$')
-            || path.contains('`')
-            || path.contains('\0')
-            || path.as_bytes().get(1) == Some(&b':')
-            || path.split('/').any(|part| part == ".." || part.is_empty())
-        {
+        let Some(normalized) = normalize_scope_path(path) else {
+            return false;
+        };
+        if !scope_matches(files, &normalized) {
             return false;
         }
-        if files.is_empty() {
-            return true;
+        if let Some(root) = root {
+            let Some(resolved) = resolve_inside_root(root, &normalized) else {
+                return false;
+            };
+            if !scope_matches(files, &resolved) {
+                return false;
+            }
         }
-        let path = path.to_ascii_lowercase();
-        files.iter().any(|scope| {
-            let scope = scope.trim_end_matches('/').to_ascii_lowercase();
-            path == scope || path.starts_with(&format!("{scope}/"))
-        })
+        true
     })
+}
+
+pub(crate) fn scope_allows_write(
+    files: &[String],
+    read_only: bool,
+    paths: Option<Vec<String>>,
+) -> bool {
+    scope_allows_write_in(None, files, read_only, paths)
 }
 
 fn overlaps(a: &[String], b: &[String]) -> bool {
