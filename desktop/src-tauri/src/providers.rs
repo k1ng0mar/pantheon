@@ -455,6 +455,18 @@ fn worker_permission_denial(
                     .into(),
             );
         };
+        if raw
+            .get("command")
+            .or_else(|| raw.get("cmd"))
+            .or_else(|| raw.get("input"))
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Some(
+                "This worker's shell command could not be verified against its assigned files."
+                    .into(),
+            );
+        }
         if !crate::architect::scope_allows_shell_writes_in(Some(root), files, false, "shell", raw) {
             return Some(format!(
                 "This worker may only write its assigned files: {}",
@@ -1894,6 +1906,20 @@ mod tests {
             &files,
             true,
             &call("shell", "execute", json!({"command": "ls"}))
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call("shell", "execute", json!({}))
+        )
+        .is_some());
+        assert!(worker_permission_denial(
+            &root,
+            &files,
+            false,
+            &call("shell", "execute", json!("rm -rf /"))
         )
         .is_some());
         assert!(worker_permission_denial(

@@ -2961,9 +2961,22 @@ fn worker_scope_closes_shell_wrapper_and_substitution_bypasses() {
         "source ./script.sh",
         "env -S 'rm /etc/secret'",
         "env -Srm /etc/secret",
+        "env -iS 'rm /etc/secret'",
+        "env -vS 'rm /etc/secret'",
+        r#"env -iS 'sh -c "rm /etc/secret"'"#,
+        "env -S 'rm /etc/secret' -S foo",
+        "env --split-string 'rm /etc/secret'",
+        "env -S'-i rm /etc/secret'",
         "sudo -e /etc/secret",
         "sudoedit /etc/secret",
         "sudo -i",
+        "sudo -Eu root rm /etc/secret",
+        "sudo -Eu root -e /etc/secret",
+        "sudo -nu root rm /etc/secret",
+        "sudo --user root rm /etc/secret",
+        "sudo --user=root rm /etc/secret",
+        "doas -Eu root rm /etc/secret",
+        "sudo -Eu root -i",
     ] {
         assert!(
             !scope_allows_shell_writes(&files, false, "Bash", &bash(command)),
@@ -3063,12 +3076,14 @@ fn worker_host_tools_are_gated_for_read_only_and_scoped_writers() {
     for name in [
         "pantheon_run_project",
         "pantheon_design_write",
+        "pantheon_design_resolve",
         "pantheon_vm_exec",
         "pantheon_vm_control",
         "pantheon_cloud_cli",
         "pantheon_simulator_control",
         "pantheon_bot_notify",
         "pantheon_jev_test",
+        "pantheon_remove_queued",
     ] {
         assert!(
             host_tool_scope_denial(None, &files, true, name, &empty).is_some(),
@@ -3096,7 +3111,54 @@ fn worker_host_tools_are_gated_for_read_only_and_scoped_writers() {
     )
     .is_some());
     assert!(host_tool_scope_denial(None, &files, false, "pantheon_cloud_cli", &empty).is_some());
+    for name in [
+        "pantheon_vm_exec",
+        "pantheon_simulator_control",
+        "pantheon_bot_notify",
+        "pantheon_jev_test",
+        "pantheon_create_task",
+        "pantheon_remove_queued",
+    ] {
+        assert!(
+            host_tool_scope_denial(None, &files, false, name, &empty).is_some(),
+            "scoped writer should not use {name}"
+        );
+    }
     assert!(host_tool_scope_denial(None, &[], false, "pantheon_cloud_cli", &empty).is_none());
+    assert!(host_tool_scope_denial(None, &[], false, "pantheon_run_project", &empty).is_none());
+    assert!(host_tool_scope_denial(
+        None,
+        &[],
+        false,
+        "pantheon_design_write",
+        &serde_json::json!({"name": "board", "html": "<p>x</p>"})
+    )
+    .is_none());
+    assert!(host_tool_scope_denial(None, &[], false, "pantheon_vm_exec", &empty).is_some());
+    assert!(host_tool_scope_denial(
+        None,
+        &[".pantheon/design".to_string()],
+        false,
+        "pantheon_design_resolve",
+        &serde_json::json!({"id": "c1"})
+    )
+    .is_none());
+    assert!(host_tool_scope_denial(
+        None,
+        &files,
+        false,
+        "pantheon_design_resolve",
+        &serde_json::json!({"id": "c1"})
+    )
+    .is_some());
+    assert!(host_tool_scope_denial(
+        None,
+        &[],
+        false,
+        "pantheon_design_resolve",
+        &serde_json::json!({"id": "c1"})
+    )
+    .is_none());
     assert!(host_tool_scope_denial(None, &files, false, "pantheon_design_list", &empty).is_none());
     assert!(
         host_tool_scope_denial(None, &files, false, "pantheon_dispatch_workers", &empty).is_some()

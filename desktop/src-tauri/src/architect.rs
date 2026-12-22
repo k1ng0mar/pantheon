@@ -1236,9 +1236,7 @@ pub(crate) fn with_worker_scope(
     let Some((files, read_only)) = scope else {
         return host;
     };
-    let Some(inner) = host else {
-        return None;
-    };
+    let inner = host?;
     let mut tools = inner.tools.clone();
     let mut approval_tools = inner.approval_tools.clone();
     if read_only {
@@ -1311,6 +1309,7 @@ fn host_tool_write_or_execute(name: &str) -> bool {
                 | "start_task"
                 | "send_message"
                 | "queue_message"
+                | "remove_queued"
                 | "steer_task"
                 | "interrupt_task"
                 | "rename_task"
@@ -1363,31 +1362,42 @@ fn host_tool_scope_denial(
         return None;
     }
     let short = name.strip_prefix("pantheon_").unwrap_or(name);
-    match short {
-        "design_write" => {
-            let design = args.get("name").and_then(Value::as_str).unwrap_or("");
-            if design.is_empty()
-                || design.contains('/')
-                || design.contains('\\')
-                || design.contains("..")
-            {
-                return Some("This worker may only edit its assigned files.".into());
+    if host_tool_write_or_execute(name) {
+        match short {
+            "design_write" => {
+                let design = args.get("name").and_then(Value::as_str).unwrap_or("");
+                if design.is_empty()
+                    || design.contains('/')
+                    || design.contains('\\')
+                    || design.contains("..")
+                {
+                    return Some("This worker may only edit its assigned files.".into());
+                }
+                let path = format!(".pantheon/design/{design}");
+                if !scope_allows_write_in(root, files, false, Some(vec![path])) {
+                    return Some(format!(
+                        "This worker may only edit its assigned files: {}",
+                        files.join(", ")
+                    ));
+                }
             }
-            let path = format!(".pantheon/design/{design}");
-            if !scope_allows_write_in(root, files, false, Some(vec![path])) {
+            "design_resolve" => {
+                let path = ".pantheon/design/comments.json".to_string();
+                if !scope_allows_write_in(root, files, false, Some(vec![path])) {
+                    return Some(format!(
+                        "This worker may only edit its assigned files: {}",
+                        files.join(", ")
+                    ));
+                }
+            }
+            "cloud_cli" | "run_project" if files.is_empty() => {}
+            _ => {
                 return Some(format!(
-                    "This worker may only edit its assigned files: {}",
+                    "This worker may only write its assigned files: {}",
                     files.join(", ")
                 ));
             }
         }
-        "cloud_cli" | "run_project" if !files.is_empty() => {
-            return Some(format!(
-                "This worker may only write its assigned files: {}",
-                files.join(", ")
-            ));
-        }
-        _ => {}
     }
     None
 }
@@ -2133,7 +2143,7 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
             let mut options_done = false;
             let mut edit_mode = false;
             let mut interactive = false;
-            let mut env_split: Option<String> = None;
+            let mut env_splits: Vec<String> = Vec::new();
             while start < args.len() {
                 let option = args[start];
                 if !options_done && option == "--" {
@@ -2141,57 +2151,161 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
                     start += 1;
                     continue;
                 }
+                if !options_done && option == "-" && wrapper == "env" {
+                    start += 1;
+                    continue;
+                }
                 if !options_done && option.starts_with('-') && option != "-" {
                     if wrapper == "env" {
-                        let split = if option == "-S" || option == "--split-string" {
-                            let value = args.get(start + 1).copied();
-                            start += 2;
-                            value
-                        } else if let Some(value) = option.strip_prefix("--split-string=") {
+                        if let Some(long) = option.strip_prefix("--") {
+                            let (name, attached) = long
+                                .split_once('=')
+                                .map_or((long, None), |(name, value)| (name, Some(value)));
+                            match name {
+                                "split-string" => {
+                                    let value = attached.map(str::to_string).or_else(|| {
+                                        let value = args.get(start + 1).map(|v| v.to_string());
+                                        if value.is_some() {
+                                            start += 1;
+                                        }
+                                        value
+                                    });
+                                    match value {
+                                        Some(value) => env_splits.push(value),
+                                        None => {
+                                            scan.unknown = true;
+                                            start = args.len();
+                                            break;
+                                        }
+                                    }
+                                }
+                                "unset" | "chdir" if attached.is_none() => {
+                                    if start + 1 < args.len() {
+                                        start += 1;
+                                    } else {
+                                        scan.unknown = true;
+                                        start = args.len();
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
                             start += 1;
-                            Some(value)
-                        } else if let Some(value) = option.strip_prefix("-S") {
-                            start += 1;
-                            Some(value)
-                        } else {
-                            None
-                        };
-                        if let Some(value) = split {
-                            env_split = Some(value.to_string());
                             continue;
                         }
+                        let cluster = &option[1..];
+                        let mut consumed_next = false;
+                        for (index, ch) in cluster.char_indices() {
+                            match ch {
+                                'S' => {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    let value = if !rest.is_empty() {
+                                        Some(rest.to_string())
+                                    } else if start + 1 < args.len() {
+                                        consumed_next = true;
+                                        Some(args[start + 1].to_string())
+                                    } else {
+                                        None
+                                    };
+                                    match value {
+                                        Some(value) => env_splits.push(value),
+                                        None => scan.unknown = true,
+                                    }
+                                    break;
+                                }
+                                'u' | 'C' => {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        if start + 1 < args.len() {
+                                            consumed_next = true;
+                                        } else {
+                                            scan.unknown = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        start += if consumed_next { 2 } else { 1 };
+                        continue;
                     }
                     if matches!(wrapper, "sudo" | "doas") {
-                        if option == "--edit"
-                            || (option.starts_with('-')
-                                && !option.starts_with("--")
-                                && option[1..].contains('e'))
-                        {
-                            edit_mode = true;
+                        if let Some(long) = option.strip_prefix("--") {
+                            let (name, attached) = long
+                                .split_once('=')
+                                .map_or((long, None), |(name, value)| (name, Some(value)));
+                            let takes_value = matches!(
+                                name,
+                                "user"
+                                    | "group"
+                                    | "host"
+                                    | "prompt"
+                                    | "close-from"
+                                    | "chdir"
+                                    | "role"
+                                    | "type"
+                                    | "other-user"
+                                    | "command-timeout"
+                                    | "chroot"
+                                    | "auth-type"
+                                    | "login-class"
+                            );
+                            match name {
+                                "edit" => edit_mode = true,
+                                "login" | "shell" => interactive = true,
+                                _ if takes_value && attached.is_none() => {
+                                    if start + 1 < args.len() {
+                                        start += 1;
+                                    } else {
+                                        scan.unknown = true;
+                                        start = args.len();
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
                             start += 1;
                             continue;
                         }
-                        if matches!(option, "-i" | "--login" | "-s" | "--shell") {
-                            interactive = true;
+                        let cluster = &option[1..];
+                        let mut consumed_next = false;
+                        for (index, ch) in cluster.char_indices() {
+                            match ch {
+                                'e' => edit_mode = true,
+                                'i' | 's' => interactive = true,
+                                'u' | 'g' | 'h' | 'p' | 'C' | 'D' | 'r' | 't' | 'U' | 'T' | 'R'
+                                | 'a' | 'c'
+                                    if wrapper == "sudo" =>
+                                {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        if start + 1 < args.len() {
+                                            consumed_next = true;
+                                        } else {
+                                            scan.unknown = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                'u' | 'C' if wrapper == "doas" => {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        if start + 1 < args.len() {
+                                            consumed_next = true;
+                                        } else {
+                                            scan.unknown = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
+                        start += if consumed_next { 2 } else { 1 };
+                        continue;
                     }
                     let takes_value = match wrapper {
-                        "env" => matches!(option, "-u" | "-C" | "--unset" | "--chdir"),
-                        "sudo" | "doas" => matches!(
-                            option,
-                            "-u" | "-g"
-                                | "-h"
-                                | "-p"
-                                | "-C"
-                                | "-D"
-                                | "-r"
-                                | "-t"
-                                | "-U"
-                                | "-T"
-                                | "-R"
-                                | "-a"
-                                | "-c"
-                        ),
                         "exec" => option == "-a",
                         "stdbuf" => matches!(
                             option,
@@ -2211,23 +2325,24 @@ fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
                 }
                 break;
             }
-            if let Some(value) = env_split {
-                let remaining = args[start..].join(" ");
-                let combined = if remaining.is_empty() {
-                    value
-                } else if value.is_empty() {
-                    remaining
-                } else {
-                    format!("{value} {remaining}")
-                };
-                if combined.trim().is_empty() {
-                    scan.unknown = true;
-                } else {
-                    scan_command(&combined, scan, depth + 1);
+            if !env_splits.is_empty() {
+                let mut combined = String::from("env");
+                for value in &env_splits {
+                    combined.push(' ');
+                    combined.push_str(value);
                 }
+                let remaining = args[start..].join(" ");
+                if !remaining.is_empty() {
+                    combined.push(' ');
+                    combined.push_str(&remaining);
+                }
+                scan_command(&combined, scan, depth + 1);
                 return;
             }
             if edit_mode {
+                if start >= args.len() {
+                    scan.unknown = true;
+                }
                 for path in &args[start..] {
                     scan.target(path);
                 }
@@ -2541,6 +2656,7 @@ pub(crate) fn scope_allows_shell_writes_in(
     scope_allows_write_in(root, files, false, Some(scan.targets))
 }
 
+#[cfg(test)]
 pub(crate) fn scope_allows_shell_writes(
     files: &[String],
     read_only: bool,
@@ -2640,6 +2756,7 @@ pub(crate) fn scope_allows_write_in(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn scope_allows_write(
     files: &[String],
     read_only: bool,

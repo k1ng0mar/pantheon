@@ -207,7 +207,8 @@ impl Protocol {
                         })
                     });
             let edit = value["params"]["toolCall"]["kind"] == "edit";
-            let auto = self.config.mode == "full" || (self.config.mode == "auto" && edit);
+            let auto = self.config.worker_scope.is_none()
+                && (self.config.mode == "full" || (self.config.mode == "auto" && edit));
             if auto && one_allow && !structured_question {
                 let selected = value["params"]["options"]
                     .as_array()
@@ -259,9 +260,16 @@ impl Protocol {
     }
 
     /// Build keeps Pantheon's normal capability gate (requests surface in the
-    /// approval bar); Plan is its host-enforced read-only posture.
+    /// approval bar); Plan is its host-enforced read-only posture. Read-only
+    /// workers always run in Plan so the runtime refuses mutating tools even
+    /// when the parent task is in Full access.
     fn acp_mode(&mut self, step: &mut Step) -> Result<(), String> {
-        let wanted = if self.config.mode == "plan" {
+        let read_only_worker = self
+            .config
+            .worker_scope
+            .as_ref()
+            .is_some_and(|(_, read_only)| *read_only);
+        let wanted = if self.config.mode == "plan" || read_only_worker {
             "plan"
         } else {
             "build"
@@ -283,6 +291,13 @@ impl Protocol {
                 return Ok(());
             }
             return Err("Pantheon does not advertise the selected task mode. Run `pantheon update`, then refresh.".into());
+        }
+        if read_only_worker {
+            // Resumed sessions answer `session/load` without a mode surface.
+            // Send the mode anyway so a read-only worker cannot resume in Build;
+            // an older runtime that lacks `session/set_mode` fails the run closed.
+            step.write.push(json!({"jsonrpc":"2.0","id":4,"method":"session/set_mode","params":{"sessionId":self.remote_id,"modeId":"plan"}}));
+            return Ok(());
         }
         // No mode surface at all: the agent has one posture, so nothing to select.
         self.acp_model(step)
@@ -853,6 +868,52 @@ mod tests {
             "Build must surface the request in the approval bar"
         );
         assert_eq!(step.events[0].kind, "approval");
+    }
+
+    #[test]
+    fn read_only_workers_run_in_plan_and_workers_never_auto_approve() {
+        let options = json!([{"optionId":"allow","kind":"allow_once","name":"Allow"},{"optionId":"deny","kind":"reject_once","name":"Reject"}]);
+        let mut read_only = config("pantheon");
+        read_only.mode = "full".into();
+        read_only.worker_scope = Some((vec!["src/lib.rs".into()], true));
+        let mut p = Protocol::new(read_only);
+        p.receive(json!({"jsonrpc":"2.0","id":1,"result":capabilities()}))
+            .unwrap();
+        let step = p
+            .receive(session(config_options(true, false, false)))
+            .unwrap();
+        assert_eq!(step.write[0]["method"], "session/set_config_option");
+        assert_eq!(step.write[0]["params"]["value"], "plan");
+
+        let mut resumed = config("pantheon");
+        resumed.mode = "ask".into();
+        resumed.worker_scope = Some((vec![], true));
+        let mut p = Protocol::new(resumed);
+        p.receive(json!({"jsonrpc":"2.0","id":1,"result":capabilities()}))
+            .unwrap();
+        let step = p.receive(session(json!([]))).unwrap();
+        assert_eq!(step.write[0]["method"], "session/set_mode");
+        assert_eq!(step.write[0]["params"]["modeId"], "plan");
+
+        let mut writer = config("pantheon");
+        writer.mode = "full".into();
+        writer.worker_scope = Some((vec!["src/lib.rs".into()], false));
+        let mut p = Protocol::new(writer);
+        p.receive(json!({"jsonrpc":"2.0","id":1,"result":capabilities()}))
+            .unwrap();
+        let step = p
+            .receive(session(config_options(true, false, false)))
+            .unwrap();
+        assert_eq!(step.write[0]["params"]["value"], "build");
+        p.receive(json!({"jsonrpc":"2.0","id":4,"result":{}}))
+            .unwrap();
+        let mut request = permission(options);
+        request["params"]["toolCall"]["title"] = json!("shell");
+        request["params"]["toolCall"]["kind"] = json!("execute");
+        request["params"]["toolCall"]["rawInput"] = json!({"command": "echo x > /etc/secret"});
+        let step = p.receive(request).unwrap();
+        assert_eq!(step.write[0]["result"]["outcome"]["optionId"], "deny");
+        assert!(step.events.iter().any(|event| event.kind == "status"));
     }
 
     #[test]
