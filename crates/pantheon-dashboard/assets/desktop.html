@@ -303,6 +303,21 @@
     padding: 1px 5px;
     color: var(--text-dim);
   }
+  #gate {
+    margin: 16px 20px 0;
+    padding: 14px 16px;
+    background: var(--panel);
+    border: 1px solid var(--accent-border);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  #gate[hidden] { display: none; }
+  #gate form { display: flex; gap: 8px; }
+  #gate input { flex: 1; min-width: 0; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .gate-note { font-size: 11.5px; color: var(--text-faint); }
   @media (max-width: 768px) {
     header, .controls, #note { padding-left: 12px; padding-right: 12px; }
     .controls { gap: 8px; }
@@ -401,7 +416,11 @@ function api(path, body) {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Pantheon-Token": token },
     body: JSON.stringify(body || {}),
-  }).then(r => r.json().then(j => ({ status: r.status, body: j })));
+  }).then(async r => {
+    let j = null;
+    try { j = await r.json(); } catch (e) { j = null; }
+    return { status: r.status, body: j || {} };
+  });
 }
 
 function setStatus(text, live) {
@@ -431,6 +450,10 @@ async function refreshDriverState() {
     const r = await fetch("/api/desktop/status", {
       headers: { "X-Pantheon-Token": token },
     });
+    if (!r.ok) {
+      setStatus("could not load desktop status (" + r.status + ")", false);
+      return;
+    }
     st = await r.json();
   } catch (e) {
     setStatus("could not load desktop status", false);
@@ -489,7 +512,7 @@ function connect() {
     objectUrl = URL.createObjectURL(ev.data);
     img.src = objectUrl;
   };
-  ws.onclose = () => setStatus("stream disconnected — retrying…", false);
+  ws.onclose = () => setStatus("stream disconnected — reload to reconnect", false);
   ws.onerror = () => setStatus("stream error", false);
 }
 

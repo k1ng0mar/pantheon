@@ -244,8 +244,20 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
         std::process::id(),
         TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    std::fs::write(&temp, text)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut file = opts
+        .open(&temp)
         .map_err(|e| invalid("DESIGN_WRITE", format!("{}: {e}", temp.display())))?;
+    use std::io::Write;
+    if let Err(e) = file.write_all(text.as_bytes()) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(invalid(
+            "DESIGN_WRITE",
+            format!("{}: {e}", temp.display()),
+        ));
+    }
+    drop(file);
     std::fs::rename(&temp, path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         invalid("DESIGN_WRITE", format!("{}: {e}", path.display()))
@@ -1058,7 +1070,7 @@ pub fn apply_props(html: &str, values: &BTreeMap<String, String>) -> String {
         let field = fields.iter().find(|f| f.key == key)?;
         let raw = values.get(key).unwrap_or(&field.default);
         Some(match field.kind.as_str() {
-            "toggle" => raw.to_string(),
+            "toggle" => escape_html(raw),
             _ => escape_html(raw),
         })
     };

@@ -233,7 +233,7 @@ pub fn gateway_restart(_app: &App, req: &Request) -> Response {
         );
     };
     match spawn_pantheon(&["gateway", "restart"]) {
-        Ok(()) => {
+        Ok(_) => {
             json_ok(serde_json::json!({"ok": true, "accepted": true, "mechanism": mechanism}))
         }
         Err(e) => err_json(

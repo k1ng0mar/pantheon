@@ -233,16 +233,20 @@ pub mod browser {
         }
     }
 
-    /// `GET /api/browser/status?session=<name>`. Never fails: reports the
-    /// configured state even when the backend wouldn't build, and a dead
-    /// ledger degrades `last_activity` to null. `last_activity` is
+    /// `GET /api/browser/status?session=<name>`. Reports the configured state
+    /// even when the backend wouldn't build, and a dead ledger degrades
+    /// `last_activity` to null; an unreadable `config.toml` is a 500 rather
+    /// than reporting readiness from default settings. `last_activity` is
     /// `{action, detail, at}` (RFC-3339 UTC) for the session's latest browser
     /// narration - what the agent or take-control last did - or null.
     /// `ready` is the gap check the old status lacked: a configured backend
     /// with a missing binary or key reports `ready: false` and the exact gap
     /// in `detail`, instead of looking healthy until the first input 500s.
     pub fn status(app: &App, req: &Request) -> Response {
-        let cfg = crate::session_factory::load_config(&app.data_dir).unwrap_or(None);
+        let cfg = match crate::session_factory::load_config(&app.data_dir) {
+            Ok(cfg) => cfg,
+            Err(e) => return err_json(500, "BROWSER", &format!("load config: {e}")),
+        };
         let section = cfg
             .as_ref()
             .and_then(|c| c.browser.clone())
@@ -415,7 +419,12 @@ pub mod browser {
                 ])
             }
             "press" => Ok(vec!["press".to_string(), str_field("key")?]),
-            "navigate" => Ok(vec!["navigate".to_string(), str_field("url")?]),
+            "navigate" => {
+                let url = str_field("url")?;
+                let guarded = pantheon_web::browser::tools::guard_navigate_url(&url)
+                    .map_err(|e| e.to_string())?;
+                Ok(vec!["navigate".to_string(), guarded])
+            }
             "back" | "forward" | "reload" => Ok(vec![action.to_string()]),
             other => Err(format!(
                 "unknown action '{other}': tap | type | scroll | press | navigate | back | forward | reload"
@@ -456,8 +465,9 @@ pub mod browser {
         // best-effort: a dead ledger shouldn't fail the input.
         let (act, detail) = takeover_activity(&action, &body);
         record_takeover_activity(app, &session, &act, detail);
-        // the action words are ours (input_argv); only the session name is
-        // user-supplied, and it's sanitized. nothing secret in the argv.
+        // the action words are ours (input_argv); the session name is
+        // sanitized and the navigate URL is filtered by guard_navigate_url.
+        // nothing secret in the argv.
         match backend.invoke(&argv, &session) {
             Ok(result) => json_ok(serde_json::json!({
                 "ok": true,
@@ -549,18 +559,7 @@ pub mod browser {
             .clamp(1, MAX_FPS);
         // rebuild the raw head for the WS handshake (the HTTP layer already
         // consumed it). query string included - tungstenite ignores it.
-        let qs: Vec<String> = req.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let target = if qs.is_empty() {
-            req.path.clone()
-        } else {
-            format!("{}?{}", req.path, qs.join("&"))
-        };
-        let mut head = format!("{} {target} HTTP/1.1\r\n", req.method);
-        for (k, v) in &req.headers {
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        head.push_str("\r\n");
-        let head = head.into_bytes();
+        let head = crate::web_group::util::ws_head_bytes(req);
         // one frame dir per viewer connection (never one per process): two
         // concurrent viewers of the same session must not share `frame.png` -
         // they'd read each other's screenshots - and the disconnect cleanup in
@@ -690,7 +689,11 @@ pub mod browser {
         let line = e.lines().next().unwrap_or("capture failed");
         const MAX: usize = 300;
         if line.len() > MAX {
-            format!("{}...", &line[..MAX])
+            let mut end = MAX;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &line[..end])
         } else {
             line.to_string()
         }
@@ -917,9 +920,21 @@ pub mod link_preview {
                 if v6.is_unicast_link_local() {
                     return false;
                 }
-                // Unique-local fc00::/7.
-                let seg0 = v6.segments()[0];
-                if seg0 & 0xfe00 == 0xfc00 {
+                let seg = v6.segments();
+                // Only global unicast (2000::/3) is public. This rejects
+                // unique-local fc00::/7, site-local fec0::/10, NAT64
+                // 64:ff9b::/96, discard 100::/64, and everything else outside
+                // the global unicast block.
+                if seg[0] & 0xe000 != 0x2000 {
+                    return false;
+                }
+                // 6to4 2002::/16 embeds an IPv4 address.
+                if seg[0] == 0x2002 {
+                    return false;
+                }
+                // 2001::/23 special-purpose (Teredo 2001::/32, benchmarking,
+                // ORCHID, ...) and documentation 2001:db8::/32.
+                if seg[0] == 0x2001 && (seg[1] <= 0x01ff || seg[1] == 0x0db8) {
                     return false;
                 }
                 true
@@ -1487,6 +1502,35 @@ pub mod uploads {
                 .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-*/; =".contains(&b))
     }
 
+    /// A `'static` content type for a validated upload mime. Parameters
+    /// (`; charset=...`) are dropped; unknown types become octet-stream.
+    fn static_mime(mime: &str) -> &'static str {
+        let base = mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "image/png" => "image/png",
+            "image/jpeg" => "image/jpeg",
+            "image/gif" => "image/gif",
+            "image/webp" => "image/webp",
+            "image/svg+xml" => "image/svg+xml",
+            "application/pdf" => "application/pdf",
+            "application/json" => "application/json",
+            "application/zip" => "application/zip",
+            "text/plain" => "text/plain",
+            "text/csv" => "text/csv",
+            "text/markdown" => "text/markdown",
+            "text/html" => "text/html",
+            "audio/mpeg" => "audio/mpeg",
+            "audio/wav" => "audio/wav",
+            "video/mp4" => "video/mp4",
+            _ => "application/octet-stream",
+        }
+    }
+
     /// `POST /api/uploads`: `{"name": ..., "mime": ..., "data": "<base64>"}`.
     /// 201 `{"id", "name", "mime", "size_bytes"}`.
     pub fn create(app: &App, req: &Request) -> Response {
@@ -1583,6 +1627,7 @@ pub mod uploads {
         if !valid_id_shape(id) {
             return None;
         }
+        let root = std::fs::canonicalize(dir).ok()?;
         let sidecar_bytes = std::fs::read(dir.join(format!("{id}.json"))).ok()?;
         let sidecar: serde_json::Value = serde_json::from_slice(&sidecar_bytes).ok()?;
         let name = sidecar.get("name")?.as_str()?.to_string();
@@ -1596,6 +1641,9 @@ pub mod uploads {
             .filter_map(|n| n.into_string().ok())
             .find(|n| n.starts_with(&prefix))?;
         let path = std::fs::canonicalize(dir.join(&data_file)).ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
         Some(UploadInfo {
             id: id.to_string(),
             name,
@@ -1765,16 +1813,11 @@ pub mod uploads {
                 )
             }
         };
-        // `Response` needs a `&'static str` content type; the mime was
-        // validated at upload time and re-checked here, so leaking the tiny
-        // string is safe and header-injection-proof. Served as an attachment
-        // (never inline): a stored HTML/SVG must not execute in the dashboard's
-        // origin.
-        let content_type: &'static str = if valid_mime(&info.mime) {
-            Box::leak(info.mime.into_boxed_str())
-        } else {
-            "application/octet-stream"
-        };
+        // `Response` needs a `&'static str` content type; map the validated
+        // mime onto a static table instead of leaking a string per request.
+        // Served as an attachment (never inline): a stored HTML/SVG must not
+        // execute in the dashboard's origin.
+        let content_type: &'static str = static_mime(&info.mime);
         let filename = sanitize_name(&info.name).unwrap_or_else(|| "download".to_string());
         Response::download(&filename, content_type, bytes)
     }
@@ -1800,6 +1843,31 @@ pub mod util {
     //! they live here once.
 
     use std::path::{Path, PathBuf};
+
+    /// Replay the consumed HTTP request head for a WebSocket handshake
+    /// (tungstenite parses it itself). CR/LF in decoded query values or header
+    /// values are stripped so a client cannot inject extra handshake headers.
+    pub(crate) fn ws_head_bytes(req: &pantheon_gateway::http::Request) -> Vec<u8> {
+        let safe = |s: &str| -> String {
+            s.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+        };
+        let qs: Vec<String> = req
+            .query
+            .iter()
+            .map(|(k, v)| format!("{}={}", safe(k), safe(v)))
+            .collect();
+        let target = if qs.is_empty() {
+            req.path.clone()
+        } else {
+            format!("{}?{}", req.path, qs.join("&"))
+        };
+        let mut head = format!("{} {} HTTP/1.1\r\n", safe(&req.method), safe(&target));
+        for (k, v) in &req.headers {
+            head.push_str(&format!("{}: {}\r\n", safe(k), safe(v)));
+        }
+        head.push_str("\r\n");
+        head.into_bytes()
+    }
 
     /// wall-clock ms since the Unix epoch. never panics: a clock before the
     /// epoch (or an unreadable one) reads as 0.
@@ -2042,6 +2110,7 @@ pub mod ui_actions {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::web_group::browser::input_argv;
         use pantheon_api::events::Event;
         use pantheon_api::ui::{
             ActionKind, ActionRef, ApprovalCard, ApprovalDecision, Component, FieldType, Form,
@@ -2449,6 +2518,29 @@ pub mod ui_actions {
                 !raw.contains("super-secret-value"),
                 "secret must not appear in the response: {raw}"
             );
+        }
+
+        #[test]
+        fn navigate_input_goes_through_the_url_guard() {
+            let ok = input_argv(
+                "navigate",
+                &serde_json::json!({"url": "https://example.com/x"}),
+            )
+            .expect("https URL allowed");
+            assert_eq!(
+                ok,
+                vec!["navigate".to_string(), "https://example.com/x".to_string()]
+            );
+            for bad in [
+                "file:///etc/passwd",
+                "javascript:alert(1)",
+                "http://169.254.169.254/latest/meta-data/",
+            ] {
+                assert!(
+                    input_argv("navigate", &serde_json::json!({"url": bad})).is_err(),
+                    "{bad} must be refused"
+                );
+            }
         }
     }
 }

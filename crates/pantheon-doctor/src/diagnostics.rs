@@ -9,7 +9,7 @@ pub mod checks {
     //! provider reachability probe.
 
     use crate::finding::{Finding, Severity, Subsystem};
-    use crate::probe::{detect_binary, run_capture, tcp_probe, DETECT_TIMEOUT};
+    use crate::probe::{detect_binary, detect_binary_name, run_capture, tcp_probe, DETECT_TIMEOUT};
     use crate::registry::{CheckDef, DoctorCtx};
     use pantheon_api::config::Config;
     use std::path::{Path, PathBuf};
@@ -903,7 +903,7 @@ pub mod checks {
                         if let Some(cmd) = sec.options.get("cmd") {
                             let bin = cmd.split_whitespace().next().unwrap_or("");
                             if !bin.is_empty()
-                                && !detect_binary(&format!("command -v {bin}"), DETECT_TIMEOUT)
+                                && !detect_binary_name(bin, DETECT_TIMEOUT)
                             {
                                 findings.push(Finding::failed(
                                     "providers.media_binaries",
@@ -979,11 +979,6 @@ pub mod checks {
                         "runs may need operator attention",
                         "check pantheon logs or settle stuck runs via the dashboard",
                     ));
-                }
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    let free = None::<u64>;
-                    let _ = free;
-                    let _ = meta.len();
                 }
                 findings
             }
@@ -1827,7 +1822,7 @@ pub mod checks {
                 continue;
             };
             let bin_name = bin.split_whitespace().next().unwrap_or(&bin);
-            if detect_binary(&format!("command -v {bin_name}"), DETECT_TIMEOUT) {
+            if detect_binary_name(bin_name, DETECT_TIMEOUT) {
                 found.push(lang);
             } else {
                 missing.push(lang);
@@ -2840,9 +2835,11 @@ pub mod finding {
         }
 
         /// A finding is actionable when concise output must show it: any
-        /// failed check, plus any warning-severity finding.
+        /// failed check other than Info context, plus any warning-severity
+        /// finding.
         pub fn is_actionable(&self) -> bool {
-            self.status == CheckStatus::Failed || self.severity == Severity::Warning
+            (self.status == CheckStatus::Failed && self.severity != Severity::Info)
+                || self.severity == Severity::Warning
         }
     }
 
@@ -2896,7 +2893,10 @@ pub mod finding {
         if !decisive && findings.iter().any(|f| f.status == CheckStatus::Skipped) {
             return OverallHealth::Unknown;
         }
-        if findings.iter().any(|f| f.status == CheckStatus::Failed) {
+        if findings
+            .iter()
+            .any(|f| f.status == CheckStatus::Failed && f.severity != Severity::Info)
+        {
             return OverallHealth::Degraded;
         }
         OverallHealth::Healthy
@@ -2926,7 +2926,9 @@ pub mod finding {
                     Severity::Critical => critical += 1,
                     Severity::Error => errors += 1,
                     Severity::Warning => warnings += 1,
-                    Severity::Info => warnings += 1,
+                    // Info is context, not action: a failed Info finding
+                    // (e.g. an optional AGENTS.md) is not a warning.
+                    Severity::Info => {}
                 }
             } else if f.status == CheckStatus::Passed {
                 passed += 1;
@@ -3063,6 +3065,16 @@ pub mod finding {
             let s = summarize(&[failed("a", Severity::Warning)]);
             assert!(s.starts_with("degraded:"), "{s}");
             assert!(s.contains("1 warning"), "{s}");
+        }
+
+        #[test]
+        fn info_failed_is_context_not_degraded() {
+            let findings = vec![failed("coding.instruction_file", Severity::Info)];
+            assert_eq!(aggregate(&findings), OverallHealth::Healthy);
+            assert!(!findings[0].is_actionable());
+            let s = summarize(&findings);
+            assert!(s.starts_with("healthy:"), "{s}");
+            assert!(!s.contains("warning"), "{s}");
         }
 
         #[test]
@@ -3455,13 +3467,10 @@ pub mod probe {
         }
     }
 
-    /// Run `sh -c <detect_cmd>` with a deadline. A probe that hangs must not
-    /// stall `doctor`: a `python3 -m pip --version` once took ~9.5s on a cold
-    /// box, so the timeout is load-bearing, not decorative.
-    pub fn detect_binary(detect_cmd: &str, timeout: Duration) -> bool {
-        let mut child = match std::process::Command::new("sh")
-            .arg("-c")
-            .arg(detect_cmd)
+    /// Run a probe command with a deadline, discarding its output. True when
+    /// it exits 0 before the deadline.
+    fn run_probe(mut cmd: std::process::Command, timeout: Duration) -> bool {
+        let mut child = match cmd
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -3486,6 +3495,24 @@ pub mod probe {
         }
     }
 
+    /// Run `sh -c <detect_cmd>` with a deadline. A probe that hangs must not
+    /// stall `doctor`: a `python3 -m pip --version` once took ~9.5s on a cold
+    /// box, so the timeout is load-bearing, not decorative.
+    pub fn detect_binary(detect_cmd: &str, timeout: Duration) -> bool {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(detect_cmd);
+        run_probe(cmd, timeout)
+    }
+
+    /// Is a config-supplied binary name on PATH? The name is passed as `$1`
+    /// to `sh -c 'command -v "$1"'`, never interpolated into the command
+    /// string, so shell metacharacters in it are data, not code.
+    pub fn detect_binary_name(bin: &str, timeout: Duration) -> bool {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "command -v \"$1\"", "sh", bin]);
+        run_probe(cmd, timeout)
+    }
+
     /// Default deadline for binary detection probes.
     pub const DETECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -3502,12 +3529,21 @@ pub mod probe {
             .spawn()
             .ok()?;
         let mut pipe = child.stderr.take();
-        let drain = std::thread::spawn(move || {
-            let mut buf = String::new();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
             if let Some(p) = pipe.as_mut() {
-                let _ = std::io::Read::read_to_string(p, &mut buf);
+                loop {
+                    match std::io::Read::read(p, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            buf
         });
         let deadline = std::time::Instant::now() + timeout;
         let mut ok = false;
@@ -3532,7 +3568,26 @@ pub mod probe {
                 }
             }
         }
-        let stderr = drain.join().unwrap_or_default();
+        // A grandchild that inherited stderr can keep the pipe open after the
+        // direct child is gone; never wait on the reader past a short grace.
+        let grace = if timed_out {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
+        let deadline = std::time::Instant::now() + grace;
+        let mut collected = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(chunk) => collected.extend_from_slice(&chunk),
+                Err(_) => break,
+            }
+        }
+        let stderr = String::from_utf8_lossy(&collected).into_owned();
         Some((ok && !timed_out, stderr))
     }
 
@@ -3634,6 +3689,36 @@ pub mod probe {
                 "command -v pantheon-definitely-not-a-binary",
                 Duration::from_secs(5)
             ));
+        }
+
+        #[test]
+        fn detect_binary_name_treats_metacharacters_as_data() {
+            assert!(detect_binary_name("sh", Duration::from_secs(5)));
+            let marker = std::env::temp_dir().join(format!(
+                "pantheon-doctor-inject-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&marker);
+            let hostile = format!("x; touch {}", marker.display());
+            assert!(!detect_binary_name(&hostile, Duration::from_secs(5)));
+            assert!(
+                !marker.exists(),
+                "shell metacharacters in a binary name ran"
+            );
+        }
+
+        #[test]
+        fn run_capture_does_not_wait_for_a_grandchild_holding_stderr() {
+            let start = std::time::Instant::now();
+            let (ok, err) = run_capture("(sleep 5) & echo hi >&2", Duration::from_secs(5))
+                .expect("probe ran");
+            assert!(ok, "{err}");
+            assert!(err.contains("hi"), "{err}");
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "run_capture waited on the grandchild: {:?}",
+                start.elapsed()
+            );
         }
     }
 }

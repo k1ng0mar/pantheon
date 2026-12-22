@@ -2156,6 +2156,15 @@ pub mod auth {
         format!("PANTHEON_KEY_{}", provider.to_ascii_uppercase())
     }
 
+    /// Provider ids become the env key suffix `PANTHEON_KEY_<PROVIDER>`, so
+    /// they must be a plain token.
+    fn valid_provider(provider: &str) -> bool {
+        !provider.is_empty()
+            && provider
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
     fn mask(key: &str) -> String {
         let chars: Vec<char> = key.chars().collect();
         if chars.len() <= 8 {
@@ -2245,8 +2254,11 @@ pub mod auth {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if provider.is_empty() || key.is_empty() || key.contains(',') {
-            return bad_json("provider and a non-empty key without commas are required");
+        if !valid_provider(provider) {
+            return bad_json("provider must be letters, digits, '_' or '-'");
+        }
+        if key.is_empty() || key.contains(',') {
+            return bad_json("a non-empty key without commas is required");
         }
         let mut keys = read_keys(app, provider);
         if keys.iter().any(|k| k == key) {
@@ -2271,8 +2283,8 @@ pub mod auth {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if provider.is_empty() {
-            return bad_json("provider is required");
+        if !valid_provider(provider) {
+            return bad_json("provider must be letters, digits, '_' or '-'");
         }
         let mut keys = read_keys(app, provider);
         if keys.is_empty() {
@@ -2316,8 +2328,8 @@ pub mod auth {
             (Some(f), Some(t)) => (f, t),
             _ => return bad_json("from and to indexes are required"),
         };
-        if provider.is_empty() {
-            return bad_json("provider is required");
+        if !valid_provider(provider) {
+            return bad_json("provider must be letters, digits, '_' or '-'");
         }
         let mut keys = read_keys(app, provider);
         if from >= keys.len() || to >= keys.len() {
@@ -2379,7 +2391,7 @@ pub mod oauth {
     //! one provider degrades that row to disconnected - status must never
     //! fail the whole response.
 
-    use crate::{json_ok, App};
+    use crate::{err_json, json_ok, App};
     use pantheon_gateway::http::{Request, Response};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2418,7 +2430,10 @@ pub mod oauth {
     /// `GET /api/oauth/status` → `{providers: [...]}` in
     /// [`pantheon_secrets::oauth::PROVIDERS`] order.
     pub fn status(app: &App, _req: &Request) -> Response {
-        let cfg = crate::session_factory::load_config(&app.data_dir).unwrap_or(None);
+        let cfg = match crate::session_factory::load_config(&app.data_dir) {
+            Ok(cfg) => cfg,
+            Err(e) => return err_json(500, "OAUTH", &format!("load config: {e}")),
+        };
         let broker = crate::session_factory::secrets_broker(cfg.as_ref());
         let providers: Vec<serde_json::Value> = pantheon_secrets::oauth::PROVIDERS
             .iter()

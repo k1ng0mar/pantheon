@@ -180,7 +180,22 @@ pub fn require_measured(report: &RenderReport) -> Result<()> {
 /// hold nothing but what this crate put there, so "render this file" cannot
 /// become "screenshot anything under /tmp".
 pub fn stage_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("pantheon-design-render")
+    // Prefer the per-user runtime dir when the session provides one; on
+    // Linux that is a 0700 directory owned by the user, not shared /tmp.
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            return std::path::PathBuf::from(runtime).join("pantheon-design-render");
+        }
+    }
+    // Shared temp dir: give each user their own subdirectory name so another
+    // account cannot pre-create it (and the 0700 check below fails closed).
+    let user = std::env::var("HOME").unwrap_or_default();
+    std::env::temp_dir().join(format!(
+        "pantheon-design-render-{}",
+        crate::digest_bytes(user.as_bytes())
+            .get(..12)
+            .unwrap_or_default()
+    ))
 }
 
 /// What a staged document may load: inline styles and `data:` images, and
@@ -198,10 +213,26 @@ img-src data: blob:; font-src data:; media-src data:";
 /// untouched; this is only ever the copy handed to a browser.
 pub fn stage_html(html: &str) -> String {
     let meta = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{STAGE_CSP}\">");
-    let open = html
-        .to_ascii_lowercase()
-        .find("<head")
-        .and_then(|at| html[at..].find('>').map(|end| at + end + 1));
+    // `<head` must be the tag name, not a prefix of `<header>`: a fragment
+    // starting with `<header>` has no head, and a meta placed inside the
+    // body is ignored by browsers (which would silently drop the CSP).
+    let lower = html.to_ascii_lowercase();
+    let mut open = None;
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("<head") {
+        let at = from + rel;
+        let after = lower.as_bytes().get(at + 5).copied();
+        if matches!(
+            after,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')
+        ) {
+            if let Some(end) = html[at..].find('>') {
+                open = Some(at + end + 1);
+                break;
+            }
+        }
+        from = at + 5;
+    }
     match open {
         Some(at) => {
             let mut out = String::with_capacity(html.len() + meta.len());
@@ -225,28 +256,44 @@ pub fn stage(html: &str) -> Result<std::path::PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = stage_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", dir.display())))?;
-    // Ours alone: where the temp dir is shared (Linux's /tmp), another account
-    // must not be able to read or replace a copy that is about to be rendered.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", dir.display())))?;
+        // Ours alone: where the temp dir is shared (Linux's /tmp), another
+        // account must not be able to read or replace a copy that is about to
+        // be rendered. Fail closed if the directory is not ours to chmod.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", dir.display())))?;
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", dir.display())))?;
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!(
         "page-{}-{seq}-{}.html",
         std::process::id(),
         crate::digest(html).get(..16).unwrap_or_default()
     ));
-    std::fs::write(&path, stage_html(html))
-        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", path.display())))?;
+    // create_new refuses a pre-created path or symlink at the predictable
+    // name, and sets 0600 at creation instead of chmod-after-write.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", path.display())))?;
+    use std::io::Write;
+    file.write_all(stage_html(html).as_bytes())
+        .map_err(|e| DesignError::new("DESIGN_WRITE", format!("{}: {e}", path.display())))?;
     Ok(path)
 }
 
@@ -296,6 +343,15 @@ mod tests {
         assert!(html.contains("<script>steal()</script>"));
         // A fragment with no head still carries it.
         assert!(stage_html("<h1>Hi</h1>").starts_with("<meta http-equiv"));
+    }
+
+    #[test]
+    fn a_header_fragment_gets_the_policy_before_the_body() {
+        let html = "<header><h1>Hi</h1></header><script>steal()</script>";
+        let staged = stage_html(html);
+        let meta = staged.find("Content-Security-Policy").unwrap();
+        let header = staged.find("<header>").unwrap();
+        assert!(meta < header, "meta must precede the body fragment: {staged}");
     }
 
     #[test]

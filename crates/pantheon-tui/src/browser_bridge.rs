@@ -376,8 +376,8 @@ pub fn hold(
     session: &str,
     backend: &str,
     idle_timeout: Duration,
-    invoke_fn: &dyn Fn(&[String]) -> Result<serde_json::Value, String>,
-    stop_fn: &dyn Fn() -> Result<(), String>,
+    invoke_fn: &(dyn Fn(&[String]) -> Result<serde_json::Value, String> + Send + Sync),
+    stop_fn: &(dyn Fn() -> Result<(), String> + Send + Sync),
 ) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("bind browser session holder: {e}"))?;
@@ -402,38 +402,52 @@ fn serve(
     listener: &TcpListener,
     token: &str,
     idle_timeout: Duration,
-    invoke_fn: &dyn Fn(&[String]) -> Result<serde_json::Value, String>,
-    stop_fn: &dyn Fn() -> Result<(), String>,
+    invoke_fn: &(dyn Fn(&[String]) -> Result<serde_json::Value, String> + Send + Sync),
+    stop_fn: &(dyn Fn() -> Result<(), String> + Send + Sync),
 ) -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("browser session holder listener: {e}"))?;
     let mut last_activity = Instant::now();
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let (authenticated, close) = handle_conn(stream, token, invoke_fn, stop_fn);
-                // Only authenticated requests count as activity:
-                // unauthenticated probes must not keep a session alive.
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, bool)>();
+    let mut close = false;
+    std::thread::scope(|scope| -> Result<(), String> {
+        loop {
+            while let Ok((authenticated, wants_close)) = rx.try_recv() {
                 if authenticated {
                     last_activity = Instant::now();
                 }
-                if close {
-                    return Ok(());
+                if wants_close {
+                    close = true;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if last_activity.elapsed() >= idle_timeout {
-                    if let Err(e) = stop_fn() {
-                        eprintln!("[pantheon] browser session idle expiry: stop failed: {e}");
+            if close {
+                return Ok(());
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // Each connection gets its own worker so a slow local
+                    // client cannot stall the accept loop for everyone.
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let (authenticated, wants_close) =
+                            handle_conn(stream, token, invoke_fn, stop_fn);
+                        let _ = tx.send((authenticated, wants_close));
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if last_activity.elapsed() >= idle_timeout {
+                        if let Err(e) = stop_fn() {
+                            eprintln!("[pantheon] browser session idle expiry: stop failed: {e}");
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                Err(e) => return Err(format!("browser session holder accept: {e}")),
             }
-            Err(e) => return Err(format!("browser session holder accept: {e}")),
         }
-    }
+    })
 }
 
 /// Serve one connection. Returns `(authenticated, close)`: whether
@@ -442,8 +456,8 @@ fn serve(
 fn handle_conn(
     stream: TcpStream,
     token: &str,
-    invoke_fn: &dyn Fn(&[String]) -> Result<serde_json::Value, String>,
-    stop_fn: &dyn Fn() -> Result<(), String>,
+    invoke_fn: &(dyn Fn(&[String]) -> Result<serde_json::Value, String> + Send + Sync),
+    stop_fn: &(dyn Fn() -> Result<(), String> + Send + Sync),
 ) -> (bool, bool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(&stream).take(MAX_REQUEST_BYTES);

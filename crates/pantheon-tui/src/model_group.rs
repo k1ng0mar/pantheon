@@ -1582,7 +1582,7 @@ pub mod model {
                 crate::model_catalog::merge_model_rows(&curated_rows, &live)
             }
             Err(e) => {
-                eprintln!("  fetch failed: {e:?}");
+                eprintln!("  fetch failed: {}", crate::sanitize::strip_control(&format!("{e:?}")));
                 if !curated_rows.is_empty() {
                     println!("  falling back to {} cataloged models", curated_rows.len());
                 }
@@ -3548,13 +3548,20 @@ pub mod ollama {
         let url = format!("{}/models", base_url.trim_end_matches('/'));
         let mut models = Vec::new();
         let reachable;
-        match std::process::Command::new("curl")
-            .args(["-s", "--max-time", "5", &url])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent();
+        match agent.get(&url).call() {
+            Ok(resp) => {
                 reachable = true;
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                let body = resp.into_body().read_to_string().unwrap_or_default();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
                     if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
                         for m in arr {
                             if let Some(id) = m.get("id").and_then(|i| i.as_str()) {
@@ -3564,7 +3571,7 @@ pub mod ollama {
                     }
                 }
             }
-            _ => {
+            Err(_) => {
                 reachable = false;
             }
         }
@@ -3617,23 +3624,24 @@ pub mod ollama {
             "tool_choice": "required",
             "max_tokens": 50
         });
-        let out = match std::process::Command::new("curl")
-            .args([
-                "-s",
-                "--max-time",
-                "10",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body.to_string(),
-                &url,
-            ])
-            .output()
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent();
+        let out = match agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send_json(&body)
         {
-            Ok(o) if o.status.success() => o.stdout,
-            _ => return false,
+            Ok(resp) => resp.into_body().read_to_string().unwrap_or_default(),
+            Err(_) => return false,
         };
-        let v: serde_json::Value = match serde_json::from_slice(&out) {
+        let v: serde_json::Value = match serde_json::from_str(&out) {
             Ok(v) => v,
             Err(_) => return false,
         };
@@ -4143,7 +4151,7 @@ pub mod setup_providers {
         // either way; `skipped` marks it unusable until installed.
         if let Some((_, cmd)) = answer.options.iter().find(|(k, _)| k == "cmd") {
             let bin = cmd.split_whitespace().next().unwrap_or("");
-            if !bin.is_empty() && !detect_binary(&format!("command -v {bin} || test -x {bin}")) {
+            if !bin.is_empty() && !detect_binary_name(bin) {
                 println!(
                     "pantheon: {bin} is not on PATH - install it, then rerun `pantheon doctor`"
                 );
@@ -4188,6 +4196,36 @@ pub mod setup_providers {
                 Err(_) => return false,
             }
         }
+    }
+
+    /// Is a config-supplied binary name on PATH? Resolved in Rust (no shell),
+    /// so shell metacharacters are data and it works on Windows too.
+    pub(crate) fn detect_binary_name(bin: &str) -> bool {
+        let p = std::path::Path::new(bin);
+        if p.components().count() > 1 || p.is_absolute() {
+            return p.is_file();
+        }
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(bin);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                candidate
+                    .metadata()
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                candidate.is_file()
+                    || ["exe", "cmd", "bat", "com"]
+                        .iter()
+                        .any(|ext| dir.join(format!("{bin}.{ext}")).is_file())
+            }
+        })
     }
 
     /// Install-or-skip for a missing local binary. Returns true when the

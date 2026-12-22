@@ -156,13 +156,18 @@ fn index_html(title: &str, docs: &[ArtboardDoc]) -> String {
     out
 }
 
+/// Markdown inline text: collapse newlines so a field cannot open a new block.
+fn md_text(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
 fn handoff_md(title: &str, docs: &[ArtboardDoc], system: Option<&DesignSystem>) -> String {
-    let mut out = format!("# {title}: handoff\n\n");
+    let mut out = format!("# {}: handoff\n\n", md_text(title));
     out.push_str("## Screens\n\n");
     for doc in docs {
         out.push_str(&format!(
             "- {} ({} x artboard, {} bytes, {} slide{})\n",
-            doc.name,
+            md_text(&doc.name),
             document_group::width_of(&doc.html),
             standalone(doc).len(),
             document_group::slide_count(&doc.html),
@@ -174,7 +179,7 @@ fn handoff_md(title: &str, docs: &[ArtboardDoc], system: Option<&DesignSystem>) 
         ));
     }
     if let Some(system) = system {
-        out.push_str(&format!("\n## Design system: {}\n\n", system.name));
+        out.push_str(&format!("\n## Design system: {}\n\n", md_text(&system.name)));
         out.push_str("| Role | Value | Pair | Contrast |\n| --- | --- | --- | --- |\n");
         for (foreground, background, target) in system.pairs() {
             let (Some(fg), Some(bg)) = (system.role(foreground), system.role(background)) else {
@@ -194,13 +199,13 @@ fn handoff_md(title: &str, docs: &[ArtboardDoc], system: Option<&DesignSystem>) 
         if !system.adjustments.is_empty() {
             out.push_str("\n### Adjustments\n\n");
             for note in &system.adjustments {
-                out.push_str(&format!("- {note}\n"));
+                out.push_str(&format!("- {}\n", md_text(note)));
             }
         }
         if !system.rules.is_empty() {
             out.push_str("\n### Rules\n\n");
             for rule in &system.rules {
-                out.push_str(&format!("- {rule}\n"));
+                out.push_str(&format!("- {}\n", md_text(rule)));
             }
         }
     }

@@ -102,9 +102,5 @@ pub mod logo;
 mod markdown;
 pub mod terminal;
 
-// TUI-A: session tab bar (startup splash still lives in terminal)
-
-// agent todo card ("Working on N to-dos"), ratatui only; the visual track wires it in
-
 // native ratatui renderers for `pantheon_api::ui` - each component becomes
 // transcript lines in the current theme

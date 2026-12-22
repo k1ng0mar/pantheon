@@ -16,7 +16,7 @@ pub fn data_dir() -> PathBuf {
 /// Report a fatal error and exit. Every user-reachable failure path goes
 /// through here so the process never panics on bad state.
 fn die(msg: &str) -> ! {
-    eprintln!("pantheon: {msg}");
+    eprintln!("pantheon: {}", crate::sanitize::strip_control(msg));
     std::process::exit(1);
 }
 
@@ -347,7 +347,7 @@ fn cmd_dashboard(args: &[String]) {
              front, or keep it on 127.0.0.1."
         );
     } else {
-        eprintln!("keep this URL private: the token is the dashboard's password.");
+        eprintln!("keep this token private: it is the dashboard's password.");
     }
     if open {
         open_browser(&url);
@@ -367,9 +367,23 @@ fn cmd_dashboard(args: &[String]) {
 fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let prog = "open";
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let prog = "cmd";
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let prog = "xdg-open";
-    if let Err(e) = std::process::Command::new(prog).arg(url).spawn() {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new(prog);
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = std::process::Command::new(prog);
+        c.arg(url);
+        c
+    };
+    if let Err(e) = cmd.spawn() {
         eprintln!("dashboard: could not open browser ({prog}): {e}");
     }
 }
@@ -665,7 +679,7 @@ fn run_delivered_task(
                     }),
                 );
             } else {
-                eprintln!("run {run_id}: {e}");
+                eprintln!("run {run_id}: {}", crate::sanitize::strip_control(&e.to_string()));
             }
             std::process::exit(1);
         }

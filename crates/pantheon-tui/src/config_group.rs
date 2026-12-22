@@ -3844,10 +3844,22 @@ pub mod update {
             }
         }
         if cfg!(windows) {
-            // certutil needs a file; write to temp.
-            let tmp =
-                std::env::temp_dir().join(format!("pantheon-hash-{}.bin", std::process::id()));
-            std::fs::write(&tmp, bytes).map_err(|e| format!("verify failed: {e}"))?;
+            // certutil needs a file; write to a unique temp path opened with
+            // create_new so a pre-created symlink/name is refused.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = std::env::temp_dir()
+                .join(format!("pantheon-hash-{}-{nanos}.bin", std::process::id()));
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("verify failed: {e}"))?;
+            use std::io::Write;
+            f.write_all(bytes).map_err(|e| format!("verify failed: {e}"))?;
+            drop(f);
             let out = std::process::Command::new("certutil")
                 .args(["-hashfile", &tmp.to_string_lossy(), "SHA256"])
                 .output()
@@ -7205,12 +7217,25 @@ pub mod gateway {
     /// report - the supervisor does not restart a third time
     /// or fabricate a conversation the channel cannot deliver to.
     fn write_watchdog_report(state_dir: &Path, channel: &str, last_heartbeat_ms: u64) {
-        let body = format!(
-            "{{\n  \"channel\": {channel:?},\n  \"status\": \"reported\",\n  \"restarted_once\": true,\n  \"last_heartbeat_ms\": {last_heartbeat_ms},\n  \"reported_at_ms\": {}\n}}\n",
-            pantheon_gateway::watchdog::now_ms()
-        );
-        let path = state_dir.join(format!("watchdog-{channel}.json"));
-        if let Err(e) = std::fs::write(&path, body) {
+        let body = serde_json::json!({
+            "channel": channel,
+            "status": "reported",
+            "restarted_once": true,
+            "last_heartbeat_ms": last_heartbeat_ms,
+            "reported_at_ms": pantheon_gateway::watchdog::now_ms(),
+        });
+        let safe: String = channel
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = state_dir.join(format!("watchdog-{safe}.json"));
+        if let Err(e) = std::fs::write(&path, format!("{body}\n")) {
             eprintln!("gateway watchdog: channel '{channel}': cannot write report: {e}");
         }
     }
@@ -7704,9 +7729,38 @@ pub mod gateway {
         data_dir: &Path,
     ) -> (Vec<pantheon_gateway::OutboundMessage>, Vec<String>) {
         let path = outbox_path(data_dir);
+        // Move the current queue aside before reading: a reply appended while
+        // we parse goes to a fresh outbox instead of being truncated away.
         // No outbox file yet is the common case, not an error.
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return (Vec::new(), Vec::new());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let draining = path.with_file_name(format!(
+            ".outbox-draining-{}-{nanos}.jsonl",
+            std::process::id()
+        ));
+        match std::fs::rename(&path, &draining) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Vec::new(), Vec::new())
+            }
+            Err(e) => {
+                return (
+                    Vec::new(),
+                    vec![format!("drain {}: {e}", path.display())],
+                )
+            }
+        }
+        let raw = match std::fs::read_to_string(&draining) {
+            Ok(raw) => raw,
+            Err(e) => {
+                let _ = std::fs::rename(&draining, &path);
+                return (
+                    Vec::new(),
+                    vec![format!("read {}: {e}", draining.display())],
+                );
+            }
         };
         let mut msgs = Vec::new();
         let mut bad = Vec::new();
@@ -7736,10 +7790,8 @@ pub mod gateway {
                 Err(e) => bad.push(format!("line {}: {e}", i + 1)),
             }
         }
-        // Truncate only after a successful read, so a read error leaves the
-        // queue intact instead of silently dropping undelivered replies.
-        if let Err(e) = std::fs::write(&path, b"") {
-            bad.push(format!("truncate {}: {e}", path.display()));
+        if let Err(e) = std::fs::remove_file(&draining) {
+            bad.push(format!("remove {}: {e}", draining.display()));
         }
         (msgs, bad)
     }
@@ -9288,8 +9340,12 @@ pub mod mcp {
             eprintln!("mcp: server '{name}' not found in {}", path.display());
             std::process::exit(1);
         }
-        // Atomic rewrite: temp file + rename.
-        let tmp = path.with_extension("json.tmp");
+        // Atomic rewrite: unique temp file + rename.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("json.{}-{nanos}.tmp", std::process::id()));
         if std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default()).is_err()
             || std::fs::rename(&tmp, &path).is_err()
         {

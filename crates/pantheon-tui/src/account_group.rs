@@ -1356,6 +1356,30 @@ pub mod backup {
                 archive.display()
             ));
         }
+        // Reject symlink, hardlink, device, fifo and other special members:
+        // only regular files and directories may be extracted.
+        let types = std::process::Command::new("tar")
+            .arg("-tvzf")
+            .arg(archive)
+            .output()
+            .map_err(|e| {
+                format!("backup import: could not run `tar` ({e}); install tar and re-run")
+            })?;
+        if !types.status.success() {
+            return Err(format!(
+                "backup import: `tar` could not list {} (not a gzip tarball?)",
+                archive.display()
+            ));
+        }
+        for line in String::from_utf8_lossy(&types.stdout).lines() {
+            let kind = line.as_bytes().first().copied();
+            if !matches!(kind, Some(b'-') | Some(b'd')) {
+                return Err(format!(
+                    "backup import: archive member is not a regular file or directory: {:?}",
+                    line.trim_end()
+                ));
+            }
+        }
         let mut has_profile = false;
         for line in String::from_utf8_lossy(&list.stdout).lines() {
             let entry = line.trim();

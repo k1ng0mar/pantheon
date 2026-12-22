@@ -5,8 +5,8 @@
    Non-latin scripts fall back to the system stacks in tokens.css.
 
    Cascadia Code is a variable font (weight axis 200 to 700), so a single file
-   covers every weight the dashboard asks for. Inter is served the same way by
-   Google, hence the repeated weight blocks below. */
+   covers every weight the dashboard asks for. Inter ships as one static latin
+   subset, so the repeated weight blocks below all name that same file. */
 @font-face {
   font-family: 'Inter';
   font-style: normal;
