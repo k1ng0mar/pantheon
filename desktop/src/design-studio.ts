@@ -1,4 +1,5 @@
 import './design-studio.css';
+import { artboardDocument } from './design-frame';
 import { escape, icon } from './dom';
 
 /* The Design Studio workspace: a full-width view, not an inspector panel.
@@ -204,7 +205,8 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
     for (const [name, boards] of groups) {
       rows.push(`<p class="ds-group">${escape(name || 'Default studio')}</p>`);
       for (const board of boards) {
-        const active = state?.name === board.name && state?.studio === board.studio;
+        // An artboard with no studio lists under the default one, so compare the normalised names.
+        const active = state?.name === board.name && (state?.studio ?? '') === (board.studio ?? '');
         rows.push(`<button type="button" class="ds-board${active ? ' selected' : ''}" data-board="${escape(board.name)}" data-studio="${escape(board.studio)}">${icon('sketch')}<span>${escape(board.name)}</span></button>`);
       }
     }
@@ -230,7 +232,7 @@ export function mountDesignStudio(root: HTMLElement, host: StudioHost) {
       // A different document: show it, and let the canvas fit its new width.
       painted = state.html;
       delete frame.dataset.fitted;
-      frame.srcdoc = state.html;
+      frame.srcdoc = artboardDocument(state.html);
     } else {
       // The same document: the selection, the zoom and the scroll survive a
       // slider move.

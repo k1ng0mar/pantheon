@@ -9,11 +9,25 @@ web/
 install.sh
 install.ps1
 brag-output/
-desktop/work/
-web/node_modules/
 **/node_modules/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite*
+*.log
+# Local secrets and runtime state (mirror the secret patterns in .gitignore).
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*service-account*.json
+*credentials*.json
+gateway.env
+logins.env
+.pantheon/
+data/
 .court/
 .marketing/

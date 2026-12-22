@@ -21,7 +21,7 @@ logins.env
 .pantheon/
 .pantheon-data/
 web/node_modules/
-bundled-skills/*/node_modules/
+**/bundled-skills/*/node_modules/
 web/docs/
 .vscode/
 .idea/
@@ -39,7 +39,8 @@ __pycache__/
 # Local work scratch
 .zwork/
 
-# Runtime-materialized bundled plugins (from vendor/ at compile time)
+# Runtime-materialized bundled plugins (crates/pantheon-exec/build.rs reads
+# bundled-skills/ and bundled-plugins/ at compile time)
 .pantheon-extensions/
 # Desktop app (Tauri) build artifacts
 desktop/node_modules/

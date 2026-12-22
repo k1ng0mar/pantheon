@@ -2,7 +2,11 @@ import { defineConfig } from '@playwright/test';
 
 // README screenshots: the browser preview with showcase data, captured at 2x and framed.
 // Run with `npm run screenshots`; images land in docs/screenshots/.
-const chrome = process.env.PANTHEON_TEST_CHROME ?? '/usr/bin/google-chrome-stable';
+// As in the main config: the system Chrome only lives at a fixed path on Linux and macOS;
+// elsewhere leave it to the Chromium Playwright installed.
+const chrome = process.env.PANTHEON_TEST_CHROME
+  ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+    : process.platform === 'linux' ? '/usr/bin/google-chrome-stable' : undefined);
 export default defineConfig({
   testDir: '.',
   testMatch: ['capture.spec.ts'],

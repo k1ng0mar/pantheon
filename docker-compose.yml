@@ -19,19 +19,22 @@ services:
   pantheon:
     build: .
     image: pantheon:local
-    container_name: pantheon
+    container_name: ${PANTHEON_CONTAINER_NAME:-pantheon}
     restart: unless-stopped
     ports:
       # host:container, loopback only - never 0.0.0.0 by default.
-      - "127.0.0.1:18789:18789"
+      - "127.0.0.1:${PANTHEON_SERVE_PORT:-18789}:${PANTHEON_SERVE_PORT:-18789}"
     environment:
       # Pinned, not generated: a per-start token would invalidate every client
       # on restart. Required - compose refuses to start without it.
       PANTHEON_SERVE_TOKEN: ${PANTHEON_SERVE_TOKEN:?set PANTHEON_SERVE_TOKEN before starting}
       PANTHEON_DATA_DIR: /data
+      PANTHEON_SERVE_PORT: ${PANTHEON_SERVE_PORT:-18789}
     volumes:
       - pantheon-data:/data
-    # The agent runs shell commands and browsers; give it room and a clean stop.
+    # The dashboard, sessions and approvals run here; shell commands are
+    # refused under the hardening above (see the header). Give it room and a
+    # clean stop.
     stop_grace_period: 20s
     security_opt:
       - no-new-privileges:true
@@ -44,7 +47,7 @@ services:
     pids_limit: 512
     mem_limit: 2g
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18789/agui/health"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${PANTHEON_SERVE_PORT:-18789}/agui/health"]
       interval: 30s
       timeout: 5s
       retries: 3
