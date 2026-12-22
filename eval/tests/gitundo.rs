@@ -40,7 +40,7 @@ fn repo_root_finds_git_repo() {
     let d = dir.path();
     let _ = std::fs::write(d.join("x"), "1");
     init_repo(d);
-    let root = repo_root(&d).expect("should find a repo");
+    let root = repo_root(d).expect("should find a repo");
     assert!(root.exists());
 
     // A plain directory with no repo returns None.
@@ -48,7 +48,7 @@ fn repo_root_finds_git_repo() {
     let empty = empty_dir.path();
     let _ = std::fs::write(empty.join("y"), "1");
     std::thread::sleep(Duration::from_millis(5));
-    assert!(repo_root(&empty).is_none(), "non-repo should be None");
+    assert!(repo_root(empty).is_none(), "non-repo should be None");
 }
 
 #[test]
