@@ -37,7 +37,9 @@ transient failure, bounded retries end in a real recovery affordance, one
 resolver owns each policy. `providers.rs::executable` is the shape.
 
 Pantheon is the only agent this desktop launches. `providers.rs::executable`
-resolves `pantheon` and rejects every other name.
+resolves any requested executable name via `launch::find`, after a configured
+executable-path override; the Pantheon dev-checkout and per-user fallbacks apply
+only when the name is `pantheon`.
 
 Token discipline: colors come from the token layers (`pantheon-theme.ts`
 neutral dial, `palette.ts` accent engine); raw hex in a component is a bug.
