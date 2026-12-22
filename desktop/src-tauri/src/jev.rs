@@ -3,7 +3,6 @@ use crate::{providers::ProcessGroup, AppState, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -836,7 +835,7 @@ fn validate_task(app: &tauri::AppHandle, session_id: &str) -> Result<()> {
 }
 fn task_dir(dir: &Path, session_id: &str) -> PathBuf {
     dir.join("runs")
-        .join(format!("{:x}", Sha256::digest(session_id.as_bytes())))
+        .join(crate::skills::sha256_hex(session_id.as_bytes()))
 }
 fn run_dir(dir: &Path, session_id: &str, run_id: &str) -> Result<PathBuf> {
     let parsed = uuid::Uuid::parse_str(run_id).map_err(|_| "Invalid browser test identifier.")?;
@@ -1483,7 +1482,7 @@ fn read_live_frame(
         .ok()?;
     if bytes.len() as u64 > MAX_LIVE_FRAME
         || !bytes.starts_with(&[0xff, 0xd8, 0xff])
-        || format!("{:x}", Sha256::digest(&bytes)) != notice.sha256
+        || crate::skills::sha256_hex(&bytes) != notice.sha256
     {
         return None;
     }
@@ -1984,7 +1983,7 @@ mod tests {
         let bytes = b"\xff\xd8\xfflive-fixture";
         let path = dir.join("live-frame.jpg");
         private_write(&path, bytes).unwrap();
-        let notice = json!({"type":"frame","sequence":1,"sha256":format!("{:x}", Sha256::digest(bytes)),"width":960,"height":600,"elapsedMs":100});
+        let notice = json!({"type":"frame","sequence":1,"sha256":crate::skills::sha256_hex(bytes),"width":960,"height":600,"elapsedMs":100});
         let frame = read_live_frame(&dir, &report, notice.clone(), 0).unwrap();
         assert_eq!(frame.session_id, report.session_id);
         assert_eq!(frame.run_id, report.id);

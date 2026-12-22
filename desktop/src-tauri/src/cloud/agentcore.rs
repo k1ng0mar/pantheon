@@ -2,7 +2,7 @@
 //! commands (no desktop). Sessions start, list and stop through the AWS CLI; commands
 //! use InvokeCodeInterpreter, a streaming API the CLI lacks, so Pantheon signs that one
 //! request itself (SigV4) with temporary credentials the CLI exports.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;

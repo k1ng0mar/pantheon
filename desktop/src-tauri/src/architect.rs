@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -582,7 +583,7 @@ fn rules(store: &Store, team: &TeamSnapshot, sid: &str) -> Result<(String, Strin
             .iter()
             .find(|w| w.session_id == sid)
             .ok_or("Worker missing.")?;
-        let rules = format!("You are a Pantheon worker named {}. Complete only the assignment below. Do not spawn subagents or other tasks. Other workers may be active in this shared checkout; do not overwrite their edits. {} Provide a concise final report (under {} UTF-8 bytes) with changes, exact files, checks performed, and blockers. Do not claim tests that you did not run.",worker.name,if worker.read_only { format!("This is a read-only assignment. Do not edit, create, or delete files, or run commands that change the checkout. Inspect {} and report findings; ask the architect for a writing follow-up if changes are needed. Concurrent workers may change files while you inspect them.", if worker.files.is_empty() { "the whole checkout".into() } else { worker.files.join(", ") }) } else { format!("Your advisory ownership scope is {}. If the work needs files outside it, do not edit them: save a checkpoint with the blocker, report it, and end your turn.", if worker.files.is_empty() { "the whole checkout".into() } else { worker.files.join(", ") }) },team.config.summary_limit);
+        let rules = format!("You are a Pantheon worker named {}. Complete only the assignment below. Do not spawn subagents or other tasks. Other workers may be active in this shared checkout; do not overwrite their edits. {} Provide a concise final report (under {} UTF-8 bytes) with changes, exact files, checks performed, and blockers. Do not claim tests that you did not run.",worker.name,if worker.read_only { format!("This is a read-only assignment. Do not edit, create, or delete files, and do not run shell commands: shell tools are blocked for read-only workers. Use read-only inspection tools to inspect {} and report findings; ask the architect for a writing follow-up if changes are needed. Concurrent workers may change files while you inspect them.", if worker.files.is_empty() { "the whole checkout".into() } else { worker.files.join(", ") }) } else { format!("Your advisory ownership scope is {}. If the work needs files outside it, do not edit them: save a checkpoint with the blocker, report it, and end your turn.", if worker.files.is_empty() { "the whole checkout".into() } else { worker.files.join(", ") }) },team.config.summary_limit);
         let reminder = format!("You are still the Pantheon worker named {}. The rules from your first assignment in this conversation still apply.", worker.name);
         Ok((rules, reminder))
     }
@@ -1071,13 +1072,28 @@ pub(crate) fn catalog() -> Vec<Value> {
         tool("finish_team","Finish after every worker completed or was explicitly abandoned, and you reviewed the result. Explain any intentionally excluded work in the summary.",json!({"summary":{"type":"string","maxLength":6000}}),&["summary"]),
     ]
 }
+pub(crate) fn worker_scope_in(
+    store: &Store,
+    session_id: &str,
+    admission: &Admission,
+) -> Option<(Vec<String>, bool)> {
+    let team = load(store, &admission.parent).ok()??;
+    if team.generation != admission.generation || !active(&team.status) {
+        return None;
+    }
+    team.workers
+        .iter()
+        .find(|worker| worker.session_id == session_id)
+        .map(|worker| (worker.files.clone(), worker.read_only))
+}
+
 pub fn host(
     app: tauri::AppHandle,
     session_id: String,
     stopped: Arc<AtomicBool>,
     admission: &Admission,
 ) -> Option<ToolHost> {
-    let (actor, scope) = {
+    let (actor, scope, root) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().ok()?;
         let team = load(&store, &admission.parent).ok()??;
@@ -1089,7 +1105,16 @@ pub fn host(
             .iter()
             .find(|worker| worker.session_id == session_id)
             .map(|worker| (worker.files.clone(), worker.read_only));
-        (coordination::Actor::resolve(&team, &session_id)?, scope)
+        let root = store.session(&session_id).ok().and_then(|session| {
+            store
+                .workspace_root(&session.project_id, Some(&session_id))
+                .ok()
+        });
+        (
+            coordination::Actor::resolve(&team, &session_id)?,
+            scope,
+            root,
+        )
     };
     let generation = admission.generation;
     let parent = admission.parent.clone();
@@ -1100,26 +1125,35 @@ pub fn host(
         tools,
         approval_tools: HashSet::new(),
         handler: Arc::new(move |name, args| {
-            let (app, sid, stopped, actor, scope) = (
+            let (app, sid, stopped, actor, scope, root) = (
                 app.clone(),
                 parent.clone(),
                 stopped.clone(),
                 actor.clone(),
                 scope.clone(),
+                root.clone(),
             );
             Box::pin(async move {
                 if stopped.load(Ordering::SeqCst) {
                     return Err("Team agent has stopped.".into());
                 }
-                if name.starts_with("pantheon_team_")
+                let coordination_tool = name.starts_with("pantheon_team_")
                     || matches!(
                         name.as_str(),
                         "pantheon_send_team_message"
                             | "pantheon_read_team_mailbox"
                             | "pantheon_checkpoint_worker"
-                    )
-                    || worker
-                {
+                    );
+                let team_tool = matches!(
+                    name.as_str(),
+                    "pantheon_dispatch_workers"
+                        | "pantheon_list_workers"
+                        | "pantheon_read_worker"
+                        | "pantheon_followup_worker"
+                        | "pantheon_cancel_worker"
+                        | "pantheon_finish_team"
+                );
+                if coordination_tool || (worker && team_tool) {
                     let (result, changed) = coordination::dispatch_state(
                         &app.state::<AppState>(),
                         &sid,
@@ -1136,14 +1170,27 @@ pub fn host(
                     Ok(result)
                 } else {
                     if let Some((files, read_only)) = &scope {
-                        if !scope_allows_shell_writes(files, *read_only, &name, &args) {
-                            return Err(format!(
-                                "This worker may only write its assigned files: {}",
-                                files.join(", ")
-                            ));
+                        if !scope_allows_shell_writes_in(
+                            root.as_deref(),
+                            files,
+                            *read_only,
+                            &name,
+                            &args,
+                        ) {
+                            return Err(if *read_only {
+                                "This is a read-only assignment; it cannot run shell commands."
+                                    .into()
+                            } else if files.is_empty() {
+                                "This shell command may write outside the checkout.".into()
+                            } else {
+                                format!(
+                                    "This worker may only write its assigned files: {}",
+                                    files.join(", ")
+                                )
+                            });
                         }
                         let paths = crate::providers::tool_write_paths_value(&name, &args);
-                        if !scope_allows_write(files, *read_only, paths) {
+                        if !scope_allows_write_in(root.as_deref(), files, *read_only, paths) {
                             return Err(format!(
                                 "This worker may only edit its assigned files: {}",
                                 files.join(", ")
@@ -1155,6 +1202,204 @@ pub fn host(
             })
         }),
     })
+}
+
+/// Gate every host tool call for a team worker, including tools added by the
+/// outer wrappers (design, VM, deploy, preview, bots, simulator, Jev). Read-only
+/// workers lose write/execute tools from the advertised catalog and are denied
+/// them in the handler; scoped writers are checked for host tools that write
+/// into the checkout.
+pub(crate) fn with_worker_scope(
+    host: Option<ToolHost>,
+    app: tauri::AppHandle,
+    session_id: String,
+    admission: Option<&Admission>,
+) -> Option<ToolHost> {
+    let (scope, root) = match admission {
+        Some(admission) => {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().ok();
+            let scope = store
+                .as_ref()
+                .and_then(|store| worker_scope_in(store, &session_id, admission));
+            let root = store.as_ref().and_then(|store| {
+                store.session(&session_id).ok().and_then(|session| {
+                    store
+                        .workspace_root(&session.project_id, Some(&session_id))
+                        .ok()
+                })
+            });
+            (scope, root)
+        }
+        None => (None, None),
+    };
+    let Some((files, read_only)) = scope else {
+        return host;
+    };
+    let inner = host?;
+    let mut tools = inner.tools.clone();
+    let mut approval_tools = inner.approval_tools.clone();
+    if read_only {
+        tools.retain(|spec| {
+            let name = spec["name"].as_str().unwrap_or_default();
+            !host_tool_write_or_execute(name)
+        });
+        let kept: HashSet<&str> = tools
+            .iter()
+            .filter_map(|spec| spec["name"].as_str())
+            .collect();
+        approval_tools.retain(|name| kept.contains(name.as_str()));
+    }
+    Some(ToolHost {
+        tools,
+        approval_tools,
+        handler: Arc::new(move |name, args| {
+            let inner = inner.clone();
+            let files = files.clone();
+            let root = root.clone();
+            Box::pin(async move {
+                if let Some(reason) =
+                    host_tool_scope_denial(root.as_deref(), &files, read_only, &name, &args)
+                {
+                    return Err(reason);
+                }
+                (inner.handler)(name, args).await
+            })
+        }),
+    })
+}
+
+fn host_tool_write_or_execute(name: &str) -> bool {
+    let short = name.strip_prefix("pantheon_").unwrap_or(name);
+    short.starts_with("terminal_")
+        || matches!(
+            short,
+            "run_project"
+                | "design_write"
+                | "design_resolve"
+                | "vm_control"
+                | "vm_exec"
+                | "vm_manage"
+                | "simulator_control"
+                | "simulator_manage"
+                | "cloud_cli"
+                | "bot_remember"
+                | "bot_forget"
+                | "bot_schedule"
+                | "bot_cancel_schedule"
+                | "bot_notify"
+                | "jev_test"
+                | "jev_cancel"
+                | "shell"
+                | "write_file"
+                | "edit_file"
+                | "apply_files"
+                | "apply_staged"
+                | "stage_files"
+                | "checkpoint_files"
+                | "rollback_checkpoint"
+                | "rollback_seq"
+                | "delete_file"
+                | "remove_file"
+                | "move_file"
+                | "rename_file"
+                | "edit"
+                | "patch"
+                | "create_task"
+                | "start_task"
+                | "send_message"
+                | "queue_message"
+                | "remove_queued"
+                | "steer_task"
+                | "interrupt_task"
+                | "rename_task"
+                | "pin_task"
+                | "archive_task"
+                | "set_task_stage"
+                | "create_worktree"
+                | "open_terminal"
+                | "open_browser"
+                | "browser_action"
+                | "browser_click"
+                | "browser_type"
+        )
+}
+
+fn host_tool_scope_denial(
+    root: Option<&Path>,
+    files: &[String],
+    read_only: bool,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    if name.starts_with("pantheon_team_")
+        || matches!(
+            name,
+            "pantheon_send_team_message"
+                | "pantheon_read_team_mailbox"
+                | "pantheon_checkpoint_worker"
+        )
+    {
+        return None;
+    }
+    if matches!(
+        name,
+        "pantheon_dispatch_workers"
+            | "pantheon_list_workers"
+            | "pantheon_read_worker"
+            | "pantheon_followup_worker"
+            | "pantheon_cancel_worker"
+            | "pantheon_finish_team"
+    ) {
+        return Some("This team role cannot use that tool.".into());
+    }
+    if read_only && host_tool_write_or_execute(name) {
+        return Some(format!(
+            "This is a read-only assignment; it cannot use {name}."
+        ));
+    }
+    if read_only {
+        return None;
+    }
+    let short = name.strip_prefix("pantheon_").unwrap_or(name);
+    if host_tool_write_or_execute(name) {
+        match short {
+            "design_write" => {
+                let design = args.get("name").and_then(Value::as_str).unwrap_or("");
+                if design.is_empty()
+                    || design.contains('/')
+                    || design.contains('\\')
+                    || design.contains("..")
+                {
+                    return Some("This worker may only edit its assigned files.".into());
+                }
+                let path = format!(".pantheon/design/{design}");
+                if !scope_allows_write_in(root, files, false, Some(vec![path])) {
+                    return Some(format!(
+                        "This worker may only edit its assigned files: {}",
+                        files.join(", ")
+                    ));
+                }
+            }
+            "design_resolve" => {
+                let path = ".pantheon/design/comments.json".to_string();
+                if !scope_allows_write_in(root, files, false, Some(vec![path])) {
+                    return Some(format!(
+                        "This worker may only edit its assigned files: {}",
+                        files.join(", ")
+                    ));
+                }
+            }
+            "cloud_cli" | "run_project" if files.is_empty() => {}
+            _ => {
+                return Some(format!(
+                    "This worker may only write its assigned files: {}",
+                    files.join(", ")
+                ));
+            }
+        }
+    }
+    None
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1198,38 +1443,1199 @@ fn validate_files(files: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn shell_write_targets(command: &str) -> Vec<String> {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    let mut targets = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let target = if *token == ">" || *token == ">>" {
-            tokens.get(index + 1).copied()
-        } else if *token == "tee" {
-            tokens
-                .get(index + 1)
-                .copied()
-                .filter(|next| !next.starts_with('-'))
-        } else {
-            None
-        };
-        if let Some(target) = target {
-            targets.push(target.trim_matches(['\'', '"']).to_string());
-        }
-    }
-    targets
+/// What a shell command is known to write, and whether it can write somewhere the
+/// scanner cannot name (interpreters, `git checkout` of a branch, `curl -O`).
+#[derive(Default)]
+struct ShellWrites {
+    targets: Vec<String>,
+    unknown: bool,
 }
 
-/// Shell commands are not parsed into explicit write targets by the tool
-/// layer. Catch the common indirect writes (redirection and `tee`) so a
-/// scoped worker cannot edit outside its declared files through a shell.
-fn scope_allows_shell_writes(
+impl ShellWrites {
+    fn target(&mut self, path: &str) {
+        let path = path.trim();
+        if !path.is_empty() && !matches!(path, "/dev/null" | "/dev/stdout" | "/dev/stderr") {
+            self.targets.push(path.to_string());
+        }
+    }
+}
+
+/// Splits a shell command into simple commands at `;`, `&&`, `||`, `|`, `&`, and
+/// newlines, honouring quotes and backslash escapes. Redirections stay in their
+/// command as separate tokens.
+fn shell_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut segment: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut chars = command.chars().peekable();
+    let flush = |word: &mut String, segment: &mut Vec<String>| {
+        if !word.is_empty() {
+            segment.push(std::mem::take(word));
+        }
+    };
+    let end = |segment: &mut Vec<String>, segments: &mut Vec<Vec<String>>| {
+        if !segment.is_empty() {
+            segments.push(std::mem::take(segment));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(e) = chars.next() {
+                                word.push(e);
+                            }
+                        }
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(e) = chars.next() {
+                    word.push(e);
+                }
+            }
+            ' ' | '\t' | '\r' => flush(&mut word, &mut segment),
+            '\n' | ';' => {
+                flush(&mut word, &mut segment);
+                end(&mut segment, &mut segments);
+            }
+            '|' => {
+                flush(&mut word, &mut segment);
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                end(&mut segment, &mut segments);
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    flush(&mut word, &mut segment);
+                    end(&mut segment, &mut segments);
+                } else if chars.peek() == Some(&'>') {
+                    chars.next();
+                    let op = if chars.peek() == Some(&'>') {
+                        chars.next();
+                        "&>>"
+                    } else {
+                        "&>"
+                    };
+                    flush(&mut word, &mut segment);
+                    segment.push(format!("\u{0}{op}"));
+                } else {
+                    flush(&mut word, &mut segment);
+                    end(&mut segment, &mut segments);
+                }
+            }
+            '>' => {
+                let mut op = String::new();
+                if !word.is_empty() && word.chars().all(|ch| ch.is_ascii_digit()) {
+                    op = std::mem::take(&mut word);
+                } else {
+                    flush(&mut word, &mut segment);
+                }
+                op.push('>');
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                    op.push('>');
+                } else if chars.peek() == Some(&'|') {
+                    chars.next();
+                    op.push('|');
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    op.push('&');
+                    while let Some(p) = chars.peek() {
+                        if p.is_ascii_alphanumeric() || *p == '-' {
+                            op.push(chars.next().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                segment.push(format!("\u{0}{op}"));
+            }
+            '<' => {
+                flush(&mut word, &mut segment);
+                let mut op = String::from("<");
+                if chars.peek() == Some(&'<') {
+                    chars.next();
+                    op.push('<');
+                    if chars.peek() == Some(&'<') {
+                        chars.next();
+                        op.push('<');
+                    }
+                } else if chars.peek() == Some(&'&') {
+                    chars.next();
+                    op.push('&');
+                    while let Some(p) = chars.peek() {
+                        if p.is_ascii_alphanumeric() || *p == '-' {
+                            op.push(chars.next().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                segment.push(format!("\u{0}{op}"));
+            }
+            other => word.push(other),
+        }
+    }
+    flush(&mut word, &mut segment);
+    end(&mut segment, &mut segments);
+    segments
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Positional arguments of a command, skipping options and the values of the
+/// options listed in `with_value` (plus `--`).
+fn positionals<'a>(rest: &[&'a str], with_value: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut options_done = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if !options_done && token == "--" {
+            options_done = true;
+            index += 1;
+            continue;
+        }
+        if !options_done && token.starts_with('-') && token != "-" {
+            index += if with_value.contains(&token) { 2 } else { 1 };
+            continue;
+        }
+        out.push(token);
+        index += 1;
+    }
+    out
+}
+
+fn scan_sed(rest: &[&str], scan: &mut ShellWrites) {
+    let mut in_place = false;
+    let mut explicit_script = false;
+    let mut files: Vec<&str> = Vec::new();
+    let mut options_done = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if !options_done && token == "--" {
+            options_done = true;
+            index += 1;
+            continue;
+        }
+        if !options_done && token.starts_with('-') && token != "-" {
+            if token == "-e" || token == "--expression" || token == "-f" || token == "--file" {
+                explicit_script = true;
+                index += 2;
+                continue;
+            }
+            if token.starts_with("--expression=")
+                || token.starts_with("--file=")
+                || (token.starts_with("-e") && token.len() > 2)
+                || (token.starts_with("-f") && token.len() > 2)
+            {
+                explicit_script = true;
+            } else if token == "--in-place"
+                || token.starts_with("--in-place=")
+                || (!token.starts_with("--") && token[1..].contains('i'))
+            {
+                in_place = true;
+            }
+            index += 1;
+            continue;
+        }
+        files.push(token);
+        index += 1;
+    }
+    if !in_place {
+        return;
+    }
+    let targets = if explicit_script {
+        files.as_slice()
+    } else {
+        files.get(1..).unwrap_or(&[])
+    };
+    for path in targets {
+        scan.target(path);
+    }
+}
+
+fn scan_curl(rest: &[&str], scan: &mut ShellWrites) {
+    let mut output_dir: Option<&str> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "-o" || token == "--output" {
+            if let Some(path) = rest.get(index + 1) {
+                curl_target(path, output_dir, scan);
+            }
+            index += 2;
+            continue;
+        }
+        if token == "--output-dir" {
+            output_dir = rest.get(index + 1).copied();
+            index += 2;
+            continue;
+        }
+        if let Some(dir) = token.strip_prefix("--output-dir=") {
+            output_dir = Some(dir);
+        } else if let Some(path) = token.strip_prefix("--output=") {
+            curl_target(path, output_dir, scan);
+        } else if let Some(path) = token.strip_prefix("-o") {
+            if !path.is_empty() {
+                curl_target(path, output_dir, scan);
+            }
+        } else if token == "--remote-name" || token == "--remote-name-all" {
+            scan.unknown = true;
+        } else if token.starts_with('-') && !token.starts_with("--") && token.len() > 1 {
+            let flags = &token[1..];
+            if let Some(position) = flags.find('o') {
+                let attached = &flags[position + 1..];
+                if attached.is_empty() {
+                    if let Some(path) = rest.get(index + 1) {
+                        curl_target(path, output_dir, scan);
+                    }
+                    index += 2;
+                    continue;
+                }
+                curl_target(attached, output_dir, scan);
+            }
+            if flags.contains('O') {
+                scan.unknown = true;
+            }
+        }
+        index += 1;
+    }
+}
+
+fn curl_target(path: &str, output_dir: Option<&str>, scan: &mut ShellWrites) {
+    if path.is_empty() || path == "-" {
+        return;
+    }
+    match output_dir {
+        Some(dir) if !path.starts_with('/') => scan.target(&format!("{dir}/{path}")),
+        _ => scan.target(path),
+    }
+}
+
+fn scan_wget(rest: &[&str], scan: &mut ShellWrites) {
+    let mut output: Option<&str> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "-O" || token == "--output-document" {
+            output = rest.get(index + 1).copied();
+            index += 2;
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("--output-document=") {
+            output = Some(path);
+        } else if let Some(path) = token.strip_prefix("-O") {
+            if !path.is_empty() {
+                output = Some(path);
+            }
+        } else if token.starts_with('-') && !token.starts_with("--") {
+            if let Some(position) = token[1..].find('O') {
+                let attached = &token[1 + position + 1..];
+                if attached.is_empty() {
+                    output = rest.get(index + 1).copied();
+                    index += 2;
+                    continue;
+                }
+                output = Some(attached);
+            }
+        }
+        index += 1;
+    }
+    match output {
+        Some("-") => {}
+        Some(path) => scan.target(path),
+        None => scan.unknown = true,
+    }
+}
+
+fn scan_git(rest: &[&str], scan: &mut ShellWrites) {
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if matches!(
+            token,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            index += 2;
+            continue;
+        }
+        if token.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(subcommand) = rest.get(index).copied() else {
+        return;
+    };
+    let args = &rest[index + 1..];
+    match subcommand {
+        "checkout" => scan_git_checkout(args, scan),
+        "restore" => {
+            for path in positionals(args, &["-s", "--source"]) {
+                scan.target(path);
+            }
+        }
+        "rm" | "mv" => {
+            for path in positionals(args, &["-S", "--suffix"]) {
+                scan.target(path);
+            }
+        }
+        "switch" => scan.unknown = true,
+        "add" | "commit" | "reset" | "clean" | "apply" | "am" | "merge" | "rebase" | "pull"
+        | "cherry-pick" | "revert" | "stash" | "clone" | "init" | "worktree" | "submodule"
+        | "branch" | "tag" | "config" | "gc" | "prune" | "filter-branch" | "update-index" => {
+            scan.unknown = true;
+        }
+        _ => {}
+    }
+}
+
+fn scan_git_checkout(args: &[&str], scan: &mut ShellWrites) {
+    if args
+        .iter()
+        .any(|arg| matches!(*arg, "-b" | "-B" | "--orphan" | "--detach"))
+    {
+        scan.unknown = true;
+        return;
+    }
+    if let Some(position) = args.iter().position(|arg| *arg == "--") {
+        for path in &args[position + 1..] {
+            scan.target(path);
+        }
+        return;
+    }
+    let paths = positionals(args, &["-s", "--source", "-b", "-B", "--orphan"]);
+    match paths.len() {
+        0 => {}
+        1 => scan.unknown = true,
+        _ => {
+            for path in &paths[1..] {
+                scan.target(path);
+            }
+        }
+    }
+}
+
+fn scan_find(rest: &[&str], scan: &mut ShellWrites, depth: usize) {
+    let mut roots: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token.starts_with('-') || matches!(token, "(" | ")" | "!" | ",") {
+            break;
+        }
+        roots.push(token);
+        index += 1;
+    }
+    let mut delete = false;
+    while index < rest.len() {
+        let token = rest[index];
+        match token {
+            "-delete" => {
+                delete = true;
+                index += 1;
+            }
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let mut command: Vec<String> = Vec::new();
+                index += 1;
+                while index < rest.len() {
+                    let arg = rest[index];
+                    index += 1;
+                    if arg == ";" || arg == "+" {
+                        break;
+                    }
+                    command.push(arg.to_string());
+                }
+                if command.is_empty() {
+                    scan.unknown = true;
+                } else if command.iter().any(|arg| arg == "{}") {
+                    let root = roots.first().copied().unwrap_or(".");
+                    let replaced: Vec<String> = command
+                        .iter()
+                        .map(|arg| {
+                            if arg == "{}" {
+                                root.to_string()
+                            } else {
+                                arg.clone()
+                            }
+                        })
+                        .collect();
+                    scan_segment(&replaced, scan, depth + 1);
+                } else {
+                    scan_segment(&command, scan, depth + 1);
+                }
+            }
+            "-fprint" | "-fprint0" | "-fls" => {
+                if let Some(path) = rest.get(index + 1) {
+                    scan.target(path);
+                }
+                index += 2;
+            }
+            "-fprintf" => {
+                if let Some(path) = rest.get(index + 1) {
+                    scan.target(path);
+                }
+                index += 3;
+            }
+            _ => index += 1,
+        }
+    }
+    if delete {
+        for root in roots {
+            scan.target(root);
+        }
+    }
+}
+
+fn scan_tar(rest: &[&str], scan: &mut ShellWrites) {
+    let mut index = 0;
+    let mut write_mode = false;
+    let mut archive: Option<&str> = None;
+    let mut directory: Option<&str> = None;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "--" {
+            index += 1;
+            continue;
+        }
+        if token == "-C" || token == "--directory" {
+            directory = rest.get(index + 1).copied();
+            index += 2;
+            continue;
+        }
+        if let Some(dir) = token.strip_prefix("--directory=") {
+            directory = Some(dir);
+        } else if token == "-f" || token == "--file" {
+            archive = rest.get(index + 1).copied();
+            index += 2;
+            continue;
+        } else if let Some(path) = token.strip_prefix("--file=") {
+            archive = Some(path);
+        } else if matches!(
+            token,
+            "--extract"
+                | "--get"
+                | "--create"
+                | "--append"
+                | "--update"
+                | "--delete"
+                | "--concatenate"
+                | "--diff"
+        ) {
+            write_mode = true;
+        } else if matches!(token, "--to-command" | "--use-compress-program" | "-I") {
+            scan.unknown = true;
+            index += 2;
+            continue;
+        } else if token.starts_with('-') && !token.starts_with("--") {
+            let flags = &token[1..];
+            if let Some(position) = flags.find('C') {
+                let attached = &flags[position + 1..];
+                if attached.is_empty() {
+                    directory = rest.get(index + 1).copied();
+                    index += 1;
+                } else {
+                    directory = Some(attached);
+                }
+            }
+            if let Some(position) = flags.find('f') {
+                let attached = &flags[position + 1..];
+                if attached.is_empty() {
+                    archive = rest.get(index + 1).copied();
+                    index += 1;
+                } else {
+                    archive = Some(attached);
+                }
+            }
+            if flags
+                .chars()
+                .any(|c| matches!(c, 'x' | 'c' | 'r' | 'u' | 'A' | 'd'))
+            {
+                write_mode = true;
+            }
+        }
+        index += 1;
+    }
+    if let Some(dir) = directory {
+        scan.target(dir);
+    }
+    if write_mode {
+        if let Some(path) = archive {
+            if path != "-" {
+                scan.target(path);
+            }
+        }
+        scan.unknown = true;
+    }
+}
+
+fn scan_unzip(rest: &[&str], scan: &mut ShellWrites) {
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "-d" {
+            if let Some(dir) = rest.get(index + 1) {
+                scan.target(dir);
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(dir) = token.strip_prefix("-d") {
+            if !dir.is_empty() {
+                scan.target(dir);
+            }
+        }
+        index += 1;
+    }
+    scan.unknown = true;
+}
+
+fn scan_rsync(rest: &[&str], scan: &mut ShellWrites) {
+    let with_value = [
+        "-e",
+        "--rsh",
+        "--exclude",
+        "--include",
+        "--filter",
+        "--files-from",
+        "--exclude-from",
+        "--include-from",
+        "--log-file",
+        "--password-file",
+        "--backup-dir",
+        "--suffix",
+        "--chmod",
+        "--chown",
+        "--usermap",
+        "--groupmap",
+        "--port",
+        "--timeout",
+        "--bwlimit",
+        "--max-size",
+        "--min-size",
+        "--partial-dir",
+        "--temp-dir",
+        "--compare-dest",
+        "--copy-dest",
+        "--link-dest",
+    ];
+    let paths = positionals(rest, &with_value);
+    if let Some(dest) = paths.last() {
+        scan.target(dest);
+    }
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if matches!(
+            token,
+            "--log-file" | "--backup-dir" | "--partial-dir" | "--temp-dir"
+        ) {
+            if let Some(path) = rest.get(index + 1) {
+                scan.target(path);
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(path) = token
+            .strip_prefix("--log-file=")
+            .or_else(|| token.strip_prefix("--backup-dir="))
+            .or_else(|| token.strip_prefix("--partial-dir="))
+            .or_else(|| token.strip_prefix("--temp-dir="))
+        {
+            scan.target(path);
+        }
+        index += 1;
+    }
+    if rest.contains(&"--remove-source-files") {
+        for path in paths.iter().take(paths.len().saturating_sub(1)) {
+            scan.target(path);
+        }
+    }
+}
+
+fn scan_segment(tokens: &[String], scan: &mut ShellWrites, depth: usize) {
+    let mut args: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        if let Some(op) = token.strip_prefix('\u{0}') {
+            if op.starts_with('<') {
+                index += 2;
+                continue;
+            }
+            if op.contains(">&") {
+                index += 1;
+                continue;
+            }
+            if let Some(target) = tokens.get(index + 1) {
+                scan.target(target);
+            }
+            index += 2;
+            continue;
+        }
+        args.push(token);
+        index += 1;
+    }
+    let mut start = 0;
+    while start < args.len() {
+        let token = args[start];
+        if token.starts_with('-') || is_env_assignment(token) {
+            start += 1;
+            continue;
+        }
+        if matches!(
+            token,
+            "if" | "then"
+                | "elif"
+                | "else"
+                | "do"
+                | "while"
+                | "until"
+                | "for"
+                | "case"
+                | "{"
+                | "("
+                | "!"
+                | "time"
+        ) {
+            start += 1;
+            continue;
+        }
+        if matches!(
+            token,
+            "env"
+                | "sudo"
+                | "doas"
+                | "nohup"
+                | "command"
+                | "exec"
+                | "stdbuf"
+                | "nice"
+                | "ionice"
+                | "timeout"
+                | "setsid"
+        ) {
+            let wrapper = token;
+            start += 1;
+            let mut options_done = false;
+            let mut edit_mode = false;
+            let mut interactive = false;
+            let mut env_splits: Vec<String> = Vec::new();
+            while start < args.len() {
+                let option = args[start];
+                if !options_done && option == "--" {
+                    options_done = true;
+                    start += 1;
+                    continue;
+                }
+                if !options_done && option == "-" && wrapper == "env" {
+                    start += 1;
+                    continue;
+                }
+                if !options_done && option.starts_with('-') && option != "-" {
+                    if wrapper == "env" {
+                        if let Some(long) = option.strip_prefix("--") {
+                            let (name, attached) = long
+                                .split_once('=')
+                                .map_or((long, None), |(name, value)| (name, Some(value)));
+                            match name {
+                                "split-string" => {
+                                    let value = attached.map(str::to_string).or_else(|| {
+                                        let value = args.get(start + 1).map(|v| v.to_string());
+                                        if value.is_some() {
+                                            start += 1;
+                                        }
+                                        value
+                                    });
+                                    match value {
+                                        Some(value) => env_splits.push(value),
+                                        None => {
+                                            scan.unknown = true;
+                                            start = args.len();
+                                            break;
+                                        }
+                                    }
+                                }
+                                "unset" | "chdir" if attached.is_none() => {
+                                    if start + 1 < args.len() {
+                                        start += 1;
+                                    } else {
+                                        scan.unknown = true;
+                                        start = args.len();
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            start += 1;
+                            continue;
+                        }
+                        let cluster = &option[1..];
+                        let mut consumed_next = false;
+                        for (index, ch) in cluster.char_indices() {
+                            match ch {
+                                'S' => {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    let value = if !rest.is_empty() {
+                                        Some(rest.to_string())
+                                    } else if start + 1 < args.len() {
+                                        consumed_next = true;
+                                        Some(args[start + 1].to_string())
+                                    } else {
+                                        None
+                                    };
+                                    match value {
+                                        Some(value) => env_splits.push(value),
+                                        None => scan.unknown = true,
+                                    }
+                                    break;
+                                }
+                                'u' | 'C' => {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        if start + 1 < args.len() {
+                                            consumed_next = true;
+                                        } else {
+                                            scan.unknown = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        start += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    if matches!(wrapper, "sudo" | "doas") {
+                        if let Some(long) = option.strip_prefix("--") {
+                            let (name, attached) = long
+                                .split_once('=')
+                                .map_or((long, None), |(name, value)| (name, Some(value)));
+                            let takes_value = matches!(
+                                name,
+                                "user"
+                                    | "group"
+                                    | "host"
+                                    | "prompt"
+                                    | "close-from"
+                                    | "chdir"
+                                    | "role"
+                                    | "type"
+                                    | "other-user"
+                                    | "command-timeout"
+                                    | "chroot"
+                                    | "auth-type"
+                                    | "login-class"
+                            );
+                            match name {
+                                "edit" => edit_mode = true,
+                                "login" | "shell" => interactive = true,
+                                _ if takes_value && attached.is_none() => {
+                                    if start + 1 < args.len() {
+                                        start += 1;
+                                    } else {
+                                        scan.unknown = true;
+                                        start = args.len();
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            start += 1;
+                            continue;
+                        }
+                        let cluster = &option[1..];
+                        let mut consumed_next = false;
+                        for (index, ch) in cluster.char_indices() {
+                            match ch {
+                                'e' => edit_mode = true,
+                                'i' | 's' => interactive = true,
+                                'u' | 'g' | 'h' | 'p' | 'C' | 'D' | 'r' | 't' | 'U' | 'T' | 'R'
+                                | 'a' | 'c'
+                                    if wrapper == "sudo" =>
+                                {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        if start + 1 < args.len() {
+                                            consumed_next = true;
+                                        } else {
+                                            scan.unknown = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                'u' | 'C' if wrapper == "doas" => {
+                                    let rest = &cluster[index + ch.len_utf8()..];
+                                    if rest.is_empty() {
+                                        if start + 1 < args.len() {
+                                            consumed_next = true;
+                                        } else {
+                                            scan.unknown = true;
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        start += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    let takes_value = match wrapper {
+                        "exec" => option == "-a",
+                        "stdbuf" => matches!(
+                            option,
+                            "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                        ),
+                        "nice" => matches!(option, "-n" | "--adjustment"),
+                        "ionice" => matches!(option, "-c" | "-n" | "--class" | "--classdata"),
+                        "timeout" => matches!(option, "-k" | "-s" | "--kill-after" | "--signal"),
+                        _ => false,
+                    };
+                    start += if takes_value { 2 } else { 1 };
+                    continue;
+                }
+                if is_env_assignment(option) && matches!(wrapper, "env" | "sudo" | "doas") {
+                    start += 1;
+                    continue;
+                }
+                break;
+            }
+            if !env_splits.is_empty() {
+                let mut combined = String::from("env");
+                for value in &env_splits {
+                    combined.push(' ');
+                    combined.push_str(value);
+                }
+                let remaining = args[start..].join(" ");
+                if !remaining.is_empty() {
+                    combined.push(' ');
+                    combined.push_str(&remaining);
+                }
+                scan_command(&combined, scan, depth + 1);
+                return;
+            }
+            if edit_mode {
+                if start >= args.len() {
+                    scan.unknown = true;
+                }
+                for path in &args[start..] {
+                    scan.target(path);
+                }
+                return;
+            }
+            if interactive && start >= args.len() {
+                scan.unknown = true;
+            }
+            if wrapper == "timeout" && start < args.len() {
+                start += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if start >= args.len() {
+        return;
+    }
+    let command = args[start].rsplit('/').next().unwrap_or(args[start]);
+    let command = command
+        .strip_suffix(".exe")
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    if command.contains('$') || command.contains('`') {
+        scan.unknown = true;
+        return;
+    }
+    let rest = &args[start + 1..];
+    match command.as_str() {
+        "sed" => scan_sed(rest, scan),
+        "tee" => {
+            for path in positionals(rest, &[]) {
+                scan.target(path);
+            }
+        }
+        "cp" | "install" | "ln" => {
+            let mut target_dir = None;
+            let mut directory_mode = false;
+            let mut index = 0;
+            while index < rest.len() {
+                let token = rest[index];
+                if token == "-t" || token == "--target-directory" {
+                    target_dir = rest.get(index + 1).copied();
+                    index += 2;
+                    continue;
+                }
+                if let Some(dir) = token.strip_prefix("--target-directory=") {
+                    target_dir = Some(dir);
+                } else if token == "-d" || token == "--directory" {
+                    directory_mode = true;
+                }
+                index += 1;
+            }
+            if let Some(dir) = target_dir {
+                scan.target(dir);
+            } else {
+                let paths = positionals(
+                    rest,
+                    &[
+                        "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group",
+                    ],
+                );
+                if directory_mode {
+                    for path in paths {
+                        scan.target(path);
+                    }
+                } else if paths.len() >= 2 {
+                    scan.target(paths[paths.len() - 1]);
+                }
+            }
+        }
+        "mv" => {
+            let mut target_dir = None;
+            let mut index = 0;
+            while index < rest.len() {
+                let token = rest[index];
+                if token == "-t" || token == "--target-directory" {
+                    target_dir = rest.get(index + 1).copied();
+                    index += 2;
+                    continue;
+                }
+                if let Some(dir) = token.strip_prefix("--target-directory=") {
+                    target_dir = Some(dir);
+                }
+                index += 1;
+            }
+            if let Some(dir) = target_dir {
+                scan.target(dir);
+            }
+            for path in positionals(rest, &["-S", "--suffix"]) {
+                scan.target(path);
+            }
+        }
+        "rm" | "rmdir" | "unlink" | "shred" | "touch" | "mkdir" | "truncate" => {
+            let with_value: &[&str] = match command.as_str() {
+                "touch" => &["-d", "--date", "-t", "-r", "--reference"],
+                "truncate" => &["-s", "--size", "-r", "--reference"],
+                "mkdir" => &["-m", "--mode"],
+                "shred" => &["-n", "--iterations", "-s", "--size", "--random-source"],
+                _ => &[],
+            };
+            for path in positionals(rest, with_value) {
+                scan.target(path);
+            }
+        }
+        "dd" => {
+            for token in rest {
+                if let Some(path) = token.strip_prefix("of=") {
+                    scan.target(path);
+                }
+            }
+        }
+        "curl" => scan_curl(rest, scan),
+        "wget" => scan_wget(rest, scan),
+        "git" => scan_git(rest, scan),
+        "sudoedit" => {
+            for path in positionals(rest, &[]) {
+                scan.target(path);
+            }
+        }
+        "find" => scan_find(rest, scan, depth),
+        "tar" => scan_tar(rest, scan),
+        "unzip" => scan_unzip(rest, scan),
+        "rsync" => scan_rsync(rest, scan),
+        "eval" => {
+            let joined = rest.join(" ");
+            scan_command(&joined, scan, depth + 1);
+        }
+        "python" | "python3" | "node" | "nodejs" | "deno" | "bun" | "perl" | "ruby" | "php"
+        | "lua" | "sh" | "bash" | "zsh" | "dash" | "fish" | "pwsh" | "powershell" | "cmd"
+        | "osascript" | "expect" | "tclsh" | "wish" | "xargs" | "parallel" | "patch" | "awk"
+        | "gawk" | "mawk" | "nawk" | "make" | "gmake" | "ninja" | "source" | "." | "mktemp"
+        | "chroot" | "terminal_open" | "terminal_write" => scan.unknown = true,
+        _ if command.starts_with("python") => scan.unknown = true,
+        _ => {}
+    }
+}
+
+fn extract_substitutions(command: &str) -> (String, Vec<String>) {
+    let mut out = String::new();
+    let mut nested = Vec::new();
+    let mut chars = command.chars().peekable();
+    let mut single = false;
+    let mut double = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !single => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '\'' if !double => {
+                single = !single;
+                out.push(c);
+            }
+            '"' if !single => {
+                double = !double;
+                out.push(c);
+            }
+            '$' if !single && chars.peek() == Some(&'(') => {
+                chars.next();
+                if chars.peek() == Some(&'(') {
+                    chars.next();
+                    out.push_str("$((");
+                    let mut depth = 2usize;
+                    for ch in chars.by_ref() {
+                        out.push(ch);
+                        if ch == '(' {
+                            depth += 1;
+                        } else if ch == ')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let inner = capture_balanced(&mut chars, ')');
+                    nested.push(inner.clone());
+                    out.push_str("$(");
+                    out.push_str(&inner);
+                    out.push(')');
+                }
+            }
+            '`' if !single => {
+                let mut inner = String::new();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(next) = chars.next() {
+                            inner.push(next);
+                        }
+                    } else if ch == '`' {
+                        break;
+                    } else {
+                        inner.push(ch);
+                    }
+                }
+                nested.push(inner.clone());
+                out.push('`');
+                out.push_str(&inner);
+                out.push('`');
+            }
+            '<' | '>' if !single && chars.peek() == Some(&'(') => {
+                chars.next();
+                let inner = capture_balanced(&mut chars, ')');
+                nested.push(inner);
+                out.push_str("__procsub__");
+            }
+            _ => out.push(c),
+        }
+    }
+    (out, nested)
+}
+
+fn capture_balanced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, close: char) -> String {
+    let mut inner = String::new();
+    let mut depth = 1usize;
+    let mut single = false;
+    let mut double = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !single {
+            inner.push(ch);
+            if let Some(next) = chars.next() {
+                inner.push(next);
+            }
+            continue;
+        }
+        if ch == '\'' && !double {
+            single = !single;
+            inner.push(ch);
+            continue;
+        }
+        if ch == '"' && !single {
+            double = !double;
+            inner.push(ch);
+            continue;
+        }
+        if !single && !double {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        inner.push(ch);
+    }
+    inner
+}
+
+fn scan_command(command: &str, scan: &mut ShellWrites, depth: usize) {
+    if depth > 8 {
+        scan.unknown = true;
+        return;
+    }
+    let (sanitized, nested) = extract_substitutions(command);
+    for segment in shell_segments(&sanitized) {
+        scan_segment(&segment, scan, depth);
+    }
+    for inner in nested {
+        scan_command(&inner, scan, depth + 1);
+    }
+}
+
+fn scan_shell_writes(command: &str) -> ShellWrites {
+    let mut scan = ShellWrites::default();
+    scan_command(command, &mut scan, 0);
+    scan
+}
+
+/// Shell commands are not parsed into explicit write targets by the tool layer.
+/// Scan the common ways a command writes (redirection, `tee`, `sed -i`, `cp`/`mv`,
+/// `dd`, `curl -o`, `git checkout`, ...) so a scoped worker cannot edit outside
+/// its declared files through a shell. Read-only workers cannot run shell
+/// commands at all: any command could write, so the check fails closed.
+pub(crate) fn scope_allows_shell_writes_in(
+    root: Option<&Path>,
     files: &[String],
     read_only: bool,
     name: &str,
     args: &serde_json::Value,
 ) -> bool {
-    if !matches!(name, "Bash" | "Command") {
+    if !matches!(
+        name,
+        "Bash" | "Command" | "shell" | "terminal_open" | "terminal_write"
+    ) {
         return true;
+    }
+    if read_only {
+        return false;
     }
     let command = args
         .get("command")
@@ -1237,39 +2643,126 @@ fn scope_allows_shell_writes(
         .or_else(|| args.get("input"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let targets = shell_write_targets(command);
-    if targets.is_empty() {
+    let mut scan = scan_shell_writes(command);
+    if matches!(name, "terminal_open" | "terminal_write") {
+        scan.unknown = true;
+    }
+    if scan.unknown && !files.is_empty() {
+        return false;
+    }
+    if scan.targets.is_empty() {
         return true;
     }
-    !read_only && scope_allows_write(files, false, Some(targets))
+    scope_allows_write_in(root, files, false, Some(scan.targets))
+}
+
+#[cfg(test)]
+pub(crate) fn scope_allows_shell_writes(
+    files: &[String],
+    read_only: bool,
+    name: &str,
+    args: &serde_json::Value,
+) -> bool {
+    scope_allows_shell_writes_in(None, files, read_only, name, args)
+}
+
+fn normalize_scope_path(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let path = path.trim();
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('~')
+        || path.contains('$')
+        || path.contains('`')
+        || path.contains('\0')
+        || path.as_bytes().get(1) == Some(&b':')
+        || path.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+fn scope_matches(files: &[String], path: &str) -> bool {
+    if files.is_empty() {
+        return true;
+    }
+    let path = path.to_ascii_lowercase();
+    files.iter().any(|scope| {
+        let scope = scope.trim_end_matches('/').to_ascii_lowercase();
+        path == scope || path.starts_with(&format!("{scope}/"))
+    })
+}
+
+fn resolve_inside_root(root: &Path, path: &str) -> Option<String> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let mut current = root.clone();
+    for part in path.split('/') {
+        current.push(part);
+        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&current).ok()?;
+                if !target.starts_with(&root) {
+                    return None;
+                }
+                current = target;
+            }
+        }
+    }
+    if !current.starts_with(&root) {
+        return None;
+    }
+    let relative = current.strip_prefix(&root).ok()?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    if relative.is_empty() {
+        return None;
+    }
+    Some(relative)
 }
 
 /// A worker may only write inside its declared file scopes. An unknown write
 /// target (a shell command) stays with the provider's own approval rules;
 /// an explicit file tool target must match a declared file or directory.
-fn scope_allows_write(files: &[String], read_only: bool, paths: Option<Vec<String>>) -> bool {
-    if read_only {
-        return false;
-    }
+pub(crate) fn scope_allows_write_in(
+    root: Option<&Path>,
+    files: &[String],
+    read_only: bool,
+    paths: Option<Vec<String>>,
+) -> bool {
     let Some(paths) = paths else {
         return true;
     };
+    if read_only {
+        return false;
+    }
     paths.iter().all(|path| {
-        let path = path.replace('\\', "/");
-        let path = path.trim();
-        let path = path.strip_prefix("./").unwrap_or(path);
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.split('/').any(|part| part == ".." || part.is_empty())
-        {
+        let Some(normalized) = normalize_scope_path(path) else {
+            return false;
+        };
+        if !scope_matches(files, &normalized) {
             return false;
         }
-        let path = path.to_ascii_lowercase();
-        files.iter().any(|scope| {
-            let scope = scope.trim_end_matches('/').to_ascii_lowercase();
-            path == scope || path.starts_with(&format!("{scope}/"))
-        })
+        if let Some(root) = root {
+            let Some(resolved) = resolve_inside_root(root, &normalized) else {
+                return false;
+            };
+            if !scope_matches(files, &resolved) {
+                return false;
+            }
+        }
+        true
     })
+}
+
+#[cfg(test)]
+pub(crate) fn scope_allows_write(
+    files: &[String],
+    read_only: bool,
+    paths: Option<Vec<String>>,
+) -> bool {
+    scope_allows_write_in(None, files, read_only, paths)
 }
 
 fn overlaps(a: &[String], b: &[String]) -> bool {

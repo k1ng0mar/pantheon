@@ -7,7 +7,7 @@
 use super::http::{same, Request, Response};
 use super::{client, handle_inbound, secrets, Channel};
 use crate::{AppState, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use tauri::Manager;
