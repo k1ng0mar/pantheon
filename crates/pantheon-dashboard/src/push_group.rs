@@ -34,12 +34,13 @@ fn resolve_secret(app: &App, env_name: &str) -> Option<String> {
         })
 }
 
-/// A secret value is either the material itself or a path to a file
-/// holding it (a service-account JSON / .p8 dropped on disk).
+/// A secret value is either the material itself or `file:<path>` naming a
+/// file that holds it (a service-account JSON / .p8 dropped on disk). The
+/// explicit prefix keeps an arbitrary secret string from being read as a path.
 fn materialize(value: &str) -> String {
     let v = value.trim();
-    if !v.starts_with('{') && !v.contains("BEGIN") {
-        if let Ok(text) = std::fs::read_to_string(v) {
+    if let Some(path) = v.strip_prefix("file:") {
+        if let Ok(text) = std::fs::read_to_string(path.trim()) {
             return text;
         }
     }
@@ -386,10 +387,13 @@ fn send_fcm(
     body: &str,
     data: &serde_json::Value,
 ) -> Result<String, String> {
-    let url = format!(
-        "https://fcm.googleapis.com/v1/projects/{}/messages:send",
-        creds.project_id
-    );
+    let mut url = url::Url::parse("https://fcm.googleapis.com/v1/projects/")
+        .map_err(|e| format!("FCM url: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|_| "FCM url: cannot-be-a-base".to_string())?
+        .push(&creds.project_id)
+        .push("messages:send");
+    let url = url.to_string();
     let mut resp = https_agent()
         .post(&url)
         .header("Authorization", &format!("Bearer {access_token}"))
@@ -423,12 +427,17 @@ fn send_apns(
     } else {
         "api.push.apple.com"
     };
+    let mut url = url::Url::parse(&format!("https://{host}/3/device/"))
+        .map_err(|e| format!("APNs url: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|_| "APNs url: cannot-be-a-base".to_string())?
+        .push(token);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("APNs client: {e}"))?;
     let resp = client
-        .post(format!("https://{host}/3/device/{token}"))
+        .post(url)
         .header("authorization", format!("bearer {}", apns_jwt(creds)?))
         .header("apns-topic", &creds.topic)
         .header("apns-push-type", "alert")

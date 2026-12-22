@@ -21,7 +21,11 @@ pub(crate) fn load_config(data_dir: &Path) -> Result<Option<Config>, String> {
     let raw = match std::fs::read_to_string(&path) {
         Ok(r) => r,
         // No config file = defaults, same as a fresh install.
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Any other read error (permissions, I/O, a directory at the path)
+        // must not read as "fresh install": that would drop the operator's
+        // tool and egress/admin restrictions. Fail closed.
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
     toml::from_str::<Config>(&raw)
         .map(Some)
@@ -418,5 +422,29 @@ mod default_model_tests {
         assert_eq!(default_model(Some(&cfg)).provider, "cfg-provider");
         std::env::remove_var("PANTHEON_PROVIDER");
         std::env::remove_var("PANTHEON_MODEL");
+    }
+}
+
+#[cfg(test)]
+mod load_config_tests {
+    use super::*;
+
+    #[test]
+    fn missing_config_is_none_and_unreadable_config_is_an_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-session-factory-load-config-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert!(load_config(&dir)
+            .expect("missing config means defaults")
+            .is_none());
+        // A directory at the config path is a read error that is not NotFound.
+        // (chmod-based tests are unreliable when the suite runs as root.)
+        std::fs::create_dir(dir.join("config.toml")).expect("dir at config path");
+        let err = load_config(&dir).expect_err("unreadable config must fail closed");
+        assert!(err.contains("config.toml"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

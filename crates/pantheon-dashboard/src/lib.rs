@@ -102,6 +102,9 @@ impl App {
     /// clone; hold the guard across the whole check -> spawn sequence.
     pub fn send_guard(&self, run_id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         let mut map = self.send_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 512 {
+            map.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        }
         map.entry(run_id.to_string())
             .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
             .clone()
@@ -116,6 +119,9 @@ impl App {
             .ui_action_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 512 {
+            map.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        }
         map.entry(run_id.to_string())
             .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
             .clone()
@@ -150,29 +156,41 @@ impl App {
 ///
 /// Returns the spawn result so turn-starting callers can keep the queued
 /// message on failure instead of dropping a queue head they already drained.
-pub fn spawn_pantheon(args: &[&str]) -> std::io::Result<()> {
+pub fn spawn_pantheon(args: &[&str]) -> std::io::Result<u32> {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pantheon"));
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args);
+    if let Some(run) = turn_child_run(args) {
+        cmd.env("PANTHEON_TURN_CHILD_RUN", run);
+    }
     // detach: the child outlives this worker thread's handling and must not
     // inherit the socket
     #[cfg(unix)]
     {
-        // double-fork via setsid is overkill; detaching stdio and not waiting
-        // is enough for a dashboard-triggered background job
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        // own process group: kill_run later signals this turn's processes,
+        // never the dashboard itself
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
-    cmd.spawn().map(|_| ())
+    cmd.spawn().map(|c| c.id())
 }
 
 /// spawn the pantheon binary as a turn child, piping the turn text on stdin
 /// while argv carries `--say -`. Keeps the user message out of argv (and
 /// out of process listings) - the child resolves the `-` through the same
-/// `resolve_say_stdin` path the CLI documents. The payload is written before
-/// returning; the child is already running, so a large message can't
-/// deadlock the pipe.
+/// `resolve_say_stdin` path the CLI documents. The payload is written on a
+/// helper thread so a large message cannot block the caller on a full pipe;
+/// a failed write kills the child instead of feeding it a truncated message.
 /// The run a turn child was spawned to drive, from its `--taskID`.
 /// The child carries it as `PANTHEON_TURN_CHILD_RUN` so its startup
 /// recovery sweep spares that admitted-but-unleased run.
@@ -208,19 +226,27 @@ pub fn spawn_turn_child_with_stdin(args: &[&str], stdin_payload: &[u8]) -> std::
         }
     }
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        // best-effort: if the write fails the child exits 1 on empty stdin
-        // rather than running a turn with no message
-        let _ = stdin.write_all(stdin_payload);
-        // stdin closes on drop, signalling EOF to the child's read.
-    }
-    // refuse to record PID 1 or our own PID, defensively
     let pid = child.id();
     if pid <= 1 || pid == std::process::id() {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(std::io::Error::other(format!(
             "refusing to track turn child pid {pid}"
         )));
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = stdin_payload.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            if let Err(e) = stdin.write_all(&payload) {
+                eprintln!("dashboard: turn child {pid}: stdin write failed: {e}");
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+            // stdin closes on drop, signalling EOF to the child's read.
+        });
     }
     Ok(pid)
 }

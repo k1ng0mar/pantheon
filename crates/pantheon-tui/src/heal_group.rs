@@ -1363,8 +1363,12 @@ pub mod nightly_repair {
                 path.display()
             ));
         }
-        // Atomic rewrite: temp file + rename.
-        let tmp = path.with_extension("json.tmp");
+        // Atomic rewrite: unique temp file + rename.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("json.{}-{nanos}.tmp", std::process::id()));
         let text = serde_json::to_string_pretty(&v)
             .map_err(|e| format!("encode {}: {e}", path.display()))?;
         std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;

@@ -6325,18 +6325,32 @@ pub mod desktop {
     /// Write the XDG desktop entry + hicolor icon so app pickers list Pantheon.
     fn register_desktop_entry(dir: &Path, binary: &Path) -> Result<PathBuf, String> {
         let home = home().ok_or("no HOME")?;
-        let icon_dir = home.join(".local/share/icons/hicolor/1024x1024/apps");
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+        let icon_dir = data_home.join("icons/hicolor/1024x1024/apps");
         let icon_source = dir.join("src-tauri/icons/icon.png");
         std::fs::create_dir_all(&icon_dir).map_err(|e| format!("icon dir: {e}"))?;
         let icon = icon_dir.join("pantheon.png");
         std::fs::copy(&icon_source, &icon).map_err(|e| format!("icon copy: {e}"))?;
 
+        // Desktop-entry quoting: a path with spaces or reserved characters
+        // must still parse as one Exec/Icon value.
+        let quote = |p: &Path| -> String {
+            p.display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`")
+        };
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Pantheon\nGenericName=AI Agent Desktop\nComment=Pantheon — the durable runtime for AI agents\nExec={}\nIcon={}\nTerminal=false\nCategories=Development;IDE;\nStartupWMClass=pantheon-desktop\nStartupNotify=true\n",
-            binary.display(),
-            icon.display(),
+            "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Pantheon\nGenericName=AI Agent Desktop\nComment=Pantheon — the durable runtime for AI agents\nExec=\"{}\"\nIcon=\"{}\"\nTerminal=false\nCategories=Development;IDE;\nStartupWMClass=pantheon-desktop\nStartupNotify=true\n",
+            quote(binary),
+            quote(&icon),
         );
-        let applications = home.join(".local/share/applications");
+        let applications = data_home.join("applications");
         std::fs::create_dir_all(&applications).map_err(|e| format!("applications dir: {e}"))?;
         let path = applications.join(format!("{DESKTOP_ENTRY_NAME}.desktop"));
         std::fs::write(&path, entry).map_err(|e| format!("write entry: {e}"))?;
@@ -6490,13 +6504,7 @@ pub mod sanitize {
     //!
     //! Anything that reaches the terminal from outside the process is
     //! untrusted: a plugin manifest, model output, tool output, an MCP
-    //! result, a log line. Ratatui-rendered surfaces filter control characters
-    //! themselves (its `Buffer::set_stringn` drops them), but the plain
-    //! `println!` paths do not, and those run in raw mode with no alternate
-    //! screen. A manifest description carrying `\x1b[2J` or `\x1b]0;title`
-    //! can clear the screen, move the cursor, or retitle the terminal.
-    //!
-    //! This is the shared stripper for those paths.
+    //! result, a log line. See [`strip_control`] for what is removed.
 
     /// Remove every control character, and drop the payload of a terminal
     /// escape sequence rather than printing it as literal text.
@@ -6519,6 +6527,11 @@ pub mod sanitize {
         let mut i = 0;
         while i < chars.len() {
             let ch = chars[i];
+            if is_format(ch) {
+                // Invisible bidi/zero-width controls: drop, don't space.
+                i += 1;
+                continue;
+            }
             if !is_control(ch) {
                 out.push(ch);
                 i += 1;
@@ -6541,6 +6554,22 @@ pub mod sanitize {
     /// True for C0 controls, DEL, and the C1 range.
     fn is_control(ch: char) -> bool {
         ch.is_control() || matches!(ch, '\u{7f}'..='\u{9f}')
+    }
+
+    /// Invisible format characters that can spoof displayed text (bidi
+    /// overrides, isolates, and marks) or hide content (zero-width
+    /// space/non-joiner, BOM). ZWJ (U+200D) is kept so emoji sequences
+    /// still render.
+    fn is_format(ch: char) -> bool {
+        matches!(
+            ch,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200c}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
     }
 
     /// Append a space unless one is already there or nothing precedes it, so

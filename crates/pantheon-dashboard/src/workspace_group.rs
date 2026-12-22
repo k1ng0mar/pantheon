@@ -1112,6 +1112,7 @@ pub mod skills {
             || name.contains('\\')
             || name.contains("..")
             || name.trim().is_empty()
+            || name == "."
         {
             return bad_json("unsafe skill name");
         }
@@ -3074,7 +3075,11 @@ pub mod profiles {
 
     /// Reject profile names that could escape `<data_dir>/profiles/<name>/`.
     fn valid_name(name: &str) -> bool {
-        !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
+        !name.is_empty()
+            && name != "."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..")
     }
 
     /// `GET /api/profiles/:name/files`.
