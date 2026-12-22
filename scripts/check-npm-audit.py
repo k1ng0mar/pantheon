@@ -73,6 +73,13 @@ EXCEPTIONS = {
         "(domutils ^4.0.2 -> 4.1.0), svgo pins ^6; website build-time SVG "
         "optimization only, not runtime untrusted input",
     ),
+    ("desktop/website", "GHSA-67qx-9g9r-35qr"): (
+        "2027-02-28",
+        "domutils 3.2.2 via astro 7.5.0 -> svgo 4.1.0 -> css-select 6.0.0 "
+        "(pins ^3.2.2); no fix for domutils 3.x; fix is css-select 7 "
+        "(domutils ^4.0.2 -> 4.1.0), svgo pins ^6; website build-time SVG "
+        "optimization only, no feed parsing",
+    ),
 }
 
 
