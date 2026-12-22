@@ -383,7 +383,10 @@ pub struct BubblewrapProbe {
     pub reason: String,
 }
 
-fn transient_spawn_error(e: &std::io::Error) -> bool {
+/// A spawn error that can clear on its own: EINTR/EAGAIN/EMFILE/ENFILE and,
+/// on Unix, ETXTBSY (a sibling thread's fork briefly holding a freshly
+/// written stub's write fd makes exec fail with "Text file busy").
+pub(super) fn transient_spawn_error(e: &std::io::Error) -> bool {
     if matches!(
         e.kind(),
         std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
@@ -394,7 +397,7 @@ fn transient_spawn_error(e: &std::io::Error) -> bool {
     {
         if matches!(
             e.raw_os_error(),
-            Some(libc::EAGAIN | libc::EINTR | libc::EMFILE | libc::ENFILE)
+            Some(libc::EAGAIN | libc::EINTR | libc::EMFILE | libc::ENFILE | libc::ETXTBSY)
         ) {
             return true;
         }
@@ -402,26 +405,34 @@ fn transient_spawn_error(e: &std::io::Error) -> bool {
     false
 }
 
+/// Spawn `cmd`, retrying briefly on transient errors. A sibling thread's
+/// fork can inherit a freshly written stub script's write fd for a few
+/// milliseconds, so exec fails with ETXTBSY; retrying like the gateway and
+/// browser spawners closes that race for the sandbox spawn paths.
+pub(crate) fn spawn_with_retry(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    const ATTEMPTS: u32 = 50;
+    let mut attempt = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if attempt < ATTEMPTS && transient_spawn_error(&e) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn run_with_timeout(program: &str, args: &[&str], secs: u64) -> Option<(bool, String)> {
     use std::io::Read;
-    let mut child = {
-        let mut attempt = 0;
-        loop {
-            match std::process::Command::new(program)
-                .args(args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-            {
-                Ok(child) => break child,
-                Err(e) if attempt < 2 && transient_spawn_error(&e) => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => return None,
-            }
-        }
-    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = spawn_with_retry(&mut cmd).ok()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_h = std::thread::spawn(move || {
@@ -853,6 +864,46 @@ mod tests {
         assert!(!valid_docker_image("-v/:/host"));
         assert!(!valid_docker_image("image name"));
         assert!(!valid_docker_image(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_spawn_error_includes_text_file_busy() {
+        let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        assert!(transient_spawn_error(&busy));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_retries_text_file_busy() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::sandbox::test_env_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-terminal-etxtbsy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stub.sh");
+        std::fs::write(&script, "#!/bin/sh\necho retried\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(writer);
+        });
+        let out = run_with_timeout(script.to_str().unwrap(), &[], 5);
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ok, output) = out.expect("ETXTBSY must be retried");
+        assert!(ok, "stub should succeed: {output}");
+        assert!(output.contains("retried"), "stub output: {output}");
     }
 
     // These tests mutate process env and the session-applied config, so

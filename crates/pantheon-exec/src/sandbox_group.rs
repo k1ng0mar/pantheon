@@ -4173,8 +4173,7 @@ pub mod supervisor {
                 env_allowlist,
                 secrets,
             );
-            let mut child = cmd
-                .spawn()
+            let mut child = crate::sandbox::terminal::spawn_with_retry(&mut cmd)
                 .map_err(|e| merr("PLUGIN_SPAWN", format!("spawn {}: {e}", staged.display())))?;
             let pgid = child.id() as i32;
             // Refuse to supervise PID 1 or our own process, defensively.

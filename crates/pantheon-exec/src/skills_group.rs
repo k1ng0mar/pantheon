@@ -3159,19 +3159,19 @@ pub mod skills_scan {
             .ok_or_else(|| serr("SKILL_SCAN_DIR", "skill dir is not UTF-8".to_string()))?;
 
         // Bounded scan: a hung scanner must not hang skill import/manage.
-        let mut child = Command::new(&bin)
-            .args([
-                "scan",
-                dir_str,
-                "--no-llm",
-                "--format",
-                "json",
-                "--fail-on-incomplete",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "scan",
+            dir_str,
+            "--no-llm",
+            "--format",
+            "json",
+            "--fail-on-incomplete",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let mut child = crate::sandbox::terminal::spawn_with_retry(&mut cmd)
             .map_err(|e| serr("SKILL_SCAN_SPAWN", e.to_string()))?;
         let mut out_pipe = child.stdout.take();
         let mut err_pipe = child.stderr.take();
