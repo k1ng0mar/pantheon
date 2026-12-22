@@ -1,5 +1,8 @@
-//! Channel tokens and signing secrets in the OS secure store. They never enter
-//! prompts, logs, the database or the webview; only native channel code reads them.
+//! Channel provider tokens and signing secrets in the OS secure store. They never
+//! enter prompts, logs, the database or the webview; only native channel code reads
+//! them. The web chat's own access token is the one exception: it lives in
+//! `bot_channels.web_token` (see `channels::web_token`) so open links survive an app
+//! update without a keychain prompt.
 use crate::secret_store;
 
 const SERVICE: &str = "app.pantheon.bots";

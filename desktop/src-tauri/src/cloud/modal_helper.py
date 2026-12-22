@@ -14,6 +14,34 @@ import time
 
 TAG = {"pantheon": "sandbox"}
 LIFETIME = 24 * 60 * 60
+# The Rust side caps the helper's reply at 16 MiB; keep raw output well below that so
+# JSON escaping cannot push the reply over the limit.
+MAX_OUTPUT = 2 * 1024 * 1024
+TRUNCATED = "\n[output truncated]\n"
+
+
+def read_output(stream, limit=MAX_OUTPUT):
+    """Drain the stream, keeping at most `limit` bytes of UTF-8 output."""
+    chunks = []
+    total = 0
+    truncated = False
+    for chunk in stream:
+        if isinstance(chunk, bytes):
+            chunk = chunk.decode("utf-8", errors="replace")
+        encoded = chunk.encode("utf-8")
+        if total < limit:
+            take = min(len(encoded), limit - total)
+            chunks.append(encoded[:take].decode("utf-8", errors="ignore"))
+            total += take
+            if take < len(encoded):
+                truncated = True
+        else:
+            truncated = True
+    if truncated:
+        chunks.append(TRUNCATED)
+    return "".join(chunks)
+
+
 # PID 1 of every sandbox: runs until the deadline `keep_alive` writes, then exits, which
 # ends the sandbox. No deadline file means run until Modal's own timeout.
 WATCH = 'while [ "$(date +%s)" -lt "$(cat /tmp/.pantheon-deadline 2>/dev/null || echo 99999999999)" ]; do sleep 20; done'
@@ -55,7 +83,7 @@ def run(request):
             process.stdin.write(base64.b64decode(request["stdin"]))
             process.stdin.write_eof()
             process.stdin.drain()
-        output = process.stdout.read()
+        output = read_output(process.stdout)
         process.wait()
         return {"code": process.returncode, "output": output}
     return {"error": "unknown request " + op}

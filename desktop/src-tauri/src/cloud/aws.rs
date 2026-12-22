@@ -104,22 +104,46 @@ systemctl enable --now pantheon-vnc.service
     )
 }
 
-/// Windows user data: TightVNC on loopback only, and automatic sign-in so the screen shows
-/// a desktop rather than the lock screen.
+/// SHA-256 of `tightvnc-2.8.90-gpl-setup-64bit.msi`; the installer refuses a file
+/// whose hash does not match.
+const TIGHTVNC_MSI_SHA256: &str =
+    "9693CB4CDC2E7E482E8E3F5890415B57EF87DE3369FA5C337DB516218A1170CE";
+
+/// The first eight alphanumeric characters of the password, which is all TightVNC
+/// keeps. Filtering to ASCII letters and digits keeps the value inert on the msiexec
+/// command line.
+fn vnc_password(password: &str) -> String {
+    password
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect()
+}
+
+/// A PowerShell single-quoted string literal; inside single quotes only a doubled
+/// quote is special.
+fn powershell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Windows user data: TightVNC on loopback only, as a service so it presents the
+/// sign-in screen. There is no automatic sign-in: the Administrator password is set
+/// here and never written to the registry.
 pub fn windows_user_data(password: &str) -> String {
-    let vnc = &password[..8.min(password.len())];
+    let vnc = vnc_password(password);
+    let password = powershell_literal(password);
     format!(
         r#"<powershell>
 $ErrorActionPreference = 'Stop'
-$password = '{password}'
+$password = {password}
 net user Administrator $password
-$winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
-Set-ItemProperty $winlogon -Name AutoAdminLogon -Value '1'
-Set-ItemProperty $winlogon -Name DefaultUserName -Value 'Administrator'
-Set-ItemProperty $winlogon -Name DefaultPassword -Value $password
 powercfg /change monitor-timeout-ac 0
 $msi = "$env:TEMP\tightvnc.msi"
 Invoke-WebRequest -UseBasicParsing -Uri 'https://www.tightvnc.com/download/2.8.90/tightvnc-2.8.90-gpl-setup-64bit.msi' -OutFile $msi
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash -ne '{TIGHTVNC_MSI_SHA256}') {{ throw 'The TightVNC installer did not match its pinned SHA-256 hash.' }}
+$signature = Get-AuthenticodeSignature -LiteralPath $msi
+if ($signature.Status -ne 'Valid') {{ throw 'The TightVNC installer signature could not be verified.' }}
+if ($signature.SignerCertificate.Subject -notmatch 'GlavSoft') {{ throw 'The TightVNC installer was signed by an unexpected publisher.' }}
 Start-Process msiexec.exe -Wait -ArgumentList "/i `"$msi`" /quiet /norestart ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=1 SERVER_ADD_FIREWALL_EXCEPTION=0 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=1 SET_PASSWORD=1 VALUE_OF_PASSWORD={vnc} SET_ALLOWLOOPBACK=1 VALUE_OF_ALLOWLOOPBACK=1 SET_LOOPBACKONLY=1 VALUE_OF_LOOPBACKONLY=1"
 Restart-Computer -Force
 </powershell>
@@ -490,12 +514,21 @@ mod tests {
         assert!(
             windows.contains("VALUE_OF_LOOPBACKONLY=1")
                 && windows.contains("SERVER_ADD_FIREWALL_EXCEPTION=0")
-                && windows.contains("AutoAdminLogon")
+                && !windows.contains("AutoAdminLogon")
+                && !windows.contains("DefaultPassword")
+                && windows.contains("Get-FileHash -Algorithm SHA256")
+                && windows.contains(TIGHTVNC_MSI_SHA256)
+                && windows.contains("Get-AuthenticodeSignature")
         );
         assert!(
             windows.contains("VALUE_OF_PASSWORD=Bbsecret"),
             "TightVNC uses the first eight characters"
         );
+        // Arbitrary passwords are quoted for PowerShell and never byte-sliced or
+        // passed to msiexec with quotes or spaces.
+        let weird = windows_user_data("a'b\"c$dééééééé");
+        assert!(weird.contains("$password = 'a''b\"c$dééééééé'"));
+        assert!(weird.contains("VALUE_OF_PASSWORD=abcd"));
         assert_eq!(flavor("linux").unwrap().vnc_port, 5901);
         assert!(flavor("macos").is_err());
     }

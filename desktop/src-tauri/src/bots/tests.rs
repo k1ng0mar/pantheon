@@ -277,6 +277,18 @@ fn approval_replies_only_count_while_something_is_waiting() {
         gateway::Command::Stop
     );
     assert_eq!(
+        gateway::parse_command("stop", false),
+        gateway::Command::Stop
+    );
+    assert_eq!(
+        gateway::parse_command("stop!", false),
+        gateway::Command::Stop
+    );
+    assert_eq!(
+        gateway::parse_command("Stop.", false),
+        gateway::Command::Stop
+    );
+    assert_eq!(
         gateway::parse_command("/new", false),
         gateway::Command::NewThread
     );
@@ -559,7 +571,7 @@ fn discord_answers_dms_and_mentions_but_not_bots() {
 
 #[test]
 fn whatsapp_checks_signatures_and_reads_text_messages() {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let body = br#"{"entry":[{"changes":[{"value":{"contacts":[{"wa_id":"351900","profile":{"name":"Ana"}}],"messages":[{"from":"351900","type":"text","text":{"body":"hello"}},{"from":"351900","type":"image"}]}}]}]}"#;
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"app-secret").unwrap();
     mac.update(body);
@@ -735,6 +747,12 @@ fn whatsapp_gets_a_shown_verify_token_and_settings_are_validated() {
         &f.store,
         &channel.id,
         &json!({"publicUrl": "https://user:pw@example.com"})
+    )
+    .is_err());
+    assert!(channels::configure(
+        &f.store,
+        &channel.id,
+        &json!({"publicUrl": "https://example.com/chat"})
     )
     .is_err());
     assert!(

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// Cap on rows any panel returns, so a huge ledger cannot flood the webview.
 const MAX_ROWS: usize = 200;
@@ -44,20 +45,26 @@ fn pantheon() -> Result<PathBuf, String> {
 
 /// Run one read-only Pantheon command in the workspace and return stdout.
 fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(pantheon()?)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("Could not run Pantheon: {e}"))?;
+    let mut command = Command::new(pantheon()?);
+    command.args(args).current_dir(cwd);
+    let out = crate::workspace::run_process(
+        command,
+        "Pantheon",
+        4 * 1024 * 1024,
+        Duration::from_secs(60),
+    )?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = String::from_utf8_lossy(&out.stderr.bytes);
         let line = err
             .lines()
             .find(|line| !line.trim().is_empty())
             .unwrap_or("Pantheon failed");
         return Err(line.chars().take(300).collect());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if out.stdout.truncated {
+        return Err("Pantheon returned more output than the panel can safely read.".into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout.bytes).into_owned())
 }
 
 /// Token and spend history from the event ledger (`pantheon stats --json`).
