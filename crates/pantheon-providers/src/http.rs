@@ -15,7 +15,7 @@ use crate::{anthropic, openai};
 use pantheon_agent::TurnOutcome;
 use pantheon_api::error::{Layer, PantheonError};
 use pantheon_api::message::Message;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 /// Upper bound for one SSE event's accumulated `data:` payload.
@@ -305,6 +305,71 @@ pub fn install_policies_from_config(cfg: &pantheon_api::config::Config) {
     pantheon_api::config::set_admin_policy(cfg.admin.clone());
 }
 
+/// Link-local and cloud-metadata destinations are never valid provider
+/// endpoints, even when egress policy is Off: a redirect or configured
+/// endpoint must not reach instance credentials.
+fn is_link_local_or_metadata_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let h = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        h.as_str(),
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "169.254.169.254"
+            | "fd00:ec2::254"
+            | "100.100.100.200"
+    ) {
+        return true;
+    }
+    let ip_candidate = h.split('%').next().unwrap_or(&h);
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6.is_unicast_link_local()
+                    || embedded_ipv4(v6).is_some_and(is_blocked_v4)
+            }
+        };
+    }
+    false
+}
+
+/// IPv4 address embedded in an IPv6 literal: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`), and NAT64 (`64:ff9b::a.b.c.d` and the
+/// local-use `64:ff9b:1::/48` prefix). These forms reach the embedded IPv4
+/// destination on dual-stack/NAT64 networks, so link-local/metadata checks
+/// must inspect them too.
+fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = v6.segments();
+    let from_pair = |hi: u16, lo: u16| {
+        std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+    };
+    if s[..6] == [0, 0, 0, 0, 0, 0] {
+        return Some(from_pair(s[6], s[7]));
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        return Some(from_pair(s[6], s[7]));
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1 && s[3..6] == [0, 0, 0] {
+        return Some(from_pair(s[6], s[7]));
+    }
+    None
+}
+
+fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local() || v4.octets() == [100, 100, 100, 200]
+}
+
 /// Check whether `host` is permitted by the policy.
 fn egress_allows_host(host: &str) -> bool {
     let policy = egress_policy();
@@ -352,6 +417,12 @@ pub fn validate_url(url: &str) -> Result<(), PantheonError> {
         Some(h) if !h.is_empty() => h,
         _ => return Err(err("PROVIDER_URL", format!("no host in URL: {url}"))),
     };
+    if is_link_local_or_metadata_host(host) {
+        return Err(err(
+            "PROVIDER_URL",
+            format!("{host} is a link-local or metadata address"),
+        ));
+    }
     if !egress_allows_host(host) {
         return Err(err(
             "EGRESS_BLOCKED",
@@ -822,7 +893,9 @@ impl ChatTransport for HttpTransport {
             on_payload(&payload)?;
             Ok(false)
         };
-        for line in reader.lines() {
+        let mut reader = reader;
+        let mut line = String::new();
+        loop {
             if let Some(cancel) = &req.cancel {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(perr(
@@ -835,7 +908,28 @@ impl ChatTransport for HttpTransport {
             // Cooperative cancel is checked per line, not per turn. HttpTransport
             // receives cancel via the on_payload closure in adapters.
             // Adapters already thread their own cancel from TurnOptions.
-            let line = line.map_err(|e| perr("PROVIDER_READ", e.to_string(), true))?;
+            //
+            // Bound one line: `BufRead::lines()` grows a String until the
+            // newline arrives, so a server streaming a single endless line
+            // would grow memory without limit before the event cap below
+            // ever runs.
+            line.clear();
+            let n = {
+                let mut limited = (&mut reader).take(MAX_SSE_EVENT_BYTES as u64 + 1);
+                limited
+                    .read_line(&mut line)
+                    .map_err(|e| perr("PROVIDER_READ", e.to_string(), true))?
+            };
+            if n == 0 {
+                break;
+            }
+            if line.len() > MAX_SSE_EVENT_BYTES {
+                return Err(perr(
+                    "PROVIDER_STREAM_TOO_LARGE",
+                    format!("one streamed line exceeded {MAX_SSE_EVENT_BYTES} bytes"),
+                    false,
+                ));
+            }
             let line = line.trim_end_matches('\r');
             if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
                 // Blank line / comment / event tag ends the current event.
@@ -883,6 +977,13 @@ impl ChatTransport for HttpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes tests that read or mutate the process-wide egress policy.
+    static EGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_egress_tests() -> std::sync::MutexGuard<'static, ()> {
+        EGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// The original defect: every aux turn on a native Gemini pin failed with
     /// `PROVIDER_NOT_IMPLEMENTED`, taking title generation, compression and
@@ -983,6 +1084,7 @@ mod tests {
 
     #[test]
     fn provider_endpoints_are_trusted_config() {
+        let _g = lock_egress_tests();
         for url in [
             "http://127.0.0.1:8015/v1",
             "http://localhost:11434/v1",
@@ -995,14 +1097,41 @@ mod tests {
 
     #[test]
     fn invalid_provider_url_is_rejected() {
+        let _g = lock_egress_tests();
         let err = validate_url("not a url").unwrap_err();
         assert_eq!(err.code, "PROVIDER_URL");
     }
 
     #[test]
+    fn link_local_and_metadata_literals_are_rejected_even_when_egress_is_off() {
+        let _g = lock_egress_tests();
+        let saved = egress_policy();
+        set_egress_policy(EgressPolicy {
+            mode: EgressMode::Off,
+            allowlist: Vec::new(),
+        });
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.100.100.200/latest/meta-data",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[fe80::1]/",
+            "http://[::ffff:a9fe:a9fe]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:100.100.100.200]/",
+            "http://[::a9fe:a9fe]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b::6464:64c8]/",
+            "http://[64:ff9b:1::a9fe:a9fe]/",
+        ] {
+            let err = validate_url(url).unwrap_err();
+            assert_eq!(err.code, "PROVIDER_URL", "{url}: {err}");
+        }
+        set_egress_policy(saved);
+    }
+
+    #[test]
     fn egress_policy_still_applies() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = lock_egress_tests();
         let saved = egress_policy();
         set_egress_policy(EgressPolicy {
             mode: EgressMode::Allowlist,

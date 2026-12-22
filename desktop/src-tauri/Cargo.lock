@@ -3792,6 +3792,7 @@ dependencies = [
  "syn 3.0.10",
  "toml 1.1.6+spec-1.1.0",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

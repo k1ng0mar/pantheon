@@ -316,13 +316,28 @@ fn check_read_only(input: Option<&str>) -> Result<(), HarnessError> {
     let Some(input) = input else {
         return Ok(());
     };
-    // CLI meta-commands (sqlite3 `.shell`, `.output`, `.read`, ...) are
-    // not SQL: the word scan below never sees them and a read-only
-    // database open does not stop them. Refuse a dot at the start of
-    // the input or of any line / statement segment, after whitespace
-    // or a leading comment. Fail closed: a string literal containing a
-    // newline followed by `.word` is refused too, which costs a rewrite
-    // of one query, never a shell.
+    for word in sql_words(input) {
+        if WRITE_STATEMENT_WORDS.contains(&word.as_str()) {
+            return Err(HarnessError::new(
+                format!("read-only tool refuses statement containing '{word}'"),
+                "use the exec tool for statements that change the database".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// CLI meta-commands (sqlite3 `.shell`, `.output`, `.read`, ...) are not
+/// SQL: the word scan never sees them and neither a read-only database
+/// open nor `-safe` alone covers a custom harness definition. Refuse a
+/// dot at the start of the input or of any line / statement segment,
+/// after whitespace or a leading comment, for every harness tool. Fail
+/// closed: a string literal containing a newline followed by `.word` is
+/// refused too, which costs a rewrite of one query, never a shell.
+fn check_no_dot_commands(input: Option<&str>) -> Result<(), HarnessError> {
+    let Some(input) = input else {
+        return Ok(());
+    };
     for segment in input.split(['\n', ';']) {
         let mut rest = segment.trim_start();
         loop {
@@ -350,16 +365,8 @@ fn check_read_only(input: Option<&str>) -> Result<(), HarnessError> {
                 .is_some_and(|c| c.is_ascii_alphabetic())
         {
             return Err(HarnessError::new(
-                "read-only tool refuses CLI dot-commands".to_string(),
-                "pass a plain SELECT statement".to_string(),
-            ));
-        }
-    }
-    for word in sql_words(input) {
-        if WRITE_STATEMENT_WORDS.contains(&word.as_str()) {
-            return Err(HarnessError::new(
-                format!("read-only tool refuses statement containing '{word}'"),
-                "use the exec tool for statements that change the database".to_string(),
+                "refusing CLI dot-commands; pass plain SQL".to_string(),
+                "dot-commands can run host commands or touch files".to_string(),
             ));
         }
     }
@@ -379,6 +386,7 @@ pub fn run_tool(
     if tool.read_only {
         check_read_only(input)?;
     }
+    check_no_dot_commands(input)?;
     if tool.argv.iter().any(|a| a.contains("{input}")) && input.is_none() {
         return Err(HarnessError::new(
             format!("tool '{}' needs input", tool.name),
@@ -420,12 +428,7 @@ pub fn run_tool(
     })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr = stderr.trim();
-        let stderr = if stderr.len() > 500 {
-            &stderr[..500]
-        } else {
-            stderr
-        };
+        let stderr: String = stderr.trim().chars().take(500).collect();
         return Err(HarnessError::new(
             format!("{} tool '{}' failed: {stderr}", harness.name, tool.name),
             "read the error, fix the input, run it again".to_string(),
@@ -927,6 +930,15 @@ pub fn register_harness_tools(
                     "open one with harness_session first",
                 ))
             })?;
+            if session.harness != harness.name {
+                return Err(harness_err(HarnessError::new(
+                    format!(
+                        "session '{session_id}' belongs to harness '{}', not '{harness_name}'",
+                        session.harness
+                    ),
+                    "open a session with this harness first",
+                )));
+            }
             let out = run_tool(harness, tool, &session.target, input.as_deref())
                 .map_err(harness_err)?;
             Ok(out.to_string())
@@ -975,6 +987,14 @@ mod tests {
     fn run(harness: &Harness, tool: &str, target: &Path, input: Option<&str>) -> serde_json::Value {
         let t = harness.find_tool(tool).expect("tool exists");
         run_tool(harness, t, target, input).expect("tool runs")
+    }
+
+    #[test]
+    fn dot_commands_are_refused_for_every_harness_tool() {
+        assert!(check_no_dot_commands(Some(".shell id")).is_err());
+        assert!(check_no_dot_commands(Some("SELECT 1;\n.output /tmp/x")).is_err());
+        assert!(check_no_dot_commands(Some("SELECT 1")).is_ok());
+        assert!(check_no_dot_commands(None).is_ok());
     }
 
     #[test]

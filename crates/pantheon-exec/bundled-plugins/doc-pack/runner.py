@@ -83,14 +83,16 @@ class DocPackError(Exception):
 
 
 def _work_dir():
-    d = os.environ.get("PANTHEON_DATA_DIR", "").strip()
+    d = os.environ.get("PANTHEON_PLUGIN_WORK", "").strip()
     if not d:
-        # Fail closed: without a data dir there is no confinement root,
+        d = os.environ.get("PANTHEON_DATA_DIR", "").strip()
+    if not d:
+        # Fail closed: without a work dir there is no confinement root,
         # so refusing is the only safe answer (an unset dir used to mean
         # "no confinement", letting paths land anywhere).
         raise DocPackError(
             "DOC_PACK_NO_DATA_DIR",
-            "PANTHEON_DATA_DIR is not set; refusing to read or write "
+            "PANTHEON_PLUGIN_WORK is not set; refusing to read or write "
             "outside a confined work directory",
         )
     return os.path.realpath(d)

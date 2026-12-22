@@ -862,9 +862,12 @@ fn http_call(
     body: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, PantheonError> {
+    crate::http::validate_url(url)?;
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)

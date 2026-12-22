@@ -12,7 +12,7 @@ capabilities:
       properties:
         path:
           type: string
-          description: Absolute output path for the .docx file.
+          description: Absolute output path for the .docx file, inside the plugin work directory.
         title:
           type: string
           description: Document title (also stored in core properties).
@@ -33,7 +33,7 @@ capabilities:
       properties:
         path:
           type: string
-          description: Absolute path to the .docx file.
+          description: Absolute path to the .docx file, inside the plugin work directory.
   - name: xlsx_create
     capability: FilesystemWrite
     description: Create an .xlsx workbook from row data, with header styling, column widths, and freeze panes. Cell strings starting with =/+/-/@ are written as text unless allow_formulas is true, in which case leading = becomes a real formula.
@@ -43,7 +43,7 @@ capabilities:
       properties:
         path:
           type: string
-          description: Absolute output path for the .xlsx file.
+          description: Absolute output path for the .xlsx file, inside the plugin work directory.
         sheets:
           type: array
           description: Sheets to create, each with name, rows, and optional header/col_widths/freeze.
@@ -58,7 +58,7 @@ capabilities:
       properties:
         path:
           type: string
-          description: Absolute path to the .xlsx file.
+          description: Absolute path to the .xlsx file, inside the plugin work directory.
         sheet:
           type: string
           description: Sheet name to read; defaults to the active sheet.
@@ -71,7 +71,7 @@ capabilities:
       properties:
         path:
           type: string
-          description: Absolute output path for the .pptx file.
+          description: Absolute output path for the .pptx file, inside the plugin work directory.
         title:
           type: string
           description: Presentation title (stored in core properties).
@@ -89,7 +89,7 @@ capabilities:
       properties:
         path:
           type: string
-          description: Absolute path to the .pptx file.
+          description: Absolute path to the .pptx file, inside the plugin work directory.
 runner: run.sh
 enabled: false
 sandbox:

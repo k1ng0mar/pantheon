@@ -2569,6 +2569,7 @@ dependencies = [
  "tempfile",
  "toml",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -2597,6 +2598,7 @@ dependencies = [
  "pantheon-scheduler",
  "pantheon-secrets",
  "pantheon-storage",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "toml",

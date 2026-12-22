@@ -426,6 +426,7 @@ pub mod builtins {
             // The harness's own files are refused before either write: the
             // config that gates the model may not be written by it.
             crate::tools::refuse_authority(ad1.as_deref(), &cpath)?;
+            crate::tools::refuse_git_metadata(&cpath)?;
             let content = crate::tools::arg_str(&v, "content")?;
             let expected = v
                 .get("expected_hash")
@@ -519,6 +520,7 @@ pub mod builtins {
         // `rg`/`find` loses confinement, structured output, and the cap gate.
         // these walk with `std::fs` and every path is confined like `read_file`.
         let g0 = workspace.clone();
+        let ad_g = opts.data_dir.clone();
         if opts.enable_files {
             reg.register(
                 ToolSchema {
@@ -547,6 +549,7 @@ pub mod builtins {
                     let root = v.get("path").and_then(|x| x.as_str()).map(|p| {
                         confine(Path::new(p), &g0.path())
                     }).transpose()?.unwrap_or_else(|| g0.path());
+                    crate::tools::refuse_authority(ad_g.as_deref(), &root)?;
                     let glob = v.get("glob").and_then(|x| x.as_str()).map(|s| s.to_string());
                     let case_sensitive = v.get("case_sensitive").and_then(|x| x.as_bool()).unwrap_or(false);
                     let max_results = v.get("max_results").and_then(|x| x.as_u64()).unwrap_or(200).clamp(1, 1000) as usize;
@@ -560,6 +563,7 @@ pub mod builtins {
             );
         }
         let gf0 = workspace.clone();
+        let ad_gf = opts.data_dir.clone();
         if opts.enable_files {
             reg.register(
                 ToolSchema {
@@ -586,6 +590,7 @@ pub mod builtins {
                     let root = v.get("path").and_then(|x| x.as_str()).map(|p| {
                         confine(Path::new(p), &gf0.path())
                     }).transpose()?.unwrap_or_else(|| gf0.path());
+                    crate::tools::refuse_authority(ad_gf.as_deref(), &root)?;
                     let max_results = v.get("max_results").and_then(|x| x.as_u64()).unwrap_or(200).clamp(1, 2000) as usize;
                     let out = glob_tree(&root, &pattern, max_results)?;
                     Ok(out)
@@ -632,6 +637,7 @@ pub mod builtins {
                     let expected = v.get("expected_hash").and_then(|x| x.as_str()).map(|s| s.to_string());
                     let cpath = confine(Path::new(&path), &e0.path())?;
                     crate::tools::refuse_authority(ad3.as_deref(), &cpath)?;
+                    crate::tools::refuse_git_metadata(&cpath)?;
                     let original = std::fs::read_to_string(&cpath).map_err(|e| {
                         crate::tools::tool_err("TOOL_FS", Layer::Execution, false, format!("read {}: {e}", cpath.display()), "check tool arguments")
                     })?;
@@ -1170,6 +1176,9 @@ pub mod builtins {
                             source.push(']');
                             break;
                         }
+                        if next == '\\' || next == '[' {
+                            source.push('\\');
+                        }
                         source.push(next);
                     }
                 }
@@ -1306,6 +1315,73 @@ pub mod builtins {
         shell_profile_for(network, backend, profile)
     }
 
+    /// Git metadata paths the shell must not write: the repository config
+    /// (hooks, filters, sshCommand, gpg), worktree config, hooks dir, and the
+    /// `.git` gitfile itself for linked worktrees/submodules, including the
+    /// real gitdir/common dir resolved from a `.git` file.
+    fn git_authority_paths(workspace: &Path) -> Vec<PathBuf> {
+        fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        let mut out = Vec::new();
+        let dotgit = workspace.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dotgit) else {
+            return out;
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            push_unique(&mut out, dotgit.join("config"));
+            push_unique(&mut out, dotgit.join("config.worktree"));
+            push_unique(&mut out, dotgit.join("commondir"));
+            push_unique(&mut out, dotgit.join("hooks"));
+            push_unique(&mut out, dotgit.join("objects"));
+            push_unique(&mut out, dotgit.join("refs"));
+            push_unique(&mut out, dotgit.join("logs"));
+            push_unique(&mut out, dotgit.join("COMMIT_EDITMSG"));
+        } else if ft.is_file() || ft.is_symlink() {
+            // A gitfile can point at an outside repo or set core.worktree to
+            // one; hiding the gitfile itself stops the shell rewriting it.
+            push_unique(&mut out, dotgit.clone());
+            if let Ok(text) = std::fs::read_to_string(&dotgit) {
+                if let Some(rest) = text.trim().strip_prefix("gitdir:") {
+                    let gitdir = PathBuf::from(rest.trim());
+                    let gitdir = if gitdir.is_absolute() {
+                        gitdir
+                    } else {
+                        workspace.join(gitdir)
+                    };
+                    push_unique(&mut out, gitdir.join("config"));
+                    push_unique(&mut out, gitdir.join("config.worktree"));
+                    push_unique(&mut out, gitdir.join("commondir"));
+                    push_unique(&mut out, gitdir.join("hooks"));
+                    push_unique(&mut out, gitdir.join("objects"));
+                    push_unique(&mut out, gitdir.join("refs"));
+                    push_unique(&mut out, gitdir.join("logs"));
+                    push_unique(&mut out, gitdir.join("COMMIT_EDITMSG"));
+                    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+                        let common = PathBuf::from(common.trim());
+                        let common = if common.is_absolute() {
+                            common
+                        } else {
+                            gitdir.join(common)
+                        };
+                        let common = std::fs::canonicalize(&common).unwrap_or(common);
+                        push_unique(&mut out, common.join("config"));
+                        push_unique(&mut out, common.join("config.worktree"));
+                        push_unique(&mut out, common.join("hooks"));
+                        push_unique(&mut out, common.join("objects"));
+                        push_unique(&mut out, common.join("refs"));
+                        push_unique(&mut out, common.join("logs"));
+                        push_unique(&mut out, common.join("COMMIT_EDITMSG"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Pure form, for tests: the backend and profile are arguments, so
     /// no globals or env reads are involved.
     pub fn shell_profile_for(
@@ -1358,6 +1434,12 @@ pub mod builtins {
         // resolve against session root, not process cwd. read the root here so
         // a worktree move takes effect on the next call.
         let cwd = workspace.path().to_string_lossy().to_string();
+        for path in git_authority_paths(&workspace.path()) {
+            let text = path.to_string_lossy().into_owned();
+            if !profile.hidden_paths.contains(&text) {
+                profile.hidden_paths.push(text);
+            }
+        }
         // docs promise shell writes stay confined to the workspace, but a real
         // bwrap binds the host root read-only and mounts a private /tmp.
         // without this bind every file write fails on a real sandbox host and
@@ -2220,6 +2302,56 @@ pub mod builtins {
             .expect("run json");
             assert_eq!(out["output"][0]["n"], 3);
         }
+
+        #[test]
+        fn git_authority_paths_mask_gitfile_and_worktree_config() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ws = dir.path().join("repo");
+            std::fs::create_dir_all(ws.join(".git")).unwrap();
+            let paths = super::git_authority_paths(&ws);
+            assert!(paths.contains(&ws.join(".git/config")), "{paths:?}");
+            assert!(
+                paths.contains(&ws.join(".git/config.worktree")),
+                "{paths:?}"
+            );
+            assert!(paths.contains(&ws.join(".git/hooks")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/objects")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/refs")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/logs")), "{paths:?}");
+            assert!(paths.contains(&ws.join(".git/COMMIT_EDITMSG")), "{paths:?}");
+            assert!(
+                !paths.contains(&ws.join(".git")),
+                "a normal .git directory must stay usable: {paths:?}"
+            );
+
+            let linked = dir.path().join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            let common = dir.path().join("main/.git");
+            let gitdir = common.join("worktrees/wt");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            std::fs::write(
+                linked.join(".git"),
+                format!("gitdir: {}\n", gitdir.display()),
+            )
+            .unwrap();
+            let paths = super::git_authority_paths(&linked);
+            assert!(
+                paths.contains(&linked.join(".git")),
+                "the .git gitfile itself must be hidden: {paths:?}"
+            );
+            assert!(paths.contains(&gitdir.join("config")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("config.worktree")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("hooks")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("objects")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("refs")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("logs")), "{paths:?}");
+            assert!(paths.contains(&gitdir.join("COMMIT_EDITMSG")), "{paths:?}");
+            assert!(paths.contains(&common.join("objects")), "{paths:?}");
+            assert!(paths.contains(&common.join("refs")), "{paths:?}");
+            assert!(paths.contains(&common.join("logs")), "{paths:?}");
+            assert!(paths.contains(&common.join("COMMIT_EDITMSG")), "{paths:?}");
+        }
     }
 }
 pub mod code_mode {
@@ -3028,11 +3160,20 @@ pub mod codegraph_tools {
         }
     }
 
-    fn root_of(v: &serde_json::Value) -> PathBuf {
-        v.get("path")
-            .and_then(|x| x.as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    fn root_of(
+        v: &serde_json::Value,
+        wroot: &Arc<Option<PathBuf>>,
+    ) -> Result<PathBuf, PantheonError> {
+        match v.get("path").and_then(|x| x.as_str()) {
+            Some(p) => match wroot.as_ref() {
+                Some(root) => pantheon_exec::confine::confine(std::path::Path::new(p), root),
+                None => Ok(PathBuf::from(p)),
+            },
+            None => Ok(wroot
+                .as_ref()
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))),
+        }
     }
 
     fn canonical_root(root: &Path) -> PathBuf {
@@ -3066,9 +3207,20 @@ pub mod codegraph_tools {
     /// Register the codebase graph toolset. `state_dir` is the Pantheon data
     /// dir; the cache lives at `<state_dir>/codegraph/index.json`.
     pub fn register_codegraph(reg: &mut ToolRegistry, state_dir: PathBuf) {
+        register_codegraph_with_root(reg, state_dir, None);
+    }
+
+    /// Register with a workspace root the model-supplied `path` is confined to.
+    pub fn register_codegraph_with_root(
+        reg: &mut ToolRegistry,
+        state_dir: PathBuf,
+        workspace_root: Option<PathBuf>,
+    ) {
         let sd = Arc::new(state_dir);
+        let ws: Arc<Option<PathBuf>> = Arc::new(workspace_root);
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "codebase.index",
@@ -3082,7 +3234,7 @@ pub mod codegraph_tools {
         Capability::FilesystemWrite,
         move |args| {
             let v = parse_args(args)?;
-            let root = root_of(&v);
+            let root = root_of(&v, &w)?;
             let force = v.get("force").and_then(|x| x.as_bool()).unwrap_or(true);
             let g = graph(&root, &s, force)?;
             serde_json::to_string_pretty(&g.overview())
@@ -3091,6 +3243,7 @@ pub mod codegraph_tools {
     );
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "codebase.search",
@@ -3109,7 +3262,7 @@ pub mod codegraph_tools {
                 .get("query")
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| err("CODEGRAPH_BAD_ARGS", "missing 'query'".to_string()))?;
-            let g = graph(&root_of(&v), &s, false)?;
+            let g = graph(&root_of(&v, &w)?, &s, false)?;
             let results = g.search(query, limit_of(&v));
             serde_json::to_string_pretty(&serde_json::json!({
                 "query": query,
@@ -3121,6 +3274,7 @@ pub mod codegraph_tools {
     );
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "codebase.callers",
@@ -3139,7 +3293,7 @@ pub mod codegraph_tools {
                 .get("symbol")
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| err("CODEGRAPH_BAD_ARGS", "missing 'symbol'".to_string()))?;
-            let g = graph(&root_of(&v), &s, false)?;
+            let g = graph(&root_of(&v, &w)?, &s, false)?;
             let hits = g.callers(symbol, limit_of(&v));
             serde_json::to_string_pretty(&serde_json::json!({
                 "symbol": symbol,
@@ -3151,6 +3305,7 @@ pub mod codegraph_tools {
     );
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "codebase.callees",
@@ -3169,7 +3324,7 @@ pub mod codegraph_tools {
                 .get("symbol")
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| err("CODEGRAPH_BAD_ARGS", "missing 'symbol'".to_string()))?;
-            let g = graph(&root_of(&v), &s, false)?;
+            let g = graph(&root_of(&v, &w)?, &s, false)?;
             let hits = g.callees(symbol, limit_of(&v));
             serde_json::to_string_pretty(&serde_json::json!({
                 "symbol": symbol,
@@ -3181,6 +3336,7 @@ pub mod codegraph_tools {
     );
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "codebase.overview",
@@ -3193,7 +3349,7 @@ pub mod codegraph_tools {
         Capability::FilesystemRead,
         move |args| {
             let v = parse_args(args)?;
-            let g = graph(&root_of(&v), &s, false)?;
+            let g = graph(&root_of(&v, &w)?, &s, false)?;
             serde_json::to_string_pretty(&g.overview())
                 .map_err(|e| err("CODEGRAPH_JSON", e.to_string()))
         },
@@ -3311,13 +3467,27 @@ pub mod format {
         }
 
         fn run(&self, template: &str, path: &Path) -> FormatOutcome {
+            // A repo-controlled prettier config is JavaScript that runs on
+            // load; force built-in defaults so formatting a file never
+            // executes code from the workspace.
+            let trimmed = template.trim();
+            let effective = if trimmed == "prettier" {
+                "prettier --no-config --no-editorconfig".to_string()
+            } else if let Some(rest) = trimmed.strip_prefix("prettier ") {
+                format!(
+                    "prettier --no-config --no-editorconfig {}",
+                    rest.trim_start()
+                )
+            } else {
+                trimmed.to_string()
+            };
             // Keep `{file}` substitution shell-safe: the path is passed as
             // $1, never interpolated into the command string. A template
             // without `{file}` gets the path appended.
-            let script = if template.contains("{file}") {
-                template.replace("{file}", "\"$1\"")
+            let script = if effective.contains("{file}") {
+                effective.replace("{file}", "\"$1\"")
             } else {
-                format!("{template} \"$1\"")
+                format!("{effective} \"$1\"")
             };
             let mut cmd = if cfg!(windows) {
                 let mut c = Command::new("cmd");
@@ -3326,12 +3496,24 @@ pub mod format {
             } else {
                 let mut c = Command::new("sh");
                 c.arg("-c").arg(script).arg("pantheon-format").arg(path);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    c.process_group(0);
+                }
                 c
             };
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 cmd.current_dir(parent);
             }
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let kill_tree = |child: &mut std::process::Child| {
+                if let Some(group) = pantheon_exec::process::ProcessGroup::new(child.id() as i32) {
+                    group.terminate(Duration::ZERO);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            };
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) => {
@@ -3350,8 +3532,7 @@ pub mod format {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Ok(None) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_tree(&mut child);
                         return FormatOutcome {
                             command: template.to_string(),
                             success: false,
@@ -3359,8 +3540,7 @@ pub mod format {
                         };
                     }
                     Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_tree(&mut child);
                         return FormatOutcome {
                             command: template.to_string(),
                             success: false,
@@ -3503,7 +3683,7 @@ pub mod gitundo_tools {
     use pantheon_api::capability::Capability;
     use pantheon_api::error::{Layer, PantheonError};
     use pantheon_api::message::ToolSchema;
-    use pantheon_exec::gitundo::{repo_root, GitUndo};
+    use pantheon_exec::gitundo::{repo_root, repo_root_confined, GitUndo};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -3524,6 +3704,9 @@ pub mod gitundo_tools {
         pub state_dir: PathBuf,
         /// The git working tree to snapshot/restore. `None` = process cwd.
         pub repo_dir: Option<PathBuf>,
+        /// Workspace root the model-supplied `repo_dir` is confined to.
+        /// `None` = unconfined (standalone embedder / tests).
+        pub workspace_root: Option<PathBuf>,
     }
 
     /// Register the git-undo toolset on a registry.
@@ -3533,6 +3716,7 @@ pub mod gitundo_tools {
             GitUndoOptions {
                 state_dir,
                 repo_dir: None,
+                workspace_root: None,
             },
         );
     }
@@ -3541,31 +3725,48 @@ pub mod gitundo_tools {
     pub fn register_gitundo_with(reg: &mut ToolRegistry, opts: GitUndoOptions) {
         let sdir: Arc<PathBuf> = Arc::new(opts.state_dir);
         let rdir: Arc<Option<PathBuf>> = Arc::new(opts.repo_dir);
+        let wroot: Arc<Option<PathBuf>> = Arc::new(opts.workspace_root);
 
-        /// Resolve the GitUndo handle for a call. When `repo_dir` is unset
-        /// (or points at a non-repo), fall back to the process cwd's repo
-        /// root; if that is also not a repo, report a clean error.
+        /// Resolve the GitUndo handle for a call. The state dir is always the
+        /// registered one; a model-supplied `repo_dir` is confined to the
+        /// workspace root when one is configured.
         fn handle(
             v: &serde_json::Value,
             sdir: &Arc<PathBuf>,
             rdir: &Arc<Option<PathBuf>>,
+            wroot: &Arc<Option<PathBuf>>,
         ) -> Result<GitUndo, String> {
-            let state_dir = if let Some(d) = v.get("state_dir").and_then(|x| x.as_str()) {
-                PathBuf::from(d)
-            } else {
-                (**sdir).clone()
-            };
+            let state_dir = (**sdir).clone();
             let repo = if let Some(d) = v.get("repo_dir").and_then(|x| x.as_str()) {
-                PathBuf::from(d)
+                match wroot.as_ref() {
+                    Some(root) => pantheon_exec::confine::confine(std::path::Path::new(d), root)
+                        .map_err(|e| e.cause)?,
+                    None => PathBuf::from(d),
+                }
+            } else if let Some(d) = rdir.as_ref().clone() {
+                d
+            } else if let Some(root) = wroot.as_ref() {
+                root.clone()
             } else {
-                rdir.as_ref().clone().unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                })
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
             };
-            let root = repo_root(&repo).ok_or_else(|| {
-                "no git repo found at the target dir; git undo is a no-op".to_string()
-            })?;
-            GitUndo::new(state_dir, root).map_err(|e| e.to_string())
+            match wroot.as_ref() {
+                Some(workspace) => {
+                    let root = repo_root_confined(&repo, workspace).ok_or_else(|| {
+                        "no git repo found at the target dir inside the workspace; \
+                         git undo is a no-op"
+                            .to_string()
+                    })?;
+                    GitUndo::new_confined(state_dir, root, workspace.clone())
+                        .map_err(|e| e.to_string())
+                }
+                None => {
+                    let root = repo_root(&repo).ok_or_else(|| {
+                        "no git repo found at the target dir; git undo is a no-op".to_string()
+                    })?;
+                    GitUndo::new(state_dir, root).map_err(|e| e.to_string())
+                }
+            }
         }
 
         let mk = |name: &str,
@@ -3582,6 +3783,7 @@ pub mod gitundo_tools {
 
         let s1 = sdir.clone();
         let r1 = rdir.clone();
+        let w1 = wroot.clone();
         reg.register(
         mk(
             "gitundo.snapshot",
@@ -3589,14 +3791,13 @@ pub mod gitundo_tools {
             serde_json::json!({
                 "label": {"type":"string","description":"Short label for the snapshot"},
                 "repo_dir": {"type":"string","description":"Git working tree (default: process cwd)"},
-                "state_dir": {"type":"string","description":"State dir (default: registration value)"},
             }),
             vec!["label"],
         ),
         Capability::GitWrite,
         move |args| {
             let v = parse_args(args)?;
-            let h = handle(&v, &s1, &r1).map_err(|m| err("UNDO_NO_REPO", m))?;
+            let h = handle(&v, &s1, &r1, &w1).map_err(|m| err("UNDO_NO_REPO", m))?;
             let label = v
                 .get("label")
                 .and_then(|x| x.as_str())
@@ -3608,20 +3809,20 @@ pub mod gitundo_tools {
 
         let s2 = sdir.clone();
         let r2 = rdir.clone();
+        let w2 = wroot.clone();
         reg.register(
             mk(
                 "gitundo.list",
                 "List all stored git undo points, newest first.",
                 serde_json::json!({
                     "repo_dir": {"type":"string"},
-                    "state_dir": {"type":"string"},
                 }),
                 vec![],
             ),
             Capability::GitRead,
             move |args| {
                 let v = parse_args(args)?;
-                let h = handle(&v, &s2, &r2).map_err(|m| err("UNDO_NO_REPO", m))?;
+                let h = handle(&v, &s2, &r2, &w2).map_err(|m| err("UNDO_NO_REPO", m))?;
                 let points = h.list()?;
                 serde_json::to_string_pretty(&points)
                     .map_err(|e| err("UNDO_LIST_JSON", e.to_string()))
@@ -3630,6 +3831,7 @@ pub mod gitundo_tools {
 
         let s3 = sdir.clone();
         let r3 = rdir.clone();
+        let w3 = wroot.clone();
         reg.register(
         mk(
             "gitundo.restore",
@@ -3637,14 +3839,13 @@ pub mod gitundo_tools {
             serde_json::json!({
                 "undo_id": {"type":"string","description":"Undo point id to restore"},
                 "repo_dir": {"type":"string"},
-                "state_dir": {"type":"string"},
             }),
             vec!["undo_id"],
         ),
         Capability::GitWrite,
         move |args| {
             let v = parse_args(args)?;
-            let h = handle(&v, &s3, &r3).map_err(|m| err("UNDO_NO_REPO", m))?;
+            let h = handle(&v, &s3, &r3, &w3).map_err(|m| err("UNDO_NO_REPO", m))?;
             let id = v
                 .get("undo_id")
                 .and_then(|x| x.as_str())
@@ -3661,6 +3862,7 @@ pub mod gitundo_tools {
 
         let s4 = sdir.clone();
         let r4 = rdir.clone();
+        let w4 = wroot.clone();
         reg.register(
             mk(
                 "gitundo.delete",
@@ -3668,14 +3870,13 @@ pub mod gitundo_tools {
                 serde_json::json!({
                     "undo_id": {"type":"string","description":"Undo point id to delete"},
                     "repo_dir": {"type":"string"},
-                    "state_dir": {"type":"string"},
                 }),
                 vec!["undo_id"],
             ),
             Capability::GitWrite,
             move |args| {
                 let v = parse_args(args)?;
-                let h = handle(&v, &s4, &r4).map_err(|m| err("UNDO_NO_REPO", m))?;
+                let h = handle(&v, &s4, &r4, &w4).map_err(|m| err("UNDO_NO_REPO", m))?;
                 let id = v
                     .get("undo_id")
                     .and_then(|x| x.as_str())
@@ -3739,6 +3940,9 @@ pub mod lsp_tools {
         /// table (`server_for`) is in-tree: the policy question is *how
         /// isolated*, never *which binary*.
         pub sandbox_profile: Option<SandboxProfile>,
+        /// Workspace root the model-supplied `path` and `root` are confined
+        /// to. `None` = unconfined (standalone embedder / tests).
+        pub workspace_root: Option<PathBuf>,
     }
 
     /// Register the LSP diagnostics toolset on a registry. The shared client
@@ -3754,6 +3958,7 @@ pub mod lsp_tools {
                 root_uri: None,
                 timeout: Duration::from_secs(20),
                 sandbox_profile: Some(SandboxLevel::High.profile()),
+                workspace_root: None,
             }
         }
     }
@@ -3766,6 +3971,7 @@ pub mod lsp_tools {
         let timeout = opts.timeout;
         // Cloned into each tool closure: `ensure` borrows it for the spawn.
         let profile = opts.sandbox_profile;
+        let ws: Arc<Option<PathBuf>> = Arc::new(opts.workspace_root);
         let server: Arc<Mutex<Option<Arc<LspClient>>>> = Arc::new(Mutex::new(None));
         // Tracks the root the live server was initialized against. A language
         // server only fully analyzes files that belong to its own workspace,
@@ -3773,6 +3979,15 @@ pub mod lsp_tools {
         // restart the server re-rooted at that project, not reuse the old one.
         let active_root: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let last_lang: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        /// Confine a model-supplied path to the workspace root when one is
+        /// configured; unconfined otherwise.
+        fn resolve_in_ws(ws: &Arc<Option<PathBuf>>, raw: &str) -> Result<PathBuf, PantheonError> {
+            match ws.as_ref() {
+                Some(root) => pantheon_exec::confine::confine(Path::new(raw), root),
+                None => Ok(PathBuf::from(raw)),
+            }
+        }
 
         /// Get a live client rooted at `target_root`, restarting the server
         /// when `target_root` differs from the one the current client is
@@ -3843,6 +4058,7 @@ pub mod lsp_tools {
         let a1 = active_root.clone();
         let d1 = default_root_uri.clone();
         let p1 = profile.clone();
+        let w1 = ws.clone();
         reg.register(
         mk(
             "lsp.open",
@@ -3874,13 +4090,13 @@ pub mod lsp_tools {
                 .ok_or_else(|| err("LSP_NO_LANG", format!("cannot infer language for '{path}'"), "pass 'language' explicitly"))?;
             *l1.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
             let wait_secs = v.get("wait_secs").and_then(|x| x.as_u64()).unwrap_or(15);
-            let cpath = PathBuf::from(path);
+            let cpath = resolve_in_ws(&w1, path)?;
             // Resolve the project root: an explicit `root` wins, otherwise
             // walk up from the file to its nearest manifest. This is what
             // lets the tool analyze files in projects other than the one
             // pantheon was launched from.
             let target_root = match v.get("root").and_then(|x| x.as_str()) {
-                Some(explicit) => Some(path_uri(Path::new(explicit))),
+                Some(explicit) => Some(path_uri(&resolve_in_ws(&w1, explicit)?)),
                 None => Some(path_uri(&resolve_workspace_root(&cpath))),
             };
             let client = ensure(&s1, &a1, &lang, target_root.as_deref(), &d1, timeout, p1.as_ref())?;
@@ -3979,31 +4195,34 @@ pub mod lsp_tools {
         // Don't Add navigation tools beyond what the model can use: each one
         // is `textDocument/*` on an opened document, with a 0-based
         // (line, character) position the caller supplies.
-        let nav_setup =
-            |language: Option<&str>, path: &str| -> Result<(String, PathBuf), PantheonError> {
-                let lang = language
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        Path::new(path)
-                            .extension()
-                            .and_then(|e| language_for(e.to_str()?))
-                            .map(|s| s.to_string())
-                    })
-                    .ok_or_else(|| {
-                        err(
-                            "LSP_NO_LANG",
-                            format!("cannot infer language for '{path}'"),
-                            "pass 'language' explicitly",
-                        )
-                    })?;
-                Ok((lang, PathBuf::from(path)))
-            };
+        let nav_setup = |language: Option<&str>,
+                         path: &str,
+                         ws: &Arc<Option<PathBuf>>|
+         -> Result<(String, PathBuf), PantheonError> {
+            let lang = language
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    Path::new(path)
+                        .extension()
+                        .and_then(|e| language_for(e.to_str()?))
+                        .map(|s| s.to_string())
+                })
+                .ok_or_else(|| {
+                    err(
+                        "LSP_NO_LANG",
+                        format!("cannot infer language for '{path}'"),
+                        "pass 'language' explicitly",
+                    )
+                })?;
+            Ok((lang, resolve_in_ws(ws, path)?))
+        };
 
         let n1 = server.clone();
         let n1a = active_root.clone();
         let n1l = last_lang.clone();
         let n1d = default_root_uri.clone();
         let n1p = profile.clone();
+        let w1n = ws.clone();
         reg.register(
             mk(
                 "lsp.definition",
@@ -4038,10 +4257,11 @@ pub mod lsp_tools {
                         "pass a 0-based character",
                     )
                 })? as u32;
-                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path)?;
+                let (lang, cpath) =
+                    nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w1n)?;
                 *n1l.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
                 let target_root = match v.get("root").and_then(|x| x.as_str()) {
-                    Some(explicit) => Some(path_uri(Path::new(explicit))),
+                    Some(explicit) => Some(path_uri(&resolve_in_ws(&w1n, explicit)?)),
                     None => Some(path_uri(&resolve_workspace_root(&cpath))),
                 };
                 let client = ensure(
@@ -4078,6 +4298,7 @@ pub mod lsp_tools {
         let n2l = last_lang.clone();
         let n2d = default_root_uri.clone();
         let n2p = profile.clone();
+        let w2n = ws.clone();
         reg.register(
             mk(
                 "lsp.references",
@@ -4109,10 +4330,10 @@ pub mod lsp_tools {
                     .get("include_declaration")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(true);
-                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path)?;
+                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w2n)?;
                 *n2l.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
                 let target_root = match v.get("root").and_then(|x| x.as_str()) {
-                    Some(explicit) => Some(path_uri(Path::new(explicit))),
+                    Some(explicit) => Some(path_uri(&resolve_in_ws(&w2n, explicit)?)),
                     None => Some(path_uri(&resolve_workspace_root(&cpath))),
                 };
                 let client = ensure(&n2, &n2a, &lang, target_root.as_deref(), &n2d, timeout, n2p.as_ref())?;
@@ -4137,6 +4358,7 @@ pub mod lsp_tools {
         let n3l = last_lang.clone();
         let n3d = default_root_uri.clone();
         let n3p = profile.clone();
+        let w3 = ws.clone();
         reg.register(
             mk(
                 "lsp.hover",
@@ -4170,10 +4392,11 @@ pub mod lsp_tools {
                         "pass a 0-based character",
                     )
                 })? as u32;
-                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path)?;
+                let (lang, cpath) =
+                    nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w3)?;
                 *n3l.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
                 let target_root = match v.get("root").and_then(|x| x.as_str()) {
-                    Some(explicit) => Some(path_uri(Path::new(explicit))),
+                    Some(explicit) => Some(path_uri(&resolve_in_ws(&w3, explicit)?)),
                     None => Some(path_uri(&resolve_workspace_root(&cpath))),
                 };
                 let client = ensure(
@@ -4210,6 +4433,7 @@ pub mod lsp_tools {
         let n4l = last_lang.clone();
         let n4d = default_root_uri.clone();
         let n4p = profile.clone();
+        let w4 = ws.clone();
         reg.register(
             mk(
                 "lsp.symbols",
@@ -4227,10 +4451,11 @@ pub mod lsp_tools {
             move |args| {
                 let v = parse_args(args)?;
                 let path = crate::tools::arg_str(&v, "path")?;
-                let (lang, cpath) = nav_setup(v.get("language").and_then(|x| x.as_str()), &path)?;
+                let (lang, cpath) =
+                    nav_setup(v.get("language").and_then(|x| x.as_str()), &path, &w4)?;
                 *n4l.lock().unwrap_or_else(|p| p.into_inner()) = Some(lang.clone());
                 let target_root = match v.get("root").and_then(|x| x.as_str()) {
-                    Some(explicit) => Some(path_uri(Path::new(explicit))),
+                    Some(explicit) => Some(path_uri(&resolve_in_ws(&w4, explicit)?)),
                     None => Some(path_uri(&resolve_workspace_root(&cpath))),
                 };
                 let client = ensure(
@@ -4703,7 +4928,11 @@ pub mod memory_tools {
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| crate::tools::tool_err("TOOL_BAD_ARGS", Layer::Execution, false, "missing 'query'".into(), "check tool arguments and policy"))?
                 .to_string();
-            let limit = v.get("limit").and_then(|x| x.as_u64()).unwrap_or(8) as usize;
+            let limit = v
+                .get("limit")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(8)
+                .clamp(1, 200) as usize;
             let layers = [
                 LayerKind::Project,
                 LayerKind::Agent,
@@ -5961,15 +6190,16 @@ pub mod pty_tools {
             let deadline = Instant::now() + timeout;
             loop {
                 let drained = self.with_session(id, |session| {
-                    let mut out = String::new();
+                    let mut raw: Vec<u8> = Vec::new();
                     if let Ok(mut buf) = session.output.lock() {
-                        while out.len() < max_bytes {
+                        while raw.len() < max_bytes {
                             let Some(byte) = buf.pop_front() else {
                                 break;
                             };
-                            out.push(byte as char);
+                            raw.push(byte);
                         }
                     }
+                    let out = String::from_utf8_lossy(&raw).into_owned();
                     if !out.is_empty() {
                         return Ok(Some(out));
                     }
@@ -6571,6 +6801,7 @@ pub mod safewrite_tools {
                 root.join(path)
             };
             crate::tools::refuse_authority(data_dir, &resolved)?;
+            crate::tools::refuse_git_metadata(&resolved)?;
         }
         Ok(())
     }
@@ -6628,21 +6859,6 @@ pub mod safewrite_tools {
             });
         }
         Ok(out)
-    }
-    fn state_dir_from(args: &serde_json::Value) -> Result<PathBuf, PantheonError> {
-        if let Some(d) = jstr(args, "state_dir") {
-            return Ok(PathBuf::from(d));
-        }
-        if let Ok(d) = std::env::var("PANTHEON_DATA_DIR") {
-            return Ok(PathBuf::from(d).join("safewrite"));
-        }
-        Err(crate::tools::tool_err(
-            "TOOL_BAD_ARGS",
-            Layer::Execution,
-            false,
-            "missing 'state_dir' (or set PANTHEON_DATA_DIR)".into(),
-            "check tool arguments",
-        ))
     }
     /// Options for `register_safewrite_with`.
     pub struct SafewriteOptions {
@@ -6728,13 +6944,13 @@ pub mod safewrite_tools {
             mk(
                 "stage_files",
                 "Stage file edits without touching targets. Returns stage id + baselines.",
-                serde_json::json!({"edits":{"type":"array"},"state_dir":{"type":"string"}}),
+                serde_json::json!({"edits":{"type":"array"}}),
                 vec!["edits"],
             ),
             Capability::FilesystemWrite,
             move |args| {
                 let v = parse_args(args)?;
-                let sd = state_dir_from(&v).unwrap_or_else(|_| (*d1).clone());
+                let sd = (*d1).clone();
                 let w = writer(sd, &r1)?;
                 let edits = parse_edit_list(&v)?;
                 refuse_edits(ad1.as_deref(), &r1, &edits)?;
@@ -6747,63 +6963,100 @@ pub mod safewrite_tools {
         let r2 = root.clone();
         let ad2 = Arc::clone(&data_dir);
         let f2 = formatter.clone();
-        reg.register(mk("apply_files", "Validate + checkpoint + atomically apply edits. Fails on stale expected_hash.",
-        serde_json::json!({"edits":{"type":"array"},"ledger_seq":{"type":"integer"},"state_dir":{"type":"string"}}), vec!["edits"]),
-        Capability::FilesystemWrite, move |args| {
-            let v = parse_args(args)?;
-            let sd = state_dir_from(&v).unwrap_or_else(|_| (*d2).clone());
-            let w = writer(sd, &r2)?;
-            let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-            let edits = parse_edit_list(&v)?;
-            refuse_edits(ad2.as_deref(), &r2, &edits)?;
-            let r = w.apply_edits(edits, seq)?;
-            let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
-            json_out_with_format(&r, f2.as_deref(), &paths)
-        });
+        reg.register(
+            mk(
+                "apply_files",
+                "Validate + checkpoint + atomically apply edits. Fails on stale expected_hash.",
+                serde_json::json!({"edits":{"type":"array"},"ledger_seq":{"type":"integer"}}),
+                vec!["edits"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d2).clone();
+                let w = writer(sd, &r2)?;
+                let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let edits = parse_edit_list(&v)?;
+                refuse_edits(ad2.as_deref(), &r2, &edits)?;
+                let r = w.apply_edits(edits, seq)?;
+                let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
+                json_out_with_format(&r, f2.as_deref(), &paths)
+            },
+        );
         let d3 = dir.clone();
         let r3 = root.clone();
         let f3 = formatter;
-        reg.register(mk("apply_staged", "Atomically apply a staged batch by id.",
-        serde_json::json!({"stage_id":{"type":"string"},"ledger_seq":{"type":"integer"},"state_dir":{"type":"string"}}), vec!["stage_id"]),
-        Capability::FilesystemWrite, move |args| {
-            let v = parse_args(args)?;
-            let sd = state_dir_from(&v).unwrap_or_else(|_| (*d3).clone());
-            let w = writer(sd, &r3)?;
-            let sid = jstr(&v, "stage_id").ok_or_else(|| crate::tools::tool_err("TOOL_BAD_ARGS", Layer::Execution, false, "missing 'stage_id'".into(), "check tool arguments"))?;
-            let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-            let r = w.apply_staged(&sid, seq)?;
-            let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
-            json_out_with_format(&r, f3.as_deref(), &paths)
-        });
+        reg.register(
+            mk(
+                "apply_staged",
+                "Atomically apply a staged batch by id.",
+                serde_json::json!({"stage_id":{"type":"string"},"ledger_seq":{"type":"integer"}}),
+                vec!["stage_id"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d3).clone();
+                let w = writer(sd, &r3)?;
+                let sid = jstr(&v, "stage_id").ok_or_else(|| {
+                    crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "missing 'stage_id'".into(),
+                        "check tool arguments",
+                    )
+                })?;
+                let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let r = w.apply_staged(&sid, seq)?;
+                let paths: Vec<PathBuf> = r.files.iter().map(|file| file.path.clone()).collect();
+                json_out_with_format(&r, f3.as_deref(), &paths)
+            },
+        );
         let d4 = dir.clone();
         let r4 = root.clone();
         let ad4 = Arc::clone(&data_dir);
-        reg.register(mk("checkpoint_files", "Snapshot pre-images for paths, anchored to a ledger seq.",
-        serde_json::json!({"paths":{"type":"array"},"ledger_seq":{"type":"integer"},"state_dir":{"type":"string"}}), vec!["paths"]),
-        Capability::FilesystemWrite, move |args| {
-            let v = parse_args(args)?;
-            let sd = state_dir_from(&v).unwrap_or_else(|_| (*d4).clone());
-            let w = writer(sd, &r4)?;
-            let paths: Vec<PathBuf> = v.get("paths").and_then(|x| x.as_array()).map(|a| a.iter()
-                .filter_map(|x| x.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
-            refuse_paths(ad4.as_deref(), &r4, &paths)?;
-            let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
-            let cp = w.checkpoint(&paths, seq)?;
-            json_out(&cp)
-        });
+        reg.register(
+            mk(
+                "checkpoint_files",
+                "Snapshot pre-images for paths, anchored to a ledger seq.",
+                serde_json::json!({"paths":{"type":"array"},"ledger_seq":{"type":"integer"}}),
+                vec!["paths"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d4).clone();
+                let w = writer(sd, &r4)?;
+                let paths: Vec<PathBuf> = v
+                    .get("paths")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(PathBuf::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                refuse_paths(ad4.as_deref(), &r4, &paths)?;
+                let seq = v.get("ledger_seq").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let cp = w.checkpoint(&paths, seq)?;
+                json_out(&cp)
+            },
+        );
         let d5 = dir.clone();
         let r5 = root.clone();
         reg.register(
             mk(
                 "list_checkpoints",
                 "List checkpoints with ledger anchors.",
-                serde_json::json!({"state_dir":{"type":"string"}}),
+                serde_json::json!({}),
                 vec![],
             ),
             Capability::FilesystemRead,
             move |args| {
-                let v = parse_args(args)?;
-                let sd = state_dir_from(&v).unwrap_or_else(|_| (*d5).clone());
+                parse_args(args)?;
+                let sd = (*d5).clone();
                 let w = writer(sd, &r5)?;
                 let list = w.list_checkpoints()?;
                 json_out(&list)
@@ -6812,46 +7065,46 @@ pub mod safewrite_tools {
         let d6 = dir.clone();
         let r6 = root.clone();
         reg.register(
-        mk(
-            "rollback_checkpoint",
-            "Restore a checkpoint by id (atomic per file).",
-            serde_json::json!({"checkpoint_id":{"type":"string"},"state_dir":{"type":"string"}}),
-            vec!["checkpoint_id"],
-        ),
-        Capability::FilesystemWrite,
-        move |args| {
-            let v = parse_args(args)?;
-            let sd = state_dir_from(&v).unwrap_or_else(|_| (*d6).clone());
-            let w = writer(sd, &r6)?;
-            let id = jstr(&v, "checkpoint_id").ok_or_else(|| {
-                crate::tools::tool_err(
-                    "TOOL_BAD_ARGS",
-                    Layer::Execution,
-                    false,
-                    "missing 'checkpoint_id'".into(),
-                    "check tool arguments",
+            mk(
+                "rollback_checkpoint",
+                "Restore a checkpoint by id (atomic per file).",
+                serde_json::json!({"checkpoint_id":{"type":"string"}}),
+                vec!["checkpoint_id"],
+            ),
+            Capability::FilesystemWrite,
+            move |args| {
+                let v = parse_args(args)?;
+                let sd = (*d6).clone();
+                let w = writer(sd, &r6)?;
+                let id = jstr(&v, "checkpoint_id").ok_or_else(|| {
+                    crate::tools::tool_err(
+                        "TOOL_BAD_ARGS",
+                        Layer::Execution,
+                        false,
+                        "missing 'checkpoint_id'".into(),
+                        "check tool arguments",
+                    )
+                })?;
+                let restored = w.restore_checkpoint(&id)?;
+                Ok(serde_json::to_string_pretty(
+                    &serde_json::json!({"checkpoint": id, "restored": restored}),
                 )
-            })?;
-            let restored = w.restore_checkpoint(&id)?;
-            Ok(serde_json::to_string_pretty(
-                &serde_json::json!({"checkpoint": id, "restored": restored}),
-            )
-            .unwrap())
-        },
-    );
+                .unwrap())
+            },
+        );
         let d7 = dir;
         let r7 = root;
         reg.register(
             mk(
                 "rollback_seq",
                 "Restore the latest checkpoint at or before a ledger seq.",
-                serde_json::json!({"ledger_seq":{"type":"integer"},"state_dir":{"type":"string"}}),
+                serde_json::json!({"ledger_seq":{"type":"integer"}}),
                 vec!["ledger_seq"],
             ),
             Capability::FilesystemWrite,
             move |args| {
                 let v = parse_args(args)?;
-                let sd = state_dir_from(&v).unwrap_or_else(|_| (*d7).clone());
+                let sd = (*d7).clone();
                 let w = writer(sd, &r7)?;
                 let seq = v
                     .get("ledger_seq")
@@ -7360,13 +7613,17 @@ pub mod skill_tools {
                             .map_err(|e| bad("SKILL_WRITE_IO", format!("commit: {e}")))?;
                         match pantheon_exec::skills_scan::gate_imported_skill(&root, &name) {
                             Ok(pantheon_exec::skills_scan::GateOutcome::Blocked(reason)) => {
+                                let _ = std::fs::write(&skill_md, &current);
                                 return Err(bad(
                                     "SKILL_SCAN_BLOCKED",
                                     format!("patched skill '{name}' blocked by scan gate: {reason}"),
                                 ));
                             }
                             Ok(_) => {}
-                            Err(e) => return Err(bad("SKILL_SCAN", e.to_string())),
+                            Err(e) => {
+                                let _ = std::fs::write(&skill_md, &current);
+                                return Err(bad("SKILL_SCAN", e.to_string()));
+                            }
                         }
                         Ok(format!("Patched skill '{name}'."))
                     }
@@ -7392,14 +7649,53 @@ pub mod skill_tools {
                             ));
                         }
                         let dest = skill_dir.join(&rel);
+                        let mut probe = skill_dir.clone();
+                        for comp in rel.split(['/', '\\']) {
+                            probe.push(comp);
+                            if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+                                if meta.file_type().is_symlink() {
+                                    return Err(bad(
+                                        "SKILL_BAD_PATH",
+                                        format!("path {rel:?} crosses a symlink"),
+                                    ));
+                                }
+                            }
+                        }
                         if let Some(parent) = dest.parent() {
                             std::fs::create_dir_all(parent).map_err(|e| {
                                 bad("SKILL_WRITE_IO", format!("create {}: {e}", parent.display()))
                             })?;
                         }
                         let content = field("content").unwrap_or_default();
-                        std::fs::write(&dest, content)
+                        if dest == skill_md {
+                            parse_skill(&content, &dest)
+                                .map_err(|e| bad("SKILL_PATCH_INVALID", e.to_string()))?;
+                        }
+                        let previous = std::fs::read(&dest).ok();
+                        std::fs::write(&dest, &content)
                             .map_err(|e| bad("SKILL_WRITE_IO", format!("write {}: {e}", dest.display())))?;
+                        let restore = || match &previous {
+                            Some(bytes) => {
+                                let _ = std::fs::write(&dest, bytes);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(&dest);
+                            }
+                        };
+                        match pantheon_exec::skills_scan::gate_imported_skill(&root, &name) {
+                            Ok(pantheon_exec::skills_scan::GateOutcome::Blocked(reason)) => {
+                                restore();
+                                return Err(bad(
+                                    "SKILL_SCAN_BLOCKED",
+                                    format!("skill '{name}' blocked by scan gate: {reason}"),
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                restore();
+                                return Err(bad("SKILL_SCAN", e.to_string()));
+                            }
+                        }
                         Ok(format!("Wrote {}.", dest.display()))
                     }
                     "delete" => {
@@ -8002,7 +8298,7 @@ pub mod vault_tools {
                 "check vault path, permissions, or arguments",
             ));
         }
-        for comp in rel.split('/') {
+        for comp in rel.split(['/', '\\']) {
             if comp.is_empty() || comp == "." {
                 continue;
             }
@@ -8031,7 +8327,7 @@ pub mod vault_tools {
         // Walk down to the deepest component that exists on disk.
         let mut probe = root.clone();
         let mut tail: Option<std::ffi::OsString> = None;
-        for comp in rel.split('/') {
+        for comp in rel.split(['/', '\\']) {
             if comp.is_empty() || comp == "." {
                 continue;
             }
@@ -8052,7 +8348,7 @@ pub mod vault_tools {
                     // First missing component: everything after it is new, and
                     // cannot contain a symlink.
                     let mut rest = std::ffi::OsString::from(comp);
-                    for later in rel.split('/').skip_while(|c| *c != comp).skip(1) {
+                    for later in rel.split(['/', '\\']).skip_while(|c| *c != comp).skip(1) {
                         rest.push("/");
                         rest.push(later);
                     }
@@ -8176,9 +8472,30 @@ pub mod vault_tools {
             move |raw_args| {
                 let args: VaultArchiveArgs = parse_vault_args(raw_args)?;
                 let category_clean = args.category.trim().trim_matches('/');
-                let mut filename = args.title.trim().replace('/', "-");
+                let mut filename: String = args
+                    .title
+                    .trim()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                filename = filename.trim_matches('.').replace("..", ".");
                 if !filename.ends_with(".md") {
                     filename.push_str(".md");
+                }
+                if filename == ".md" || filename == "." {
+                    return Err(crate::tools::tool_err(
+                        "VAULT_BAD_TITLE",
+                        Layer::Execution,
+                        false,
+                        "title must contain at least one filename character".into(),
+                        "check vault path, permissions, or arguments",
+                    ));
                 }
 
                 let target_dir = resolve_safe_vault_path(&root, category_clean)?;
@@ -8187,11 +8504,28 @@ pub mod vault_tools {
                 }
 
                 let target_file = target_dir.join(&filename);
+                if let Ok(meta) = fs::symlink_metadata(&target_file) {
+                    if meta.file_type().is_symlink() {
+                        return Err(crate::tools::tool_err(
+                            "VAULT_SYMLINK",
+                            Layer::Execution,
+                            false,
+                            format!("refusing to write through symlink {}", target_file.display()),
+                            "check vault path, permissions, or arguments",
+                        ));
+                    }
+                }
                 let now_utc = chrono_now();
+                let title_yaml = args
+                    .title
+                    .trim()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace(['\n', '\r'], " ");
 
                 let mut body = String::new();
                 body.push_str("---\n");
-                body.push_str(&format!("title: \"{}\"\n", args.title.trim()));
+                body.push_str(&format!("title: \"{}\"\n", title_yaml));
                 body.push_str(&format!("date: {}\n", now_utc));
                 body.push_str(&format!("category: {}\n", category_clean));
                 if !args.tags.is_empty() {
@@ -8447,9 +8781,15 @@ pub mod vault_tools {
                     let content_lower = content.to_lowercase();
                     if terms.iter().all(|t| content_lower.contains(t)) {
                         let first_pos = content_lower.find(terms[0]).unwrap_or(0);
-                        let start = first_pos.saturating_sub(60);
-                        let end = (first_pos + 100).min(content.len());
-                        let snippet = content[start..end].replace('\n', " ").trim().to_string();
+                        let first_char = content_lower[..first_pos].chars().count();
+                        let start_char = first_char.saturating_sub(60);
+                        let snippet: String = content
+                            .chars()
+                            .skip(start_char)
+                            .take(160)
+                            .collect::<String>()
+                            .replace('\n', " ");
+                        let snippet = snippet.trim().to_string();
                         let rel = p
                             .strip_prefix(root)
                             .unwrap_or(&p)
@@ -8627,13 +8967,27 @@ pub mod worktree_tools {
         )
     }
 
-    fn manager(v: &serde_json::Value, state_dir: &Arc<PathBuf>) -> Result<WorktreeManager, String> {
-        let repo = v
-            .get("repo_dir")
-            .and_then(|x| x.as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        WorktreeManager::new(&repo, state_dir.as_ref()).map_err(|e| e.to_string())
+    fn manager(
+        v: &serde_json::Value,
+        state_dir: &Arc<PathBuf>,
+        wroot: &Arc<Option<PathBuf>>,
+    ) -> Result<WorktreeManager, PantheonError> {
+        let repo = match v.get("repo_dir").and_then(|x| x.as_str()) {
+            Some(d) => match wroot.as_ref() {
+                Some(root) => pantheon_exec::confine::confine(std::path::Path::new(d), root)
+                    .map_err(|e| err("WORKTREE_BAD_PATH", e.to_string()))?,
+                None => PathBuf::from(d),
+            },
+            None => wroot
+                .as_ref()
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+        };
+        match wroot.as_ref() {
+            Some(root) => WorktreeManager::new_confined(&repo, state_dir.as_ref(), root),
+            None => WorktreeManager::new(&repo, state_dir.as_ref()),
+        }
+        .map_err(|e| err("WORKTREE_NO_REPO", e.to_string()))
     }
 
     fn schema(
@@ -8656,9 +9010,21 @@ pub mod worktree_tools {
     /// Register the worktree toolset. `state_dir` is the Pantheon data dir;
     /// managed worktrees land under `<state_dir>/worktrees/<repo>-<hash>/`.
     pub fn register_worktrees(reg: &mut ToolRegistry, state_dir: PathBuf) {
+        register_worktrees_with_root(reg, state_dir, None);
+    }
+
+    /// Register with a workspace root the model-supplied `repo_dir` and
+    /// explicit `path` are confined to.
+    pub fn register_worktrees_with_root(
+        reg: &mut ToolRegistry,
+        state_dir: PathBuf,
+        workspace_root: Option<PathBuf>,
+    ) {
         let sd = Arc::new(state_dir);
+        let ws: Arc<Option<PathBuf>> = Arc::new(workspace_root);
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "worktree.list",
@@ -8671,7 +9037,7 @@ pub mod worktree_tools {
         Capability::GitRead,
         move |args| {
             let v = parse_args(args)?;
-            let m = manager(&v, &s).map_err(|e| err("WORKTREE_NO_REPO", e))?;
+            let m = manager(&v, &s, &w)?;
             let list = m.list().map_err(|e| err("WORKTREE_LIST", e.to_string()))?;
             serde_json::to_string_pretty(&list)
                 .map_err(|e| err("WORKTREE_JSON", e.to_string()))
@@ -8679,6 +9045,7 @@ pub mod worktree_tools {
     );
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "worktree.create",
@@ -8694,13 +9061,20 @@ pub mod worktree_tools {
         Capability::GitWrite,
         move |args| {
             let v = parse_args(args)?;
-            let m = manager(&v, &s).map_err(|e| err("WORKTREE_NO_REPO", e))?;
+            let m = manager(&v, &s, &w)?;
             let name = v
                 .get("name")
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| err("WORKTREE_BAD_ARGS", "missing 'name'".to_string()))?;
             let base = v.get("base").and_then(|x| x.as_str());
-            let path = v.get("path").and_then(|x| x.as_str()).map(PathBuf::from);
+            let path = match v.get("path").and_then(|x| x.as_str()) {
+                Some(d) => Some(match w.as_ref() {
+                    Some(root) => pantheon_exec::confine::confine(std::path::Path::new(d), root)
+                        .map_err(|e| err("WORKTREE_BAD_PATH", e.to_string()))?,
+                    None => PathBuf::from(d),
+                }),
+                None => None,
+            };
             let wt = m
                 .create(name, base, path.as_deref())
                 .map_err(|e| err("WORKTREE_CREATE", e.to_string()))?;
@@ -8710,6 +9084,7 @@ pub mod worktree_tools {
     );
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "worktree.remove",
@@ -8724,7 +9099,7 @@ pub mod worktree_tools {
         Capability::GitWrite,
         move |args| {
             let v = parse_args(args)?;
-            let m = manager(&v, &s).map_err(|e| err("WORKTREE_NO_REPO", e))?;
+            let m = manager(&v, &s, &w)?;
             let name = v
                 .get("name")
                 .and_then(|x| x.as_str())
@@ -8739,6 +9114,7 @@ pub mod worktree_tools {
     );
 
         let s = Arc::clone(&sd);
+        let w = Arc::clone(&ws);
         reg.register(
         schema(
             "worktree.path",
@@ -8752,7 +9128,7 @@ pub mod worktree_tools {
         Capability::GitRead,
         move |args| {
             let v = parse_args(args)?;
-            let m = manager(&v, &s).map_err(|e| err("WORKTREE_NO_REPO", e))?;
+            let m = manager(&v, &s, &w)?;
             let name = v
                 .get("name")
                 .and_then(|x| x.as_str())

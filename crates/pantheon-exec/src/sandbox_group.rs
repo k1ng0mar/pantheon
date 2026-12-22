@@ -64,10 +64,10 @@ pub mod confine {
             "~/.bash_profile".into(),
             "~/.profile".into(),
             "~/.gitconfig".into(),
-            ".git/hooks/**".into(),
-            "**/.git/hooks/**".into(),
-            ".git/config".into(),
-            "**/.git/config".into(),
+            ".git".into(),
+            ".git/**".into(),
+            "**/.git".into(),
+            "**/.git/**".into(),
             ".cargo/config.toml".into(),
             "**/.cargo/config.toml".into(),
             ".envrc".into(),
@@ -3297,8 +3297,31 @@ pub mod danger {
                 "find" => seg.contains("-delete"),
                 "xargs" => rest.iter().any(|w| cmd_name(w) == "rm"),
                 "git" => {
-                    rest.first().is_some_and(|w| w == "clean")
-                        && rest.iter().any(|w| {
+                    // Skip git global options (and their values) before the
+                    // subcommand: `git -C repo clean -fdx` is still a mass delete.
+                    let mut i = 0;
+                    while i < rest.len() {
+                        let w = rest[i].as_str();
+                        if matches!(
+                            w,
+                            "-C" | "-c"
+                                | "--git-dir"
+                                | "--work-tree"
+                                | "--namespace"
+                                | "--config-env"
+                                | "--exec-path"
+                        ) {
+                            i += 2;
+                            continue;
+                        }
+                        if w.starts_with('-') {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    rest.get(i).is_some_and(|w| w == "clean")
+                        && rest[i + 1..].iter().any(|w| {
                             w == "--force"
                                 || (w.starts_with('-') && !w.starts_with("--") && w.contains('f'))
                         })
@@ -3984,6 +4007,19 @@ pub mod supervisor {
             timeout: Duration,
             env_allowlist: &[String],
         ) -> Result<Self, PantheonError> {
+            Self::spawn_verified_with_secrets(plugin, data_dir, timeout, env_allowlist, None)
+        }
+
+        /// Like [`Self::spawn_verified`], but resolves manifest-declared
+        /// env vars through the secrets broker when present (falling back to
+        /// the raw process environment for allowlisted names).
+        pub fn spawn_verified_with_secrets(
+            plugin: &DiscoveredPlugin,
+            data_dir: &Path,
+            timeout: Duration,
+            env_allowlist: &[String],
+            secrets: Option<&pantheon_secrets::SecretsBroker>,
+        ) -> Result<Self, PantheonError> {
             // Full verification at T0. Returns the canonical runner path.
             let canon_runner = crate::plugins::verify_plugin(plugin)?;
             // Re-resolve + re-check containment immediately before exec.
@@ -4035,6 +4071,7 @@ pub mod supervisor {
                 data_dir,
                 timeout,
                 env_allowlist,
+                secrets,
             )
         }
 
@@ -4099,6 +4136,7 @@ pub mod supervisor {
             data_dir: &Path,
             timeout: Duration,
             env_allowlist: &[String],
+            secrets: Option<&pantheon_secrets::SecretsBroker>,
         ) -> Result<Self, PantheonError> {
             let staged = Self::stage_runner_bytes(runner_bytes, data_dir)?;
             let work_dir = Self::plugin_work_dir(data_dir, &manifest.name)?;
@@ -4127,7 +4165,14 @@ pub mod supervisor {
             // configure_command does env_clear; sandbox scrub already cleared,
             // but keep the explicit allowlist here so fallback direct spawn
             // (no sandbox scrub) is still filtered.
-            Self::configure_command(&mut cmd, manifest, &work_dir, env_allowlist);
+            Self::configure_command(
+                &mut cmd,
+                manifest,
+                &work_dir,
+                data_dir,
+                env_allowlist,
+                secrets,
+            );
             let mut child = cmd
                 .spawn()
                 .map_err(|e| merr("PLUGIN_SPAWN", format!("spawn {}: {e}", staged.display())))?;
@@ -4286,8 +4331,10 @@ pub mod supervisor {
         fn configure_command(
             cmd: &mut Command,
             manifest: &PluginManifest,
+            work_dir: &Path,
             data_dir: &Path,
             env_allowlist: &[String],
+            secrets: Option<&pantheon_secrets::SecretsBroker>,
         ) {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -4298,17 +4345,30 @@ pub mod supervisor {
                 cmd.env("PATH", p);
             }
             // Plus only what the manifest declares AND the operator allowlists.
+            // A broker-stored value wins over the raw process environment so
+            // secrets saved through the vault reach the plugin too.
             for decl in &manifest.env_vars {
                 if !pantheon_secrets::env::env_var_allowed(env_allowlist, &decl.name) {
                     continue;
                 }
-                if let Ok(v) = std::env::var(&decl.name) {
+                let value = secrets
+                    .and_then(|b| b.inject(&decl.name).ok().flatten())
+                    .map(|v| v.expose().to_string())
+                    .or_else(|| std::env::var(&decl.name).ok());
+                if let Some(v) = value {
                     cmd.env(&decl.name, v);
                 }
             }
             // Pantheon-provided vars MUST come after env_clear() - the clear
-            // wipes everything set before it.
+            // wipes everything set before it. PANTHEON_PLUGIN_WORK is the
+            // plugin's own writable work dir; PANTHEON_DATA_DIR keeps its
+            // historical meaning (the data dir) for plugins that store
+            // state there (e.g. self-improving-agent's .learnings).
             cmd.env("PANTHEON_PLUGIN_NAME", &manifest.name)
+                .env(
+                    "PANTHEON_PLUGIN_WORK",
+                    work_dir.to_string_lossy().to_string(),
+                )
                 .env("PANTHEON_DATA_DIR", data_dir.to_string_lossy().to_string());
         }
 
@@ -4336,21 +4396,21 @@ pub mod supervisor {
             };
             let line = serde_json::to_string(&req)
                 .map_err(|e| merr("PLUGIN_ENCODE", format!("encode request: {e}")))?;
-            let stdin = self
+            // Write the request on a helper thread: a wedged plugin that stops
+            // reading stdin fills the pipe buffer and would otherwise block the
+            // caller forever before the response deadline even starts.
+            let mut stdin = self
                 .stdin
-                .as_mut()
+                .take()
                 .ok_or_else(|| merr("PLUGIN_DEAD", "plugin stdin is gone".into()))?;
-            stdin
-                .write_all(line.as_bytes())
-                .and_then(|_| stdin.write_all(b"\n"))
-                .and_then(|_| stdin.flush())
-                .map_err(|e| {
-                    self.alive = false;
-                    merr(
-                        "PLUGIN_WRITE",
-                        format!("write to plugin '{}': {e}", self.name),
-                    )
-                })?;
+            let (wtx, wrx) = mpsc::channel::<(Option<ChildStdin>, std::io::Result<()>)>();
+            std::thread::spawn(move || {
+                let res = stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|_| stdin.write_all(b"\n"))
+                    .and_then(|_| stdin.flush());
+                let _ = wtx.send((Some(stdin), res));
+            });
 
             // Read one response line on a helper thread; the main thread waits
             // with a deadline. A wedged plugin can never wedge the loop.
@@ -4423,8 +4483,26 @@ pub mod supervisor {
                     }
                 }
             };
-            // Normal path: restore the reader for the next call.
+            // Normal path: restore the reader for the next call, and collect
+            // the stdin handle back from the writer thread.
             self.stdout = Some(reader_back);
+            match wrx.recv_timeout(Duration::from_secs(5)) {
+                Ok((stdin_back, Ok(()))) => self.stdin = stdin_back,
+                Ok((_, Err(e))) => {
+                    self.alive = false;
+                    return Err(merr(
+                        "PLUGIN_WRITE",
+                        format!("write to plugin '{}': {e}", self.name),
+                    ));
+                }
+                Err(_) => {
+                    self.alive = false;
+                    return Err(merr(
+                        "PLUGIN_WRITE",
+                        format!("plugin '{}' did not accept the request", self.name),
+                    ));
+                }
+            }
             let line = match line_opt {
                 Some(l) if !l.is_empty() => l,
                 _ => {

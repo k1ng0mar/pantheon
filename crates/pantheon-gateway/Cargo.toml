@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+rand = { workspace = true }
 fs2.workspace = true
 ureq = { workspace = true, features = ["json"] }
 pantheon-api = { path = "../pantheon-api" }

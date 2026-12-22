@@ -1451,6 +1451,8 @@ pub mod service {
     /// Render the systemd user unit. Pure: the file content is a pure function
     /// of the binary and data dir, which is what makes install idempotent.
     pub fn render_systemd_unit(exe: &Path, data_dir: &Path) -> String {
+        let exe_q = systemd_quote(&exe.display().to_string());
+        let env_q = systemd_quote(&format!("PANTHEON_DATA_DIR={}", data_dir.display()));
         format!(
             "[Unit]\n\
          Description=Pantheon gateway (chat surfaces + scheduled tasks)\n\
@@ -1459,8 +1461,8 @@ pub mod service {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={exe} gateway run\n\
-         Environment=PANTHEON_DATA_DIR={data_dir}\n\
+         ExecStart={exe_q} gateway run\n\
+         Environment={env_q}\n\
          Restart=always\n\
          RestartSec=5\n\
          # The gateway executes whatever a message asks for on this host.\n\
@@ -1469,9 +1471,57 @@ pub mod service {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-            exe = exe.display(),
-            data_dir = data_dir.display(),
         )
+    }
+
+    /// Quote one systemd unit value only when it needs quoting: plain paths
+    /// and `KEY=value` assignments stay readable, while whitespace, quotes,
+    /// backslashes, `%` specifiers and `$` expansions are double-quoted and
+    /// escaped.
+    fn systemd_quote(s: &str) -> String {
+        if !s.is_empty()
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | '=')
+            })
+        {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '%' => out.push_str("%%"),
+                '$' => out.push_str("$$"),
+                _ => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// Quote one word for a cron line (cron runs it through /bin/sh).
+    fn cron_quote(s: &str) -> String {
+        if !s.is_empty()
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@')
+            })
+        {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for c in s.chars() {
+            if c == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(c);
+            }
+        }
+        out.push('\'');
+        out
     }
 
     /// Render the macOS LaunchAgent plist. Pure.
@@ -1491,8 +1541,8 @@ pub mod service {
          \x20 <key>KeepAlive</key><true/>\n\
          </dict>\n\
          </plist>\n",
-            exe = exe.display(),
-            data_dir = data_dir.display(),
+            exe = xml_escape(&exe.display().to_string()),
+            data_dir = xml_escape(&data_dir.display().to_string()),
         )
     }
 
@@ -1515,7 +1565,7 @@ pub mod service {
     /// Logon trigger, least-privilege principal, no admin required. Pure.
     pub fn render_task_xml(exe: &Path, data_dir: &Path) -> String {
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
          \x20 <RegistrationInfo>\n\
          \x20\x20 <Description>Pantheon gateway (chat surfaces + scheduled tasks)</Description>\n\
@@ -1555,7 +1605,10 @@ pub mod service {
     /// The cron line we own: `@reboot` starts the gateway (scheduler included)
     /// when the machine boots. The marker makes the merge idempotent.
     pub fn cron_line(exe: &Path) -> String {
-        format!("@reboot {} gateway run {CRON_MARKER}", exe.display())
+        format!(
+            "@reboot {} gateway run {CRON_MARKER}",
+            cron_quote(&exe.display().to_string())
+        )
     }
 
     /// Merge our cron line into an existing crontab. Idempotent: any previous
@@ -1575,7 +1628,10 @@ pub mod service {
     /// Manual fallback line shown when no service manager exists: a plain cron
     /// entry that fires due jobs every five minutes.
     pub fn manual_cron_line(exe: &Path) -> String {
-        format!("*/5 * * * * {} schedule tick {CRON_MARKER}", exe.display())
+        format!(
+            "*/5 * * * * {} schedule tick {CRON_MARKER}",
+            cron_quote(&exe.display().to_string())
+        )
     }
 
     /// Retry a spawn that failed with ETXTBSY ("Text file busy"). The
@@ -1752,8 +1808,31 @@ pub mod service {
         exe: &Path,
     ) -> Result<bool, String> {
         let xml = render_task_xml(exe, data_dir);
-        let tmp = std::env::temp_dir().join("pantheon-gateway-task.xml");
-        std::fs::write(&tmp, xml).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        // Unique, private, O_EXCL temp file: a fixed /tmp name can be
+        // pre-planted as a symlink.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "pantheon-gateway-task-{}-{stamp}.xml",
+            std::process::id()
+        ));
+        {
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            f.write_all(xml.as_bytes())
+                .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        }
         // /F overwrites an existing task, so re-running converges.
         let result = run_cmd(
             env,

@@ -1724,12 +1724,26 @@ pub mod http {
         if endpoint.contains("://") || endpoint.starts_with("//") {
             return (origin(endpoint)? == base_origin).then(|| endpoint.to_string());
         }
+        if endpoint.is_empty() {
+            return None;
+        }
         if let Some(path) = endpoint.strip_prefix('/') {
-            Some(format!("{base_origin}/{path}"))
-        } else if endpoint.is_empty() {
-            None
+            // Root-relative per RFC 3986: replaces the base path entirely.
+            return Some(format!("{base_origin}/{path}"));
+        }
+        // Path-relative: resolve against the base URL's directory, not its
+        // origin, so a server mounted at /api/mcp stays under /api/.
+        let rest = base.split_once("://")?.1;
+        let path_and_more = &rest[rest.find('/').unwrap_or(rest.len())..];
+        let base_path = path_and_more.split(['?', '#']).next().unwrap_or("");
+        let dir = match base_path.rfind('/') {
+            Some(i) => &base_path[..=i],
+            None => "/",
+        };
+        if dir.ends_with('/') {
+            Some(format!("{base_origin}{dir}{endpoint}"))
         } else {
-            Some(format!("{base_origin}/{endpoint}"))
+            Some(format!("{base_origin}{dir}/{endpoint}"))
         }
     }
 
@@ -1754,13 +1768,118 @@ pub mod http {
             .new_agent()
     }
 
+    /// Strip userinfo and query/fragment from any http(s) URL in a transport
+    /// error before it reaches logs or tool output. Path segments that are not
+    /// well-known endpoint words are redacted too: MCP URLs commonly carry a
+    /// token in the path (e.g. `https://host/sse/<token>`).
+    pub(crate) fn scrub_urls(text: &str) -> String {
+        fn safe_segment(seg: &str) -> bool {
+            let lower = seg.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "sse"
+                    | "mcp"
+                    | "message"
+                    | "messages"
+                    | "api"
+                    | "v1"
+                    | "v2"
+                    | "v3"
+                    | "rpc"
+                    | "json"
+                    | "jsonrpc"
+                    | "stream"
+                    | "streamable"
+                    | "http"
+                    | "https"
+                    | "events"
+                    | "event"
+                    | "connect"
+                    | "endpoint"
+                    | "server"
+                    | "servers"
+                    | "tools"
+                    | "call"
+                    | "oauth"
+                    | "auth"
+                    | "authorize"
+                    | "token"
+                    | "callback"
+                    | "register"
+                    | "well-known"
+                    | ".well-known"
+                    | "openid-configuration"
+                    | "oauth-protected-resource"
+                    | "oauth-authorization-server"
+                    | "health"
+                    | "status"
+                    | "ping"
+                    | "info"
+                    | "ws"
+                    | "wss"
+            ) {
+                return true;
+            }
+            let Some(ver) = lower.strip_prefix('v') else {
+                return false;
+            };
+            let mut parts = ver.split('.');
+            let Some(first) = parts.next() else {
+                return false;
+            };
+            !first.is_empty()
+                && first.chars().all(|c| c.is_ascii_digit())
+                && parts.all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        }
+
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(pos) = rest.find("://") {
+            out.push_str(&rest[..pos + 3]);
+            let after = &rest[pos + 3..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
+                .unwrap_or(after.len());
+            let raw = &after[..end];
+            let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+            let raw = raw.trim_end_matches(['.', ':']);
+            let (authority, path) = match raw.find('/') {
+                Some(i) => (&raw[..i], &raw[i..]),
+                None => (raw, ""),
+            };
+            let authority = match authority.rsplit_once('@') {
+                Some((_, host)) => host,
+                None => authority,
+            };
+            out.push_str(authority);
+            if !path.is_empty() {
+                for (i, seg) in path.split('/').enumerate() {
+                    if i > 0 {
+                        out.push('/');
+                    }
+                    if i == 0 {
+                        continue;
+                    }
+                    if seg.is_empty() || safe_segment(seg) {
+                        out.push_str(seg);
+                    } else {
+                        out.push_str("<redacted>");
+                    }
+                }
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn ureq_err(e: ureq::Error, method: &str) -> McpError {
         if is_timeout_error(&e) {
             McpError::Timeout {
                 method: method.to_string(),
             }
         } else {
-            McpError::Io(format!("http: {e}"))
+            McpError::Io(format!("http: {}", scrub_urls(&e.to_string())))
         }
     }
 
@@ -1795,7 +1914,7 @@ pub mod http {
                 method: method.to_string(),
             }
         } else {
-            McpError::Framing(format!("bad json response: {e}"))
+            McpError::Framing(format!("bad json response: {}", scrub_urls(&e.to_string())))
         }
     }
 
@@ -1890,11 +2009,11 @@ pub mod http {
                 HttpTransport::Streamable => (url.to_string(), None),
                 HttpTransport::Sse => {
                     let stream_agent = http_agent(SSE_STREAM_TIMEOUT);
-                    let resp = stream_agent
-                        .get(url)
-                        .header("Accept", "text/event-stream")
-                        .call()
-                        .map_err(|e| ureq_err(e, "sse connect"))?;
+                    let mut req = stream_agent.get(url).header("Accept", "text/event-stream");
+                    for (k, v) in headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    let resp = req.call().map_err(|e| ureq_err(e, "sse connect"))?;
                     if resp.status().as_u16() >= 400 {
                         return Err(status_err(&resp));
                     }
@@ -1945,7 +2064,10 @@ pub mod http {
                                 return Err(McpError::Closed);
                             }
                             Ok(StreamMsg::Error(e)) => {
-                                return Err(McpError::Framing(format!("sse stream: {e}")));
+                                return Err(McpError::Framing(format!(
+                                    "sse stream: {}",
+                                    scrub_urls(&e)
+                                )));
                             }
                             Err(RecvTimeoutError::Timeout) => {
                                 return Err(McpError::Timeout {
@@ -1956,10 +2078,10 @@ pub mod http {
                         }
                     };
                     let post_url = resolve_endpoint(url, &endpoint).ok_or_else(|| {
-                        McpError::Framing(format!(
+                        McpError::Framing(scrub_urls(&format!(
                             "sse endpoint {endpoint:?} is not same-origin with {url:?}; \
                              refusing to send auth headers there"
-                        ))
+                        )))
                     })?;
                     (post_url, Some(rx))
                 }
@@ -2202,7 +2324,7 @@ pub mod http {
                     }
                     Ok(StreamMsg::Error(e)) => {
                         self.dead = true;
-                        return Err(McpError::Framing(format!("sse stream: {e}")));
+                        return Err(McpError::Framing(format!("sse stream: {}", scrub_urls(&e))));
                     }
                     Ok(StreamMsg::Endpoint(_)) => continue,
                     Ok(StreamMsg::Message(v)) => match classify(&v) {
@@ -2474,7 +2596,7 @@ pub mod http {
                 method: method.to_string(),
             }
         } else {
-            McpError::Framing(format!("sse stream: {e}"))
+            McpError::Framing(format!("sse stream: {}", scrub_urls(e)))
         }
     }
 
@@ -2504,6 +2626,38 @@ pub mod http {
             ] {
                 assert_eq!(resolve_endpoint(base, evil), None, "{evil}");
             }
+        }
+
+        #[test]
+        fn scrub_urls_redacts_userinfo_query_and_token_paths() {
+            assert_eq!(
+                scrub_urls("https://user:pass@mcp.example.com/sse/secret-token-123?x=1"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/sse/abc123"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/sse/550e8400-e29b-41d4-a716-446655440000"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/sse/@token"),
+                "https://mcp.example.com/sse/<redacted>"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/mcp"),
+                "https://mcp.example.com/mcp"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/api/v1/mcp"),
+                "https://mcp.example.com/api/v1/mcp"
+            );
+            assert_eq!(
+                scrub_urls("https://mcp.example.com/.well-known/oauth-protected-resource"),
+                "https://mcp.example.com/.well-known/oauth-protected-resource"
+            );
         }
 
         #[test]
@@ -2843,6 +2997,20 @@ pub mod manager {
             && spec.client_id == canonical.client_id
             && spec.writable == canonical.writable
             && spec.network == canonical.network
+    }
+
+    /// Whether an operator approval record exists for this exact spec
+    /// content hash (including the legacy network-off hash for stdio
+    /// servers). A name match alone is not consent: a changed command/URL
+    /// reusing an approved name must be re-approved.
+    pub fn binding_is_approved(spec: &McpServerSpec, store: &ApprovalStore) -> bool {
+        approval_hashes(spec)
+            .map(|hashes| {
+                hashes
+                    .iter()
+                    .any(|h| store.is_approved_for_hash(&spec.name, h))
+            })
+            .unwrap_or(false)
     }
 
     /// The name-collision attack shape: `name` borrows a bundled recipe
@@ -5002,6 +5170,15 @@ pub mod manager {
                     "goto_address",
                     Some(crate::rea_audit::REA_PINNED_VERSION),
                 ),
+                Capability::BinaryTrace
+            );
+            assert_eq!(
+                resolve_tool_capability_for_version(
+                    &empty(),
+                    "rea",
+                    "list_unknowns",
+                    Some(crate::rea_audit::REA_PINNED_VERSION),
+                ),
                 Capability::FilesystemRead
             );
             assert_eq!(
@@ -5266,6 +5443,7 @@ pub mod oauth {
     //! the failure mode explicit: an unauthenticated server reports
     //! [`McpError::Unauthorized`] with the login command to run.
 
+    use super::http::scrub_urls;
     use crate::manager::{McpAuth, McpServerSpec};
     use crate::McpError;
     use pantheon_secrets::oauth::pkce_pair;
@@ -5479,10 +5657,10 @@ pub mod oauth {
         };
         let (new_access, new_refresh) = refresh_token(&meta, &refresh, client_secret.as_deref())
             .map_err(|e| {
-                McpError::Unauthorized(format!(
+                McpError::Unauthorized(scrub_urls(&format!(
                     "mcp server '{}' OAuth refresh failed: {e}; run `pantheon mcp login {}`",
                     spec.name, spec.name
-                ))
+                )))
             })?;
         // Logout/re-login may have landed while the refresh was in
         // flight. Saving now would resurrect a deleted token (or clobber
@@ -5545,9 +5723,9 @@ pub mod oauth {
         .flatten()
         {
             if !valid_oauth_endpoint(endpoint) {
-                return Err(McpError::Unauthorized(format!(
+                return Err(McpError::Unauthorized(scrub_urls(&format!(
                     "authorization server advertised a non-https endpoint {endpoint:?}; refusing"
-                )));
+                ))));
             }
         }
 
@@ -5655,8 +5833,11 @@ pub mod oauth {
     // ---------------------------------------------------------------------------
 
     fn discover_resource(resource_url: &str) -> Result<ResourceMetadata, McpError> {
-        let base = origin(resource_url)
-            .ok_or_else(|| McpError::Unauthorized(format!("invalid MCP url {resource_url:?}")))?;
+        let base = origin(resource_url).ok_or_else(|| {
+            McpError::Unauthorized(
+                "invalid MCP url; expected an https:// (or loopback http://) URL".into(),
+            )
+        })?;
         let path = path_of(resource_url);
         let mut candidates = vec![format!("{base}/.well-known/oauth-protected-resource")];
         if !path.is_empty() && path != "/" {
@@ -5698,7 +5879,10 @@ pub mod oauth {
 
     fn discover_auth_server(issuer: &str) -> Result<AuthServerMetadata, McpError> {
         let base = origin(issuer).ok_or_else(|| {
-            McpError::Unauthorized(format!("invalid authorization server {issuer:?}"))
+            McpError::Unauthorized(
+                "invalid authorization server; expected an https:// (or loopback http://) URL"
+                    .into(),
+            )
         })?;
         let path = path_of(issuer);
         let mut candidates = vec![format!("{base}/.well-known/oauth-authorization-server")];
@@ -5725,9 +5909,9 @@ pub mod oauth {
                 }
             }
         }
-        Err(McpError::Unauthorized(format!(
-        "no OAuth authorization-server metadata at {issuer}; check the server URL or set auth = \"none\" with explicit headers"
-    )))
+        Err(McpError::Unauthorized(scrub_urls(&format!(
+            "no OAuth authorization-server metadata at {issuer}; check the server URL or set auth = \"none\" with explicit headers"
+        ))))
     }
 
     fn resource_from(v: &Value) -> ResourceMetadata {
@@ -5747,10 +5931,10 @@ pub mod oauth {
         redirect_uri: &str,
     ) -> Result<(String, Option<String>), McpError> {
         let endpoint = auth.registration_endpoint.as_deref().ok_or_else(|| {
-        McpError::Unauthorized(format!(
+        McpError::Unauthorized(scrub_urls(&format!(
             "authorization server {} does not support dynamic client registration; set client_id in [mcp.servers.<name>]",
             auth.issuer
-        ))
+        )))
     })?;
         let body = serde_json::json!({
             "client_name": "Pantheon",
@@ -5765,19 +5949,21 @@ pub mod oauth {
             .header("Accept", "application/json")
             .send_json(body)
             .map_err(|e| {
-                McpError::Unauthorized(format!("dynamic client registration failed: {e}"))
+                McpError::Unauthorized(scrub_urls(&format!(
+                    "dynamic client registration failed: {e}"
+                )))
             })?;
         if resp.status().as_u16() >= 400 {
             // Same message the ureq 2 status error displayed.
             let code = resp.status().as_u16();
-            return Err(McpError::Unauthorized(format!(
+            return Err(McpError::Unauthorized(scrub_urls(&format!(
                 "dynamic client registration failed: {endpoint}: status code {code}"
-            )));
+            ))));
         }
         let v: Value = resp
             .into_body()
             .read_json()
-            .map_err(|e| McpError::Protocol(format!("registration response: {e}")))?;
+            .map_err(|e| McpError::Protocol(scrub_urls(&format!("registration response: {e}"))))?;
         let client_id = str_field(&v, "client_id")
             .ok_or_else(|| McpError::Protocol("registration response has no client_id".into()))?;
         Ok((client_id, str_field(&v, "client_secret")))
@@ -5835,27 +6021,28 @@ pub mod oauth {
             .post(endpoint)
             .header("Accept", "application/json")
             .send_form(params.iter().copied())
-            .map_err(|e| McpError::Unauthorized(format!("token request failed: {e}")))?;
+            .map_err(|e| {
+                McpError::Unauthorized(scrub_urls(&format!("token request failed: {e}")))
+            })?;
         if resp.status().as_u16() >= 400 {
             let code = resp.status().as_u16();
             let detail = resp.into_body().read_to_string().unwrap_or_default();
+            let detail = scrub_urls(&detail.chars().take(300).collect::<String>());
             return Err(McpError::Unauthorized(format!(
-                "token endpoint returned {code}: {}",
-                detail.chars().take(300).collect::<String>()
+                "token endpoint returned {code}: {detail}"
             )));
         }
-        let v: Value = resp
-            .into_body()
-            .read_json()
-            .map_err(|e| McpError::Protocol(format!("token response is not JSON: {e}")))?;
+        let v: Value = resp.into_body().read_json().map_err(|e| {
+            McpError::Protocol(scrub_urls(&format!("token response is not JSON: {e}")))
+        })?;
         if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
             let desc = v
                 .get("error_description")
                 .and_then(|d| d.as_str())
                 .unwrap_or("");
-            return Err(McpError::Unauthorized(format!(
+            return Err(McpError::Unauthorized(scrub_urls(&format!(
                 "token endpoint error: {err} {desc}"
-            )));
+            ))));
         }
         let access_token = str_field(&v, "access_token")
             .ok_or_else(|| McpError::Protocol("token response has no access_token".into()))?;
@@ -5950,7 +6137,8 @@ pub mod oauth {
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .unwrap_or("");
-        if !target.starts_with("/callback") {
+        let callback_path = target.split('?').next().unwrap_or("");
+        if callback_path != "/callback" {
             let _ = respond(&stream, 404, "Not found.");
             return Ok(None);
         }
@@ -6017,14 +6205,14 @@ pub mod oauth {
             .get(url)
             .header("Accept", "application/json")
             .call()
-            .map_err(|e| McpError::Io(format!("{url}: {e}")))?;
+            .map_err(|e| McpError::Io(scrub_urls(&format!("{url}: {e}"))))?;
         if resp.status().as_u16() >= 400 {
             return Ok(None);
         }
         let v: Value = resp
             .into_body()
             .read_json()
-            .map_err(|e| McpError::Protocol(format!("{url}: bad JSON: {e}")))?;
+            .map_err(|e| McpError::Protocol(scrub_urls(&format!("{url}: bad JSON: {e}"))))?;
         Ok(Some(v))
     }
 
@@ -6196,18 +6384,21 @@ pub mod oauth {
     }
 
     fn open_browser(url: &str) {
+        // Only open ordinary web URLs, and never through a shell: the URL
+        // comes from a server's auth metadata.
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.chars().any(|c| c.is_control())
+        {
+            return;
+        }
         #[cfg(target_os = "macos")]
-        let prog = "open";
+        let result = std::process::Command::new("open").arg(url).spawn();
         #[cfg(target_os = "windows")]
-        let prog = "cmd";
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let prog = "xdg-open";
-        #[cfg(target_os = "windows")]
-        let result = std::process::Command::new(prog)
-            .args(["/c", "start", "", url])
+        let result = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn();
-        #[cfg(not(target_os = "windows"))]
-        let result = std::process::Command::new(prog).arg(url).spawn();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let result = std::process::Command::new("xdg-open").arg(url).spawn();
         let _ = result;
     }
 
@@ -6315,6 +6506,57 @@ pub mod oauth {
             let store_b = TokenStore::new(&broker, "a_b");
             assert_ne!(store_a.prefix, store_b.prefix);
         }
+
+        fn serve_once(response: String) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+                let _ = stream.flush();
+            });
+            (format!("http://{addr}/sse/secret-token"), handle)
+        }
+
+        #[test]
+        fn oauth_discovery_errors_scrub_path_tokens() {
+            let body = "bad";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, handle) = serve_once(response);
+            let err = get_json_opt(&url).expect_err("bad JSON must error");
+            let text = err.to_string();
+            assert!(!text.contains("secret-token"), "path token leaked: {text}");
+            assert!(text.contains("<redacted>"), "expected redaction: {text}");
+            handle.join().expect("server thread");
+
+            let err = discover_resource("not-a-url/secret-token").unwrap_err();
+            assert!(!err.to_string().contains("secret-token"));
+            let err = discover_auth_server("not-a-url/secret-token").unwrap_err();
+            assert!(!err.to_string().contains("secret-token"));
+        }
+
+        #[test]
+        fn oauth_token_errors_scrub_path_tokens() {
+            let body = r#"{"error":"invalid_grant","error_description":"see https://auth.example.com/token/secret-token"}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, handle) = serve_once(response);
+            let err = token_request(&url, &[("grant_type", "authorization_code")])
+                .expect_err("400 must error");
+            let text = err.to_string();
+            assert!(!text.contains("secret-token"), "path token leaked: {text}");
+            assert!(text.contains("<redacted>"), "expected redaction: {text}");
+            handle.join().expect("server thread");
+        }
     }
 }
 
@@ -6377,7 +6619,11 @@ pub mod rea {
         #[test]
         fn static_tools_are_filesystem_read() {
             let m = rea_tool_capabilities();
-            for tool in ["goto_address", "list_unknowns"] {
+            for tool in [
+                "list_unknowns",
+                "frida_session_status",
+                "get_evidence_bundle",
+            ] {
                 assert_eq!(
                     m.get(&(REA_SERVER_NAME.to_string(), tool.to_string())),
                     Some(&Capability::FilesystemRead),
@@ -6393,6 +6639,7 @@ pub mod rea {
                 "capture_process_scenario",
                 "gdb_console",
                 "instrument_with_frida",
+                "goto_address",
             ] {
                 assert_eq!(
                     m.get(&(REA_SERVER_NAME.to_string(), tool.to_string())),
@@ -6518,15 +6765,17 @@ pub mod rea_audit {
     /// Derive the tier from an effect bitmask.
     ///
     /// Exec if the tool runs foreign code, or launches a process into a target
-    /// it mutates. Write if it mutates the target, filesystem, or device, or
-    /// can discard data. Read otherwise.
+    /// it mutates. Write if it mutates the target, filesystem, device, REA
+    /// session, or UI state, or can discard data. Read otherwise.
     pub fn tier_from_mask(mask: u32) -> ReaTier {
         let exec = mask & FLAG_EXECUTES_FOREIGN_CODE != 0
             || (mask & FLAG_LAUNCHES_PROCESS != 0) && (mask & FLAG_MUTATES_TARGET != 0);
         let write = mask & FLAG_MUTATES_TARGET != 0
             || mask & FLAG_WRITES_FILESYSTEM != 0
             || mask & FLAG_MUTATES_DEVICE != 0
-            || mask & FLAG_MAY_DISCARD_DATA != 0;
+            || mask & FLAG_MAY_DISCARD_DATA != 0
+            || mask & FLAG_MUTATES_SESSION != 0
+            || mask & FLAG_CHANGES_UI_STATE != 0;
         if exec {
             ReaTier::Exec
         } else if write {
@@ -6601,7 +6850,7 @@ pub mod rea_audit {
         ReaTool {
             name: "compare_bundles",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "cutter_command",
@@ -6621,7 +6870,7 @@ pub mod rea_audit {
         ReaTool {
             name: "decompile_jeb_item",
             mask: 0x2c0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "evaluate_reconstruction_coverage",
@@ -6676,12 +6925,12 @@ pub mod rea_audit {
         ReaTool {
             name: "get_navigation_context",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "goto_address",
             mask: 0x380,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "identify_flutter_build",
@@ -6691,37 +6940,37 @@ pub mod rea_audit {
         ReaTool {
             name: "import_evidence_bundle",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_client",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_device",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_display",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_package",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_adb_window",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_address_context",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_android_class",
@@ -6741,7 +6990,7 @@ pub mod rea_audit {
         ReaTool {
             name: "inspect_apktool_client",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_artifact",
@@ -6771,12 +7020,12 @@ pub mod rea_audit {
         ReaTool {
             name: "inspect_jeb_client",
             mask: 0x2c0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_native_api",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "inspect_packet_capture",
@@ -6826,7 +7075,7 @@ pub mod rea_audit {
         ReaTool {
             name: "inspect_with_objdump",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "install_adb_package",
@@ -6841,32 +7090,32 @@ pub mod rea_audit {
         ReaTool {
             name: "list_adb_devices",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_directory",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_features",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_packages",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_processes",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_adb_services",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_cutter_sessions",
@@ -6886,7 +7135,7 @@ pub mod rea_audit {
         ReaTool {
             name: "list_jeb_units",
             mask: 0x2c0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "list_unknowns",
@@ -6916,12 +7165,12 @@ pub mod rea_audit {
         ReaTool {
             name: "open_binary",
             mask: 0x2a0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "open_jeb_project",
             mask: 0xc0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "pull_adb_file",
@@ -6941,17 +7190,17 @@ pub mod rea_audit {
         ReaTool {
             name: "read_adb_logcat",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "read_adb_setting",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "record_unknown",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "recover_javascript_sources",
@@ -6961,7 +7210,7 @@ pub mod rea_audit {
         ReaTool {
             name: "resolve_adb_packages",
             mask: 0x2e0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "resume_frida_session",
@@ -6976,7 +7225,7 @@ pub mod rea_audit {
         ReaTool {
             name: "rizin_debug_session_status",
             mask: 0x280,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "search_android_classes",
@@ -7026,7 +7275,7 @@ pub mod rea_audit {
         ReaTool {
             name: "start_gdb_session",
             mask: 0xa0,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "start_rizin_debug_session",
@@ -7046,12 +7295,12 @@ pub mod rea_audit {
         ReaTool {
             name: "trace_call_path",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "trace_feature",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "trace_web_module_imports",
@@ -7081,7 +7330,7 @@ pub mod rea_audit {
         ReaTool {
             name: "update_unknown",
             mask: 0x80,
-            tier: ReaTier::Read,
+            tier: ReaTier::Write,
         },
         ReaTool {
             name: "verify_unknown_resolution",
@@ -7163,8 +7412,9 @@ pub mod rea_audit {
             );
             assert_eq!(
                 tier_from_mask(FLAG_ACCESSES_NETWORK | FLAG_MUTATES_SESSION),
-                ReaTier::Read
+                ReaTier::Write
             );
+            assert_eq!(tier_from_mask(FLAG_CHANGES_UI_STATE), ReaTier::Write);
             assert_eq!(tier_from_mask(0), ReaTier::Read);
         }
 
@@ -7196,16 +7446,24 @@ pub mod rea_audit {
                     );
                 }
             }
-            assert_eq!(external_read, 26);
+            assert_eq!(external_read, 4);
             for tool in [
                 "start_gdb_session",
                 "inspect_adb_device",
                 "list_cutter_sessions",
+                "goto_address",
+                "trace_call_path",
+                "binary_session",
+                "list_frida_devices",
             ] {
                 let key = (REA_SERVER_NAME.to_string(), tool.to_string());
                 assert_eq!(m.get(&key), Some(&Capability::BinaryTrace), "tool {tool}");
             }
-            for tool in ["goto_address", "list_unknowns", "trace_call_path"] {
+            for tool in [
+                "list_unknowns",
+                "frida_session_status",
+                "get_evidence_bundle",
+            ] {
                 let key = (REA_SERVER_NAME.to_string(), tool.to_string());
                 assert_eq!(
                     m.get(&key),

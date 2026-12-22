@@ -328,13 +328,21 @@ pub fn parse_native_response(body: &str) -> Result<String, PantheonError> {
     Ok(text)
 }
 
-/// ffmpeg binary under test can be overridden via env (test seam).
+/// ffmpeg binary under test can be overridden via env (test seam, debug builds only).
 fn ffmpeg_bin() -> String {
-    std::env::var("PANTHEON_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
+    if cfg!(debug_assertions) {
+        std::env::var("PANTHEON_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
+    } else {
+        "ffmpeg".to_string()
+    }
 }
 
 fn ffprobe_bin() -> String {
-    std::env::var("PANTHEON_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".to_string())
+    if cfg!(debug_assertions) {
+        std::env::var("PANTHEON_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".to_string())
+    } else {
+        "ffprobe".to_string()
+    }
 }
 
 /// Probe the video duration in seconds: ffprobe first, `ffmpeg -i`
@@ -514,9 +522,28 @@ pub fn extract_audio(video_path: &Path) -> Result<Option<PathBuf>, PantheonError
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let out_path = std::env::temp_dir().join(format!(
-        "pantheon-video-audio-{}-{stamp}.wav",
+        "pantheon-video-audio-{}-{stamp:x}.wav",
         std::process::id()
     ));
+    // Reserve the path with O_EXCL (0600 on Unix) so a pre-planted symlink
+    // cannot redirect ffmpeg's `-y` output to another file.
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Err(e) = opts.open(&out_path) {
+            return Err(verr(
+                "VIDEO_TEMP",
+                format!("create temp wav: {e}"),
+                true,
+                "check the temp directory is writable",
+            ));
+        }
+    }
     let status = Command::new(&bin)
         .arg("-v")
         .arg("error")
@@ -664,11 +691,16 @@ impl VideoClient {
                 }
             })
             .unwrap_or_else(|| format!("PANTHEON_KEY_{}", target.provider.to_uppercase()));
-        let api_key = secrets
-            .inject(&provider_env)
-            .ok()
-            .flatten()
-            .or_else(|| secrets.inject("PANTHEON_API_KEY").ok().flatten());
+        let own = secrets.inject(&provider_env).ok().flatten();
+        let same = catalog::canonical_provider_id(&target.provider)
+            == catalog::canonical_provider_id(&policy.default.provider);
+        let api_key = own.or_else(|| {
+            if same {
+                secrets.inject("PANTHEON_API_KEY").ok().flatten()
+            } else {
+                None
+            }
+        });
         Self::new(target, api_key).with_policy_and_secrets(policy, secrets)
     }
 

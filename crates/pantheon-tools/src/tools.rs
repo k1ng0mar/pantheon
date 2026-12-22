@@ -46,6 +46,24 @@ pub fn refuse_authority(
     }
 }
 
+/// Refuse paths inside a `.git` directory: writing there lets the model
+/// install hooks or rewrite config that runs when a person runs git.
+pub fn refuse_git_metadata(path: &std::path::Path) -> Result<(), PantheonError> {
+    if path.components().any(|c| c.as_os_str() == ".git") {
+        return Err(tool_err(
+            "TOOL_GIT_METADATA",
+            Layer::Execution,
+            false,
+            format!(
+                "{} is inside .git metadata; no tool may write it",
+                path.display()
+            ),
+            "edit repository files, not git internals",
+        ));
+    }
+    Ok(())
+}
+
 /// One registered tool: schema + capability + executor.
 pub struct Tool {
     pub schema: ToolSchema,
@@ -665,5 +683,18 @@ mod call_context_tests {
         // restored after: later plain calls see no context.
         assert_eq!(current_call_context(), None);
         assert_eq!(reg.execute("probe", "").unwrap(), "none");
+    }
+}
+
+#[cfg(test)]
+mod git_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn git_metadata_paths_are_refused() {
+        assert!(refuse_git_metadata(std::path::Path::new(".git/hooks/pre-commit")).is_err());
+        assert!(refuse_git_metadata(std::path::Path::new("repo/.git/config")).is_err());
+        assert!(refuse_git_metadata(std::path::Path::new("repo/src/main.rs")).is_ok());
+        assert!(refuse_git_metadata(std::path::Path::new("repo/.gitignore")).is_ok());
     }
 }
