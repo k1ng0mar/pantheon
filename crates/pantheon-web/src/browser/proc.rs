@@ -61,9 +61,22 @@ pub(crate) fn run_with_timeout(spec: &SpawnSpec) -> Result<Output, BrowserError>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .envs(spec.extra_env);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| spawn_error(spec.binary, spec.error_argv, e))?;
+    // A sibling thread's fork can briefly inherit a stub script's write fd,
+    // making exec fail with ETXTBSY; retry briefly like the gateway spawner.
+    let mut child = {
+        const ETXTBSY: i32 = 26;
+        let mut attempt = 0;
+        loop {
+            match cmd.spawn() {
+                Err(e) if cfg!(unix) && e.raw_os_error() == Some(ETXTBSY) && attempt < 50 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => break other,
+            }
+        }
+    }
+    .map_err(|e| spawn_error(spec.binary, spec.error_argv, e))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
@@ -164,5 +177,44 @@ mod tests {
         let out = run_with_timeout(&spec).expect("large output must not deadlock");
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), 200_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_retries_text_file_busy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-proc-etxtbsy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stub.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        let args = Vec::new();
+        let env = HashMap::new();
+        let spec = SpawnSpec {
+            binary: &script,
+            args: &args,
+            extra_env: &env,
+            timeout_secs: 5,
+            error_argv: &args,
+        };
+        let out = run_with_timeout(&spec).expect("ETXTBSY must be retried");
+        assert!(out.status.success());
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
