@@ -72,6 +72,22 @@ fn consecutive_failure_cap_hit(cap: u32, tool_failures: u32) -> bool {
 /// bwrap cannot start).
 const SANDBOX_SUBPROCESS_TOOLS: &[&str] = &["shell", "terminal_open"];
 
+/// Serializes `PANTHEON_WORKER_SCOPE` reads with tests that mutate the
+/// process-global env var, so a worker-scope test cannot leak the env var
+/// into another test running in parallel.
+static WORKER_SCOPE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static WORKER_SCOPE_ENV_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn worker_scope_env_value() -> bool {
+    std::env::var("PANTHEON_WORKER_SCOPE")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Whether the breaker refuses this tool while the sandbox is down.
 fn sandbox_breaker_refuses(tool: &str, sandbox_down: bool) -> bool {
     sandbox_down && SANDBOX_SUBPROCESS_TOOLS.contains(&tool)
@@ -3351,6 +3367,13 @@ pub struct Session {
     /// every command (audit SEC-01, decision D1). A policy `Deny` still
     /// wins, and delegated children start with an empty set.
     pub session_grants: Mutex<std::collections::BTreeSet<String>>,
+    /// Approval scopes granted by this process's ACP permission handler
+    /// (`Session::grant_approval`), keyed by run id + scope. Worker scope
+    /// only executes a mutating pending call when its ledger grant is in
+    /// this set: a ledger grant recovered from an earlier process or a
+    /// persisted invocation approval still requires a fresh permission
+    /// request.
+    fresh_grants: Mutex<std::collections::BTreeSet<String>>,
     /// Run budget (turns, tool calls, token cap, delegate depth).
     /// Interior-mutable so `/set` and `/tokens` can retune it live: the
     /// loop snapshots it when a turn starts, so a turn already in flight
@@ -3884,6 +3907,7 @@ impl Session {
             secrets,
             credential_grants: None,
             session_grants: Mutex::new(std::collections::BTreeSet::new()),
+            fresh_grants: Mutex::new(std::collections::BTreeSet::new()),
             budget: Mutex::new(Budget::default()),
             budget_max_tokens: Mutex::new(None),
             loaded_tools: Mutex::new(std::collections::HashSet::new()),
@@ -5397,6 +5421,23 @@ impl Session {
             .unwrap_or(Duration::from_secs(30))
     }
 
+    /// Worker-scope mode: when the desktop spawns `pantheon serve acp` for a
+    /// write worker it sets `PANTHEON_WORKER_SCOPE`; every mutating tool call
+    /// must then park for the ACP client's permission handler instead of
+    /// running under the session's policy or permission mode.
+    fn worker_scope_enabled() -> bool {
+        #[cfg(test)]
+        {
+            if WORKER_SCOPE_ENV_LOCK_HELD.with(|held| held.get()) {
+                return worker_scope_env_value();
+            }
+        }
+        let _guard = WORKER_SCOPE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        worker_scope_env_value()
+    }
+
     /// Plan-mode classification with `skill_exec` awareness.
     ///
     /// Every other tool keeps the name-based
@@ -5495,6 +5536,35 @@ impl Session {
         };
         let path = std::path::Path::new(&recorded.path);
         pantheon_exec::prestate::verify_pre_state(path, &recorded.sha256)
+    }
+
+    /// Settle a pending call as refused without executing it.
+    /// Used when worker scope requires a fresh approval that the call's
+    /// already-resolved ledger scope cannot provide; the model sees the
+    /// refusal and can re-propose the call for a fresh permission request.
+    fn refuse_pending_tool(
+        &self,
+        run_id: &str,
+        tc: &ToolCallRef,
+        reason: &str,
+        messages: &mut Vec<Message>,
+        tool_calls_used: &mut u32,
+    ) -> Result<(), PantheonError> {
+        let refusal = Message::tool(tc.id.clone(), reason.to_string())
+            .with_provenance(Provenance::system("pantheon"));
+        messages.push(refusal.clone());
+        self.supervisor.emit(Event::ToolMessage {
+            run_id: run_id.into(),
+            message: refusal,
+        })?;
+        self.supervisor.emit(Event::ToolCompleted {
+            run_id: run_id.into(),
+            call_id: tc.id.clone(),
+            tool: tc.name.clone(),
+            provenance: Provenance::system("pantheon"),
+        })?;
+        *tool_calls_used += 1;
+        Ok(())
     }
 
     /// Plan-mode refusal for one tool call. In [`AgentMode::Plan`] a mutating tool
@@ -6741,6 +6811,30 @@ Extracted:
         }
     }
 
+    /// Record an approval granted by the ACP permission handler in this
+    /// process. Worker scope treats only these grants as fresh enough to
+    /// execute a mutating pending call; ledger grants recovered from an
+    /// earlier process or persisted invocation approvals still require a
+    /// new permission request.
+    pub fn grant_approval(&self, run_id: &str, scope: &str) -> Result<(), PantheonError> {
+        self.supervisor.grant(run_id, scope)?;
+        if Self::worker_scope_enabled() {
+            if let Ok(mut fresh) = self.fresh_grants.lock() {
+                fresh.insert(format!("{run_id}\u{0}{scope}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `scope` on `run_id` was granted by this process's ACP
+    /// permission handler.
+    fn fresh_grant(&self, run_id: &str, scope: &str) -> bool {
+        self.fresh_grants
+            .lock()
+            .map(|fresh| fresh.contains(&format!("{run_id}\u{0}{scope}")))
+            .unwrap_or(false)
+    }
+
     /// Split an approval scope (`call_id:tool:args`) into the tool and its
     /// arguments. `None` when the scope carries no tool segment.
     fn scope_invocation(scope: &str) -> Option<(&str, &str)> {
@@ -6779,7 +6873,19 @@ Extracted:
         cap: &pantheon_api::capability::Capability,
     ) -> Result<pantheon_agent::GateOutcome, PantheonError> {
         use pantheon_api::capability::Decision;
-        let mut decision = loop_.policy.check(cap);
+        let policy_decision = loop_.policy.check(cap);
+        // Worker scope forces every otherwise-permitted mutating call to park
+        // for the ACP client's permission handler; policy Deny/Forbidden stay
+        // absolute.
+        if Self::worker_scope_enabled()
+            && self.tool_is_mutating(call_name, call_args)
+            && !matches!(policy_decision, Decision::Deny | Decision::Forbidden)
+        {
+            return Ok(pantheon_agent::GateOutcome::NeedsApproval {
+                capability: cap.clone(),
+            });
+        }
+        let mut decision = policy_decision;
         if decision == Decision::Approval && self.session_granted(cap) {
             decision = Decision::Allow;
         }
@@ -9337,6 +9443,13 @@ Extracted:
                         .get(&tc.id)
                         .is_some_and(|raw| scopes.iter().any(|scope| scope == raw))
             };
+            let fresh_grant_matches = |tc: &ToolCallRef| {
+                let canonical = approval_scope(&tc.id, &tc.name, &tc.arguments);
+                self.fresh_grant(run_id, &canonical)
+                    || raw_scopes
+                        .get(&tc.id)
+                        .is_some_and(|raw| self.fresh_grant(run_id, raw))
+            };
             // Split by resolution status. Denied scopes must NOT re-park the
             // run: the operator already answered, so the call settles as a
             // denial result in the transcript and the turn proceeds.
@@ -9375,10 +9488,60 @@ Extracted:
             // answered for this session (or always) counts as granted too:
             // the approval is bound to the tool and these exact argument
             // bytes, so it settles this call and no other.
-            let (granted, ungranted): (Vec<ToolCallRef>, Vec<ToolCallRef>) =
-                rest.into_iter().partition(|tc| {
-                    scope_matches(tc, grants) || self.invocation_approved(&tc.name, &tc.arguments)
-                });
+            //
+            // Worker scope requires a fresh permission decision for every
+            // mutating call. A grant recorded by this process's ACP
+            // permission handler (`grant_approval`) is fresh and executes;
+            // a ledger grant recovered from an earlier process cannot
+            // re-request that same scope (grant rejects an already-resolved
+            // scope), so it is settled as a refusal and the model can
+            // re-propose it; a call that only has a persisted invocation
+            // approval is treated as ungranted and parks fresh.
+            let worker_scope = Self::worker_scope_enabled();
+            let mut granted: Vec<ToolCallRef> = Vec::new();
+            let mut ungranted: Vec<ToolCallRef> = Vec::new();
+            let mut worker_refused: Vec<ToolCallRef> = Vec::new();
+            for tc in rest {
+                let mutating = self.tool_is_mutating(&tc.name, &tc.arguments);
+                if worker_scope && mutating {
+                    if scope_matches(&tc, grants) {
+                        if fresh_grant_matches(&tc) {
+                            granted.push(tc);
+                        } else {
+                            worker_refused.push(tc);
+                        }
+                    } else {
+                        ungranted.push(tc);
+                    }
+                } else if scope_matches(&tc, grants)
+                    || self.invocation_approved(&tc.name, &tc.arguments)
+                {
+                    granted.push(tc);
+                } else {
+                    ungranted.push(tc);
+                }
+            }
+            for tc in &worker_refused {
+                if self.plan_refuse_tool(run_id, &tc.id, &tc.name, &tc.arguments, messages)? {
+                    continue;
+                }
+                // Re-gate first so a policy Deny/Forbidden still propagates;
+                // NeedsApproval is settled as a refusal below, never executed.
+                let caps = reg.required_capabilities(&tc.name, &tc.arguments);
+                for cap in &caps {
+                    match self.gate_with_mode(loop_, run_id, &tc.name, &tc.arguments, cap)? {
+                        pantheon_agent::GateOutcome::Allow => {}
+                        pantheon_agent::GateOutcome::NeedsApproval { .. } => break,
+                    }
+                }
+                self.refuse_pending_tool(
+                    run_id,
+                    tc,
+                    "grant refused: worker scope requires fresh approval for this call. Re-propose the call so the operator can decide again.",
+                    messages,
+                    tool_calls_used,
+                )?;
+            }
             if !ungranted.is_empty() {
                 // Report the capability that actually needs approval, not
                 // just the tool's static one: a `git push` through `shell`
@@ -9506,8 +9669,29 @@ Extracted:
                 // granting the re-parked scope fails as already resolved, so the run
                 // can never resume.
                 let caps = reg.required_capabilities(&tc.name, &tc.arguments);
+                let mut worker_needs_fresh = false;
                 for cap in &caps {
-                    let _ = self.gate_with_mode(loop_, run_id, &tc.name, &tc.arguments, cap)?;
+                    match self.gate_with_mode(loop_, run_id, &tc.name, &tc.arguments, cap)? {
+                        pantheon_agent::GateOutcome::Allow => {}
+                        pantheon_agent::GateOutcome::NeedsApproval { .. } => {
+                            if Self::worker_scope_enabled()
+                                && self.tool_is_mutating(&tc.name, &tc.arguments)
+                            {
+                                worker_needs_fresh = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if worker_needs_fresh && !fresh_grant_matches(tc) {
+                    self.refuse_pending_tool(
+                        run_id,
+                        tc,
+                        "grant refused: worker scope requires fresh approval for this call. Re-propose the call so the operator can decide again.",
+                        messages,
+                        tool_calls_used,
+                    )?;
+                    continue;
                 }
                 // The grant answers this call, and for session-grantable
                 // capabilities it answers the rest of the session too.
@@ -10729,6 +10913,9 @@ impl Session {
     /// UI protocol; valid documents become `Event::UiContent` (or
     /// `Event::UiUpdated` for revisions) and settle with a success tool
     /// result, invalid ones with a tool error the model can correct.
+    /// `render_ui` never executes a bound tool, so it stays allowed under
+    /// `PANTHEON_WORKER_SCOPE`; mutating UI actions fail closed later in
+    /// [`Session::submit_ui_action`].
     ///
     /// Returns the indices of the consumed calls plus an optional park
     /// outcome. Consumed calls must be removed from the batch before the
@@ -11110,6 +11297,11 @@ impl Session {
     ///   `execute_gated` - the registry's policy choke point. A document
     ///   cannot invent tools (unknown names fail) and cannot escalate:
     ///   anything the policy would not Allow is rejected, never bypassed.
+    ///   Under `PANTHEON_WORKER_SCOPE`, mutating bound tools fail closed
+    ///   here because a UI action cannot emit an approval request; the
+    ///   model must call the tool directly so the ACP client decides.
+    ///   `render_ui` itself is host-mediated before gating and only
+    ///   publishes UI; it never executes a bound tool.
     /// - `Local`: rejected - local actions never reach the runtime.
     ///
     /// Params are validated but never persisted (form `Secret` fields must
@@ -11283,9 +11475,14 @@ impl Session {
                 // calls, the Bot Screen gate parks computer use, and
                 // extension pre-tool hooks can deny.
                 pantheon_tools::profiles::apply(&mut reg, self.tool_profile());
-                let gate_refusal = if self.mode() == AgentMode::Plan
+                let gate_refusal = if Self::worker_scope_enabled()
                     && self.tool_is_mutating(tool, &args)
                 {
+                    Some(
+                        "worker scope requires approval for mutating tool calls; UI actions cannot request approval"
+                            .to_string(),
+                    )
+                } else if self.mode() == AgentMode::Plan && self.tool_is_mutating(tool, &args) {
                     Some(PLAN_MODE_REFUSAL.to_string())
                 } else if let Some(reason) = desktop_takeover_gate(self.supervisor.data_dir(), tool)
                 {
@@ -12499,6 +12696,625 @@ mod session_grant_tests {
         let net = Capability::Other("shell.network".into());
         s.remember_session_grants(std::slice::from_ref(&net));
         assert!(!s.session_granted(&net));
+    }
+}
+
+#[cfg(test)]
+mod worker_scope_tests {
+    use super::*;
+    use pantheon_api::capability::Capability;
+    use pantheon_api::model::{DefaultModel, FallbackChain, ModelPolicy, ReasoningLevel};
+
+    struct WorkerScopeEnv {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+    impl WorkerScopeEnv {
+        fn set(value: &str) -> Self {
+            let guard = WORKER_SCOPE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("PANTHEON_WORKER_SCOPE", value);
+            WORKER_SCOPE_ENV_LOCK_HELD.with(|held| held.set(true));
+            Self { _guard: guard }
+        }
+    }
+    impl Drop for WorkerScopeEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("PANTHEON_WORKER_SCOPE");
+            WORKER_SCOPE_ENV_LOCK_HELD.with(|held| held.set(false));
+        }
+    }
+
+    struct VecSink;
+    impl pantheon_agent::EventSink for VecSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    struct NoopRunner;
+    impl pantheon_agent::ToolRunner for NoopRunner {
+        fn run(&self, _name: &str, _args: &str) -> Result<String, PantheonError> {
+            Ok(String::new())
+        }
+    }
+
+    fn session(policy: Policy) -> (Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::new(
+            dir.path().to_path_buf(),
+            policy,
+            ModelPolicy {
+                reasoning_budget: None,
+                reasoning: ReasoningLevel::default(),
+                default: DefaultModel {
+                    provider: "local".into(),
+                    model: "default".into(),
+                    key_env: None,
+                },
+                fallbacks: FallbackChain { fallbacks: vec![] },
+                auxiliaries: vec![],
+            },
+            SecretsBroker::from_system_env(),
+        )
+        .expect("session");
+        (session, dir)
+    }
+
+    fn test_loop<'a>(sink: &'a VecSink, runner: &'a NoopRunner, policy: Policy) -> AgentLoop<'a> {
+        AgentLoop {
+            run_id: "worker-scope-run".into(),
+            policy,
+            budget: Budget::default(),
+            sink,
+            tools: runner,
+            spawner: None,
+            swarm_ctx: None,
+            judge: None,
+            cancel: None,
+            depth: 0,
+        }
+    }
+
+    fn gate(
+        session: &Session,
+        loop_: &AgentLoop<'_>,
+        tool: &str,
+        args: &str,
+        cap: Capability,
+    ) -> Result<pantheon_agent::GateOutcome, PantheonError> {
+        session.gate_with_mode(loop_, "worker-scope-run", tool, args, &cap)
+    }
+
+    #[test]
+    fn worker_scope_forces_approval_for_mutating_calls() {
+        let policy = Policy::baseline();
+        let (session, _dir) = session(policy.clone());
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let loop_ = test_loop(&sink, &runner, policy);
+        // Baseline allows shell/write; AllowAll would normally clear any approval.
+        session.set_permission_mode(PermissionMode::AllowAll);
+        let scope = WorkerScopeEnv::set("1");
+        for (tool, args, cap) in [
+            (
+                "shell",
+                r#"{"command":"echo hi"}"#,
+                Capability::ShellExecute,
+            ),
+            (
+                "write_file",
+                r#"{"path":"a.txt","content":"x"}"#,
+                Capability::FilesystemWrite,
+            ),
+            (
+                "edit_file",
+                r#"{"path":"a.txt","old":"x","new":"y"}"#,
+                Capability::FilesystemWrite,
+            ),
+            ("mcp__server__tool", r#"{}"#, Capability::McpUnclassified),
+            (
+                "skill_exec",
+                r#"{"skill":"probe","name":"probe-it"}"#,
+                Capability::FilesystemRead,
+            ),
+            ("pantheon_list_tasks", r#"{}"#, Capability::FilesystemRead),
+            (
+                "pantheon_vm_exec",
+                r#"{"command":"echo hi"}"#,
+                Capability::ShellExecute,
+            ),
+        ] {
+            let outcome = gate(&session, &loop_, tool, args, cap).expect("gate");
+            assert!(
+                matches!(outcome, pantheon_agent::GateOutcome::NeedsApproval { .. }),
+                "{tool} must park for approval under worker scope, got {outcome:?}"
+            );
+        }
+        let read = gate(
+            &session,
+            &loop_,
+            "read_file",
+            r#"{"path":"a.txt"}"#,
+            Capability::FilesystemRead,
+        )
+        .expect("gate");
+        assert!(
+            matches!(read, pantheon_agent::GateOutcome::Allow),
+            "read-only tool must not park under worker scope: {read:?}"
+        );
+        drop(scope);
+        for (tool, args, cap) in [
+            (
+                "shell",
+                r#"{"command":"echo hi"}"#,
+                Capability::ShellExecute,
+            ),
+            (
+                "write_file",
+                r#"{"path":"a.txt","content":"x"}"#,
+                Capability::FilesystemWrite,
+            ),
+        ] {
+            let outcome = gate(&session, &loop_, tool, args, cap).expect("gate");
+            assert!(
+                matches!(outcome, pantheon_agent::GateOutcome::Allow),
+                "{tool} must auto-allow when worker scope is unset, got {outcome:?}"
+            );
+        }
+        let _blank = WorkerScopeEnv::set("   ");
+        let outcome = gate(
+            &session,
+            &loop_,
+            "shell",
+            r#"{"command":"echo hi"}"#,
+            Capability::ShellExecute,
+        )
+        .expect("gate");
+        assert!(
+            matches!(outcome, pantheon_agent::GateOutcome::Allow),
+            "blank worker scope must behave as unset: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn worker_scope_keeps_policy_deny_and_forbidden() {
+        let policy = Policy::baseline().deny(Capability::ShellExecute);
+        let (session, _dir) = session(policy.clone());
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let loop_ = test_loop(&sink, &runner, policy);
+        let _scope = WorkerScopeEnv::set("1");
+        let err = gate(
+            &session,
+            &loop_,
+            "shell",
+            r#"{"command":"echo hi"}"#,
+            Capability::ShellExecute,
+        )
+        .expect_err("policy deny must remain absolute");
+        assert_eq!(err.code, "CAP_DENIED");
+        let err = gate(
+            &session,
+            &loop_,
+            "write_file",
+            r#"{"path":"a.txt","content":"x"}"#,
+            Capability::Other("filesystem.authority".into()),
+        )
+        .expect_err("forbidden capability must remain forbidden");
+        assert_eq!(err.code, "CAP_FORBIDDEN");
+    }
+
+    #[test]
+    fn worker_scope_leaves_read_only_tools_alone() {
+        let policy = Policy::baseline();
+        let (session, _dir) = session(policy.clone());
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let loop_ = test_loop(&sink, &runner, policy);
+        let _scope = WorkerScopeEnv::set("1");
+        for (tool, args, cap) in [
+            ("grep", r#"{"pattern":"x"}"#, Capability::FilesystemRead),
+            ("glob", r#"{"pattern":"*"}"#, Capability::FilesystemRead),
+            ("subagent_list", r#"{}"#, Capability::AgentSpawn),
+            ("subagent_read", r#"{"handle":"h"}"#, Capability::AgentSpawn),
+            ("subagent_wait", r#"{"handle":"h"}"#, Capability::AgentSpawn),
+            ("terminal_list", r#"{}"#, Capability::ShellExecute),
+            (
+                "terminal_read",
+                r#"{"session_id":"t"}"#,
+                Capability::ShellExecute,
+            ),
+            (
+                "load_tools",
+                r#"{"query":"x"}"#,
+                Capability::Other("load_tools".into()),
+            ),
+            (
+                "device_data",
+                r#"{"category":"calendar"}"#,
+                Capability::FilesystemRead,
+            ),
+            ("harness_list", r#"{}"#, Capability::FilesystemRead),
+            ("design_list", r#"{}"#, Capability::FilesystemRead),
+            (
+                "design_read",
+                r#"{"name":"home"}"#,
+                Capability::FilesystemRead,
+            ),
+            ("design_comments", r#"{}"#, Capability::FilesystemRead),
+            ("design_types", r#"{}"#, Capability::FilesystemRead),
+            ("todo", r#"{"todos":[]}"#, Capability::Other("todo".into())),
+            (
+                "read_file",
+                r#"{"path":"a.txt"}"#,
+                Capability::FilesystemRead,
+            ),
+            (
+                "web_search",
+                r#"{"query":"x"}"#,
+                Capability::NetworkOutbound,
+            ),
+            ("memory_recall", r#"{"query":"x"}"#, Capability::MemoryRead),
+        ] {
+            let outcome = gate(&session, &loop_, tool, args, cap).expect("gate");
+            assert!(
+                matches!(outcome, pantheon_agent::GateOutcome::Allow),
+                "{tool} must stay read-only under worker scope, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_scope_ignores_session_and_invocation_grants() {
+        let cap = Capability::Other("shell.network".into());
+        let policy = Policy::baseline().approval(cap.clone());
+        let (session, _dir) = session(policy.clone());
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let loop_ = test_loop(&sink, &runner, policy);
+        let args = r#"{"command":"echo hi"}"#;
+        session.remember_session_grants(std::slice::from_ref(&cap));
+        assert!(session.session_granted(&cap));
+        session.remember_invocation(
+            "shell",
+            args,
+            pantheon_api::approval::InvocationChoice::Session,
+        );
+        assert!(session.invocation_approved("shell", args));
+        let scope = WorkerScopeEnv::set("1");
+        let outcome = gate(&session, &loop_, "shell", args, cap.clone()).expect("gate");
+        assert!(
+            matches!(outcome, pantheon_agent::GateOutcome::NeedsApproval { .. }),
+            "worker scope must not reuse session/invocation grants: {outcome:?}"
+        );
+        drop(scope);
+        let outcome = gate(&session, &loop_, "shell", args, cap).expect("gate");
+        assert!(
+            matches!(outcome, pantheon_agent::GateOutcome::Allow),
+            "unset worker scope should honor the grant: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn worker_scope_overrides_ask_and_smart_modes() {
+        let policy = Policy::baseline();
+        let (session, _dir) = session(policy.clone());
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let loop_ = test_loop(&sink, &runner, policy);
+        let args = r#"{"command":"echo hi"}"#;
+        for mode in [PermissionMode::Ask, PermissionMode::Smart] {
+            session.set_permission_mode(mode);
+            let scope = WorkerScopeEnv::set("1");
+            let outcome =
+                gate(&session, &loop_, "shell", args, Capability::ShellExecute).expect("gate");
+            assert!(
+                matches!(outcome, pantheon_agent::GateOutcome::NeedsApproval { .. }),
+                "{mode:?} must not bypass worker scope: {outcome:?}"
+            );
+            drop(scope);
+            let outcome =
+                gate(&session, &loop_, "shell", args, Capability::ShellExecute).expect("gate");
+            assert!(
+                matches!(outcome, pantheon_agent::GateOutcome::Allow),
+                "{mode:?} with worker scope unset should allow baseline shell: {outcome:?}"
+            );
+        }
+    }
+
+    fn ui_doc_with_tool(
+        tool: &str,
+        fixed_params: serde_json::Value,
+    ) -> pantheon_api::ui::UiDocument {
+        use pantheon_api::ui::{
+            ActionRef, Component, FieldType, Form, FormField, UiDocument, UiNode,
+        };
+        UiDocument {
+            version: pantheon_api::ui::UI_PROTOCOL_VERSION,
+            id: "turn1-ui_0".into(),
+            root: UiNode {
+                id: "root".into(),
+                component: Component::Form(Form {
+                    title: Some("Run".into()),
+                    description: None,
+                    fields: vec![FormField {
+                        name: "target".into(),
+                        label: "Target".into(),
+                        field_type: FieldType::Text,
+                        required: false,
+                        default: None,
+                        placeholder: None,
+                    }],
+                    submit: ActionRef {
+                        action_id: "run".into(),
+                        label: "Run".into(),
+                        kind: pantheon_api::ui::ActionKind::Tool {
+                            tool: tool.into(),
+                            fixed_params: fixed_params.as_object().cloned().unwrap_or_default(),
+                        },
+                    },
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn worker_scope_denies_mutating_ui_actions() {
+        let policy = Policy::baseline();
+        let (session, dir) = session(policy);
+        let run_id = "run-worker-ui";
+        session.supervisor.start_run(run_id).expect("start");
+        let sentinel = dir.path().join("ui-shell-ran");
+        let doc = ui_doc_with_tool(
+            "shell",
+            serde_json::json!({"command": format!("touch {}", sentinel.display())}),
+        );
+        let args = serde_json::json!({"document": doc}).to_string();
+        let _scope = WorkerScopeEnv::set("1");
+        let (ui_id, _, _, _) = session
+            .publish_one_ui(run_id, "turn1", &args)
+            .expect("render_ui publishing stays host-mediated under worker scope");
+        let sub = pantheon_api::ui::UiActionSubmission {
+            ui_id,
+            revision: 0,
+            node_id: "root".into(),
+            action_id: "run".into(),
+            params: Default::default(),
+            nonce: "n1".into(),
+        };
+        let err = session
+            .submit_ui_action(run_id, &sub)
+            .expect_err("mutating UI action must fail closed under worker scope");
+        assert_eq!(err.code, "UI_TOOL_DENIED");
+        assert!(
+            err.cause.contains("worker scope"),
+            "denial should name worker scope: {}",
+            err.cause
+        );
+        assert!(
+            !sentinel.exists(),
+            "mutating UI action must not execute under worker scope"
+        );
+    }
+
+    struct TextTransport;
+    impl pantheon_providers::http::ChatTransport for TextTransport {
+        fn post(
+            &self,
+            _req: &pantheon_providers::http::WireRequest,
+        ) -> Result<String, PantheonError> {
+            Err(PantheonError::new(
+                "STUB",
+                Layer::Provider,
+                false,
+                "single-shot unused",
+                "",
+                "",
+            ))
+        }
+
+        fn post_stream(
+            &self,
+            _req: &pantheon_providers::http::WireRequest,
+            on_payload: &mut dyn FnMut(&str) -> Result<(), PantheonError>,
+        ) -> Result<pantheon_providers::http::StreamEnd, PantheonError> {
+            on_payload(r#"{"choices":[{"delta":{"content":"done"},"finish_reason":null}]}"#)?;
+            on_payload(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#)?;
+            on_payload("[DONE]")?;
+            Ok(pantheon_providers::http::StreamEnd::Done)
+        }
+    }
+
+    fn drive_pending(
+        session: &Session,
+        run_id: &str,
+        args: &str,
+        approvals: Approvals,
+    ) -> (LoopOutcome, Vec<Message>) {
+        let sink = VecSink;
+        let runner = NoopRunner;
+        let policy = Policy::baseline();
+        let loop_ = test_loop(&sink, &runner, policy);
+        let chain = ProviderChain::new(
+            ModelPolicy {
+                reasoning_budget: None,
+                reasoning: ReasoningLevel::default(),
+                default: DefaultModel {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    key_env: None,
+                },
+                fallbacks: FallbackChain { fallbacks: vec![] },
+                auxiliaries: vec![],
+            },
+            Box::new(TextTransport) as Box<dyn pantheon_providers::http::ChatTransport>,
+            vec![],
+            SecretValue::new("test-key"),
+        );
+        let (reg, _) = session.build_tool_registry();
+        let mut messages = vec![
+            Message::user("run"),
+            Message::assistant_tool_calls(vec![ToolCallRef {
+                id: "call-1".into(),
+                name: "shell".into(),
+                arguments: args.into(),
+            }]),
+        ];
+        let mut tool_calls_used = 0;
+        let mut cost_used_cents = 0;
+        let mut tool_failures = 0;
+        let mut failure_warned = false;
+        let mut sandbox_down = false;
+        let watchdog = std::sync::Mutex::new(crate::TurnWatchdog::default());
+        let loop_guard = crate::loop_guard::LoopGuard::new();
+        let ledger_poison = LedgerPoison::default();
+        let outcome = session
+            .drive(
+                &loop_,
+                &chain,
+                &mut messages,
+                run_id,
+                "turn-1",
+                0,
+                &reg,
+                &approvals,
+                &mut tool_calls_used,
+                &mut cost_used_cents,
+                &mut tool_failures,
+                &mut failure_warned,
+                &mut sandbox_down,
+                &watchdog,
+                &loop_guard,
+                &ledger_poison,
+            )
+            .expect("drive");
+        (outcome, messages)
+    }
+
+    #[test]
+    fn worker_scope_refuses_stale_ledger_granted_mutating_call() {
+        let policy = Policy::baseline();
+        let (session, _dir) = session(policy);
+        let run_id = "run-worker-pending-granted";
+        session.supervisor.start_run(run_id).expect("start");
+        let args = r#"{"command":"echo stale-shell-ran"}"#.to_string();
+        let scope = approval_scope("call-1", "shell", &args);
+        let now = pantheon_api::logging::now_ms();
+        let approvals = Approvals {
+            pending: vec!["call-1".into()],
+            granted: vec![scope.clone()],
+            denied: vec![],
+            granted_at: vec![(scope.clone(), now)],
+            requested: vec![scope.clone()],
+            edited: Default::default(),
+        };
+        let _scope = WorkerScopeEnv::set("1");
+        let (outcome, messages) = drive_pending(&session, run_id, &args, approvals);
+        assert!(
+            matches!(outcome, LoopOutcome::Answered { .. }),
+            "refusal should let the turn continue to the model: {outcome:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| {
+                m.role == pantheon_api::message::Role::Tool && m.content.contains("stale-shell-ran")
+            }),
+            "recovered granted shell call must not execute under worker scope: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.role == pantheon_api::message::Role::Tool
+                    && m.content.contains("worker scope requires fresh approval")
+            }),
+            "refusal tool result missing: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn worker_scope_executes_fresh_acp_granted_mutating_call() {
+        let policy = Policy::baseline();
+        let (session, _dir) = session(policy);
+        let run_id = "run-worker-fresh-grant";
+        session.supervisor.start_run(run_id).expect("start");
+        let _lease = session.supervisor.acquire_lease(run_id).expect("lease");
+        let args = r#"{"command":"echo fresh-shell-ran"}"#.to_string();
+        let scope = approval_scope("call-1", "shell", &args);
+        let _scope = WorkerScopeEnv::set("1");
+        session
+            .supervisor
+            .emit(Event::ApprovalRequested {
+                run_id: run_id.into(),
+                scope: scope.clone(),
+            })
+            .expect("request");
+        session
+            .grant_approval(run_id, &scope)
+            .expect("fresh ACP grant");
+        let now = pantheon_api::logging::now_ms();
+        let approvals = Approvals {
+            pending: vec!["call-1".into()],
+            granted: vec![scope.clone()],
+            denied: vec![],
+            granted_at: vec![(scope.clone(), now)],
+            requested: vec![scope.clone()],
+            edited: Default::default(),
+        };
+        let (outcome, messages) = drive_pending(&session, run_id, &args, approvals);
+        assert!(
+            matches!(outcome, LoopOutcome::Answered { .. }),
+            "fresh grant should execute and let the turn finish: {outcome:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.role == pantheon_api::message::Role::Tool && m.content.contains("fresh-shell-ran")
+            }),
+            "fresh ACP-granted shell call must execute; messages: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn worker_scope_parks_recovered_invocation_approved_mutating_call() {
+        let policy = Policy::baseline();
+        let (session, _dir) = session(policy);
+        let run_id = "run-worker-pending-invocation";
+        session.supervisor.start_run(run_id).expect("start");
+        let args = r#"{"command":"echo invocation-shell-ran"}"#.to_string();
+        session.remember_invocation(
+            "shell",
+            &args,
+            pantheon_api::approval::InvocationChoice::Session,
+        );
+        let approvals = Approvals {
+            pending: vec!["call-1".into()],
+            granted: vec![],
+            denied: vec![],
+            granted_at: vec![],
+            requested: vec![],
+            edited: Default::default(),
+        };
+        let _scope = WorkerScopeEnv::set("1");
+        let (outcome, messages) = drive_pending(&session, run_id, &args, approvals);
+        let scope = approval_scope("call-1", "shell", &args);
+        match outcome {
+            LoopOutcome::AwaitingApproval {
+                scope: got_scope, ..
+            } => assert_eq!(got_scope, scope),
+            other => panic!("expected AwaitingApproval, got {other:?}"),
+        }
+        assert!(
+            !messages.iter().any(|m| {
+                m.role == pantheon_api::message::Role::Tool
+                    && m.content.contains("invocation-shell-ran")
+            }),
+            "recovered invocation-approved shell call must not execute under worker scope: {messages:?}"
+        );
+        assert!(
+            session
+                .supervisor
+                .pending_approvals(run_id)
+                .expect("pending")
+                .iter()
+                .any(|s| s == &scope),
+            "fresh approval scope should be pending"
+        );
     }
 }
 
