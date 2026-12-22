@@ -2795,7 +2795,7 @@ mod spawn_retry_tests {
             std::thread::sleep(Duration::from_millis(50));
             drop(writer);
         });
-        let mut profile = crate::SandboxLevel::High.profile();
+        let mut profile = crate::SandboxLevel::Low.profile();
         profile.boundary = crate::sandbox::ExecutionBoundary::InProcess;
         let out = run_sandboxed_with_spawn_hook_and_env(
             &profile,
