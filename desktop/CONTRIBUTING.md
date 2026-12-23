@@ -10,7 +10,7 @@ and a vanilla TypeScript + CSS frontend — no framework, no JSX.
 
 | Tool | Version |
 |------|---------|
-| [Node.js](https://nodejs.org/) | 22 LTS or later |
+| [Node.js](https://nodejs.org/) | 22.12 or later |
 | [Rust](https://rustup.rs/) | stable (via `rustup`) |
 | [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) | platform-specific |
 
@@ -72,10 +72,12 @@ Playwright runs against `npm run dev` (preview mode, mock data). On a small
 machine set `PW_WORKERS=1`; the default of 4 oversubscribes a 4-vCPU host and
 the clock-driven specs time out.
 
-CI runs the subset in `playwright.ci.config.ts`, not the full suite. The full
-suite has 74 spec files; 32 of them assert a provider list, a settings shape,
-or UI text from before the rebrand and fail deterministically against the
-current app. They are excluded from CI, not deleted, and
+CI runs the subset in `playwright.ci.config.ts`, not the full suite.
+`desktop/tests/` has 71 spec files; `playwright.config.ts` matches 70 of them
+(`design-studio.spec.ts` is not in `testMatch`), and `playwright.ci.config.ts`
+ignores 27 of those 70, so CI runs 43. The excluded specs are stale provider,
+settings or UI-text expectations, slow specs that time out under runner load,
+or flaky timing tests. They are excluded from CI, not deleted, and
 `docs/developer/ci.md` lists each one with its cause. Repair a spec by
 updating its expectations to the app as it is now, then remove it from
 `testIgnore`.

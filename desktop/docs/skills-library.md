@@ -54,9 +54,9 @@ Each activation records the scope, project checkout, surface, the library hash i
 
 Prompt injection for library items (that belongs with the token saver's send-time block), role and task scopes beyond a session worktree, version diffs with promote/skip/pin, folding the Token saver packs into the library, GitLab (single imports and catalogs), organization discovery, conflict detection between rules.
 
-## Wiring
+## Implementation notes (already applied)
 
-These hunks fall outside the module's files.
+These changes are already in the tree; listed here for reference.
 
 `src-tauri/src/lib.rs`, module list (next to `mod token_saver;`):
 
@@ -118,4 +118,4 @@ const previewSkills = createPreviewSkills();
       result = previewSkills.call(command, args); break;
 ```
 
-`playwright.config.ts`, `testMatch`: add `'**/skills-library.spec.ts'`. The spec mounts the section on its own page, so it passes before or after the Settings wiring.
+`playwright.config.ts` lists `'**/skills-library.spec.ts'` in `testMatch`. The spec mounts the section on its own page, so it passes before or after the Settings wiring.

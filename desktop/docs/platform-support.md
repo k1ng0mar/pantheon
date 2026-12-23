@@ -57,7 +57,7 @@ Wayland without XWayland is unsupported. The bundled libraries do not require a
 separate manual install for the AppImage.
 
 Mark the downloaded AppImage executable before opening it. Some distributions
-also require FUSE 2 (`libfuse2` on Ubuntu 22.04). Where FUSE is unavailable,
+also require FUSE 2 (`libfuse2` on x86_64 Ubuntu 22.04). Where FUSE is unavailable,
 AppImage supports extract-and-run:
 
 ```sh
@@ -65,18 +65,20 @@ chmod +x ./Pantheon-Linux-x86_64.AppImage   # or Pantheon-Linux-aarch64.AppImage
 APPIMAGE_EXTRACT_AND_RUN=1 ./Pantheon-Linux-x86_64.AppImage
 ```
 
-Linux key storage requires an unlocked desktop Secret Service. If it is
-unavailable, configure `ZAI_API_KEY` in the app's environment.
+Linux key storage uses the desktop Secret Service. If it is unavailable,
+Pantheon reports that it could not save a secret in secure storage. Provider
+keys for Pantheon are configured with `pantheon setup` (stored in
+`<data_dir>/.env` or read from the named environment variable).
 
-## Coding tools and shortcuts
+## Providers and shortcuts
 
-Install Git and at least one supported provider CLI on the machine, and sign in
-using that CLI's normal flow. Pantheon does not include provider plans,
-provider binaries, or their optional Node/runtime dependencies. Each CLI's own
-platform requirements still apply. Build contributors also need Node.js 22+, Rust,
-and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for their
-host, including the Windows C++ build tools or Linux development libraries
-(see [CONTRIBUTING.md](../CONTRIBUTING.md)).
+Install Git and Pantheon, then configure your model provider with
+`pantheon setup` (or the CLI's provider commands). Pantheon Desktop runs the
+installed `pantheon` CLI and does not include provider plans or provider
+binaries. Build contributors also need Node.js 22.12 or later, Rust, and the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for their host,
+including the Windows C++ build tools or Linux development libraries (see
+[CONTRIBUTING.md](../CONTRIBUTING.md)).
 
 The interface uses Command shortcuts on Mac and Control shortcuts on Windows
 and Linux. The quick launcher's default is Command/Control + Shift + Space and
@@ -128,7 +130,7 @@ a Windows Server runner, or Linux desktop behavior from Xvfb.
 | Concurrent work | Run separate tasks and a team, inspect worker output, cancel them, and confirm their child processes exit. |
 | Embedded browser | Open a local port, navigate back/forward/reload, select an element, and attach a readable screenshot. |
 | Launcher and input | Open manually and with the configured shortcut, change the shortcut, inspect an active task, dismiss/refocus, and use platform keyboard shortcuts. Record Wayland limits instead of claiming universal global access. |
-| Credentials | Check key store unavailable messaging and environment fallback. |
+| Credentials | Check key store unavailable messaging and connection failures. |
 
 Record unrun native checks and known limitations alongside each preview's
 results, even if CI packaging succeeds. Complete these checks before claiming

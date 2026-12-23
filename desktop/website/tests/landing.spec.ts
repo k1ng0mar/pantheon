@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 const screenshots = join(tmpdir(), 'pantheon-landing-checks');
 const repo = 'https://github.com/k1ng0mar/pantheon';
-const releases = `${repo}/releases/latest`;
+const releases = `${repo}/releases/tag/desktop-latest`;
 const issues = `${repo}/issues`;
 const test = base.extend<{ browserHealth: void }>({
   browserHealth: [async ({ page }, use) => {
@@ -55,7 +55,8 @@ test('hero and complete page have valid resources and responsive layout', async 
     await expect(disclosure).toContainText('macOS · Windows · Linux');
     await expect(disclosure).toContainText('Unsigned build');
     await expect(disclosure).toContainText('Windows x64 and arm64: unsigned installer');
-    await expect(disclosure).toContainText('Linux x86_64 and aarch64: AppImage');
+    await expect(disclosure).toContainText('Linux x86_64: AppImage for Ubuntu 22.04+');
+    await expect(disclosure).toContainText('Linux aarch64: AppImage for Ubuntu 24.04+');
     await expect(disclosure).toContainText('Apple silicon or Intel · macOS 12+');
     await expect(disclosure).toContainText('Not notarized by Apple');
     await expect(disclosure).toContainText('macOS blocks the first launch');
@@ -198,7 +199,7 @@ test('download and source links go to GitHub, open safely, and fetch nothing unt
     'Pantheon-Windows-x64-setup.exe', 'Pantheon-Windows-arm64-setup.exe',
     'Pantheon-Linux-x86_64.AppImage', 'Pantheon-Linux-aarch64.AppImage',
   ].entries()) {
-    await expect(direct.nth(index)).toHaveAttribute('href', `${repo}/releases/latest/download/${file}`);
+    await expect(direct.nth(index)).toHaveAttribute('href', `${repo}/releases/download/desktop-latest/${file}`);
   }
   for (const link of await page.locator('a[href^="https://github.com/"]:not([data-platform-download])').all()) {
     await expect(link).toHaveAttribute('target', '_blank');
@@ -228,7 +229,7 @@ test('the open-source section explains the license, privacy and building from so
   await expect(section.getByRole('heading', { level: 2 })).toHaveText('Free to use.Open to everyone.');
   for (const fact of ['MIT-based license.', 'No account locally.', 'No telemetry.', 'Bring your own model.', 'Built in the open.']) await expect(section).toContainText(fact);
   const build = section.locator('pre');
-  for (const command of [`git clone ${repo}.git`, 'cd pantheon', 'npm ci', 'npm run desktop']) await expect(build).toContainText(command);
+  for (const command of [`git clone ${repo}.git`, 'cd pantheon/desktop', 'npm ci', 'npm run desktop']) await expect(build).toContainText(command);
   await expect(section.getByRole('link', { name: /Star on GitHub/ })).toHaveAttribute('href', repo);
   await expect(section.getByRole('link', { name: /Contribute/ })).toHaveAttribute('href', issues);
   await expect(section.getByRole('link', { name: /Read the license/ })).toHaveAttribute('href', '/license/');

@@ -41,6 +41,7 @@
 .release-badge { padding: 2px 9px; border-radius: 99px; background: var(--yellow); color: #253220; font-size: 10px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
 .release-body { max-width: 680px; font-size: 15px; line-height: 1.7; color: #41503c; }
 .release-body h3 { margin-bottom: 10px; font-size: 21px; letter-spacing: -.03em; line-height: 1.3; color: var(--ink); }
+.release-body h3:not(:first-child) { margin-top: 20px; }
 .release-body p + p, .release-body ul + p, .release-body p + ul { margin-top: 12px; }
 .release-body ul { margin: 0; padding: 0; list-style: none; }
 .release-body li { position: relative; padding-left: 20px; }

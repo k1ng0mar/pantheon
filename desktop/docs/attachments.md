@@ -19,7 +19,7 @@ PNG, JPEG and WebP are accepted. The native side decodes each image, scales it t
 at most 2048 pixels on the long edge, re-encodes it as PNG and stores it beside
 browser screenshots, so Pantheon receives the same image block it already
 understands. A message carries up to
-**four images**, browser screenshots included; each stays under 5 MB. HEIC, GIF
+**four images**, browser screenshots included; each stays under 5 MiB. HEIC, GIF
 and SVG are refused with a note rather than sent as unreadable bytes.
 
 ## Documents
@@ -35,7 +35,7 @@ Plain text (Markdown, code, CSV, JSON, logs…) is read directly. On macOS,
 `.doc/.docx/.rtf/.odt` go through `textutil`, and PDF, iWork, Office and EPUB
 files go through Spotlight's importers (`mdimport`), which extract the text
 without any extra dependency. Extraction runs with the same bounded process
-runner as Git and `gh` (30 s, 12 MB of output). Each document contributes at most
+runner as Git and `gh` (30 s, 12 MiB of output). Each document contributes at most
 32 KiB; the chip and the block say when it was cut. Up to five documents per
 message. Scanned PDFs with no text layer are refused with a note.
 

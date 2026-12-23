@@ -13,13 +13,15 @@ Local, reusable multi-step flows (issue #44). A recipe is one JSON file: `.panth
 
 Kinds: `prompt` (text), `slash` (command, optional fallback text), `check` (the agent runs it and reports), `approval` (the agent stops and asks you to confirm). `requires`: `slash:<name>`, `mcp`, `steer`.
 
-Dry run (`recipes.rs::dry_run`) gives each step `supported`, `fallback` (missing slash command with fallback text; `steer` on a turn that cannot take it), `manual` (approval) or `blocked` (missing command, no fallback), with a reason. A `steer` step is `supported` when the running turn takes a message and a `fallback` otherwise. Run is disabled while any step is blocked; otherwise it enqueues one ordinary queued message per step, in order. No secrets live in recipes, and nothing runs an agent or touches the network.
+Dry run (`recipes.rs::dry_run`) gives each step `supported`, `fallback` (missing slash command with fallback text), `manual` (approval) or `blocked` (missing command, no fallback), with a reason. `requires: ["steer"]` and `requires: ["mcp"]` are satisfied on Pantheon; a missing `slash:<name>` requirement blocks the step. Run is disabled while any step is blocked; otherwise it enqueues one ordinary queued message per step, in order. No secrets live in recipes, and nothing runs an agent or touches the network.
 
 Not built (from the issue): role/task scopes, evidence records, skills/rules references.
 
-## Wiring
+## Implementation notes (already applied)
 
-`src-tauri/src/lib.rs`: add `mod recipes;` near `mod slash_commands;`, the commands below next to `list_slash_commands`, and register them in `generate_handler![...]`.
+These changes are already in the tree; listed here for reference.
+
+`src-tauri/src/lib.rs` declares `mod recipes;` near `mod slash_commands;`, the commands below next to `list_slash_commands`, and registers them in `generate_handler![...]`.
 
 ```rust
 fn recipes_dir(app: &AppHandle, state: &State<'_, AppState>, project_id: &str, scope: &str) -> Result<std::path::PathBuf> {
@@ -76,4 +78,4 @@ mountRecipes(body, {
 });
 ```
 
-`playwright.config.ts` and `playwright.webkit.config.ts`: add `'**/recipes.spec.ts'` to `testMatch`. The spec imports `/src/recipes.ts` and `/src/preview-recipes.ts` directly, so it needs no main.ts wiring.
+`playwright.config.ts` and `playwright.webkit.config.ts` list `'**/recipes.spec.ts'` in `testMatch`. The spec imports `/src/recipes.ts` and `/src/preview-recipes.ts` directly, so it needs no main.ts wiring.

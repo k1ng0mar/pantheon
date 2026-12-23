@@ -1,6 +1,6 @@
 # Design canvas
 
-First version of [issue #14](https://github.com/AICodeKing/Pantheon/issues/14): agents design UI as HTML artboards, the user reviews them beside the chat and comments on exact elements, and the agent revises.
+First version of [issue #14](https://github.com/k1ng0mar/pantheon/issues/14): agents design UI as HTML artboards, the user reviews them beside the chat and comments on exact elements, and the agent revises.
 
 - **Artboards** are files in the task checkout: `.pantheon/design/<name>.html` (letters, digits, `.`, `_`, `-`; up to 64 characters). Turn changes, diffs, review and worktree merges cover them like any other file. `<meta name="artboard-width" content="390">` sets an artboard's width (default 1280); its height fits the content (up to 6000 px).
 - **Comments** are `.pantheon/design/comments.json`: `[{ id, artboard, selector, bbox: {x, y, width, height}, text, status: "open" | "resolved", createdAt, note? }]`. `selector` is a CSS path from `body` (ids when unique, else `:nth-of-type`); `bbox` is in artboard pixels.
@@ -12,9 +12,9 @@ First version of [issue #14](https://github.com/AICodeKing/Pantheon/issues/14): 
 
 Not in this version: style/text patch tools, node-tree reads, screenshots and cropped comment images, design tokens, editing inside artboards.
 
-## Wiring
+## Implementation notes (already applied)
 
-Files outside the design scope; apply these hunks.
+These changes are already in the tree; listed here for reference.
 
 `src-tauri/src/lib.rs`:
 
@@ -133,7 +133,7 @@ Beside the `vm-changed` subscription:
 +    case 'design_save_comments': result = previewDesign.saveComments(args.comments); break;
 ```
 
-`playwright.config.ts` `testMatch`:
+`playwright.config.ts` `testMatch` (already includes `'**/design-canvas.spec.ts'`):
 
 ```diff
 -'**/vm.spec.ts', 
