@@ -34,11 +34,12 @@ cargo test -p pantheon-eval release_asset_contract
 ```
 
 It reads the repository as text and needs no build of the binary, so it is
-cheap enough for the default CI `test` job.
+cheap enough for the `check` job's test step.
 
 ## What it deliberately does not cover
 
-It does not download a release or execute either installer. Actually running
-`install.sh` against a published tag needs network access and a real release,
-so that stays a manual pre-release step. Follow the checklist in
-`docs/release-signing.md`.
+It does not download a release or execute either installer. `ci.yml`'s
+`install-smoke` job runs the checked-out `install.sh` against the latest
+published release on every PR, but `install.ps1` and running an installer
+against the tag being released remain manual pre-release steps. Follow the
+checklist in `docs/release-signing.md`.

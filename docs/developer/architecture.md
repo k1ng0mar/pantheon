@@ -101,6 +101,7 @@ Terminal app, terminal commands, web (`serve`), and chat gateways (Discord, Tele
 
 | Crate | Role |
 |---|---|
+| `pantheon` | Public façade: re-exports every library crate under one namespace for embedders |
 | `pantheon-api` | Events, errors, capabilities, model policy, identifiers, config document, plugin approval, agent profiles, nightly protocol (bottom leaf) |
 | `pantheon-storage` | The record, claims, leases, session search |
 | `pantheon-runtime` | Supervisor, recovery, sessions, Runtime API (`serve`/`rpc`), swarm coordination |
@@ -118,7 +119,11 @@ Terminal app, terminal commands, web (`serve`), and chat gateways (Discord, Tele
 | `pantheon-mcp` | Token → capability projection |
 | `pantheon-migration` | Source importers, foreign-plugin compat adapter |
 | `pantheon-dashboard` | Web control plane (config editor, schedules, logs) |
+| `pantheon-doctor` | Diagnostics engine behind `pantheon doctor` and `GET /api/health` |
+| `pantheon-nightly` | Nightly self-improvement pass: ledger scan, proposals, eval/replay gating, approvals |
 | `pantheon-tui` | Terminal application: interactive session + non-interactive commands |
+| `pantheon-helper` | Self-update handoff binary: downloads, verifies and swaps the main binary |
+| `pantheon-release-verify` | Release-signature verification (minisign) for `pantheon update` |
 
 ## See also
 

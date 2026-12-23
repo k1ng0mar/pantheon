@@ -12,7 +12,7 @@ api_key_env = "OPENAI_API_KEY"
 reasoning   = "high"   # optional: off|minimal|low|medium|high|xhigh|max
 ```
 
-`pantheon model` shows the built-in catalog (39+ models) and saves keys into `<data_dir>/.env`. The config file holds names, never the keys themselves. `pantheon providers` lists everything available. Switch mid-conversation with `/model <provider> <model>`; your conversation and memory carry over.
+`pantheon model` shows the built-in catalog (39 providers, 21 models) and saves keys into `<data_dir>/.env`. The config file holds names, never the keys themselves. `pantheon providers` lists everything available. Switch mid-conversation with `/model <provider> <model>`; your conversation and memory carry over.
 
 ## Recommended provider
 
@@ -31,7 +31,7 @@ provider = "anthropic"
 model    = "claude-sonnet-4-5"
 ```
 
-Backups kick in only when the main model fails, in order. You can also pin small models for specific jobs (`[judge]`, `[compression]`, `[title_gen]`, `[embeddings]`, `[search_synthesis]`, `[vision]`, `[scheduled]`, `[mcp_synthesis]`). Leave one unset and it just uses the main model, except embeddings: unset means no vector layer, and recall stays keyword-only (FTS5/BM25). Pin `[embeddings]` to opt in to semantic recall. Note that `[search_synthesis]` and `[mcp_synthesis]` have no consumers yet, so pinning them currently changes nothing.
+Backups kick in only when the main model fails, in order. You can also pin small models for specific jobs (`[judge]`, `[compression]`, `[title_gen]`, `[embeddings]`, `[search_synthesis]`, `[vision]`, `[video]`, `[scheduled]`, `[mcp_synthesis]`). Leave one unset and it just uses the main model, except embeddings: unset means no vector layer, and recall stays keyword-only (FTS5/BM25). Pin `[embeddings]` to opt in to semantic recall. `[search_synthesis]` briefs `web_search` results and `[mcp_synthesis]` post-processes MCP tool results; both are wired and fall back to the raw result when unset. See [Configuration](../reference/configuration.md#helper-models) for the full slot list.
 
 ## Cloud providers (templated endpoints)
 
