@@ -182,7 +182,7 @@ model       = &quot;gpt-4o-mini&quot;
 api_key_env = &quot;OPENAI_API_KEY&quot;
 reasoning   = &quot;high&quot;   # optional: off|minimal|low|medium|high|xhigh|max
 </code></pre>
-<p class="my-3 leading-relaxed"><code>pantheon model</code> shows the built-in catalog (39+ models) and saves keys into <code>&lt;data_dir&gt;/.env</code>. The config file holds names, never the keys themselves. <code>pantheon providers</code> lists everything available. Switch mid-conversation with <code>/model &lt;provider&gt; &lt;model&gt;</code>; your conversation and memory carry over.</p>
+<p class="my-3 leading-relaxed"><code>pantheon model</code> shows the built-in catalog (39 providers, 21 models) and saves keys into <code>&lt;data_dir&gt;/.env</code>. The config file holds names, never the keys themselves. <code>pantheon providers</code> lists everything available. Switch mid-conversation with <code>/model &lt;provider&gt; &lt;model&gt;</code>; your conversation and memory carry over.</p>
 <h2 id="recommended-provider" class="text-xl font-bold tracking-tight mt-10 mb-3">Recommended provider</h2>
 <p class="my-3 leading-relaxed">Nous Research (<code>nous</code>) is the recommended provider: the setup wizard</p>
 <p class="my-3 leading-relaxed">lists it first and <code>pantheon providers</code> marks it with ★.</p>
@@ -197,7 +197,7 @@ reasoning   = &quot;high&quot;   # optional: off|minimal|low|medium|high|xhigh|m
 provider = &quot;anthropic&quot;
 model    = &quot;claude-sonnet-4-5&quot;
 </code></pre>
-<p class="my-3 leading-relaxed">Backups kick in only when the main model fails, in order. You can also pin small models for specific jobs (<code>[judge]</code>, <code>[compression]</code>, <code>[title_gen]</code>, <code>[embeddings]</code>, <code>[search_synthesis]</code>, <code>[vision]</code>, <code>[scheduled]</code>, <code>[mcp_synthesis]</code>). Leave one unset and it just uses the main model, except embeddings: unset means no vector layer, and recall stays keyword-only (FTS5/BM25). Pin <code>[embeddings]</code> to opt in to semantic recall. Note that <code>[search_synthesis]</code> and <code>[mcp_synthesis]</code> have no consumers yet, so pinning them currently changes nothing.</p>
+<p class="my-3 leading-relaxed">Backups kick in only when the main model fails, in order. You can also pin small models for specific jobs (<code>[judge]</code>, <code>[compression]</code>, <code>[title_gen]</code>, <code>[embeddings]</code>, <code>[search_synthesis]</code>, <code>[vision]</code>, <code>[video]</code>, <code>[scheduled]</code>, <code>[mcp_synthesis]</code>). Leave one unset and it just uses the main model, except embeddings: unset means no vector layer, and recall stays keyword-only (FTS5/BM25). Pin <code>[embeddings]</code> to opt in to semantic recall. <code>[search_synthesis]</code> briefs <code>web_search</code> results and <code>[mcp_synthesis]</code> post-processes MCP tool results; both are wired and fall back to the raw result when unset. See <a href="configuration.html#helper-models">Configuration</a> for the full slot list.</p>
 <h2 id="cloud-providers-templated-endpoints" class="text-xl font-bold tracking-tight mt-10 mb-3">Cloud providers (templated endpoints)</h2>
 <p class="my-3 leading-relaxed">Four cloud providers need account-scoped values before they work</p>
 <p class="my-3 leading-relaxed"><code>pantheon model</code> prompts for them and stores them in <code>&lt;data_dir&gt;/.env</code>.</p>
@@ -282,7 +282,7 @@ pantheon provider models my-llm
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

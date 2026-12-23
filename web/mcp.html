@@ -220,7 +220,7 @@ capability = &quot;mcp.enable&quot;
 decision = &quot;allow&quot;
 </code></pre>
 <p class="my-3 leading-relaxed">Third-party tool calls then park for approval individually (<code>mcp.unclassified</code>) until you grant them, in the session or with <code>pantheon run --taskID &lt;id&gt; --grant &#x27;&lt;scope&gt;&#x27;</code>.</p>
-<p class="my-3 leading-relaxed">Secrets a server needs go in its <code>env</code> map as <code>&quot;env:NAME&quot;</code> references. They resolve from your vault (or environment) when the server launches and are never printed - <code>mcp list</code> and the dashboard only ever show variable *names*.</p>
+<p class="my-3 leading-relaxed">Secrets a server needs go in its <code>env</code> map as <code>&quot;env:NAME&quot;</code> references. They resolve from your vault (or environment) when the server launches and are never printed - <code>mcp list</code> and the dashboard only ever show variable <em>names</em>.</p>
 <h2 id="supplementary-sources-and-corpus-graphs" class="text-xl font-bold tracking-tight mt-10 mb-3">Supplementary sources and corpus graphs</h2>
 <p class="my-3 leading-relaxed">Agent Reach, Graphify and similar tools are ordinary third-party MCP or CLI</p>
 <p class="my-3 leading-relaxed">integrations, not Pantheon&#x27;s own memory or codebase tools. The existing</p>
@@ -298,7 +298,7 @@ headers = { &quot;x-api-key&quot; = &quot;env:COMPOSIO_API_KEY&quot; }
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

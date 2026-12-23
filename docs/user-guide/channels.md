@@ -76,7 +76,7 @@ origin checks, and both are gated by the `[tools] voice` group plus the
 ```
 
 `language` and `prompt` are optional hints. Decoded audio is capped at
-1 MiB. Response: `{"transcript": "...", "backend": "<provider>"}`.
+25 MiB (`[limits] voice_audio_bytes`, default 26214400 bytes). Response: `{"transcript": "...", "backend": "<provider>"}`.
 
 `POST /agui/voice/speak` - text to speech:
 
@@ -85,7 +85,7 @@ origin checks, and both are gated by the `[tools] voice` group plus the
 ```
 
 `voice` is optional (uses the configured default), `format` is one of
-`wav` (default), `mp3`, `ogg`. Text is capped at 32 KiB. The response
+`wav` (default), `mp3`, `ogg`. Text is capped at 64000 characters (`[limits] voice_text_chars`; see [Safety caps you can tune](../reference/configuration.md#safety-caps-you-can-tune)). The response
 body is the raw audio bytes with `audio/wav`, `audio/mpeg`, or
 `audio/ogg`.
 
@@ -100,7 +100,7 @@ Error bodies are `{"error": {"code": "...", "message": "..."}}`:
 | 502 | `voice_transcribe_failed` / `voice_tts_failed` | the provider call failed |
 | 504 | `voice_timeout` | provider took longer than the request bound |
 
-See also: [Providers](providers.md) for per-backend setup (`run pantheon setup` walks through each tool's providers).
+See also: [Providers](providers.md) for per-backend setup (`pantheon setup` walks through each tool's providers).
 
 ## See also
 

@@ -191,7 +191,7 @@ model    = &quot;claude-sonnet-4-5&quot;
 </code></pre>
 <p class="my-3 leading-relaxed">The <code>reasoning</code> setting is translated per provider (thinking budget on Anthropic, reasoning effort on OpenAI). An exact <code>reasoning_budget</code> number overrides the translation; <code>0</code> turns it off. Unknown spellings are treated as off, and <code>doctor</code> flags them.</p>
 <h2 id="helper-models" class="text-xl font-bold tracking-tight mt-10 mb-3">Helper models</h2>
-<p class="my-3 leading-relaxed">Small models for specific background jobs. Each section has the same shape (<code>[compression]</code> additionally takes <code>target_percent</code>, documented below). Available sections: <code>[judge]</code>, <code>[compression]</code>, <code>[title_gen]</code>, <code>[embeddings]</code>, <code>[search_synthesis]</code>, <code>[vision]</code>, <code>[scheduled]</code>, <code>[mcp_synthesis]</code>, <code>[extraction]</code>, <code>[rerank]</code>, <code>[planner]</code>, <code>[repair]</code>, <code>[verify]</code>, <code>[reflect]</code>, <code>[consolidation]</code>.</p>
+<p class="my-3 leading-relaxed">Small models for specific background jobs. Each section has the same shape (<code>[compression]</code> additionally takes <code>target_percent</code>, documented below). Available sections: <code>[judge]</code>, <code>[compression]</code>, <code>[title_gen]</code>, <code>[embeddings]</code>, <code>[search_synthesis]</code>, <code>[vision]</code>, <code>[video]</code>, <code>[scheduled]</code>, <code>[mcp_synthesis]</code>, <code>[extraction]</code>, <code>[rerank]</code>, <code>[planner]</code>, <code>[repair]</code>, <code>[verify]</code>, <code>[reflect]</code>, <code>[consolidation]</code>.</p>
 <p class="my-3 leading-relaxed">Each section inherits from your main <code>[model]</code> unless you say otherwise:</p>
 <pre><code>
 [vision]
@@ -228,7 +228,7 @@ provider = &quot;anthropic&quot;
 model = &quot;claude-3-5-haiku-latest&quot;
 timeout = 30
 </code></pre>
-<p class="my-3 leading-relaxed">The verifier starts from the assumption the child did *not* achieve its goal and answers <code>HOLDS</code>, <code>FALSIFIED</code>, or <code>INCONCLUSIVE</code> with a confidence. A <code>FALSIFIED</code> verdict fails the delegation outright (<code>SWARM_CHILD_FALSIFIED</code>); <code>INCONCLUSIVE</code> or a verifier transport failure marks the result unverified - never treated as done. Keep this on a cheap, fast model: it runs once per delegation, read-only, with no tools.</p>
+<p class="my-3 leading-relaxed">The verifier starts from the assumption the child did <em>not</em> achieve its goal and answers <code>HOLDS</code>, <code>FALSIFIED</code>, or <code>INCONCLUSIVE</code> with a confidence. A <code>FALSIFIED</code> verdict fails the delegation outright (<code>SWARM_CHILD_FALSIFIED</code>); <code>INCONCLUSIVE</code> or a verifier transport failure marks the result unverified - never treated as done. Keep this on a cheap, fast model: it runs once per delegation, read-only, with no tools.</p>
 <h2 id="self-improvement" class="text-xl font-bold tracking-tight mt-10 mb-3">Self-improvement</h2>
 <pre><code>
 [nightly]
@@ -482,7 +482,7 @@ timeout_secs  = &quot;300&quot;
 <p class="my-3 leading-relaxed">Check status with <code>/voice</code> in the TUI. There is no microphone capture or</p>
 <p class="my-3 leading-relaxed">speaker playback in the TUI - these backends move bytes for callers that</p>
 <p class="my-3 leading-relaxed">already have audio (files, other surfaces), they don&#x27;t record or play it.</p>
-<h2 id="push-notifications" class="text-xl font-bold tracking-tight mt-10 mb-3">Push notifications</h2>
+<h2 id="push-and-device-sharing" class="text-xl font-bold tracking-tight mt-10 mb-3">Push and device sharing</h2>
 <p class="my-3 leading-relaxed">Registered phones (<code>/api/devices</code>) receive pushes through FCM or APNs</p>
 <p class="my-3 leading-relaxed">once credentials exist. Secrets are named, never inlined: each</p>
 <p class="my-3 leading-relaxed"><code>*_env</code> names a variable read from the process env or</p>
@@ -500,13 +500,13 @@ timeout_secs  = &quot;300&quot;
 <p class="my-3 leading-relaxed">id instead of a push token, delivery stays <code>registered_only</code> and</p>
 <p class="my-3 leading-relaxed"><code>GET /api/push/status</code> names what is missing. <code>POST /api/push/send</code></p>
 <p class="my-3 leading-relaxed">dispatches and reports each device&#x27;s real outcome.</p>
-<p class="my-3 leading-relaxed">Device-sharing retention (<code>30_days</code>, <code>90_days</code>, <code>session_only</code>,</p>
-<p class="my-3 leading-relaxed"><code>until_deleted</code>) is enforced by the daily retention pass;</p>
-<p class="my-3 leading-relaxed"><code>session_only</code> expires a day after receipt.</p>
+<p class="my-3 leading-relaxed">Device-sharing retention (<code>7_days</code>, <code>30_days</code>, <code>90_days</code>, <code>session_only</code>,</p>
+<p class="my-3 leading-relaxed"><code>until_deleted</code>) is set per category and enforced by the daily retention</p>
+<p class="my-3 leading-relaxed">pass; <code>session_only</code> expires a day after receipt.</p>
 <h2 id="gateway" class="text-xl font-bold tracking-tight mt-10 mb-3">Gateway</h2>
-<p class="my-3 leading-relaxed">Chat app tokens live in <code>&lt;data_dir&gt;/.env</code>, never in this file: <code>PANTHEON_DISCORD_TOKEN</code>, <code>PANTHEON_TELEGRAM_BOT_TOKEN</code>, plus the required <code>PANTHEON_GATEWAY_ALLOW</code> (who may talk to it). See <a href="channels.html">Channels</a>.</p>
+<p class="my-3 leading-relaxed">Chat app tokens live in <code>&lt;data_dir&gt;/gateway.env</code>, never in this file: <code>PANTHEON_DISCORD_TOKEN</code> and <code>PANTHEON_TELEGRAM_BOT_TOKEN</code> (the setup wizard stores them there through the secrets broker; process environment variables win over the file). The required <code>PANTHEON_GATEWAY_ALLOW</code> (who may talk to it) comes from the process environment. <code>&lt;data_dir&gt;/.env</code> is for provider keys. See <a href="channels.html">Channels</a>.</p>
 <h2 id="web-access" class="text-xl font-bold tracking-tight mt-10 mb-3">Web access</h2>
-<p class="my-3 leading-relaxed">Two separate systems, on purpose. <code>web_search</code> *looks things up* (facts, news, docs, prices); the <code>browser_*</code> tools *do things on a live site* (navigate, click, fill forms, extract from JS-heavy pages). The model picks by intent: &quot;what is X&quot; → search, &quot;do Y on site Z&quot; → browser.</p>
+<p class="my-3 leading-relaxed">Two separate systems, on purpose. <code>web_search</code> <em>looks things up</em> (facts, news, docs, prices); the <code>browser_*</code> tools <em>do things on a live site</em> (navigate, click, fill forms, extract from JS-heavy pages). The model picks by intent: &quot;what is X&quot; → search, &quot;do Y on site Z&quot; → browser.</p>
 <pre><code>
 [websearch]
 enabled = true
@@ -583,12 +583,15 @@ enabled = true   # kind and version are stamped automatically when enabled
 <p class="my-3 leading-relaxed"><code>$PANTHEON_DATA_DIR</code> or <code>~/.pantheon/</code>. Everything lives here, so backing up this folder backs up everything:</p>
 <table class="my-6"><thead><tr><th>Path</th><th>What it is</th></tr></thead><tbody>
 <tr><td><code>config.toml</code></td><td>This file (setup writes it, doctor checks it)</td></tr>
-<tr><td><code>.env</code></td><td>Your keys (<code>pantheon model</code> writes here), readable only by you</td></tr>
+<tr><td><code>.env</code></td><td>Provider keys (<code>pantheon model</code> writes here), readable only by you</td></tr>
+<tr><td><code>gateway.env</code></td><td>Chat app tokens (Discord, Telegram), readable only by you</td></tr>
 <tr><td><code>ledger.db</code></td><td>The record of everything that happened</td></tr>
-<tr><td><code>memory.db</code></td><td>What it remembers</td></tr>
+<tr><td><code>memory.db</code></td><td>SQLite memory store (kept when present)</td></tr>
+<tr><td><code>MEMORY.md</code></td><td>Markdown memory store (fresh installs)</td></tr>
 <tr><td><code>memory-backend.toml</code></td><td>Chosen memory backend</td></tr>
 <tr><td><code>design.db</code></td><td>Artboard versions, gate runs and slider values</td></tr>
-<tr><td><code>extensions/</code></td><td>Installed plugins</td></tr>
+<tr><td><code>extensions/</code></td><td>Hook plugins (bundled ones under <code>extensions/bundled/</code>)</td></tr>
+<tr><td><code>plugins/</code></td><td>Tool plugins (bundled ones under <code>plugins/bundled/</code>)</td></tr>
 <tr><td><code>skills/</code></td><td>Imported skills</td></tr>
 <tr><td><code>design-systems/</code></td><td>Imported design systems, one folder per name</td></tr>
 <tr><td><code>agents/</code></td><td>Agent personality files (<code>AGENTS.md</code>, <code>SOUL.md</code>)</td></tr>
@@ -613,7 +616,7 @@ enabled = true   # kind and version are stamped automatically when enabled
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

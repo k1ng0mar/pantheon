@@ -173,17 +173,17 @@
 
   <main class="doc max-w-3xl mx-auto px-6 pt-24 pb-16">
 <h1 id="cloudflare" class="text-3xl font-bold tracking-tight mb-2">Cloudflare</h1><div class="hairline my-6"></div>
-<p class="my-3 leading-relaxed">Pantheon integrates Cloudflare through three official channels, no</p>
+<p class="my-3 leading-relaxed">Pantheon integrates Cloudflare through four official channels, no</p>
 <p class="my-3 leading-relaxed">Pantheon-specific CLI surface:</p>
 <table class="my-6"><thead><tr><th>Channel</th><th>What it provides</th><th>Where it lives</th></tr></thead><tbody>
 <tr><td>cf CLI</td><td>The whole Cloudflare API (3,000+ operations), JSON by default, <code>cf cli search</code> for command discovery</td><td>The <code>shell</code> tool, classified by Pantheon&#x27;s capability hook</td></tr>
 <tr><td>cf-ops plugin</td><td>A bundled tool plugin exposing <code>cf_read</code> / <code>cf_write</code> / <code>cf_destroy</code> through the plugin protocol</td><td><code>[plugins]</code> section, bundled catalog</td></tr>
-<tr><td>Remote MCP</td><td><code>cloudflare-docs</code> (public, no auth) bundled; the account servers (OAuth) documented but not bundled</td><td><code>[mcp.servers]</code>, the <code>enable_mcp</code> tool</td></tr>
+<tr><td>Remote MCP</td><td><code>cloudflare-docs</code> (public, no auth) and <code>cloudflare</code> (per-user browser OAuth) bundled; the domain-specific servers (bindings, builds, observability, ...) documented but not bundled</td><td><code>[mcp.servers]</code>, the <code>enable_mcp</code> tool</td></tr>
 <tr><td>Official skills</td><td>Cloudflare&#x27;s own skill library (workers, wrangler, durable-objects, agents-sdk, ...)</td><td>Imported on request from github.com/cloudflare/skills</td></tr>
 </tbody></table>
 <h2 id="setup" class="text-xl font-bold tracking-tight mt-10 mb-3">Setup</h2>
 <p class="my-3 leading-relaxed">There is no <code>pantheon cloudflare</code> command and no <code>[cloudflare]</code> config</p>
-<p class="my-3 leading-relaxed">section: Cloudflare is reached entirely through the three channels above,</p>
+<p class="my-3 leading-relaxed">section: Cloudflare is reached entirely through the four channels above,</p>
 <p class="my-3 leading-relaxed">so there is nothing Pantheon-specific to configure. In particular:</p>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><strong>cf CLI</strong> — install it yourself (<code>npm install -g cf</code>, Node 22+) and</li>
@@ -194,7 +194,7 @@
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><strong>cf-ops plugin</strong> — bundled but disabled by default; enable it with</li>
 </ul>
-<p class="my-3 leading-relaxed"><code>pantheon extensions approve cf-ops</code> (or the <code>/plugins</code> screen).</p>
+<p class="my-3 leading-relaxed"><code>pantheon plugins enable cf-ops</code> (or the <code>/plugins</code> screen).</p>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><strong>Cloudflare skills</strong> — import them explicitly through the skills path</li>
 </ul>
@@ -232,22 +232,23 @@
 <p class="my-3 leading-relaxed">state, plan the exact change, apply after approval, verify by re-reading,</p>
 <p class="my-3 leading-relaxed">report the observed result.</p>
 <h2 id="the-cf-ops-plugin" class="text-xl font-bold tracking-tight mt-10 mb-3">The cf-ops plugin</h2>
-<p class="my-3 leading-relaxed">Ships in the bundled catalog, off by default like every bundled plugin.</p>
-<p class="my-3 leading-relaxed">Enable in <code>[plugins]</code> or through the agent&#x27;s <code>enable_plugin</code> tool (which</p>
-<p class="my-3 leading-relaxed">needs approval). It runs <code>cf</code> as exec argv, never a shell string, caps</p>
+<p class="my-3 leading-relaxed">Ships in the bundled catalog, off by default (only <code>noisegate</code>,</p>
+<p class="my-3 leading-relaxed"><code>security-guidance</code> and <code>harness</code> ship on). Enable in <code>[plugins]</code> or</p>
+<p class="my-3 leading-relaxed">through the agent&#x27;s <code>enable_plugin</code> tool (which needs approval). It runs</p>
+<p class="my-3 leading-relaxed"><code>cf</code> as exec argv, never a shell string, caps</p>
 <p class="my-3 leading-relaxed">output at 512 KiB, times out at 120 s, and passes cf&#x27;s own error text</p>
 <p class="my-3 leading-relaxed">through on failure. No secrets live in the plugin: it inherits the same</p>
 <p class="my-3 leading-relaxed">env injection the shell tool gets.</p>
 <h2 id="mcp-servers" class="text-xl font-bold tracking-tight mt-10 mb-3">MCP servers</h2>
 <p class="my-3 leading-relaxed"><code>cloudflare-docs</code> is bundled and public: documentation lookups with no</p>
 <p class="my-3 leading-relaxed">authentication. Enable it like any bundled server.</p>
-<p class="my-3 leading-relaxed">The account servers (<code>cloudflare</code> at mcp.cloudflare.com, plus bindings,</p>
-<p class="my-3 leading-relaxed">builds, observability) use per-user browser OAuth. Pantheon&#x27;s HTTP MCP</p>
-<p class="my-3 leading-relaxed">transport supports header authentication (<code>headers</code> in</p>
-<p class="my-3 leading-relaxed"><code>[mcp.servers.&lt;name&gt;]</code>, values <code>env:NAME</code> resolve at load) but does not</p>
-<p class="my-3 leading-relaxed">implement the OAuth authorization-code flow. Until it does, those</p>
-<p class="my-3 leading-relaxed">servers are reachable through the cf CLI with an API token, which covers</p>
-<p class="my-3 leading-relaxed">the same API surface.</p>
+<p class="my-3 leading-relaxed">The account server <code>cloudflare</code> (mcp.cloudflare.com) is bundled too and</p>
+<p class="my-3 leading-relaxed">signs in with per-user browser OAuth; the domain-specific servers</p>
+<p class="my-3 leading-relaxed">(bindings, builds, observability, ...) are documented in the same</p>
+<p class="my-3 leading-relaxed">catalog. Pantheon&#x27;s HTTP MCP transport supports OAuth (<code>auth = &quot;oauth&quot;</code></p>
+<p class="my-3 leading-relaxed">in <code>[mcp.servers.&lt;name&gt;]</code>, signed in through <code>pantheon mcp login &lt;name&gt;</code>)</p>
+<p class="my-3 leading-relaxed">and header authentication (<code>headers</code>, values <code>env:NAME</code> resolve at load);</p>
+<p class="my-3 leading-relaxed">see <a href="mcp.html">MCP</a>.</p>
 <h2 id="official-skills" class="text-xl font-bold tracking-tight mt-10 mb-3">Official skills</h2>
 <p class="my-3 leading-relaxed">Imported by reference, not vendored:</p>
 <pre><code>
@@ -259,11 +260,11 @@ pantheon skills import --repo https://github.com/cloudflare/skills --sub skills
 <p class="my-3 leading-relaxed">Implemented and tested: classification (12 tests incl. a live-verified</p>
 <p class="my-3 leading-relaxed">surface table), capability gating, token injection through the sandbox,</p>
 <p class="my-3 leading-relaxed">the cf-ops plugin (live-smoked against a real account), the</p>
-<p class="my-3 leading-relaxed">cloudflare-docs bundled MCP row, header auth on remote MCP entries,</p>
-<p class="my-3 leading-relaxed">config section with round-trip test, doctor section, skills import.</p>
-<p class="my-3 leading-relaxed">Not implemented: OAuth inside the MCP transport, a native Rust REST</p>
-<p class="my-3 leading-relaxed">client, wrangler-specific tooling beyond what cf delegates internally,</p>
-<p class="my-3 leading-relaxed">and a generic multi-provider framework.</p>
+<p class="my-3 leading-relaxed">cloudflare-docs bundled MCP row, header and OAuth auth on remote MCP</p>
+<p class="my-3 leading-relaxed">entries, and skills import.</p>
+<p class="my-3 leading-relaxed">Not implemented: a native Rust REST client, wrangler-specific tooling</p>
+<p class="my-3 leading-relaxed">beyond what cf delegates internally, and a generic multi-provider</p>
+<p class="my-3 leading-relaxed">framework.</p>
 <h2 id="troubleshooting" class="text-xl font-bold tracking-tight mt-10 mb-3">Troubleshooting</h2>
 <ul class="list-disc pl-6 my-3 space-y-1">
 <li><code>cf auth whoami</code> says the token is invalid: create a new scoped API</li>
@@ -299,7 +300,7 @@ pantheon skills import --repo https://github.com/cloudflare/skills --sub skills
           <a href="https://github.com/k1ng0mar/pantheon" target="_blank" rel="noopener" style="color: var(--ink-2);">GitHub</a>
         </div>
       </div>
-      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that does everything. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
+      <p class="text-sm mt-10" style="color: var(--ink-3);">An assistant that runs your tools, with your approval. The model proposes. Pantheon disposes. MIT licensed, except where a part carries its own license. <a href="privacy.html" style="color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px;">Privacy and license</a></p>
     </div>
   </footer>
 

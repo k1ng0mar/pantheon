@@ -1,3 +1,5 @@
+Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+
 Copyright (c) 2019 - Present, Microsoft Corporation,
 with Reserved Font Name Cascadia Code.
 

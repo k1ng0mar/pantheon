@@ -7,10 +7,12 @@ OpenClaw-only session tools were stripped, and paths were remapped to
 Pantheon (the workspace root is the home directory, where `MEMORY.md`,
 `AGENTS.md`, `SOUL.md`, and `TOOLS.md` live).
 
-Ships enabled: the protocol only helps if it reaches the model before the first
-mistake, and the hook is fail-open - an unreadable log dir yields no context,
-never a blocked turn. `[plugins.self-improving-agent] enabled = false` turns it
-off.
+Ships disabled: the protocol only helps if it reaches the model before the
+first mistake, and the hook is fail-open - an unreadable log dir yields no
+context, never a blocked turn. Enable it with
+`pantheon plugins enable self-improving-agent` (or
+`[plugins.self-improving-agent] enabled = true`); `enabled = false` turns it
+off again.
 
 ## What it does
 

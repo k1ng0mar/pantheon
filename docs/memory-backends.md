@@ -38,9 +38,14 @@ Provider **discovery**, **selection**, **initialization**, and
   data dir, one file per agent namespace. Records are the same `# key`
   sections the CLI already imports and exports, so the file can be read,
   edited and versioned directly. Agent-layer only; other layers are
-  refused, not dropped.
+  refused, not dropped. Select it with `backend = "markdown"` in
+  `[memory]`; `pantheon memory backend select markdown` is refused
+  because `markdown` is not a registry entry.
 - **`sqlite`** — the previous local store, still used automatically when
-  a data dir already has `memory.db`, and selectable by name.
+  a data dir already has `memory.db`. It is the `native` backend, so
+  select it as `native` (`pantheon memory backend select native`, or
+  `backend = "native"` in `[memory]`); there is no backend named
+  `sqlite`.
 - **`http`** — any service exposing Pantheon's `/v1/memory` JSON
   protocol (recall GET, write POST, list_agent GET), Bearer key
   optional. Vendor products fronted through a user-run thin bridge.

@@ -6,7 +6,7 @@ origin: bundled
 
 # Recommend the automations this repo is missing
 
-Adapted from Anthropic's `claude-code-setup` plugin: a read-only pass over a
+Adapted from Anthropic's `claude-code-setup` plugin (Apache-2.0): a read-only pass over a
 repository that proposes a short, tailored list instead of everything that exists.
 The difference here is that every recommendation names a Pantheon verb, and the
 categories are the parts Pantheon actually ships.
