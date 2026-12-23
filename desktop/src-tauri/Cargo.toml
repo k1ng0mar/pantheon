@@ -78,8 +78,8 @@ keyring = { version = "3", default-features = false, features = ["windows-native
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "2", features = ["v2_40"] }
-cairo-rs = { version = "0.22", features = ["png"] }
-gio = "0.22"
+cairo-rs = { version = "0.18", features = ["png"] }
+gio = "0.18"
 keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
 [profile.release]
