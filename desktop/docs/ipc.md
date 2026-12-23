@@ -9,6 +9,9 @@ New tasks start in `ask`. Model/permission updates are rejected
 while an agent is active, and a new turn explicitly reapplies the selected policy
 when resuming an existing conversation.
 
+Schema version 30 renames the per-task `sessions.codex_settings` column to
+`sessions.agent_settings`; existing values are preserved.
+
 Schema version 14 adds the internal `context_recovery` table, keyed by task with a
 message-ID boundary. Required tool-catalog resets queue recovery in the same
 transaction as clearing the native session ID. A one-time migration queues tasks
@@ -25,7 +28,7 @@ rejects instead of falling back to a different checkout. Agent turns use the sam
 resolver. Worktree tasks cannot change their project, even before the first message.
 
 `create_worktree` creates a branch from the source task's checkout and saves a new,
-empty task in the same project. It inherits the model, starts with `ask`
+empty task in the same project. It inherits the model and reasoning effort, starts with `ask`
 approval behavior, and has no provider resume ID. It does not add a project.
 Schema version 4 adds the nullable checkout column. Version 5 folds recognized legacy
 app-created worktree projects, including nested worktrees, into their registered main project in one transaction,

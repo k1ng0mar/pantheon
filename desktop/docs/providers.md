@@ -60,6 +60,21 @@ its own protocol state, so stopping one run never interrupts another. Admission
 rejects duplicate starts of the same task before adding a message or spawning a
 process.
 
+## Conversation continuity
+
+Each task keeps one ACP session, and its saved session ID is reused across turns
+and app restarts. When a task's agent context must be replaced — for example a
+provider switch, a team change, or a required tool-catalog reset — the desktop
+queues a one-time handoff in the `context_recovery` table (schema 14), keyed by
+task with a message-ID boundary. Before the next user prompt is recorded, it
+builds a bounded handoff from up to 200 recent user, assistant and coordination
+messages and 64 KiB of encoded history (long entries are shortened with a
+notice), and sends it with that turn so references such as “this” keep their
+meaning. The visible transcript is unchanged. The handoff stays pending through
+failures or restarts and is cleared only after the turn is persisted. A forked
+task uses the same bounded handoff on its first turn when it has no provider
+resume ID.
+
 ## Secrets on this computer
 
 `src-tauri/src/secret_store.rs` holds connection secrets, cloud keys, cloud

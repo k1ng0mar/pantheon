@@ -2,7 +2,7 @@
 
 Settings opens on **General**, with grouped rows for text size, compact conversations, and wallpapers. Wallpaper customization includes separate live visibility and blur controls, the seven scene sets, and a fixed favorite. Preferences save automatically.
 
-**Agents** contains the default agent, tools and integrations, and compact installation status rows. Expand a provider to see its version and executable path. Refresh checks installations without resetting the selected tab, default agent control, or expanded provider details.
+**Agents** contains the default agent (Pantheon), the default model, and the **Project checks after turns** switch. **Installed agents** lists Pantheon with its installation status, version and executable path; expand the row for details. **Refresh agents** checks the installation again without resetting the selected tab, default agent or model, or expanded details.
 
 **Agents → Project checks after turns** runs each task's checkout through its own fast check once a turn ends cleanly: the npm `test` script when package.json declares one, otherwise `cargo check` for a Rust checkout, with a two-minute limit. These are the project's own test or check commands, run with your own environment, so they can do anything running them in a terminal would. Tasks in plan mode or read-only are skipped, and a result that arrives after the task started running again, gained queued messages, had you send a message, or had the setting turned off is dropped. A check that cannot start (say, npm is missing) or finish in time is skipped, not reported as a failure, and nothing runs when the project declares no check. When the check fails and the setting is on, one fix-it message with the bounded failure output joins the task's message queue — visible and editable like any queued message — and the idle task starts on it. A repair turn's own failure waits for the user instead of looping; sending a message yourself restarts the repair budget. Teams, bot conversations and tasks with queued messages are not checked. The setting is off by default and kept per window.
 
@@ -10,11 +10,12 @@ Settings opens on **General**, with grouped rows for text size, compact conversa
 
 **Agents → Provider connections** holds named setups of Pantheon. Each one can
 override the executable path, arguments and environment variables. Secret values
-stay in the operating system's secure store. See [provider details](providers.md).
+stay in Pantheon's secrets store (a 0600 `secrets.json` on macOS, Secret
+Service on Linux, Credential Manager on Windows). See [provider details](providers.md).
 
 The two tabs support arrow keys, Home, and End. The layout uses rem-based dimensions and stacks controls in narrow windows, including at 140–160% text size. System colors and reduced-motion preferences apply to both tabs.
 
-The Settings module and styles load when opened. General uses local state immediately; provider discovery starts only when Agents is opened or refreshed. A delayed discovery response cannot replace a different dialog or discard wallpaper edits. Closing or replacing a settings view removes its event handlers and contents.
+The Settings module and styles load when opened. General uses local state immediately; the installed-agent check starts only when Agents is opened or refreshed. A delayed check response cannot replace a different dialog or discard wallpaper edits. Closing or replacing a settings view removes its event handlers and contents.
 
 ## Verification
 

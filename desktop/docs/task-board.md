@@ -1,7 +1,7 @@
 # Project board
 
 Pantheon offers Conversation and Board views, remembered on this device. Both
-views use the same tasks, provider sessions, worktrees, approvals and messages.
+views use the same tasks, Pantheon sessions, worktrees, approvals and messages.
 The view toggle is borderless and shares the sidebar's frosted material over wallpapers.
 Board view fills the window without a sidebar. Its header provides project
 filtering, opening projects and archived tasks; Conversation restores the sidebar.

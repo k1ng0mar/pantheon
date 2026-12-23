@@ -3,7 +3,7 @@
  * site actually do; change this page with them. */
 import Page from '../layouts/Page.astro';
 import { project } from '../lib/distribution';
-const updated = { iso: '2026-12-15', label: 'December 15, 2026' };
+const updated = { iso: '2026-12-22', label: 'December 22, 2026' };
 const sections = [
   ['overview', 'The short version'],
   ['app', 'The desktop app'],
@@ -36,22 +36,24 @@ const sections = [
         <ul>
           <li><strong>Pantheon collects nothing.</strong> There are no license checks, no telemetry, no analytics and no crash reports. Local use needs no account. Pantheon Connect is optional: signing in with GitHub creates a relay account that stores your device list and forwards end-to-end encrypted traffic it cannot read.</li>
           <li>Your projects, conversations, tasks, bots, memories and settings are stored <strong>on your device</strong>. We never receive a copy.</li>
-          <li>The app talks only to the services <strong>you choose</strong>, directly from your computer, plus a few automatic requests that carry no personal data.</li>
+          <li>The app talks only to the services <strong>you choose</strong>, directly from your computer, plus a few automatic requests that carry no content from your work.</li>
           <li>This website is static. It sets no cookies, runs no analytics and loads nothing from other companies.</li>
         </ul>
       </section>
 
       <section id="app" aria-labelledby="app-title">
         <h2 id="app-title">The desktop app</h2>
-        <p>Pantheon keeps its data in your operating system’s application data folder: a local database with your projects, conversations, tasks, board, team settings, bots and their memories, and usage figures, plus cached files such as screenshots you attach. Passwords, API keys, bot tokens and cloud credentials you enter are kept in your operating system’s secure store (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux).</p>
+        <p>Pantheon keeps its data in your operating system’s application data folder: a local database with your projects, conversations, tasks, board, team settings, bots and their memories, and usage figures, plus cached files such as screenshots you attach. Connection secrets, bot tokens and cloud credentials you enter in the desktop app are kept in Pantheon’s secrets store: on macOS, a 0600 <code>secrets.json</code> file in the app’s application data folder (items saved in the macOS Keychain by earlier versions move to that file on first use); on Windows, Credential Manager; on Linux, the Secret Service. Provider API keys are stored by the Pantheon CLI in its own store.</p>
         <p>None of this leaves your computer unless a service you use needs it (see <a href="#providers">Services you choose</a>). Uninstalling the app and deleting its data folder removes it.</p>
       </section>
 
       <section id="automatic" aria-labelledby="automatic-title">
         <h2 id="automatic-title">Automatic requests</h2>
-        <p>The app makes a few requests on its own. They carry no content from your work and no identifier for you, only what any internet request includes, such as your IP address:</p>
+        <p>The app makes a few requests on its own. They carry no content from your work; they include only what any internet request includes, such as your IP address, plus the credentials you connected for that service where noted:</p>
         <ul>
           <li><strong>Pantheon’s own updates</strong>, at launch and about every 6 hours: the latest release’s update manifest on GitHub (github.com). Updates are signed and verified before they install. Turn automatic updates off in Settings → About.</li>
+          <li><strong>Cloud machine lists.</strong> When you open the VM panel, the app asks each cloud provider you have connected for its machines, using the credentials you saved for it. Providers you have not connected are not contacted.</li>
+          <li><strong>GitHub link states.</strong> When GitHub is connected and a project has linked issues or pull requests, the app refreshes their states through your <code>gh</code> sign-in when the window regains focus, at most every five minutes.</li>
         </ul>
         <p>If you open the usage panel, the app asks your providers for your usage limits with the sign-in those tools already saved on your computer. These requests go straight to those companies. Links you click open in your browser or in the built-in browser, and those websites make their own connections.</p>
       </section>
@@ -64,8 +66,8 @@ const sections = [
           <li><strong>GitHub</strong>, through the <code>gh</code> command-line tool you sign in to, when you use GitHub features. That integration is on by default but does nothing until <code>gh</code> is installed and signed in; turn it off in Settings and no <code>gh</code> commands run.</li>
           <li><strong>Pantheon Connect</strong> (optional, off until you sign in): GitHub sign-in creates an account on a relay we run as a Cloudflare Worker. The relay stores each device’s id, name, platform, public key, whether it accepts remote control, and when it was last seen. Task content between your computers is end-to-end encrypted; the relay forwards ciphertext and can see which devices are online and talking. A direct connection between two computers needs no account and no relay.</li>
           <li><strong>Bots</strong> run on your computer. Messages you exchange through Telegram, Slack, Discord or WhatsApp pass through those platforms. Web chat is served from your own computer.</li>
-          <li><strong>Virtual machines and cloud sandboxes.</strong> Local VMs run on your Mac. Daytona, Cloudflare and AWS sandboxes run in your own accounts and receive the commands, files and screen interactions you or your agents send.</li>
-          <li><strong>Deploys</strong> to Vercel, Cloudflare or AWS run their command-line tools in your project with your credentials and upload what you deploy.</li>
+          <li><strong>Virtual machines and cloud sandboxes.</strong> Local VMs run on your Mac. Cloud providers you connect (such as Daytona, Cloudflare, AWS, Google Cloud, E2B, Modal, Vercel Sandbox, CodeSandbox, Runloop, Blaxel, Tensorlake, Freestyle, Railway, boat and InstaBox) run machines in your own accounts and receive the commands, files and screen interactions you or your agents send. They are contacted only when you start a cloud task or open the VM panel.</li>
+          <li><strong>Deploys</strong> to Vercel, Cloudflare, Railway, AWS or Google Cloud run their command-line tools in your project with your credentials and upload what you deploy.</li>
           <li><strong>Jev</strong> (optional, off by default): decision assistance sends selected task excerpts, rules and saved diffs to TypeSafe; browser testing sends test goals and visible page content to TypeSafe and your configured text model provider.</li>
           <li><strong>Downloads you start</strong>, such as VS Code themes from Open VSX, or Tart and other tools from GitHub.</li>
         </ul>
