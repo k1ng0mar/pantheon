@@ -4,7 +4,7 @@
 
 use super::{config, crypto, host, remote, socket, Device, Inner};
 use crate::Result;
-use chacha20poly1305::{aead::OsRng, AeadCore, XChaCha20Poly1305};
+use chacha20poly1305::{aead::Generate, XNonce};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
@@ -61,7 +61,7 @@ pub(crate) struct Introduction {
 
 /// A short, unambiguous code: 12 of 32 symbols, so no `0/O` or `1/I` guessing.
 fn generate_code() -> String {
-    let random = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let random = XNonce::generate();
     (0..CODE_LEN)
         .map(|i| CODE[random[i] as usize % CODE.len()] as char)
         .collect()
@@ -87,7 +87,7 @@ struct Identity<'a> {
 
 /// A fresh random nonce, as lowercase hex.
 fn nonce() -> String {
-    let random = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let random = XNonce::generate();
     random.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
