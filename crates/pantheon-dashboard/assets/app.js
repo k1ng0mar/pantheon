@@ -1284,6 +1284,8 @@ function renderUiNode(node, ctx) {
         ? '<div class="msg" data-role="reason"><div class="m-role">reasoning</div><div class="m-body">' + esc(m.content) + "</div></div>"
         : m.type === "ui"
         ? '<div class="msg" data-role="ui"><div class="m-role">ui <span class="mono text-faint">' + esc(m.ui_id || "") + " rev " + esc(String(m.revision == null ? 0 : m.revision)) + '</span></div><div class="m-body">' + renderUi(m.document, { runId: id, uiId: m.ui_id, revision: m.revision }) + "</div></div>"
+        : m.type === "agent_note"
+        ? '<div class="msg" data-role="agent"><div class="m-role">agent &middot; ' + esc(m.sender || "unknown") + '</div><div class="m-body">' + renderMd(m.content) + "</div></div>"
         : '<div class="msg" data-role="' + esc(m.role) + '"><div class="m-role">' + esc(m.role) + '</div><div class="m-body">' + renderMd(m.content) + '</div><div class="link-cards" id="lp-' + i + '"></div></div>'
     ).join("");
     setView(
