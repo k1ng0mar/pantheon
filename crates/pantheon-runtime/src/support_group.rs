@@ -287,9 +287,14 @@ pub mod agent_runtime {
             Ok(settled)
         }
 
-        /// This agent's unread mail, oldest first.
-        pub fn inbox(&self) -> Result<Vec<AgentMessage>, PantheonError> {
-            self.inner.collaboration.inbox(&self.inner.effective.name)
+        /// This agent's unread mail, oldest first. `task_id` scopes the drain
+        /// to mail tagged for one task plus untagged chatter; `None` reads
+        /// everything. See [`CollaborationStore::inbox`]: this is task scoping,
+        /// not run scoping, so every run of this profile shares the mailbox.
+        pub fn inbox(&self, task_id: Option<&str>) -> Result<Vec<AgentMessage>, PantheonError> {
+            self.inner
+                .collaboration
+                .inbox(&self.inner.effective.name, task_id)
         }
 
         /// Send a message to another agent profile. The message is data, never

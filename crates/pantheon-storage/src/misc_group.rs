@@ -1489,18 +1489,30 @@ pub mod collaboration {
         }
 
         /// An agent's unread mailbox, oldest first.
-        pub fn inbox(&self, recipient: &str) -> Result<Vec<AgentMessage>, PantheonError> {
+        ///
+        /// `task_id` scopes the drain: with `Some`, only mail tagged for that
+        /// task comes back, plus untagged chatter (which is addressed to
+        /// everyone rather than to one task). `None` drains everything. This is
+        /// task scoping, not run scoping: the recipient is still a profile, so
+        /// any run of that profile reads the same mailbox.
+        pub fn inbox(
+            &self,
+            recipient: &str,
+            task_id: Option<&str>,
+        ) -> Result<Vec<AgentMessage>, PantheonError> {
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(
                     "SELECT message_id, collaboration_id, task_id, sender, recipient, kind, content,
                             created_ms, settled_ms, correlation_id
-                     FROM agent_messages WHERE recipient=?1 AND settled_ms IS NULL
+                     FROM agent_messages
+                     WHERE recipient=?1 AND settled_ms IS NULL
+                       AND (?2 IS NULL OR task_id IS NULL OR task_id=?2)
                      ORDER BY created_ms, message_id",
                 )
                 .map_err(|e| cerr("MESSAGE_QUERY", e.to_string()))?;
             let rows = stmt
-                .query_map(params![recipient], message_from_row)
+                .query_map(params![recipient, task_id], message_from_row)
                 .map_err(|e| cerr("MESSAGE_QUERY", e.to_string()))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| cerr("MESSAGE_QUERY", e.to_string()))
@@ -1622,6 +1634,89 @@ pub mod collaboration {
         match rows.next() {
             Some(r) => r.map(Some).map_err(|e| cerr("TASK_QUERY", e.to_string())),
             None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn store() -> (CollaborationStore, tempfile::TempDir) {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let store =
+                CollaborationStore::open(&dir.path().join("collab.db")).expect("collab store");
+            (store, dir)
+        }
+
+        fn send(store: &CollaborationStore, id: &str, task_id: Option<&str>, to: &str) {
+            store
+                .record_message(
+                    id,
+                    None,
+                    task_id,
+                    None,
+                    "atlas",
+                    to,
+                    MessageKind::Note,
+                    "hello",
+                )
+                .expect("record message");
+        }
+
+        fn ids(messages: &[AgentMessage]) -> Vec<&str> {
+            messages.iter().map(|m| m.message_id.as_str()).collect()
+        }
+
+        #[test]
+        fn inbox_scopes_to_one_task_and_still_carries_untagged_chatter() {
+            let (store, _dir) = store();
+            send(&store, "m1", Some("task-a"), "triage");
+            send(&store, "m2", Some("task-b"), "triage");
+            send(&store, "m3", None, "triage");
+
+            // Scoped: this task's mail plus chatter addressed to everyone.
+            let scoped = store.inbox("triage", Some("task-a")).expect("scoped");
+            assert_eq!(ids(&scoped), vec!["m1", "m3"]);
+            // Unscoped reads the whole mailbox.
+            let all = store.inbox("triage", None).expect("all");
+            assert_eq!(ids(&all), vec!["m1", "m2", "m3"]);
+            // The other task sees its own, never task-a's.
+            let other = store.inbox("triage", Some("task-b")).expect("task-b");
+            assert_eq!(ids(&other), vec!["m2", "m3"]);
+        }
+
+        #[test]
+        fn inbox_is_per_recipient_and_drops_mail_once_settled() {
+            let (store, _dir) = store();
+            send(&store, "m1", None, "triage");
+            send(&store, "m2", None, "docs");
+
+            assert_eq!(ids(&store.inbox("triage", None).expect("triage")), ["m1"]);
+            assert!(store.settle_message("m1").expect("settle"));
+            assert!(store.inbox("triage", None).expect("triage").is_empty());
+            // Settling one profile's mail never touches another's.
+            assert_eq!(ids(&store.inbox("docs", None).expect("docs")), ["m2"]);
+        }
+
+        #[test]
+        fn a_scoped_read_does_not_swallow_other_tasks_mail() {
+            let (store, _dir) = store();
+            send(&store, "m1", Some("task-a"), "triage");
+            send(&store, "m2", Some("task-b"), "triage");
+
+            assert_eq!(
+                ids(&store.inbox("triage", Some("task-a")).expect("scoped")),
+                ["m1"]
+            );
+            // Settling what the scoped read returned must leave task-b's mail
+            // waiting for whoever reads it: a scope narrows the view, it never
+            // settles anything the reader did not see.
+            assert!(store.settle_message("m1").expect("settle"));
+            assert_eq!(
+                ids(&store.inbox("triage", Some("task-b")).expect("task-b")),
+                ["m2"]
+            );
+            assert_eq!(ids(&store.inbox("triage", None).expect("all")), ["m2"]);
         }
     }
 }
