@@ -2206,19 +2206,43 @@ pub fn register_agent_message_tools(reg: &mut ToolRegistry, agent: AgentRuntime)
         ToolSchema {
             name: "agent_inbox".into(),
             description: "Read and settle messages other agents left for this agent. \
-                          Returns the framed, untrusted content; each message is \
-                          delivered exactly once."
+                          Pass `task` to read only the mail tagged for that task plus \
+                          untagged chatter addressed to everyone; omit it to read \
+                          everything. Mail tagged for a different task is left \
+                          unread. Returns the framed, untrusted content; each message \
+                          is delivered exactly once."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "task": {"type": "string", "description": "Optional task id to scope the drain to. Omit to read the whole mailbox."}
+                }
             }),
         },
         pantheon_api::capability::Capability::AgentMessage,
         {
             let agent = agent.clone();
-            move |_args| {
-                let messages = agent.inbox().map_err(|e| {
+            move |args| {
+                let trimmed = args.trim();
+                let task = if trimmed.is_empty() {
+                    None
+                } else {
+                    let v: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                        PantheonError::new(
+                            "AGENT_MSG_INBOX",
+                            Layer::Agent,
+                            false,
+                            format!("invalid JSON arguments: {e}"),
+                            "pass {} or {\"task\": \"<task id>\"}",
+                            "",
+                        )
+                    })?;
+                    match v.get("task").and_then(|t| t.as_str()) {
+                        Some(t) if !t.is_empty() => Some(t.to_string()),
+                        _ => None,
+                    }
+                };
+                let messages = agent.inbox(task.as_deref()).map_err(|e| {
                     PantheonError::new(
                         "AGENT_MSG_INBOX",
                         Layer::Agent,
@@ -5957,7 +5981,7 @@ impl Session {
         let Some(agent) = self.agent() else {
             return Ok(());
         };
-        for message in agent.inbox()? {
+        for message in agent.inbox(None)? {
             // Same CAS as deliver_agent_message: a concurrent drain that
             // already settled this id wins and we skip it.
             if !agent.collaboration().settle_message(&message.message_id)? {

@@ -423,15 +423,15 @@ fn the_inbox_is_unread_only_and_settling_is_idempotent() {
         "fyi",
     )
     .unwrap();
-    assert_eq!(s.inbox("zeus").unwrap().len(), 2);
+    assert_eq!(s.inbox("zeus", None).unwrap().len(), 2);
     assert!(s.settle_message("m1").unwrap(), "first settle does work");
     // A replayed delivery must not double-count or error.
     assert!(!s.settle_message("m1").unwrap(), "second settle is a no-op");
-    let inbox = s.inbox("zeus").unwrap();
+    let inbox = s.inbox("zeus", None).unwrap();
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].message_id, "m2");
     // Zeus's own mailbox is untouched by messages addressed elsewhere.
-    assert_eq!(s.inbox("nyx").unwrap().len(), 0);
+    assert_eq!(s.inbox("nyx", None).unwrap().len(), 0);
     drop(s);
     let _ = std::fs::remove_file(p);
 }
@@ -647,7 +647,7 @@ fn an_unsettled_message_survives_a_restart() {
         s.settle_message("m1").unwrap();
     }
     let s = CollaborationStore::open(&path).unwrap();
-    let inbox = s.inbox("zeus").unwrap();
+    let inbox = s.inbox("zeus", None).unwrap();
     assert_eq!(
         inbox.len(),
         1,

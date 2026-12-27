@@ -20430,7 +20430,9 @@ fn show_inbox(state: &mut TuiState, session: &Arc<Session>) {
         state.add_status("/inbox: no agent profile attached".into());
         return;
     };
-    match agent.inbox() {
+    // `/inbox` is an operator's look at everything unread; the task-scoped
+    // drain lives on the agent's `agent_inbox` tool instead.
+    match agent.inbox(None) {
         Ok(messages) if messages.is_empty() => {
             state.add_status("inbox is empty".into());
         }

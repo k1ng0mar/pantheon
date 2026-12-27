@@ -1074,6 +1074,18 @@ pub mod runs {
                         "content": redact(text),
                     }));
                 }
+                // An agent-authored message reaches the web view as its own
+                // item, never as a chat row: it has no `role`, so falling
+                // through the `_` arm would render it as an unnamed message.
+                Event::AgentMessageDelivered {
+                    sender, content, ..
+                } if !content.trim().is_empty() => {
+                    transcript.push(serde_json::json!({
+                        "type": "agent_note",
+                        "sender": sender,
+                        "content": redact(content),
+                    }));
+                }
                 Event::UiContent {
                     ui_id, document, ..
                 } => {
