@@ -4,7 +4,7 @@ Six workflows live in `.github/workflows/`:
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
-| `ci.yml` | push to `main`/`master`, every PR | `check`, `audit`, `sandbox-root`, `build`, `cross-platform`, `cross-platform-expiry`, `eval`, `desktop`, `desktop-rust`, `desktop-ui`, `website`, `mobile`, `relay`, `install-smoke` |
+| `ci.yml` | push to `main`/`master`, every PR | `check`, `audit`, `build`, `cross-platform`, `cross-platform-expiry`, `eval`, `desktop`, `desktop-rust`, `desktop-ui`, `website`, `mobile`, `relay`, `install-smoke` |
 | `release.yml` | `v*`, `desktop-v*` tag push, manual desktop build | `route`, `cli-build`, `cli-publish`, `desktop-build`, `desktop-sbom`, `desktop-publish`, `desktop-npm` |
 | `pages.yml` | docs changes | documentation site |
 | `weekly.yml` | weekly cron | fmt, clippy, test, audit |
@@ -44,8 +44,7 @@ able to ship a binary that does not start.
 
 This job is **`continue-on-error: true` on purpose**. Those crates carry the
 bulk of the platform branching (`tasklist`/`sc` service enumeration in the
-helper, sandbox path confinement, dotenv permissions, oauth flows,
-self-update), and before this job existed those paths were compiled by the
+helper, dotenv permissions, oauth flows, self-update), and before this job existed those paths were compiled by the
 release matrix but never executed anywhere but Linux. Treating the first red
 run as a merge blocker would freeze every PR on pre-existing breakage that
 predates the job.

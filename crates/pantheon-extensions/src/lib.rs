@@ -2,15 +2,13 @@
 //! subprocess runner (fail-open per hook, fail-closed on gates), the manager,
 //! the skill doctor, and third-party plugin approval.
 //!
-//! Security posture: plugins are third-party code. Secrets are scrubbed from the
-//! child environment. Hook spawns always run masked inside the VeryHigh
-//! sandbox (`build_sandboxed_checked` in `python_runner`) and refuse to run
-//! un-isolated when the boundary's wrapper cannot initialize unless the
-//! direct fallback is explicitly opted in. A configured capability policy
-//! additionally gates whether the spawn may run at all; with no policy
-//! (standalone, gateway, operator-direct use) only that gate is skipped,
-//! never the isolation. Approval remains informed consent to run third-party code
-//! under that gate (see [`pantheon_api::approval`]).
+//! Security posture: plugins are third-party code. Ambient secrets are scrubbed
+//! from the child environment, and hook spawns use constrained resource limits.
+//! Those limits are not isolation: Direct plugins and hooks run with the user's
+//! operating-system privileges and normal filesystem/network access. A configured
+//! capability policy gates whether a non-bundled hook may run; with no policy,
+//! only that gate is skipped. Approval remains informed consent to run
+//! third-party code with user privileges (see [`pantheon_api::approval`]).
 //!
 //! The approval store itself lives in `pantheon-api` (shared with
 //! `pantheon-exec`'s tool plugins). The wrappers below only supply this

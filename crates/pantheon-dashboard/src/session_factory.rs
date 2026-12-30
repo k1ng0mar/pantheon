@@ -23,7 +23,7 @@ pub(crate) fn load_config(data_dir: &Path) -> Result<Option<Config>, String> {
         // No config file = defaults, same as a fresh install.
         Err(_) => return Ok(None),
     };
-    toml::from_str::<Config>(&raw)
+    Config::parse(&raw)
         .map(Some)
         .map_err(|e| format!("{} does not parse: {e}", path.display()))
 }

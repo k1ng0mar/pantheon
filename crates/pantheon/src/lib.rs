@@ -5,7 +5,7 @@ pub use pantheon_agent::capability;
 pub use pantheon_api as api;
 pub use pantheon_design as design;
 pub use pantheon_exec as exec;
-pub use pantheon_exec::sandbox;
+pub use pantheon_exec::execution;
 pub use pantheon_extensions as extensions;
 pub use pantheon_gateway as gateway;
 pub use pantheon_mcp as mcp;

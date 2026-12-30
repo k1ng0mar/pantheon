@@ -7,10 +7,10 @@
   provider.
 - `pantheon doctor` is not a fix command. `pantheon doctor repair`
   runs repair, and `pantheon repair` is the separate repair verb.
-- Sandbox failures read `SANDBOX_UNAVAILABLE`. On Linux that
-  usually means the kernel refuses unprivileged user namespaces,
-  Ubuntu AppArmor does by default. Fix the host or opt into the
-  direct fallback explicitly, never silently.
+- Terminal errors name the configured backend. `EXEC_BACKEND_UNCONFIGURED`
+  means no explicit choice was saved, and `EXEC_BACKEND_INVALID` means the
+  saved backend is not `direct` or `ssh`. Run `pantheon setup` and choose
+  Local or SSH; never edit a legacy `[sandbox]` table by hand.
 - "No channel tokens set, gateway is idle" means no token is set,
   not that the gateway is broken.
 - "Nightly pass disabled" means nightly is off by default, not

@@ -375,8 +375,8 @@ fn init_driver(app: &App) -> Result<DesktopDriver, Response> {
 /// no command, it only confirms what `status` already showed in
 /// `launch`. The handshake is the CLI's (`approve_server`): connect
 /// once, bind name + version + content hash. A driver that cannot
-/// start here (no display, no daemon, a sandbox that cannot mount
-/// /proc) fails the handshake and records nothing - that failure is
+/// start here (no display, no daemon, a bad driver binary)
+/// fails the handshake and records nothing - that failure is
 /// reported as-is, never papered over as approved.
 pub fn approve(app: &App, req: &Request) -> Response {
     let body = match body_json(req) {

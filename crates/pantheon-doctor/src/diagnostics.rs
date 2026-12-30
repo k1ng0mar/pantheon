@@ -12,6 +12,7 @@ pub mod checks {
     use crate::probe::{detect_binary, run_capture, tcp_probe, DETECT_TIMEOUT};
     use crate::registry::{CheckDef, DoctorCtx};
     use pantheon_api::config::Config;
+    use pantheon_exec::execution::{probe_ssh, TerminalBackend, TerminalSettings};
     use std::path::{Path, PathBuf};
 
     /// All built-in checks, in canonical subsystem order.
@@ -150,10 +151,12 @@ pub mod checks {
                 run: check_data_dir_permissions,
             },
             CheckDef {
+                // Preserve the established report id; the check now reports
+                // terminal transport health rather than an isolation boundary.
                 id: "security.exec_sandbox",
                 subsystem: Subsystem::Security,
-                title: "exec sandbox (bwrap)",
-                run: check_exec_sandbox,
+                title: "exec terminal (Direct/SSH)",
+                run: check_exec_terminal,
             },
             // -- coding ---------------------------------------------------
             // These inspect the workspace checkout rather than the Pantheon
@@ -1497,148 +1500,151 @@ pub mod checks {
         }
     }
 
-    fn check_exec_sandbox(ctx: &DoctorCtx) -> Vec<Finding> {
-        // The operator's chosen backend + profile, from `[sandbox]`.
-        // Absent or unknown reads as the defaults (bubblewrap /
-        // workspace): a typo must never silently widen what runs.
-        let sandbox_section = pantheon_api::config::Config::load(&ctx.data_dir)
-            .ok()
-            .and_then(|c| c.sandbox);
-        let (backend, profile) = sandbox_section
-            .as_ref()
-            .map(|sandbox| {
-                (
-                    sandbox
-                        .backend
-                        .as_deref()
-                        .and_then(pantheon_exec::sandbox::TerminalBackend::parse)
-                        .unwrap_or_default(),
-                    sandbox
-                        .profile
-                        .as_deref()
-                        .and_then(pantheon_exec::sandbox::TerminalProfile::parse)
-                        .unwrap_or_default(),
+    const EXEC_TERMINAL_ID: &str = "security.exec_sandbox";
+
+    fn check_exec_terminal(ctx: &DoctorCtx) -> Vec<Finding> {
+        let config_path = Config::path(&ctx.data_dir);
+        let cfg = match load_config(ctx) {
+            Ok(cfg) => cfg,
+            Err(error) if error.code == "CONFIG_OPEN" && !config_path.exists() => {
+                return vec![Finding::failed(
+                    EXEC_TERMINAL_ID,
+                    Subsystem::Security,
+                    Severity::Warning,
+                    format!("terminal backend is not configured: {}", error.cause),
+                    "terminal commands have no explicit Direct or SSH backend and will not run",
+                    "run `pantheon setup` and choose Direct or SSH, or add [terminal] with backend = \"direct\" or \"ssh\"",
                 )
-            })
-            .unwrap_or_default();
-        let configured = format!(
-            "configured terminal backend {} / profile {}",
-            backend.as_str(),
-            profile.as_str()
-        );
-        // Direct backend, chosen in setup: no sandbox is expected, so a
-        // missing or broken bwrap is not a failure. It is still reported,
-        // because running without isolation is a choice the operator
-        // should see every time doctor runs.
-        if backend == pantheon_exec::sandbox::TerminalBackend::Direct {
-            return vec![Finding::passed(
-                "security.exec_sandbox",
+                .with_details(format!(
+                    "path: {}\nerror code: {}",
+                    config_path.display(),
+                    error.code
+                ))];
+            }
+            Err(error) => {
+                let remediation = if error.remediation.trim().is_empty() {
+                    "run `pantheon setup` and choose Direct or SSH, or fix [terminal] in config.toml".to_string()
+                } else {
+                    error.remediation.clone()
+                };
+                return vec![Finding::failed(
+                    EXEC_TERMINAL_ID,
+                    Subsystem::Security,
+                    Severity::Error,
+                    format!(
+                        "terminal configuration cannot be loaded ({}): {}",
+                        error.code, error.cause
+                    ),
+                    "terminal commands cannot run until the configuration is fixed; no Direct fallback is assumed",
+                    remediation,
+                )
+                .with_details(format!(
+                    "path: {}\nerror code: {}",
+                    config_path.display(),
+                    error.code
+                ))];
+            }
+        };
+
+        let Some(section) = cfg.terminal.as_ref() else {
+            return vec![Finding::failed(
+                EXEC_TERMINAL_ID,
                 Subsystem::Security,
-                "direct terminal backend selected: commands run without isolation (operator choice)",
+                Severity::Warning,
+                "terminal backend is not configured: [terminal] is missing",
+                "terminal commands have no explicit Direct or SSH backend and will not run; absence does not mean Direct",
+                "run `pantheon setup` and choose Direct or SSH, or add [terminal] with backend = \"direct\" or \"ssh\"",
+            )
+            .with_details(format!("path: {}", config_path.display()))];
+        };
+        let Some(configured_backend) = section
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return vec![Finding::failed(
+                EXEC_TERMINAL_ID,
+                Subsystem::Security,
+                Severity::Error,
+                "[terminal] backend is missing; choose `direct` (or `local`) or `ssh` explicitly",
+                "terminal commands are unconfigured and will not run; an empty backend does not mean Direct",
+                "run `pantheon setup` or set [terminal] backend = \"direct\" or \"ssh\" (with ssh_host for SSH)",
+            )
+            .with_details(format!("path: {}", config_path.display()))];
+        };
+        let Some(backend) = TerminalBackend::parse(configured_backend) else {
+            return vec![Finding::failed(
+                EXEC_TERMINAL_ID,
+                Subsystem::Security,
+                Severity::Error,
+                format!("invalid [terminal] backend {configured_backend:?}; use `direct` (or `local`) or `ssh`"),
+                "terminal commands cannot run with an unknown backend; no local or remote fallback is assumed",
+                "run `pantheon setup` or replace [terminal] backend with \"direct\", \"local\", or \"ssh\"",
+            )
+            .with_details(format!("path: {}", config_path.display()))];
+        };
+        let settings = TerminalSettings {
+            ssh_host: section
+                .ssh_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            ssh_port: section.ssh_port,
+        };
+        if settings.ssh_port == Some(0) {
+            return vec![Finding::failed(
+                EXEC_TERMINAL_ID,
+                Subsystem::Security,
+                Severity::Error,
+                "invalid [terminal] ssh_port 0; use a port between 1 and 65535",
+                "SSH terminal commands cannot use the configured port",
+                "run `pantheon setup` or set [terminal] ssh_port to a valid port, or omit it to use the SSH default",
+            )
+            .with_details(format!("path: {}", config_path.display()))];
+        }
+
+        match backend {
+            TerminalBackend::Direct => vec![Finding::passed(
+                EXEC_TERMINAL_ID,
+                Subsystem::Security,
+                "Direct terminal backend selected: commands inherit local OS permissions",
             )
             .with_details(format!(
-                "{configured}; bwrap is not consulted under this backend"
-            ))];
-        }
-        // Docker backend: the daemon and the image are the boundary. A
-        // down daemon or a missing image fails closed exactly like a
-        // missing bwrap, so doctor reports the probe's own reason.
-        if backend == pantheon_exec::sandbox::TerminalBackend::Docker {
-            let image = sandbox_section
-                .as_ref()
-                .and_then(|s| s.docker_image.clone())
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "ubuntu:24.04".to_string());
-            let probe = pantheon_exec::sandbox::probe_docker(&image);
-            if probe.ok {
-                return vec![Finding::passed(
-                    "security.exec_sandbox",
-                    Subsystem::Security,
-                    "docker terminal backend selected: daemon reachable, image present",
-                )
-                .with_details(format!("{configured}; image {image}"))];
+                "configured backend: {}\nDirect is a transport choice, not a sandbox: this backend provides no filesystem or network isolation.",
+                backend.as_str()
+            ))],
+            TerminalBackend::Ssh => {
+                let probe = probe_ssh(settings.ssh_host.as_deref(), settings.ssh_port);
+                let details = format!(
+                    "configured backend: ssh\nhost: {}\nport: {}\nSSH is a transport, not an isolation boundary; commands inherit the remote user's OS permissions.\nNo local fallback is used.",
+                    settings.ssh_host.as_deref().unwrap_or("<missing>"),
+                    settings
+                        .ssh_port
+                        .map(|port| port.to_string())
+                        .unwrap_or_else(|| "default".to_string())
+                );
+                if probe.ok {
+                    vec![Finding::passed(
+                        EXEC_TERMINAL_ID,
+                        Subsystem::Security,
+                        format!("SSH terminal backend reachable: {}", probe.reason),
+                    )
+                    .with_details(details)]
+                } else {
+                    vec![Finding::failed(
+                        EXEC_TERMINAL_ID,
+                        Subsystem::Security,
+                        Severity::Warning,
+                        probe.reason,
+                        "SSH terminal commands are unavailable; Pantheon will not fall back to local execution",
+                        "run `pantheon setup` to fix [terminal] ssh_host/ssh_port, or choose Direct explicitly",
+                    )
+                    .with_details(details)]
+                }
             }
-            return vec![Finding::failed(
-                "security.exec_sandbox",
-                Subsystem::Security,
-                Severity::Warning,
-                probe.reason.clone(),
-                "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of contained",
-                "fix the Docker backend, or pick another terminal backend in setup",
-            )
-            .with_details(configured.clone())];
         }
-        // SSH backend: the remote host is the boundary. An unreachable
-        // host or a refused login fails closed, so doctor reports the
-        // probe's own reason.
-        if backend == pantheon_exec::sandbox::TerminalBackend::Ssh {
-            let host = sandbox_section.as_ref().and_then(|s| s.ssh_host.clone());
-            let port = sandbox_section.as_ref().and_then(|s| s.ssh_port);
-            let probe = pantheon_exec::sandbox::probe_ssh(host.as_deref(), port);
-            if probe.ok {
-                return vec![Finding::passed(
-                    "security.exec_sandbox",
-                    Subsystem::Security,
-                    "ssh terminal backend selected: remote host answered",
-                )
-                .with_details(configured)];
-            }
-            return vec![Finding::failed(
-                "security.exec_sandbox",
-                Subsystem::Security,
-                Severity::Warning,
-                probe.reason.clone(),
-                "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of running locally",
-                "fix the SSH backend, or pick another terminal backend in setup",
-            )
-            .with_details(configured.clone())];
-        }
-        // No namespace backend exists outside Linux: `unshare`/`bwrap` are Linux
-        // mechanisms, so "install bubblewrap" is wrong advice on macOS and Windows (audit
-        // F3).
-        if !cfg!(target_os = "linux") {
-            return vec![Finding::failed(
-                "security.exec_sandbox",
-                Subsystem::Security,
-                Severity::Warning,
-                format!(
-                    "no sandbox backend on {} - High-sandbox exec fails closed",
-                    std::env::consts::OS
-                ),
-                "model-run shell and skill commands are refused (SANDBOX_UNAVAILABLE) \
-                 rather than run unisolated under High",
-                "accept the fail-closed default, run Pantheon on Linux or in a VM/container, \
-                 or set PANTHEON_SANDBOX_FALLBACK=allow to run directly on the host with a \
-                 scrubbed environment and rlimits (no filesystem/network isolation)",
-            )
-            .with_details(format!(
-                "platform: {}; the High boundary needs bubblewrap/user namespaces, \
-                 which are Linux-only. {configured}",
-                std::env::consts::OS
-            ))];
-        }
-        // Same probe the wizard runs, mirroring the real Container
-        // boundary (proc/dev mounts, pid namespace): doctor's old
-        // presence+userns check passed while Execute failed mounting
-        // proc (complaint 57).
-        let probe = pantheon_exec::sandbox::probe_bubblewrap();
-        if probe.userns_allowed == Some(true) {
-            return vec![Finding::passed(
-                "security.exec_sandbox",
-                Subsystem::Security,
-                "bwrap test sandbox started (proc/dev mounts and namespaces permitted)",
-            )
-            .with_details(configured)];
-        }
-        vec![Finding::failed(
-            "security.exec_sandbox",
-            Subsystem::Security,
-            Severity::Warning,
-            probe.reason.clone(),
-            "High-sandbox exec calls are refused (SANDBOX_UNAVAILABLE) instead of contained",
-            "fix the sandbox backend above, or set PANTHEON_SANDBOX_FALLBACK=allow to opt into the direct-spawn fallback",
-        )
-        .with_details(configured)]
     }
 
     // -- coding ------------------------------------------------------------
@@ -2433,9 +2439,6 @@ pub mod checks {
             }
         }
 
-        /// The sandbox check reads the host, not the data dir, so the test
-        /// asserts the invariant that matters: it always returns exactly one
-        /// finding under the stable id, whatever the host has installed.
         /// A loose data dir is reported, and a tightened one passes: the check
         /// has to distinguish a pre-fix install from a chmod that worked.
         #[cfg(unix)]
@@ -2462,79 +2465,128 @@ pub mod checks {
         }
 
         #[test]
-        fn exec_sandbox_reports_the_configured_backend_and_profile() {
-            let dir = temp_dir("sandbox-config");
-            let cfg = pantheon_api::config::Config {
-                sandbox: Some(pantheon_api::config::SandboxSection {
-                    backend: Some("direct".into()),
-                    profile: Some("workspace".into()),
-                    docker_image: None,
-                    ssh_host: None,
-                    ssh_port: None,
-                }),
-                ..Default::default()
-            };
-            cfg.save(&dir).expect("seed config saves");
-            let f = check_exec_sandbox(&ctx_in(&dir));
+        fn exec_terminal_direct_and_local_report_local_permissions_without_isolation() {
+            let dir = temp_dir("terminal-direct");
+            for backend in ["direct", "local"] {
+                write_config(&dir, &format!("[terminal]\nbackend = \"{backend}\"\n"));
+                let f = check_exec_terminal(&ctx_in(&dir));
+                assert_eq!(f.len(), 1);
+                assert_eq!(f[0].id, "security.exec_sandbox");
+                assert_eq!(f[0].status, CheckStatus::Passed, "{f:?}");
+                assert!(
+                    f[0].summary.contains("local OS permissions"),
+                    "{}",
+                    f[0].summary
+                );
+                let details = f[0].details.clone().unwrap_or_default();
+                assert!(details.contains("configured backend: direct"), "{details}");
+                assert!(details.contains("not a sandbox"), "{details}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exec_terminal_missing_config_is_an_actionable_finding() {
+            let dir = temp_dir("terminal-missing-config");
+            let f = check_exec_terminal(&ctx_in(&dir));
             assert_eq!(f.len(), 1);
             assert_eq!(f[0].id, "security.exec_sandbox");
+            assert_eq!(f[0].status, CheckStatus::Failed);
+            assert_eq!(f[0].severity, Severity::Warning);
+            assert!(f[0].summary.contains("not configured"), "{f:?}");
+            assert!(f[0].remediation.contains("pantheon setup"), "{f:?}");
             assert!(
-                matches!(f[0].status, CheckStatus::Passed),
-                "direct backend is an operator choice, not a failure: {:?}",
-                f[0].status
+                f[0].details
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("CONFIG_OPEN"),
+                "{f:?}"
             );
-            let details = f[0].details.clone().unwrap_or_default();
-            assert!(details.contains("backend direct"), "{details}");
-            assert!(details.contains("profile workspace"), "{details}");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
-        fn exec_sandbox_reports_a_docker_backend_that_cannot_run() {
-            // The image name is deliberately one nobody has pulled, so
-            // this warns on any machine: no docker, a down daemon, or a
-            // missing image all fail closed the same way.
-            let dir = temp_dir("sandbox-docker");
-            let cfg = pantheon_api::config::Config {
-                sandbox: Some(pantheon_api::config::SandboxSection {
-                    backend: Some("docker".into()),
-                    profile: None,
-                    docker_image: Some("pantheon-test-no-such-image:1".into()),
-                    ssh_host: None,
-                    ssh_port: None,
-                }),
-                ..Default::default()
-            };
-            cfg.save(&dir).expect("seed config saves");
-            let f = check_exec_sandbox(&ctx_in(&dir));
+        fn exec_terminal_missing_section_does_not_default_to_direct() {
+            let dir = temp_dir("terminal-missing-section");
+            write_config(&dir, "");
+            let f = check_exec_terminal(&ctx_in(&dir));
             assert_eq!(f.len(), 1);
-            assert!(matches!(f[0].status, CheckStatus::Failed), "{:?}", f[0]);
-            assert!(f[0].summary.contains("docker"), "{}", f[0].summary);
+            assert_eq!(f[0].status, CheckStatus::Failed);
+            assert!(f[0].summary.contains("[terminal] is missing"), "{f:?}");
+            assert!(
+                f[0].impact.contains("absence does not mean Direct"),
+                "{f:?}"
+            );
+            assert!(f[0].remediation.contains("pantheon setup"), "{f:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
-        fn exec_sandbox_reports_an_ssh_backend_without_a_host() {
-            let dir = temp_dir("sandbox-ssh");
-            let cfg = pantheon_api::config::Config {
-                sandbox: Some(pantheon_api::config::SandboxSection {
-                    backend: Some("ssh".into()),
-                    profile: None,
-                    docker_image: None,
-                    ssh_host: None,
-                    ssh_port: None,
-                }),
-                ..Default::default()
-            };
-            cfg.save(&dir).expect("seed config saves");
-            let f = check_exec_sandbox(&ctx_in(&dir));
+        fn exec_terminal_invalid_backend_is_an_actionable_finding() {
+            let dir = temp_dir("terminal-invalid-backend");
+            write_config(&dir, "[terminal]\nbackend = \"invalid\"\n");
+            let f = check_exec_terminal(&ctx_in(&dir));
             assert_eq!(f.len(), 1);
-            assert!(matches!(f[0].status, CheckStatus::Failed), "{:?}", f[0]);
+            assert_eq!(f[0].status, CheckStatus::Failed);
+            assert_eq!(f[0].severity, Severity::Error);
+            assert!(f[0].summary.contains("invalid [terminal] backend"), "{f:?}");
+            assert!(f[0].remediation.contains("pantheon setup"), "{f:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exec_terminal_legacy_config_has_migration_remediation() {
+            let dir = temp_dir("terminal-legacy-config");
+            write_config(&dir, "[sandbox]\nbackend = \"direct\"\n");
+            let f = check_exec_terminal(&ctx_in(&dir));
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].status, CheckStatus::Failed);
+            assert_eq!(f[0].severity, Severity::Error);
+            assert!(
+                f[0].details
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("CONFIG_LEGACY_SANDBOX"),
+                "{f:?}"
+            );
+            assert!(f[0].remediation.contains("[terminal]"), "{f:?}");
+            assert!(f[0].remediation.contains("pantheon setup"), "{f:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exec_terminal_ssh_without_a_host_never_falls_back_to_local() {
+            let dir = temp_dir("terminal-ssh-missing-host");
+            write_config(&dir, "[terminal]\nbackend = \"ssh\"\n");
+            let f = check_exec_terminal(&ctx_in(&dir));
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].status, CheckStatus::Failed);
             assert!(
                 f[0].summary.contains("no valid SSH host configured"),
-                "{}",
-                f[0].summary
+                "{f:?}"
             );
+            assert!(
+                f[0].impact
+                    .contains("will not fall back to local execution"),
+                "{f:?}"
+            );
+            assert!(f[0].remediation.contains("pantheon setup"), "{f:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn exec_terminal_rejects_an_invalid_ssh_port() {
+            let dir = temp_dir("terminal-ssh-invalid-port");
+            write_config(
+                &dir,
+                "[terminal]\nbackend = \"ssh\"\nssh_host = \"user@host\"\nssh_port = 0\n",
+            );
+            let f = check_exec_terminal(&ctx_in(&dir));
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].status, CheckStatus::Failed);
+            assert_eq!(f[0].severity, Severity::Error);
+            assert!(f[0].summary.contains("ssh_port 0"), "{f:?}");
+            assert!(f[0].remediation.contains("ssh_port"), "{f:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -2551,21 +2603,6 @@ pub mod checks {
             assert!(matches!(f[0].status, CheckStatus::Passed), "{f:?}");
             assert!(f[0].summary.contains("no plugins"), "{}", f[0].summary);
             let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn exec_sandbox_reports_exactly_one_finding_with_a_stable_id() {
-            let dir = temp_dir("sandbox");
-            let f = check_exec_sandbox(&ctx_in(&dir));
-            assert_eq!(f.len(), 1);
-            assert_eq!(f[0].id, "security.exec_sandbox");
-            assert!(matches!(
-                f[0].status,
-                CheckStatus::Passed
-                    | CheckStatus::Failed
-                    | CheckStatus::Skipped
-                    | CheckStatus::NotApplicable
-            ));
         }
     }
 }
@@ -3536,32 +3573,6 @@ pub mod probe {
         Some((ok && !timed_out, stderr))
     }
 
-    /// Whether a failed sandbox probe's stderr says the kernel refused the
-    /// user namespace rather than the wrapper being missing or broken.
-    pub fn userns_refused(stderr: &str) -> bool {
-        let s = stderr.to_ascii_lowercase();
-        let refused = [
-            "permission denied",
-            "operation not permitted",
-            "no permissions",
-            "eperm",
-            "eacces",
-        ]
-        .iter()
-        .any(|m| s.contains(m));
-        let userns = [
-            "uid map",
-            "gid map",
-            "uid_map",
-            "gid_map",
-            "namespace",
-            "unshare",
-        ]
-        .iter()
-        .any(|m| s.contains(m));
-        refused && userns
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -3577,18 +3588,6 @@ pub mod probe {
                     .expect("probe ran")
                     .0
             );
-        }
-
-        #[test]
-        fn userns_refusals_are_recognised() {
-            for msg in [
-                "bwrap: setting up uid map: Permission denied",
-                "unshare: write failed /proc/self/uid_map: Operation not permitted",
-            ] {
-                assert!(userns_refused(msg), "not recognised: {msg}");
-            }
-            assert!(!userns_refused("bwrap: No such file or directory"));
-            assert!(!userns_refused(""));
         }
 
         #[test]

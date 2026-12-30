@@ -3758,11 +3758,6 @@ pub mod mcp_catalog {
         /// `Some("oauth")` for Cloudflare's hosted endpoint. `None` means
         /// no auth (cloudflare-docs is public and correctly needs none).
         pub auth: Option<String>,
-        /// Whether the stdio server process may use the host network.
-        /// Network defaults on, so stdio recipes are true and need no
-        /// materialized key; remote recipes are false because no local
-        /// process spawns, materialized as `network = false`.
-        pub network: bool,
     }
 
     impl BundledMcpServer {
@@ -3795,8 +3790,8 @@ pub mod mcp_catalog {
                 auth: self.auth.clone(),
                 scopes: Vec::new(),
                 client_id: None,
+                pinned_version: self.package.clone(),
                 writable: false,
-                network: self.network,
             }
         }
     }
@@ -3857,7 +3852,6 @@ pub mod mcp_catalog {
                     Docker, not by Pantheon."
                     .to_string(),
                 auth: None,
-                network: true,
             },
             BundledMcpServer {
                 name: "google-workspace".to_string(),
@@ -3899,7 +3893,6 @@ pub mod mcp_catalog {
                     as untrusted - emails and docs can carry hidden instructions."
                     .to_string(),
                 auth: None,
-                network: true,
             },
             BundledMcpServer {
                 name: "chrome-devtools".to_string(),
@@ -3943,7 +3936,6 @@ pub mod mcp_catalog {
                     disabled; performance tools call the CrUX API."
                     .to_string(),
                 auth: None,
-                network: true,
             },
             BundledMcpServer {
                 name: "cloudflare".to_string(),
@@ -3979,7 +3971,6 @@ pub mod mcp_catalog {
                     local code runs - trust is in the endpoint and your account."
                     .to_string(),
                 auth: Some("oauth".to_string()),
-                network: false,
             },
             BundledMcpServer {
                 name: "cloudflare-docs".to_string(),
@@ -4007,7 +3998,6 @@ pub mod mcp_catalog {
                     unauthenticated."
                     .to_string(),
                 auth: None,
-                network: false,
             },
             BundledMcpServer {
                 name: "playwright".to_string(),
@@ -4042,7 +4032,6 @@ pub mod mcp_catalog {
                     restricted to workspace roots unless relaxed."
                     .to_string(),
                 auth: None,
-                network: true,
             },
             BundledMcpServer {
                 name: "notion".to_string(),
@@ -4084,7 +4073,6 @@ pub mod mcp_catalog {
                     unmaintained and may sunset it - plan a remote-Notion path."
                     .to_string(),
                 auth: None,
-                network: true,
             },
         ]
     }
@@ -4112,8 +4100,8 @@ pub mod mcp_catalog {
     /// `pinned_version` is stamped only when the recipe carries a real
     /// package pin ([`BundledMcpServer::package`]); unpinned (remote) recipes
     /// get no stamp - a fabricated pin would lie about what code is approved
-    /// to run. The stamp is informational (the launcher ignores unknown
-    /// keys).
+    /// to run. The stamp is display metadata; execution and approval bind the
+    /// actual command and args.
     ///
     /// The caller passes the table empty; keys the operator already set are
     /// never overwritten because materialization only runs on empty tables.
@@ -4148,10 +4136,6 @@ pub mod mcp_catalog {
                 env_table.insert(k, toml::Value::String(v));
             }
             table.insert("env".to_string(), toml::Value::Table(env_table));
-        }
-        if !entry.network {
-            // Network defaults on; only the offline opt-out is written.
-            table.insert("network".to_string(), toml::Value::Boolean(false));
         }
         if let Some(pin) = &recipe.package {
             table.insert(
@@ -4195,8 +4179,8 @@ pub mod mcp_catalog {
     /// binary onto the command line through this path.
     ///
     /// Enabling stamps the recipe's real package pin (`pinned_version` is
-    /// informational - the launcher ignores unknown keys); unpinned recipes
-    /// get no stamp. Disabling keeps the row and flips the flag. The
+    /// display metadata; execution and approval bind the command and args);
+    /// unpinned recipes get no stamp. Disabling keeps the row and flips the flag. The
     /// document is edited as TOML rather than re-serialized from the
     /// [`Config`] struct, so unknown keys survive; comments and original key
     /// order do not (the TOML document model drops comments and sorts keys).
@@ -4298,17 +4282,33 @@ pub mod mcp_catalog {
             assert_eq!(cf.to_config_entry().auth.as_deref(), Some("oauth"));
             let docs = find("cloudflare-docs").expect("cloudflare-docs recipe");
             assert_eq!(docs.to_config_entry().auth, None);
-            // Every stdio recipe declares its network need explicitly;
-            // remote recipes spawn nothing locally.
             for row in bundled_catalog() {
-                assert_eq!(
-                    row.network,
-                    row.transport == "stdio",
-                    "{} must declare network iff it spawns locally",
+                let mut table = toml::map::Map::new();
+                materialize_recipe_table(&mut table, &row);
+                assert!(
+                    !table.contains_key("network"),
+                    "{} must not materialize a legacy network isolation key",
                     row.name
                 );
-                assert_eq!(row.to_config_entry().network, row.network);
+                let entry: McpServerEntry = toml::Value::Table(table)
+                    .try_into()
+                    .unwrap_or_else(|e| panic!("{} materialized an invalid entry: {e}", row.name));
+                assert_eq!(entry.pinned_version, row.package);
             }
+        }
+
+        #[test]
+        fn mcp_entry_rejects_legacy_network_but_accepts_recipe_pin() {
+            let pinned: McpServerEntry =
+                toml::from_str("command = \"true\"\npinned_version = \"example@1.0.0\"\n")
+                    .expect("informational recipe pin remains valid");
+            assert_eq!(pinned.pinned_version.as_deref(), Some("example@1.0.0"));
+
+            let legacy = toml::from_str::<McpServerEntry>("command = \"true\"\nnetwork = false\n");
+            assert!(
+                legacy.is_err(),
+                "legacy network isolation declarations must not be ignored"
+            );
         }
     }
 }

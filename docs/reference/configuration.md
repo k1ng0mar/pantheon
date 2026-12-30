@@ -479,7 +479,8 @@ INDEX_DIR = "/home/user/.cache/codebase-index"
 # (binary_overview, analyze_function, batch_decompile, ...) runs under
 # the filesystem.read capability; dynamic tracing tools (trace_*,
 # capture_*, observe_*) execute the analyzed binary and park for your
-# approval before each run. MCP server processes are not sandboxed.
+# approval before each run. MCP server processes run with a scrubbed
+# environment and resource limits; they are not isolated.
 [mcp.servers.rea]
 transport = "stdio"
 command = "npx"

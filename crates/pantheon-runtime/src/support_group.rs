@@ -1020,12 +1020,13 @@ pub mod skill_exec_tool {
     //! Registration lives here (pantheon-runtime) because the tool registry
     //! type belongs to pantheon-tools, which pantheon-exec cannot depend on
     //! (Tools → Exec is the layering; Exec knows nothing of the registry).
-    //! All execution mechanics - parsing, confinement, sandboxing - stay in
-    //! pantheon-exec (`skills`, `skill_exec`).
+    //! All execution mechanics - parsing and local process setup - stay in
+    //! pantheon-exec (`skills`, `skill_exec`). Direct execution inherits the
+    //! user's OS permissions; it is not a filesystem or network sandbox.
     //!
     //! Two worlds, one tool list:
     //! - Declared executables (`exec:` frontmatter) run via `skill_exec`:
-    //!   validated, sandboxed, attributed on the timeline.
+    //!   validated, capability-gated, attributed on the timeline.
     //! - Third-party skills that invoke scripts through prose
     //!   (`"${CLAUDE_SKILL_DIR}/scripts/..."`) are run by the agent via the
     //!   regular `shell` tool. The `skill_exec` description therefore also
@@ -1076,7 +1077,7 @@ pub mod skill_exec_tool {
                         },
                         "network": {
                             "type": "boolean",
-                            "description": "Allow outbound network for this run. Needs the same other.shell.network capability as the shell tool; omit for an offline run."
+                            "description": "Request outbound network approval for this run. Needs the same other.shell.network capability as the shell tool. This is an approval input, not an OS network block."
                         }
                     },
                     "required": ["skill", "name"]
@@ -1093,17 +1094,16 @@ pub mod skill_exec_tool {
     /// Capability gating per call, on top of the static FilesystemRead:
     /// EVERY `skill_exec` run needs ShellExecute, whatever its declared
     /// side effects say. The declaration is author-controlled, and a
-    /// read-declared executable is still arbitrary skill code running
-    /// under the HIGH sandbox (whole host tree readable) - strictly more
-    /// than FilesystemRead, which confines reads to the workspace. Trusting
-    /// the declaration let a Reader session run untrusted code and exfiltrate
-    /// files the file tools would confine-deny (e.g. ~/.ssh). With ShellExecute
-    /// required, a Reader policy denies the call, Plan mode refuses it
-    /// (see `skill_exec_call_is_mutating`), and under Coder it runs with
-    /// exactly the privilege the shell tool already grants - no new
-    /// privilege, no silent widening. Network is asked for separately
-    /// (`other.shell.network`) exactly as it is on the shell path, and the
-    /// credential masks the shell tool applies are applied here too.
+    /// read-declared executable is still arbitrary skill code running with
+    /// the user's OS permissions - strictly more than FilesystemRead, which
+    /// confines reads to the workspace. Trusting the declaration let a Reader
+    /// session run untrusted code and exfiltrate files the file tools would
+    /// confine-deny (e.g. ~/.ssh). With ShellExecute required, a Reader policy
+    /// denies the call, Plan mode refuses it (see
+    /// `skill_exec_call_is_mutating`), and under Coder it runs with exactly
+    /// the privilege the shell tool already grants - no new privilege, no
+    /// silent widening. Network is asked for separately
+    /// (`other.shell.network`) as an approval input, not an OS egress block.
     /// Discovery-time scanning is not a
     /// substitute: project-root skills (`.pantheon/skills`,
     /// `.agents/skills`, `.claude/skills`, `PANTHEON_SKILLS_DIR`) are
@@ -1126,11 +1126,9 @@ pub mod skill_exec_tool {
             .ok()
             .and_then(|(skill, name, _)| find_skill_exec(skills, &skill, &name).ok())
             .is_some_and(|(_, exec)| exec.network);
-        // Network is a separate capability on the shell path (`shell.network`), and it stays
-        // separate here: `skill_exec` must not inherit `network: true` from the High
-        // profile, or any skill executable could egress without the caller asking for
-        // network. Ask for the same capability when the call asks for the network,
-        // whatever the declaration says.
+        // Ask for the same network capability when the call or declaration
+        // requests it. Approving network access does not imply that omitting
+        // the flag technically prevents a process from using the network.
         if declared_network || pantheon_exec::skill_exec::skill_exec_network_requested(args) {
             caps.push(Capability::Other(
                 pantheon_tools::tools_group::builtins::SHELL_NETWORK_CAP.into(),
@@ -1139,15 +1137,10 @@ pub mod skill_exec_tool {
         caps
     }
 
-    fn network_requested(args: &str) -> bool {
-        pantheon_exec::skill_exec::skill_exec_network_requested(args)
-    }
-
     fn run_skill_exec_call(skills: &[Skill], args: &str) -> Result<String, PantheonError> {
         let (skill, name, exec_args) = parse_skill_exec_args(args)?;
         let (skill, exec) = find_skill_exec(skills, &skill, &name)?;
-        let network = network_requested(args);
-        pantheon_exec::skill_exec::run_skill_exec(skill, exec, &exec_args, network)
+        pantheon_exec::skill_exec::run_skill_exec(skill, exec, &exec_args)
     }
 
     /// Tool description: declared executables (the `skill_exec` path) plus

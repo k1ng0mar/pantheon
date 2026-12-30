@@ -76,7 +76,8 @@ pub fn is_canonical_bundled(plugin: &DiscoveredPlugin) -> bool {
 }
 
 /// true when bundled, or a third-party plugin whose recorded approval is
-/// still bound to its current content hash
+/// still bound to its current content hash. The shared [`approval::dir_hash`]
+/// supplies the execution-v2 domain, so legacy approvals do not carry over.
 pub fn is_approved(plugin: &DiscoveredPlugin) -> bool {
     if is_canonical_bundled(plugin) {
         return true;
@@ -101,8 +102,10 @@ pub fn is_approved(plugin: &DiscoveredPlugin) -> bool {
 /// this to hold.
 ///
 /// `canon_root`/`canon_runner` must be the canonicalized plugin root and
-/// runner path (the same pair `spawn_verified` containment-checked). bundled
-/// plugins skip the check, like [`is_approved`].
+/// runner path (the same pair `spawn_verified` containment-checked). The
+/// shared [`approval::dir_hash_with_override`] applies the same execution-v2
+/// domain as ordinary approval checks. Bundled plugins skip the check, like
+/// [`is_approved`].
 pub fn is_approved_with_pinned_runner(
     plugin: &DiscoveredPlugin,
     canon_root: &Path,

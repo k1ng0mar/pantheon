@@ -2146,9 +2146,8 @@ mod route_tests {
     /// to approved and lets the stream and takeover through. The fake
     /// driver is a script pinned via [computer_use] binary, so this
     /// exercises the exact spec the dashboard would launch for cua.
-    /// Spawning needs the bwrap boundary; hosts that cannot build it
-    /// (this VM cannot mount /proc in the namespace) skip the success
-    /// half and say so, rather than faking a stream.
+    /// Spawning uses the local process boundary; a host that cannot
+    /// start the fake driver reports the failure instead of faking a stream.
     #[test]
     fn desktop_approve_handshake_records_only_on_success() {
         let (app, dir) = test_app();
@@ -2181,15 +2180,6 @@ mod route_tests {
         assert_eq!(json_of(&resp)["error"]["code"], "DRIVER_APPROVE_FAILED");
         assert_eq!(state(&app), "unapproved");
 
-        if !pantheon_exec::sandbox::boundary_available(
-            pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-        ) {
-            eprintln!(
-                "SKIP: host cannot build the StrictNamespaces boundary (bwrap userns/proc); approve success half not run"
-            );
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
         let script = [
             "#!/usr/bin/env python3",
             "import sys, json",

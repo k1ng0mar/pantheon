@@ -26,19 +26,6 @@ fn config(mode: &str, log: Option<&std::path::Path>) -> McpServerConfig {
         .with_timeout(Duration::from_secs(10))
 }
 
-/// Stdio spawns are sandboxed even with no policy configured; a host
-/// that cannot build the boundary fails closed by design, so tests
-/// that need a live fake server skip there instead of failing.
-fn boundary_or_skip() -> bool {
-    if pantheon_exec::sandbox::boundary_available(
-        pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-    ) {
-        return true;
-    }
-    eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-    false
-}
-
 fn allow_all(_: &str, _: &Value) -> Result<(), McpError> {
     Ok(())
 }
@@ -49,9 +36,6 @@ fn read_log(path: &std::path::Path) -> String {
 
 #[test]
 fn handshake_lists_and_calls() {
-    if !boundary_or_skip() {
-        return;
-    }
     let mut client = McpClient::connect(&config("normal", None), None).expect("connect");
     assert_eq!(client.negotiated_version, "2025-03-26");
     assert!(client.alive());
@@ -78,9 +62,6 @@ fn handshake_lists_and_calls() {
 
 #[test]
 fn tool_error_is_structured() {
-    if !boundary_or_skip() {
-        return;
-    }
     let mut client = McpClient::connect(&config("normal", None), None).expect("connect");
     let err = client
         .call_tool("fail", &Value::Null, &allow_all)
@@ -90,12 +71,8 @@ fn tool_error_is_structured() {
 
 #[test]
 fn gate_denial_aborts_before_wire() {
-    if !boundary_or_skip() {
-        return;
-    }
-    // The sandboxed server gets a private /tmp and a read-only root,
-    // so the log it writes must live in its declared writable work
-    // dir under the data dir.
+    // The server uses its declared writable work directory under the
+    // data dir. This is a functional cwd choice, not a filesystem boundary.
     let data_dir = std::env::temp_dir().join(format!("mcp-gate-data-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
     std::env::set_var("PANTHEON_DATA_DIR", &data_dir);
@@ -117,9 +94,6 @@ fn gate_denial_aborts_before_wire() {
 
 #[test]
 fn gate_sees_name_and_args() {
-    if !boundary_or_skip() {
-        return;
-    }
     let mut client = McpClient::connect(&config("normal", None), None).expect("connect");
     let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let seen2 = seen.clone();
@@ -137,9 +111,6 @@ fn gate_sees_name_and_args() {
 
 #[test]
 fn timeout_kills_hanging_server() {
-    if !boundary_or_skip() {
-        return;
-    }
     let cfg = config("hang", None).with_timeout(Duration::from_secs(1));
     let mut client = McpClient::connect(&cfg, None).expect("connect");
     let err = client
@@ -157,9 +128,6 @@ fn timeout_kills_hanging_server() {
 
 #[test]
 fn oversized_message_rejected() {
-    if !boundary_or_skip() {
-        return;
-    }
     let mut client = McpClient::connect(&config("oversize", None), None).expect("connect");
     let err = client.list_tools().expect_err("oversize must fail");
     assert!(matches!(err, McpError::Oversized { .. }), "got {err:?}");
@@ -167,9 +135,6 @@ fn oversized_message_rejected() {
 
 #[test]
 fn malformed_jsonrpc_is_structured_error() {
-    if !boundary_or_skip() {
-        return;
-    }
     let mut client = McpClient::connect(&config("garbage", None), None).expect("connect");
     let err = client.list_tools().expect_err("garbage must fail");
     assert!(matches!(err, McpError::Framing(_)), "got {err:?}");
@@ -177,9 +142,6 @@ fn malformed_jsonrpc_is_structured_error() {
 
 #[test]
 fn unknown_protocol_version_rejected() {
-    if !boundary_or_skip() {
-        return;
-    }
     let err = match McpClient::connect(&config("badversion", None), None) {
         Err(e) => e,
         Ok(_) => panic!("bad version must fail"),

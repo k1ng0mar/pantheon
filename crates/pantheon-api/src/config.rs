@@ -1809,6 +1809,7 @@ pub struct McpSection {
 
 /// one MCP server (`[mcp.servers.<name>]` in config.toml).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpServerEntry {
     /// `stdio`, `sse`, or `http` (streamable HTTP). default `stdio`.
     #[serde(default = "default_mcp_transport")]
@@ -1870,35 +1871,23 @@ pub struct McpServerEntry {
     /// public client dynamically if the auth server supports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// `writable = true`: the server gets a per-server state dir under
-    /// the data dir (`mcp-work/<name>`) as its cwd, bound writable in
-    /// the sandbox. Absent = process cwd, read-only root, as before.
-    /// Servers that persist state declare it instead of failing or
-    /// writing to /tmp (audit B).
+    /// Informational package pin stamped by bundled recipe materialization.
+    /// The executable package spec is bound by `args` and the approval hash;
+    /// this field is display metadata only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_version: Option<String>,
+    /// `writable = true`: use a per-server working directory under the
+    /// data dir (`mcp-work/<name>`) as the server's cwd. This is a functional
+    /// directory choice, not a filesystem write boundary. Absent = process cwd.
+    /// Servers that persist state declare it instead of failing or writing to
+    /// /tmp. Legacy `network` keys are rejected because Direct execution cannot
+    /// honor an offline declaration.
     #[serde(default, skip_serializing_if = "is_false")]
     pub writable: bool,
-    /// Host network for the stdio server process. Default true: a
-    /// stdio server keeps the host network namespace, like any local
-    /// program the operator chose to run. Set `network = false` to
-    /// spawn it offline. The effective value is bound into the
-    /// approval hash; approvals recorded before network defaulted on
-    /// (hashed with network off) are still honoured, so existing
-    /// servers keep working without re-approving. Remote transports
-    /// ignore it; their endpoint is the network.
-    #[serde(default = "mcp_network_default", skip_serializing_if = "is_true")]
-    pub network: bool,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
-}
-
-fn is_true(v: &bool) -> bool {
-    *v
-}
-
-fn mcp_network_default() -> bool {
-    true
 }
 
 fn default_mcp_transport() -> String {
@@ -2146,29 +2135,21 @@ pub struct RuntimeSection {
     pub queue_mode: QueueMode,
 }
 
-/// `[sandbox]`: the terminal backend and profile for model-run
-/// shell/terminal commands (see `pantheon_exec::sandbox::terminal`).
-/// Absent = bubblewrap / workspace. `backend` is `bubblewrap` (fail
-/// closed when bwrap cannot start), `direct` (explicit operator
-/// opt-in to run commands on the host without isolation), `docker`
-/// (one `docker run` per command in `docker_image`, fail closed when
-/// the daemon or image is unavailable) or `ssh` (commands run on
-/// `ssh_host`, fail closed when the host is unreachable). `profile` is
-/// `restricted` (read-only, loopback only), `workspace` (writable,
-/// loopback only) or `network` (writable, host network), and only
-/// applies to the bubblewrap backend: the profile screen is skipped
-/// for every other backend. Unknown values read as the defaults, never
-/// as a wider permission: a typo must not silently widen what runs.
+/// `[terminal]`: the explicit backend for model-run shell/terminal commands.
+///
+/// Only `direct` (the local runtime environment) and `ssh` (a remote host)
+/// are supported. These are execution transports, not isolation boundaries:
+/// children inherit the local or remote user's normal OS permissions. An
+/// absent section or backend is unconfigured and is never silently treated as
+/// Direct. Legacy `[sandbox]` tables are rejected by [`Config::parse`] and
+/// [`Config::load`] with a migration error.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SandboxSection {
+#[serde(deny_unknown_fields)]
+pub struct TerminalSection {
+    /// `direct` (alias `local`) or `ssh`. Required before terminal execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    /// The image Docker commands run in. Absent = `ubuntu:24.04`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub docker_image: Option<String>,
-    /// The host SSH commands run on, `user@host`. Absent = no host.
+    /// The host SSH commands run on, `user@host`. Required for `ssh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_host: Option<String>,
     /// The SSH port. Absent = the client's default (22).
@@ -2668,9 +2649,10 @@ pub struct Config {
     /// `[runtime]`: concurrency limits for live turns (see [`RuntimeSection`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeSection>,
-    /// `[sandbox]`: terminal backend and profile (see [`SandboxSection`]).
+    /// `[terminal]`: explicit Direct/SSH terminal transport (see
+    /// [`TerminalSection`]). Absent means unconfigured, not implicit Direct.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox: Option<SandboxSection>,
+    pub terminal: Option<TerminalSection>,
     /// `[delegation]`: curated routes for `delegate` (see [`DelegationSection`]).
     /// absent = no routes: `delegate` works as before, a `route` argument refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2897,7 +2879,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "gateway",
     "computer_use",
     "websearch",
-    "sandbox",
+    "terminal",
     "tools",
     "formatters",
     "skill_deps",
@@ -3086,29 +3068,70 @@ impl Config {
         }
     }
 
+    /// Parse a config document through the same legacy-safety checks as
+    /// [`Config::load`]. This is for callers that already have TOML text;
+    /// new code should prefer `load` when reading from a data directory.
+    pub fn parse(text: &str) -> Result<Self, PantheonError> {
+        Self::parse_at(text, Path::new("config.toml"))
+    }
+
+    fn parse_error(path: &Path, error: toml::de::Error) -> PantheonError {
+        PantheonError::new(
+            "CONFIG_PARSE",
+            Layer::Runtime,
+            false,
+            format!("parse {}: {error}", path.display()),
+            "fix the TOML or rerun setup",
+            "",
+        )
+    }
+
+    fn parse_at(text: &str, path: &Path) -> Result<Self, PantheonError> {
+        let value: toml::Value =
+            toml::from_str(text).map_err(|error| Self::parse_error(path, error))?;
+        if value
+            .as_table()
+            .is_some_and(|table| table.contains_key("sandbox"))
+        {
+            return Err(PantheonError::new(
+                "CONFIG_LEGACY_SANDBOX",
+                Layer::Runtime,
+                false,
+                format!(
+                    "{} contains the removed [sandbox] configuration; no command was run",
+                    path.display()
+                ),
+                "remove [sandbox] and run `pantheon setup` to make an explicit Direct or SSH choice; use [terminal] with backend = \"direct\" or \"ssh\" (and ssh_host for SSH)",
+                "",
+            ));
+        }
+        value
+            .try_into()
+            .map_err(|error| Self::parse_error(path, error))
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self, PantheonError> {
         let path = Self::path(data_dir);
         let text = std::fs::read_to_string(&path).map_err(|e| {
+            // Only a genuinely absent file may take callers' CONFIG_OPEN
+            // default paths. Permission and other I/O failures on an existing
+            // file must remain errors so a save cannot replace unreadable
+            // user configuration with defaults.
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
             PantheonError::new(
-                "CONFIG_OPEN",
+                if missing { "CONFIG_OPEN" } else { "CONFIG_READ" },
                 Layer::Runtime,
                 false,
                 format!("read {}: {e}", path.display()),
-                "run `pantheon setup` to create a config",
+                if missing {
+                    "run `pantheon setup` to create a config"
+                } else {
+                    "fix the config file read error or permissions, then retry; the existing file was not replaced"
+                },
                 "",
             )
         })?;
-        toml::from_str(&text)
-            .map_err(|e| {
-                PantheonError::new(
-                    "CONFIG_PARSE",
-                    Layer::Runtime,
-                    false,
-                    format!("parse {}: {e}", path.display()),
-                    "fix the TOML or rerun setup",
-                    "",
-                )
-            })
+        Self::parse_at(&text, &path)
             // unknown keys warn on stderr, non-fatal (see
             // KNOWN_CONFIG_KEYS): a typo'd section must be visible, never
             // silently dropped, and never a reason to refuse a load.
@@ -3238,6 +3261,33 @@ impl Config {
     /// probe (`check_gateway_channels` in pantheon-doctor).
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
+        if let Some(terminal) = &self.terminal {
+            match terminal.backend.as_deref().map(str::trim) {
+                None => problems.push(
+                    "terminal.backend is required; choose `direct` or `ssh` explicitly".into(),
+                ),
+                Some("direct" | "local") => {}
+                Some("ssh") => {
+                    if terminal
+                        .ssh_host
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        problems.push(
+                            "terminal.ssh_host is required when terminal.backend is `ssh`".into(),
+                        );
+                    }
+                }
+                Some(other) => problems.push(format!(
+                    "terminal.backend {other:?} is unknown; use `direct` or `ssh` (legacy sandbox backends are removed)"
+                )),
+            }
+            if terminal.ssh_port == Some(0) {
+                problems.push("terminal.ssh_port must be between 1 and 65535".into());
+            }
+        }
         if let Some(m) = &self.model {
             if m.provider.trim().is_empty() {
                 problems.push("model.provider is empty".into());
@@ -4824,6 +4874,81 @@ mod fix_pass4_leaf1_tests {
         );
     }
 
+    #[test]
+    fn legacy_sandbox_config_is_an_explicit_migration_error() {
+        let error = Config::parse("[sandbox]\nbackend = \"direct\"\n")
+            .expect_err("legacy sandbox config must not load as Direct");
+        assert_eq!(error.code, "CONFIG_LEGACY_SANDBOX");
+        assert!(error.remediation.contains("Direct or SSH"));
+    }
+
+    #[test]
+    fn existing_config_read_failures_are_not_treated_as_missing() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pantheon-config-read-{}-{unique}",
+            std::process::id()
+        ));
+        // Reading a directory as config.toml fails on supported platforms
+        // without relying on permission bits (which root can bypass).
+        std::fs::create_dir_all(root.join("config.toml")).expect("config read fixture");
+
+        let error = Config::load(&root).expect_err("a directory is not a readable config");
+        assert_eq!(error.code, "CONFIG_READ");
+        let save_error = Config::load_for_save(&root)
+            .expect_err("an existing read failure must not become defaults for save");
+        assert_eq!(save_error.code, "CONFIG_READ");
+
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&missing).expect("missing config fixture");
+        let error = Config::load(&missing).expect_err("no config file");
+        assert_eq!(error.code, "CONFIG_OPEN");
+        assert!(Config::load_for_save(&missing).is_ok());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terminal_config_requires_a_supported_explicit_backend() {
+        let cfg = Config::parse(
+            "[terminal]\nbackend = \"ssh\"\nssh_host = \"user@host\"\nssh_port = 2222\n",
+        )
+        .expect("Direct/SSH terminal config parses");
+        let terminal = cfg.terminal.as_ref().expect("terminal section");
+        assert_eq!(terminal.backend.as_deref(), Some("ssh"));
+        assert_eq!(terminal.ssh_host.as_deref(), Some("user@host"));
+        assert_eq!(terminal.ssh_port, Some(2222));
+        assert!(
+            !cfg.validate()
+                .iter()
+                .any(|problem| problem.starts_with("terminal.")),
+            "valid terminal config must not add terminal validation problems: {:?}",
+            cfg.validate()
+        );
+
+        let mut invalid = Config {
+            terminal: Some(TerminalSection {
+                backend: Some("bubblewrap".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(invalid
+            .validate()
+            .iter()
+            .any(|problem| problem.contains("terminal.backend")));
+        invalid.terminal = Some(TerminalSection {
+            backend: Some("ssh".into()),
+            ..Default::default()
+        });
+        assert!(invalid
+            .validate()
+            .iter()
+            .any(|problem| problem.contains("terminal.ssh_host")));
+    }
+
     /// item 7: unknown top-level keys reported (pure function)
     #[test]
     fn unknown_config_keys_flags_typos() {
@@ -4894,7 +5019,7 @@ mod fix_pass4_leaf1_tests {
             admin: Some(AdminSection::default()),
             routing: Some(RoutingSection::default()),
             websearch: Some(WebsearchSection::default()),
-            sandbox: Some(SandboxSection::default()),
+            terminal: Some(TerminalSection::default()),
             tools: Some(ToolsSection::default()),
             formatters: Some(FormattersSection::default()),
             skill_deps: Some(SkillDepsSection::default()),

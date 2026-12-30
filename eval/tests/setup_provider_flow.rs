@@ -320,10 +320,10 @@ fn tools_screen_answer_round_trips_to_enablement() {
 #[test]
 fn recommended_mode_shows_fixed_provider_screens() {
     use pantheon_tui::setup_graph::{sections, Answers, Mode, Section};
-    // Recommended mode: fixed provider screens, no Tools screen - the
-    // recommended toolset drives the screens, not tool answers. Memory
-    // is always present (its screen records silently; the native
-    // backend is keyless).
+    // Recommended mode: fixed provider screens and an explicit Direct/SSH
+    // terminal screen, no Tools screen - the recommended toolset drives the
+    // screens, not tool answers. Memory is always present (its screen records
+    // silently; the native backend is keyless).
     let a = Answers {
         mode: Some(Mode::Recommended),
         ..Default::default()
@@ -332,6 +332,7 @@ fn recommended_mode_shows_fixed_provider_screens() {
     for want in [
         Section::Provider,
         Section::Model,
+        Section::Terminal,
         Section::WebSearch,
         Section::Browser,
         Section::Memory,
@@ -343,6 +344,22 @@ fn recommended_mode_shows_fixed_provider_screens() {
         !s.contains(&Section::Tools),
         "no Tools screen in recommended mode"
     );
+}
+
+#[test]
+fn blank_mode_defers_the_terminal_without_agent_screens() {
+    use pantheon_tui::setup_graph::{sections, Answers, Mode, Section};
+    let s = sections(&Answers {
+        mode: Some(Mode::Blank),
+        ..Default::default()
+    });
+    assert!(
+        !s.contains(&Section::Terminal),
+        "a deferred install leaves the terminal unconfigured, never Direct"
+    );
+    assert!(!s.contains(&Section::Provider));
+    assert!(!s.contains(&Section::Model));
+    assert!(!s.contains(&Section::Tools));
 }
 
 #[test]
@@ -405,6 +422,10 @@ fn full_mode_gates_the_computer_use_screen_on_the_tool_answer() {
         ..Default::default()
     };
     assert!(!sections(&off).contains(&Section::ComputerUse));
+    assert!(
+        sections(&off).contains(&Section::Terminal),
+        "every agent setup branch includes the explicit terminal choice"
+    );
 }
 
 /// The skill-deps screen follows the Skills tick: unticking Skills on the

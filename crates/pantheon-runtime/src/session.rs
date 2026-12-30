@@ -65,35 +65,6 @@ fn consecutive_failure_cap_hit(cap: u32, tool_failures: u32) -> bool {
     cap > 0 && tool_failures >= cap
 }
 
-/// Tool names that spawn a subprocess through the sandbox runner. When
-/// the sandbox is down, the circuit breaker refuses these without
-/// executing, instead of letting the model retry them for the rest of
-/// the turn (complaint 34: minutes of Execute retries on a host whose
-/// bwrap cannot start).
-const SANDBOX_SUBPROCESS_TOOLS: &[&str] = &["shell", "terminal_open"];
-
-/// Whether the breaker refuses this tool while the sandbox is down.
-fn sandbox_breaker_refuses(tool: &str, sandbox_down: bool) -> bool {
-    sandbox_down && SANDBOX_SUBPROCESS_TOOLS.contains(&tool)
-}
-
-/// Whether a tool error is a sandbox failure: the runner's
-/// SANDBOX_UNAVAILABLE, or a wrapper that names it (e.g.
-/// PLUGIN_SANDBOX_UNAVAILABLE).
-fn is_sandbox_unavailable(e: &PantheonError) -> bool {
-    e.code.contains("SANDBOX_UNAVAILABLE") || e.cause.contains("SANDBOX_UNAVAILABLE")
-}
-
-/// Tool result the breaker returns for a refused subprocess call: the
-/// sandbox is down, use in-process tools, and the operator fix. The
-/// fallback is never turned on here: that is an operator opt-in.
-const SANDBOX_DOWN_REFUSAL: &str = "The sandbox is unavailable in this turn \
-    (an earlier call failed with SANDBOX_UNAVAILABLE), so this subprocess call was \
-    not executed. Use native in-process tools instead (read_file, list_dir, grep, \
-    glob, memory_recall, session_search). The operator can restore the sandbox with \
-    `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`, an AppArmor profile, \
-    or PANTHEON_SANDBOX_FALLBACK=allow.";
-
 /// What `publish_ui_batch` returns: consumed call indices + an optional
 /// park outcome for approval cards.
 type UiBatchOutcome = Option<(Vec<usize>, Option<LoopOutcome>)>;
@@ -753,7 +724,7 @@ struct RegistryToolAdapter<'a> {
 }
 
 /// Scrub a tool failure before it becomes model-facing text or a ledger row.
-/// Provider and sandbox errors can quote the request URL or a response
+/// Provider and execution errors can quote the request URL or a response
 /// snippet, so the secret that caused the failure would otherwise ride out in
 /// `cause`, `remediation`, or `evidence`.
 fn scrub_tool_error(redaction: &RedactionRegistry, mut e: PantheonError) -> PantheonError {
@@ -3804,48 +3775,36 @@ impl Session {
         } else {
             Supervisor::open(data_dir.clone())?
         };
-        // Config-file values, resolved once at construction from a
-        // single load (the permission mode and the provider timeout
-        // share it). Absent or unparseable permission mode reads as
-        // `Ask`, the conservative default: a typo in config must never
-        // silently widen what runs unattended.
-        let loaded_config = pantheon_api::config::Config::load(&data_dir).ok();
+        // Config-file values are resolved once at construction. A missing
+        // file means defaults; an existing file that cannot be loaded is an
+        // error, so legacy sandbox config or a typo cannot be ignored and
+        // later widened into host execution. An unknown permission-mode
+        // string still reads as `Ask`, the conservative default.
+        let loaded_config = match pantheon_api::config::Config::load(&data_dir) {
+            Ok(config) => Some(config),
+            Err(error)
+                if error.code == "CONFIG_OPEN"
+                    && !pantheon_api::config::Config::path(&data_dir).exists() =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let configured_permission_mode = loaded_config
             .as_ref()
             .and_then(|c| c.permission_mode.clone())
             .and_then(|s| PermissionMode::parse(&s))
             .unwrap_or_default();
-        // Terminal backend + profile from `[sandbox]`: applied once so
-        // the shell/terminal tools run under the operator's chosen
-        // backend from the first call. Env vars still win per call (see
-        // `terminal_config`); an unknown value reads as the default,
-        // never as a wider permission.
-        if let Some(sandbox) = loaded_config.as_ref().and_then(|c| c.sandbox.as_ref()) {
-            let backend = sandbox
-                .backend
-                .as_deref()
-                .and_then(pantheon_exec::sandbox::TerminalBackend::parse)
-                .unwrap_or_default();
-            let profile = sandbox
-                .profile
-                .as_deref()
-                .and_then(pantheon_exec::sandbox::TerminalProfile::parse)
-                .unwrap_or_default();
-            let mut settings = pantheon_exec::sandbox::TerminalSettings::default();
-            if let Some(image) = sandbox
-                .docker_image
-                .as_deref()
-                .filter(|v| !v.trim().is_empty())
-            {
-                settings.docker_image = image.to_string();
-            }
-            if let Some(host) = sandbox.ssh_host.as_deref().filter(|v| !v.trim().is_empty()) {
-                settings.ssh_host = Some(host.to_string());
-            }
-            if let Some(port) = sandbox.ssh_port {
-                settings.ssh_port = Some(port);
-            }
-            pantheon_exec::sandbox::apply_terminal_config_full(backend, profile, settings);
+        // Validate the explicit Direct/SSH choice without installing it in
+        // process-global state. Shell and PTY tools resolve this session's
+        // data dir at call time, so concurrent sessions cannot clear or
+        // replace one another's backend. Environment overrides are resolved
+        // per call and never fall back to local execution after an SSH error.
+        if let Some(terminal) = loaded_config
+            .as_ref()
+            .and_then(|config| config.terminal.as_ref())
+        {
+            pantheon_exec::execution::resolve_terminal_section(terminal)?;
         }
         let provider_timeout = {
             let env_ms = std::env::var("PANTHEON_HTTP_TIMEOUT_MS")
@@ -3949,9 +3908,9 @@ impl Session {
         session
             .supervisor
             .install_ledger_redaction(session.secrets.redaction_registry());
-        // Sandbox enforcement for MCP server spawns: the session's
-        // capability policy gates every stdio connect through
-        // `McpClient::connect` from here on.
+        // The session's capability policy gates every MCP stdio connect
+        // through `McpClient::connect`; allowed servers use the constrained
+        // local execution profile, not a filesystem or network sandbox.
         session
             .mcp_manager
             .set_policy(session.policy_snapshot_caps());
@@ -3988,14 +3947,23 @@ impl Session {
     /// ([`pantheon_api::config_resolve`]): explicit args > environment >
     /// `config.toml` > local default. `from_env` passes no explicit
     /// args; the data dir's `config.toml` is consulted when the env vars
-    /// are unset. A missing or malformed config reads as absent
-    /// (fail-open to env/defaults) - this is a server path, so unlike
-    /// the CLI it never exits the process over a bad config file.
+    /// are unset. A missing config reads as defaults. A malformed or legacy
+    /// config is returned as an error to the server caller; this path never
+    /// exits the process and never ignores the error to widen execution.
     pub fn from_env(data_dir: std::path::PathBuf) -> Result<Self, PantheonError> {
         use pantheon_api::capability::Policy;
         use pantheon_api::model::ModelPolicy;
 
-        let cfg = pantheon_api::config::Config::load(&data_dir).ok();
+        let cfg = match pantheon_api::config::Config::load(&data_dir) {
+            Ok(config) => Some(config),
+            Err(error)
+                if error.code == "CONFIG_OPEN"
+                    && !pantheon_api::config::Config::path(&data_dir).exists() =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let default = pantheon_api::config_resolve::resolve_default_model(cfg.as_ref(), None, None);
         let reasoning = std::env::var("PANTHEON_REASONING")
             .ok()
@@ -6807,8 +6775,9 @@ Extracted:
         let pty_manager = self
             .pty_manager
             .get_or_init(|| {
-                Arc::new(pantheon_tools::pty_tools::PtyManager::new(
+                Arc::new(pantheon_tools::pty_tools::PtyManager::with_data_dir(
                     workspace_root.clone(),
+                    Some(self.supervisor.data_dir().to_path_buf()),
                 ))
             })
             .clone();
@@ -8515,9 +8484,6 @@ Extracted:
         // Whether the consecutive-failure warning has been emitted for the
         // current streak. Reset alongside tool_failures on any success.
         let mut failure_warned: bool = false;
-        // Circuit breaker for complaint 34: reset every chat_turn, so a
-        // new user turn gets one fresh probe attempt.
-        let mut sandbox_down: bool = false;
 
         // Code Mode state lives for this turn only: the guard drops the
         // realm when the turn ends, on every exit path after this point.
@@ -8545,7 +8511,6 @@ Extracted:
             &mut cost_used_cents,
             &mut tool_failures,
             &mut failure_warned,
-            &mut sandbox_down,
             &watchdog,
             &loop_guard,
             &ledger_poison,
@@ -8982,76 +8947,6 @@ Extracted:
     /// correlate them on either provider. A user-role message would
     /// impersonate the user; an assistant-role message would impersonate
     /// the model; system is the correct role for harness guidance.
-    /// Warn once per turn that the sandbox is down, and stop issuing
-    /// subprocess calls: the first SANDBOX_UNAVAILABLE trips the breaker
-    /// (`sandbox_down`), and this system message tells the model to use
-    /// in-process tools for the rest of the turn. Mirrors
-    /// `maybe_warn_consecutive_failures`: the warning rides the outgoing
-    /// messages so the next provider round sees it.
-    fn maybe_warn_sandbox_down(
-        &self,
-        messages: &mut Vec<Message>,
-        run_id: &str,
-        sandbox_down: &mut bool,
-    ) -> Result<bool, PantheonError> {
-        if *sandbox_down {
-            return Ok(false);
-        }
-        *sandbox_down = true;
-        let warning = Message::system(
-            "The sandbox is unavailable: a shell or terminal call just failed with \
-             SANDBOX_UNAVAILABLE. Do not call shell, terminal_open, or any other \
-             subprocess tool again this turn: the sandbox will keep refusing, and the \
-             calls burn budget. Use native in-process tools instead (read_file, \
-             list_dir, grep, glob, memory_recall, session_search). The operator can \
-             restore the sandbox with `sudo sysctl \
-             kernel.apparmor_restrict_unprivileged_userns=0`, an AppArmor profile, or \
-             PANTHEON_SANDBOX_FALLBACK=allow.",
-        );
-        messages.push(warning.clone());
-        self.supervisor.emit(Event::ToolMessage {
-            run_id: run_id.into(),
-            message: warning,
-        })?;
-        Ok(true)
-    }
-
-    /// Refuse a subprocess call while the breaker is tripped, as a tool
-    /// result: same shape as `plan_refuse_tool` (ToolStarted, tool
-    /// message, ToolCompleted), so the transcript stays valid and the
-    /// model sees the refusal instead of a silent hole. Refused calls do
-    /// not consume tool budget: they never executed.
-    fn sandbox_refuse_tool(
-        &self,
-        run_id: &str,
-        call_id: &str,
-        tool: &str,
-        args: &str,
-        messages: &mut Vec<Message>,
-    ) -> Result<bool, PantheonError> {
-        self.supervisor.emit(Event::ToolStarted {
-            run_id: run_id.into(),
-            call_id: call_id.into(),
-            tool: tool.into(),
-            args: self.scrub_recorded(args),
-            provenance: self.tool_call_provenance(tool, args),
-        })?;
-        let refusal = Message::tool(call_id.to_string(), SANDBOX_DOWN_REFUSAL)
-            .with_provenance(Provenance::system("pantheon"));
-        messages.push(refusal.clone());
-        self.supervisor.emit(Event::ToolMessage {
-            run_id: run_id.into(),
-            message: refusal,
-        })?;
-        self.supervisor.emit(Event::ToolCompleted {
-            run_id: run_id.into(),
-            call_id: call_id.into(),
-            tool: tool.into(),
-            provenance: Provenance::system("pantheon"),
-        })?;
-        Ok(true)
-    }
-
     fn maybe_warn_consecutive_failures(
         &self,
         loop_: &AgentLoop,
@@ -9097,12 +8992,6 @@ Extracted:
         cost_used_cents: &mut u32,
         tool_failures: &mut u32,
         failure_warned: &mut bool,
-        // Circuit breaker for complaint 34: true once a SANDBOX_UNAVAILABLE
-        // has tripped this turn; reset per chat_turn, so a new user turn
-        // gets one fresh probe attempt (the operator may have fixed the
-        // host between turns).
-        sandbox_down: &mut bool,
-
         watchdog: &std::sync::Mutex<TurnWatchdog>,
         loop_guard: &crate::loop_guard::LoopGuard,
         ledger_poison: &LedgerPoison,
@@ -9728,7 +9617,6 @@ Extracted:
                 // order stays valid.
                 let plan = self.mode() == AgentMode::Plan;
                 let mut refused: Vec<usize> = Vec::new();
-                let mut sandbox_refused: Vec<usize> = Vec::new();
                 let mut allowed: Vec<usize> = Vec::with_capacity(calls.len());
                 for (i, call) in calls.iter().enumerate() {
                     if dups[i].is_some() {
@@ -9736,8 +9624,6 @@ Extracted:
                     }
                     if plan && self.tool_is_mutating(&call.name, &call.args) {
                         refused.push(i);
-                    } else if sandbox_breaker_refuses(&call.name, *sandbox_down) {
-                        sandbox_refused.push(i);
                     } else {
                         allowed.push(i);
                     }
@@ -9810,18 +9696,6 @@ Extracted:
                 // killed).
                 for i in refused {
                     self.plan_refuse_tool(
-                        run_id,
-                        &refs[i].id,
-                        &calls[i].name,
-                        &calls[i].args,
-                        messages,
-                    )?;
-                }
-                // Circuit breaker: refused before gating or executing,
-                // like plan refusals, so a tripped sandbox never spends
-                // approval budget or a provider round on a doomed call.
-                for i in sandbox_refused {
-                    self.sandbox_refuse_tool(
                         run_id,
                         &refs[i].id,
                         &calls[i].name,
@@ -9938,7 +9812,6 @@ Extracted:
                 for (&i, out) in allowed.iter().zip(results) {
                     let (call, r) = (&calls[i], &refs[i]);
                     let failed = out.is_err();
-                    let sandbox_failed = matches!(&out, Err(e) if is_sandbox_unavailable(e));
                     let out = tool_result_text(out);
                     *tool_calls_used += 1;
                     // Consecutive-failure cap: a success resets the streak,
@@ -9985,12 +9858,6 @@ Extracted:
                         *tool_failures,
                         failure_warned,
                     )?;
-                    // Circuit breaker: the first sandbox failure trips
-                    // it for the rest of this turn and tells the model,
-                    // once, to use in-process tools instead.
-                    if sandbox_failed {
-                        self.maybe_warn_sandbox_down(messages, run_id, sandbox_down)?;
-                    }
                     // The streak is settled in the transcript; stop here
                     // rather than spend another provider round trip on it.
                     if consecutive_failure_cap_hit(
@@ -10022,7 +9889,6 @@ Extracted:
                     cost_used_cents,
                     tool_failures,
                     failure_warned,
-                    sandbox_down,
                     watchdog,
                     loop_guard,
                     ledger_poison,
@@ -11568,8 +11434,8 @@ fn video_tool_run(
 /// a missing or unreadable dir means zero plugins, never an error.
 fn load_mgr(data_dir: &std::path::Path, policy: &Policy) -> pantheon_extensions::ExtensionManager {
     // The session's capability policy gates every plugin spawn through
-    // the sandbox enforcement bridge (deny/approval at the gate, the
-    // enforcement's sandbox profile when allowed).
+    // the local execution approval bridge. Allowed plugins inherit the
+    // user's OS permissions; policy approval is not an OS isolation boundary.
     let mut mgr = pantheon_extensions::ExtensionManager::new(
         pantheon_extensions::RunnerConfig::default().with_policy(policy.clone()),
     )
@@ -13131,18 +12997,19 @@ mod delegate_tool_tests {
     /// -> `terminate_owned_process_groups` then killpgs it, so the tool
     /// call returns promptly instead of running out the command.
     ///
-    /// Needs the direct-spawn fallback: this environment has no bwrap,
-    /// so the High container boundary is unavailable. The fallback keeps
-    /// `confine_child` (setsid + rlimits + env scrub) - the pid/pgid
-    /// property the hook relies on is unchanged.
+    /// The test selects Direct explicitly after constructing a session with
+    /// no config file. The runner keeps `confine_child` (setsid + rlimits +
+    /// env scrub), so the pid/pgid property the hook relies on is unchanged.
     #[test]
     fn cancel_kills_in_flight_shell() {
-        // Serializes the process-global fallback opt-in below.
-        static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _env = ENV_GUARD.lock().expect("env guard");
-        std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
-
-        let (session, _dir) = test_session();
+        let (session, dir) = test_session();
+        // Session tools resolve their own data dir at call time, so this
+        // explicit Direct choice is isolated from every other test/session.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[terminal]\nbackend = \"direct\"\n",
+        )
+        .expect("write explicit Direct test config");
         let run_id = "run-shell-cancel";
         session
             .supervisor
@@ -13173,15 +13040,56 @@ mod delegate_tool_tests {
         sup.cancel_run(run_id, "test cancel").expect("cancel");
         let result = handle.join().expect("shell thread joined");
         let elapsed = t0.elapsed();
-        std::env::remove_var("PANTHEON_SANDBOX_FALLBACK");
         // Without the hook no pgid is registered, cancel kills nothing,
-        // and the call runs the full 60s (High wall clock is 10 min).
+        // and the call runs the full 60s (the standard wall clock is 10 min).
         assert!(
             elapsed < std::time::Duration::from_secs(30),
             "shell died promptly on cancel (took {elapsed:?})"
         );
         let out = result.expect("shell returns after kill");
         assert!(out.contains("(exit"), "unexpected shell output: {out}");
+    }
+
+    #[test]
+    fn session_shell_backend_is_isolated_from_other_sessions() {
+        struct ClearGlobalTerminal;
+        impl Drop for ClearGlobalTerminal {
+            fn drop(&mut self) {
+                pantheon_exec::execution::terminal::clear_terminal_config();
+            }
+        }
+
+        let _clear_global = ClearGlobalTerminal;
+        let (direct_session, direct_dir) = test_session();
+        std::fs::write(
+            direct_dir.path().join("config.toml"),
+            "[terminal]\nbackend = \"direct\"\n",
+        )
+        .expect("write Direct session config");
+        let (_ssh_session, ssh_dir) = test_session();
+        std::fs::write(
+            ssh_dir.path().join("config.toml"),
+            "[terminal]\nbackend = \"ssh\"\nssh_host = \"user@example.test\"\n",
+        )
+        .expect("write SSH session config");
+
+        let (reg, _counts) = direct_session.build_tool_registry();
+        // Simulate another standalone user replacing and then clearing the
+        // process-global backend. Neither operation may change this session's
+        // own Direct choice. Missing SSH host makes the old behavior fail
+        // closed before any network connection or local fallback.
+        pantheon_exec::execution::apply_terminal_config(
+            pantheon_exec::execution::TerminalBackend::Ssh,
+            Default::default(),
+        );
+        let replaced = reg.execute("shell", r#"{"command":"printf direct-ok"}"#);
+        pantheon_exec::execution::terminal::clear_terminal_config();
+        let cleared = reg.execute("shell", r#"{"command":"printf direct-ok"}"#);
+
+        let replaced = replaced.expect("global SSH state must not replace session Direct config");
+        let cleared = cleared.expect("clearing global state must not clear session Direct config");
+        assert!(replaced.contains("direct-ok"), "{replaced}");
+        assert!(cleared.contains("direct-ok"), "{cleared}");
     }
 
     #[test]
@@ -16391,121 +16299,6 @@ mod consecutive_failure_warning_tests {
     }
 }
 
-#[cfg(test)]
-mod sandbox_breaker_tests {
-    use super::*;
-    use pantheon_api::error::Layer;
-    use pantheon_api::message::Role;
-    use pantheon_api::model::{DefaultModel, FallbackChain, ModelPolicy, ReasoningLevel};
-
-    fn sandbox_err() -> PantheonError {
-        PantheonError::new(
-            "SANDBOX_UNAVAILABLE",
-            Layer::Execution,
-            false,
-            "sandbox wrapper unavailable".to_string(),
-            "check sandbox profile".to_string(),
-            "",
-        )
-    }
-
-    #[test]
-    fn detects_the_sandbox_error_by_code_or_cause() {
-        assert!(is_sandbox_unavailable(&sandbox_err()));
-        let wrapped = PantheonError::new(
-            "PLUGIN_SANDBOX_UNAVAILABLE",
-            Layer::Execution,
-            false,
-            "plugin sandbox failed".to_string(),
-            "".to_string(),
-            "",
-        );
-        assert!(is_sandbox_unavailable(&wrapped));
-        let named_in_cause = PantheonError::new(
-            "TOOL_FAILED",
-            Layer::Execution,
-            false,
-            "wrapped SANDBOX_UNAVAILABLE from the runner".to_string(),
-            "".to_string(),
-            "",
-        );
-        assert!(is_sandbox_unavailable(&named_in_cause));
-        let other = PantheonError::new(
-            "TOOL_FAILED",
-            Layer::Execution,
-            false,
-            "exit code 1".to_string(),
-            "".to_string(),
-            "",
-        );
-        assert!(!is_sandbox_unavailable(&other));
-    }
-
-    #[test]
-    fn breaker_refuses_only_subprocess_tools_and_only_when_down() {
-        assert!(!sandbox_breaker_refuses("shell", false));
-        assert!(!sandbox_breaker_refuses("terminal_open", false));
-        assert!(sandbox_breaker_refuses("shell", true));
-        assert!(sandbox_breaker_refuses("terminal_open", true));
-        assert!(!sandbox_breaker_refuses("read_file", true));
-        assert!(!sandbox_breaker_refuses("grep", true));
-        assert!(!sandbox_breaker_refuses("memory_recall", true));
-        assert!(!sandbox_breaker_refuses("terminal_read", true));
-    }
-
-    #[test]
-    fn refusal_names_in_process_tools_and_the_fix_not_a_fallback() {
-        assert!(SANDBOX_DOWN_REFUSAL.contains("read_file"));
-        assert!(SANDBOX_DOWN_REFUSAL.contains("kernel.apparmor_restrict_unprivileged_userns=0"));
-        assert!(SANDBOX_DOWN_REFUSAL.contains("PANTHEON_SANDBOX_FALLBACK=allow"));
-        assert!(!SANDBOX_DOWN_REFUSAL.contains("will run unsandboxed"));
-    }
-
-    fn test_session() -> (super::Session, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let session = super::Session::new(
-            dir.path().to_path_buf(),
-            Policy::baseline(),
-            ModelPolicy {
-                reasoning_budget: None,
-                reasoning: ReasoningLevel::default(),
-                default: DefaultModel {
-                    provider: "local".into(),
-                    model: "default".into(),
-                    key_env: None,
-                },
-                fallbacks: FallbackChain { fallbacks: vec![] },
-                auxiliaries: vec![],
-            },
-            SecretsBroker::from_system_env(),
-        )
-        .expect("session");
-        (session, dir)
-    }
-
-    #[test]
-    fn warning_fires_once_and_tells_the_model_to_use_in_process_tools() {
-        let (session, _dir) = test_session();
-        let mut messages = vec![Message::user("do the thing")];
-        let mut sandbox_down = false;
-        let fired = session
-            .maybe_warn_sandbox_down(&mut messages, "r1", &mut sandbox_down)
-            .expect("helper");
-        assert!(fired);
-        assert!(sandbox_down);
-        assert_eq!(messages.len(), 2, "one system warning appended");
-        let warning = &messages[1];
-        assert_eq!(warning.role, Role::System);
-        assert!(warning.content.contains("in-process tools"));
-        assert!(warning.content.contains("Do not call shell"));
-        // Second call: already tripped, nothing more is said.
-        let fired = session
-            .maybe_warn_sandbox_down(&mut messages, "r1", &mut sandbox_down)
-            .expect("helper");
-        assert!(!fired);
-        assert_eq!(messages.len(), 2, "no duplicate warning");
-    }
-}
 #[cfg(test)]
 mod child_context_retention_tests {
     use super::*;

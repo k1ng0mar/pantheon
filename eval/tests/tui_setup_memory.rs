@@ -55,11 +55,9 @@ fn native_memory_needs_no_followups_and_leaves_working_state() {
             ..Default::default()
         }),
         computer: None,
-        sandbox_backend: None,
-        sandbox_profile: None,
-        sandbox_docker_image: None,
-        sandbox_ssh_host: None,
-        sandbox_ssh_port: None,
+        terminal_backend: Some("direct".to_string()),
+        terminal_ssh_host: None,
+        terminal_ssh_port: None,
         key: None,
         custom_provider: None,
         skipped_tools: Vec::new(),
@@ -71,6 +69,11 @@ fn native_memory_needs_no_followups_and_leaves_working_state() {
     };
     // assume_defaults = no stdin: a native pick must not prompt.
     let cfg = run_setup(dir.path(), answers);
+    assert_eq!(
+        cfg.terminal.as_ref().and_then(|t| t.backend.as_deref()),
+        Some("direct"),
+        "fresh setup must persist the explicit terminal choice"
+    );
 
     // Native is the runtime default: no `[memory]` section is written.
     assert!(

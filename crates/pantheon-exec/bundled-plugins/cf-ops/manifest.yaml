@@ -43,8 +43,5 @@ env_vars:
   - name: CLOUDFLARE_API_TOKEN
     description: Cloudflare API token for cf. The supervisor passes it to the runner only when it is declared here and the operator lists it in [secrets].plugin_env_allowlist; without both, cf runs unauthenticated and authenticated calls fail with cf's own auth error.
     required: false
-sandbox:
-  level: high
-  network: true
-  writable_paths: [plugin_work]
-  allow_direct_fallback: false
+execution:
+  resource_class: standard

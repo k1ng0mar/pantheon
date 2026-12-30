@@ -702,7 +702,7 @@ pub mod config {
             "verify",
             "swarm",
             "runtime",
-            "sandbox",
+            "terminal",
             "delegation",
             "compression",
             "title_gen",

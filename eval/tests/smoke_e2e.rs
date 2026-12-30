@@ -214,19 +214,21 @@ fn tool_provider_command(command: &str, final_text: &str) -> Handler {
 // ---------------------------------------------------------------------------
 
 fn fake_session(data_dir: &Path, port: u16, policy: Policy) -> Session {
-    // Opt-in only for this smoke test; the sandbox boundary is separately
-    // covered by the sandbox_runner/tools_builtins suites.
-    // This VM has no working bwrap, so the Container sandbox boundary is
-    // unavailable; without an operator direct-backend opt-in every shell
-    // call would fail SANDBOX_UNAVAILABLE (the bundled security hook
-    // gate included: plugin hooks ignore the env fallback by design,
-    // only a configured direct backend propagates to them) and the
-    // approval/config wiring under test could never be proven end to end.
-    std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
-    pantheon_exec::sandbox::apply_terminal_config(
-        pantheon_exec::sandbox::TerminalBackend::Direct,
-        pantheon_exec::sandbox::TerminalProfile::Workspace,
-    );
+    // Session shell/PTY tools resolve this data dir's `[terminal]` section
+    // at call time, so choose Direct explicitly in the temp config: no
+    // process-global backend state, and an absent section would stay
+    // unconfigured (the approval/config wiring under test could never
+    // run). A config.toml that already exists (e.g. the permission-mode
+    // probes) keeps its content; the section is only appended once.
+    let config_path = data_dir.join("config.toml");
+    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+    if !existing.contains("[terminal]") {
+        std::fs::write(
+            &config_path,
+            format!("{existing}\n[terminal]\nbackend = \"direct\"\n"),
+        )
+        .expect("write explicit Direct terminal config");
+    }
     let model_policy = ModelPolicy {
         reasoning_budget: Default::default(),
         reasoning: Default::default(),
@@ -245,10 +247,9 @@ fn fake_session(data_dir: &Path, port: u16, policy: Policy) -> Session {
         SecretsBroker::from_system_env(),
     )
     .expect("fake session");
-    // Shell writes are confined to the workspace, not the data dir where
-    // secrets and the ledger live. Give each smoke session its own empty
-    // workspace so the effect files survive a real bwrap sandbox without
-    // re-exposing the data dir to the model.
+    // Give each smoke session its own workspace: shell commands run with
+    // the session root as their working directory, and effect files must
+    // not sit beside the data dir's own state (ledger, secrets).
     let workspace = data_dir.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
     session.workspace.set(&workspace);

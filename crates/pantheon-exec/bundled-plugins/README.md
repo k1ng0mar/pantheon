@@ -22,7 +22,8 @@ Each directory holds **either**:
 
 - `manifest.yaml` - a **tool plugin** (Pantheon tool-plugin schema:
   `name`, `description`, `version`, `capabilities`, `env_vars`,
-  `runner` default `run.sh`, `enabled`). Its tools are projected into
+  `runner` default `run.sh`, `enabled`, and `execution.resource_class`
+  (`standard` by default, or `constrained`)). Its tools are projected into
   the agent's tool registry behind the capability gate. Seeds to
   `<data_dir>/plugins/bundled/<name>/`. A tool plugin whose tools are
   implemented in-process sets `native: true` and has no runner; the
@@ -31,7 +32,8 @@ Each directory holds **either**:
 - `plugin.yaml` - a **hook plugin** (extensions shape: `name`,
   `version`, `description`, `provides_hooks` and/or `hooks`). Fired
   per hook point as a child process with a scrubbed environment
-  (PATH only). Seeds to `<data_dir>/extensions/bundled/<name>/`.
+  (PATH plus optional `PANTHEON_DATA_DIR`). Seeds to
+  `<data_dir>/extensions/bundled/<name>/`.
 
 A directory with both manifests is skipped with a build warning; a
 directory with neither is ignored.
@@ -65,11 +67,13 @@ wins over the manifest's own `enabled` flag.
 
 ## Trust
 
-A plugin is code Pantheon runs on the operator's machine. Tool
-plugins run with the operator's user privileges and no namespace
-sandbox. Hook plugins run behind the capability policy at the
-VeryHigh sandbox level whenever a policy is configured, and spawn
-directly only when no policy is configured. Bundled plugins are
-first-party (shipped in this repo, reviewed in-tree), so they skip
-the third-party approval store, but they do not skip enablement:
-enabling one is consent to run its code under that gate.
+A plugin is code Pantheon runs on the operator's machine. Direct tool
+and hook plugins run with the operator's user privileges. Resource
+limits and environment scrubbing are not filesystem or network
+isolation; network access belongs in tool capabilities. A configured
+capability policy gates non-bundled hooks, and every local hook uses
+the constrained resource profile without consulting SSH terminal
+configuration. Bundled plugins are first-party (shipped in this repo,
+reviewed in-tree), so they skip the third-party approval store, but
+they do not skip enablement: enabling one is consent to run its code
+with user privileges.

@@ -28,6 +28,16 @@ impl Fixture {
 
     fn registry(&self) -> ToolRegistry {
         std::fs::create_dir_all(self.data_dir()).expect("data dir");
+        // The shell tool resolves this data dir's `[terminal]` section at
+        // call time, so an authority test that does run a command picks
+        // Direct explicitly here instead of relying on ambient state.
+        // An existing file (seeded authority fixtures may overwrite
+        // config.toml) is left exactly as the test wrote it.
+        let config = self.data_dir().join("config.toml");
+        if !config.exists() {
+            std::fs::write(&config, "[terminal]\nbackend = \"direct\"\n")
+                .expect("explicit Direct terminal config");
+        }
         let mut reg = ToolRegistry::new();
         register_builtins_with(
             &mut reg,
@@ -213,15 +223,10 @@ fn shell_refuses_the_shorthand_data_dir() {
 /// the harness's own files, not the directory prefix.
 #[test]
 fn shell_may_write_inside_a_workspace_under_the_data_dir() {
-    // The shell tool runs on the Container boundary; hosts that cannot
-    // build it fail closed by design, which is not what this test is
-    // about (the authority boundary, not the sandbox wrapper).
-    if !pantheon_exec::sandbox::boundary_available(
-        pantheon_exec::sandbox::ExecutionBoundary::Container,
-    ) {
-        eprintln!("SKIP: host cannot build the Container boundary (bwrap)");
-        return;
-    }
+    // The shell runs through the fixture's explicit Direct backend and
+    // inherits the local user's permissions; what is under test is the
+    // authority boundary, which must see a nested workspace as ordinary
+    // work rather than refuse it as a data-dir prefix.
     let fx = Fixture::new();
     let reg = fx.registry();
     let target = fx.data_dir().join("workspace/effect.txt");

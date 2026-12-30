@@ -108,7 +108,7 @@ The image runs as a non-root user, keeps everything under `/data`, and probes `/
 
 **Memory carries its origin.** Records keep a trust tier and a source. Outside material is clamped down to Untrusted, and writes are scanned for secret patterns. Memory informs the agent without granting it authority.
 
-**Isolation is honest about its limits.** On Linux, shell calls request a bubblewrap user namespace with capabilities dropped, no access to your credential files and no network unless the call asks for it. If that boundary cannot be created, the call fails unless you explicitly opt into a direct spawn. macOS and Windows have no boundary backend today, so treat shell access there as unsandboxed and keep approvals on. `pantheon doctor` tells you which case you are in.
+**Execution is explicit, not sandboxed.** Shell and terminal commands run through the configured Direct or SSH backend and inherit the local or remote user's normal operating-system permissions. Pantheon does not add a namespace, container, or filesystem boundary around them; approvals remain the human gate, and resource limits are hygiene, not isolation.
 
 **Scheduled work is durable.** Cron, one-shot and interval jobs claim their ticks through a table that survives restarts, so a job does not fire twice because the process came back.
 
@@ -122,7 +122,7 @@ flowchart LR
   surface --> runtime[Session runtime]
   runtime --> model[Model provider]
   model -->|tool call| gate{Capability gate}
-  gate -->|allow| tools[Tools and sandbox]
+  gate -->|allow| tools[Tools and execution]
   gate -->|ask| approval[Your approval]
   approval --> gate
   gate -->|deny| blocked[Blocked]

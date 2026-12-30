@@ -1,11 +1,10 @@
 //! [`SubprocessBackend`]: [`BrowserBackend`] implemented by spawning the
 //! `gsd-browser` CLI.
 //!
-//! Deliberately plain `std::process::Command` - NOT
-//! `pantheon_exec::sandbox::runner::run_sandboxed` (see the crate docs in
-//! [`crate`] for why the browser daemon needs real network egress and its
-//! Unix socket, and why the `Capability::Browser` gate is the authorization
-//! boundary instead).
+//! Deliberately plain `std::process::Command`; the browser daemon needs real
+//! network egress and its Unix socket. The `Capability::Browser` gate is the
+//! authorization boundary, not a filesystem or network sandbox (see the crate
+//! docs in [`crate`]).
 //!
 //! ## gsd-browser CLI shape (verified against 0.1.24)
 //!

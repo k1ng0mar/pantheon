@@ -7,7 +7,7 @@
 
 use pantheon_api::capability::Capability;
 use pantheon_exec::plugins::{
-    DiscoveredPlugin, EnvVarDecl, PluginLocation, PluginManifest, PluginSandbox, ToolCapability,
+    DiscoveredPlugin, EnvVarDecl, PluginExecution, PluginLocation, PluginManifest, ToolCapability,
 };
 use pantheon_exec::supervisor::*;
 use std::sync::Mutex;
@@ -15,24 +15,28 @@ use std::time::{Duration, Instant};
 
 static PLUGIN_LOCK: Mutex<()> = Mutex::new(());
 
-/// Plugin fixtures test the supervisor protocol, not host namespace policy.
-/// On hosted runners bwrap can exist but fail to initialize for a fresh
-/// unprivileged uid map; the fail closed path would then kill the fixture
-/// before it answers. Pin sandbox lookup to an empty directory so the
-/// manifest's explicit direct fallback is exercised deterministically.
-struct NoWrapper(Option<std::ffi::OsString>);
-impl NoWrapper {
+/// Invalid SSH settings would break any plugin spawn that incorrectly used
+/// the terminal transport. The guard restores the process environment even
+/// when a test panics; PLUGIN_LOCK serializes fixtures that use it.
+struct InvalidSshConfig(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+impl InvalidSshConfig {
     fn install() -> Self {
-        let previous = std::env::var_os("PANTHEON_SANDBOX_PATH");
-        std::env::set_var("PANTHEON_SANDBOX_PATH", "/nonexistent");
-        Self(previous)
+        let backend = std::env::var_os("PANTHEON_TERMINAL_BACKEND");
+        let host = std::env::var_os("PANTHEON_SSH_HOST");
+        std::env::set_var("PANTHEON_TERMINAL_BACKEND", "ssh");
+        std::env::set_var("PANTHEON_SSH_HOST", "not a valid ssh host");
+        Self(backend, host)
     }
 }
-impl Drop for NoWrapper {
+impl Drop for InvalidSshConfig {
     fn drop(&mut self) {
         match self.0.take() {
-            Some(v) => std::env::set_var("PANTHEON_SANDBOX_PATH", v),
-            None => std::env::remove_var("PANTHEON_SANDBOX_PATH"),
+            Some(v) => std::env::set_var("PANTHEON_TERMINAL_BACKEND", v),
+            None => std::env::remove_var("PANTHEON_TERMINAL_BACKEND"),
+        }
+        match self.1.take() {
+            Some(v) => std::env::set_var("PANTHEON_SSH_HOST", v),
+            None => std::env::remove_var("PANTHEON_SSH_HOST"),
         }
     }
 }
@@ -83,9 +87,9 @@ fn spawn_plugin(
 /// Spawn a fake plugin (a shell loop that answers one canned response)
 /// and drive a full call through the supervisor.
 #[test]
-fn live_call_round_trip() {
+fn live_call_round_trip_ignores_ssh_terminal_configuration() {
     let _lock = PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _no_wrapper = NoWrapper::install();
+    let _ssh_config = InvalidSshConfig::install();
     let base = std::env::temp_dir().join(format!(
         "pantheon-sup-{}-{}",
         std::process::id(),
@@ -128,10 +132,7 @@ fn live_call_round_trip() {
         runner: "run.sh".into(),
         enabled: true,
         native: false,
-        sandbox: PluginSandbox {
-            allow_direct_fallback: true,
-            ..PluginSandbox::default()
-        },
+        execution: PluginExecution::default(),
         provider: None,
         source: None,
     };
@@ -146,7 +147,7 @@ fn live_call_round_trip() {
 #[test]
 fn timeout_kills_wedged_plugin() {
     let _lock = PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _no_wrapper = NoWrapper::install();
+    let _ssh_config = InvalidSshConfig::install();
     let base = std::env::temp_dir().join(format!(
         "pantheon-sup-wedge-{}-{}",
         std::process::id(),
@@ -180,9 +181,8 @@ fn timeout_kills_wedged_plugin() {
         runner: "run.sh".into(),
         enabled: true,
         native: false,
-        sandbox: PluginSandbox {
-            allow_direct_fallback: true,
-            ..PluginSandbox::default()
+        execution: PluginExecution {
+            resource_class: "constrained".into(),
         },
         provider: None,
         source: None,
@@ -208,7 +208,7 @@ fn timeout_kills_wedged_plugin() {
 #[test]
 fn manifest_env_needs_allowlist_hit() {
     let _lock = PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _no_wrapper = NoWrapper::install();
+    let _ssh_config = InvalidSshConfig::install();
     std::env::set_var("PANTHEON_SUP_TEST_ALLOWED", "visible");
     std::env::set_var("PANTHEON_SUP_TEST_DENIED", "must-not-leak");
 
@@ -267,10 +267,7 @@ fn manifest_env_needs_allowlist_hit() {
         runner: "run.sh".into(),
         enabled: true,
         native: false,
-        sandbox: PluginSandbox {
-            allow_direct_fallback: true,
-            ..PluginSandbox::default()
-        },
+        execution: PluginExecution::default(),
         provider: None,
         source: None,
     };

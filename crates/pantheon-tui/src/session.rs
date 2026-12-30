@@ -3443,10 +3443,6 @@ pub struct TuiState {
     /// hint owns its own row below the transcript; None when it is not
     /// drawn, so a click never lands on a stale rect.
     pub jump_hint_area: Option<Rect>,
-    /// Whether the one-time sandbox alert has been shown this session
-    /// (complaint 34): the first SANDBOX_UNAVAILABLE tool result gets a
-    /// proper alert with the fix; later failures stay on their cards.
-    pub sandbox_alert_shown: bool,
     /// active theme; every renderer reads its palette from here, `/theme`
     /// swaps it live
     pub theme: theme::Theme,
@@ -3648,7 +3644,6 @@ impl Default for TuiState {
             block_line_starts: Vec::new(),
             tab_bar_area: None,
             jump_hint_area: None,
-            sandbox_alert_shown: false,
             tab_hits: Vec::new(),
             git_label: None,
             git_checked_at: Instant::now(),
@@ -4942,7 +4937,6 @@ impl TuiState {
             block_line_starts: Vec::new(),
             tab_bar_area: None,
             jump_hint_area: None,
-            sandbox_alert_shown: false,
             tab_hits: Vec::new(),
             git_label: None,
             git_checked_at: Instant::now(),
@@ -6087,13 +6081,6 @@ impl TuiState {
                 if !matches!(message.role, pantheon_api::message::Role::Tool) {
                     return;
                 }
-                // Complaint 34: the first sandbox failure in this session
-                // gets one alert with the fix, not a raw error per call.
-                // The breaker refuses later subprocess calls with its own
-                // refusal text, so this fires once by construction.
-                if message.content.contains("SANDBOX_UNAVAILABLE") {
-                    self.note_sandbox_down();
-                }
                 let Some(call_id) = message.tool_call_id.clone() else {
                     return;
                 };
@@ -6895,31 +6882,6 @@ impl TuiState {
     /// already shown is a no-op. A permission alert after other
     /// blocks starts a new one, so the change stays visible where it
     /// happened.
-    /// One-time sandbox alert for complaint 34: the first
-    /// SANDBOX_UNAVAILABLE tool result in this session gets a proper
-    /// alert with the fix, not a raw error repeated per call. Later
-    /// failures stay on their cards only. Same shape as
-    /// `set_permission_alert`: an Alert block, or a status line while a
-    /// command capture owns the transcript.
-    pub fn note_sandbox_down(&mut self) {
-        if self.sandbox_alert_shown {
-            return;
-        }
-        self.sandbox_alert_shown = true;
-        let text = "Sandbox unavailable - the shell cannot run here: set \
-            kernel.apparmor_restrict_unprivileged_userns=0 (sudo sysctl) or an \
-            AppArmor profile, or opt in with PANTHEON_SANDBOX_FALLBACK=allow"
-            .to_string();
-        if self.cmd_capture.is_some() {
-            self.add_status(text);
-            return;
-        }
-        self.blocks.push(TranscriptBlock {
-            kind: BlockKind::Alert(text),
-        });
-        self.scroll_to_bottom();
-    }
-
     pub fn set_permission_alert(&mut self, text: String) {
         if self.cmd_capture.is_some() {
             self.add_status(text);
@@ -26300,48 +26262,6 @@ mod streaming_response_tests {
     }
 
     #[test]
-    fn sandbox_failure_alerts_once_with_the_fix() {
-        let mut state = test_state();
-        let failed = |state: &mut TuiState| {
-            state.handle_runtime_event(&RuntimeErrorEvent::ToolMessage {
-                run_id: "test-session".into(),
-                message: pantheon_api::message::Message::tool(
-                    "call-a",
-                    "tool error SANDBOX_UNAVAILABLE: sandbox wrapper unavailable",
-                ),
-            });
-        };
-        failed(&mut state);
-        failed(&mut state);
-        let alerts: Vec<&str> = state
-            .blocks
-            .iter()
-            .filter_map(|b| match &b.kind {
-                BlockKind::Alert(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(alerts.len(), 1, "one alert for two sandbox failures");
-        assert!(alerts[0].starts_with("Sandbox unavailable"));
-        assert!(alerts[0].contains("apparmor_restrict_unprivileged_userns=0"));
-        assert!(alerts[0].contains("PANTHEON_SANDBOX_FALLBACK=allow"));
-        assert!(state.sandbox_alert_shown);
-        // An unrelated tool result adds no alert.
-        state.handle_runtime_event(&RuntimeErrorEvent::ToolMessage {
-            run_id: "test-session".into(),
-            message: pantheon_api::message::Message::tool("call-b", "ok"),
-        });
-        assert_eq!(
-            state
-                .blocks
-                .iter()
-                .filter(|b| matches!(&b.kind, BlockKind::Alert(_)))
-                .count(),
-            1
-        );
-    }
-
-    #[test]
     fn approval_resolves_by_tool_not_recency() {
         let mut state = test_state();
         let card = |tool: &str| TranscriptBlock {
@@ -26737,7 +26657,7 @@ mod streaming_response_tests {
                 started: None,
                 duration: None,
                 error: Some(
-                    "tool error SANDBOX_UNAVAILABLE: sandbox wrapper for Container boundary unavailable and direct fallback not opted in (set PANTHEON_SANDBOX_FALLBACK=allow or allow_direct_fallback); refusing to run unsandboxed: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted; remediation: check sandbox profile and system dependencies (bwrap/unshare)"
+                    "tool error EXEC_SSH_UNAVAILABLE: SSH is selected but no host is configured; no local fallback was attempted; remediation: run `pantheon setup` and choose Local or SSH; cause: kex_exchange_identification: Connection reset by peer"
                         .to_string(),
                 ),
                 expanded: false,
@@ -26759,7 +26679,7 @@ mod streaming_response_tests {
             .join("\n");
         assert!(joined.contains("$ pwd"), "command summary:\n{joined}");
         assert!(
-            joined.contains("SANDBOX_UNAVAILABLE"),
+            joined.contains("EXEC_SSH_UNAVAILABLE"),
             "short error:\n{joined}"
         );
         assert!(
@@ -26767,7 +26687,7 @@ mod streaming_response_tests {
             "remediation hides behind expand:\n{joined}"
         );
         assert!(
-            !joined.contains("RTM_NEWADDR"),
+            !joined.contains("kex_exchange_identification"),
             "cause detail hides behind expand:\n{joined}"
         );
     }

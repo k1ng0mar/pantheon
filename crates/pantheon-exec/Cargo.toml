@@ -25,11 +25,6 @@ libc.workspace = true
 # Skill import/export reads zip archives on every platform, so this stays
 # out of the Linux-only section below.
 zip.workspace = true
-# Kernel-level confinement layers, applied in the child between fork and
-# exec. Linux-only: both are Linux kernel features.
-[target.'cfg(target_os = "linux")'.dependencies]
-seccompiler = "0.5"
-landlock = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

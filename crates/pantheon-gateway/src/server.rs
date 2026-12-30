@@ -2014,9 +2014,6 @@ pub mod mcp_boot {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
-                    // Declarations carry no network field: stdio gets
-                    // the default (on), remote spawns nothing local.
-                    network: transport == McpTransport::Stdio,
                 });
             }
         }
@@ -2131,15 +2128,11 @@ pub mod mcp_boot {
             .with_args(spec.args.clone())
             .with_env(env)
             .with_timeout(timeout)
-            // Probe under the same declared shape a session spawns: a
-            // launcher that declared `network = true` must not read as
-            // unhealthy for being probed offline.
-            .with_writable(spec.writable)
-            .with_network(spec.network);
-        // The probe spawns the server the way a session would: through the capability
-        // gate and its sandbox profile. Skipping both runs configured servers
-        // unsandboxed on the host (audit SEC-15). The policy only grants McpEnable;
-        // whether the server is allowed at all was decided by configuring it.
+            .with_writable(spec.writable);
+        // Probe through the same capability gate and constrained local
+        // execution profile used by a session. The policy only grants
+        // McpEnable; whether the server is allowed at all was decided by
+        // configuring it. This is not a filesystem or network sandbox.
         let probe_policy = pantheon_api::capability::Policy::default()
             .allow(pantheon_api::capability::Capability::McpEnable);
         match McpClient::connect(&cfg, Some(&probe_policy)) {

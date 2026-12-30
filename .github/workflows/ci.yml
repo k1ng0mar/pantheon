@@ -109,35 +109,6 @@ jobs:
           fi
           echo "all desktop packages resolve from registry.npmjs.org"
 
-  sandbox-root:
-    name: sandbox tests as root
-    # Root runs binaries built from the checked out source. Only do that on
-    # trusted pushes; fork pull requests get the unprivileged `check` job.
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      # Root takes paths the unprivileged runner never reaches: NPROC is
-      # not enforced (the probe leak, audit COR-01), capabilities exist to
-      # drop (SEC-10), and the VeryHigh seccomp/Landlock tier and the
-      # credential masks can actually be exercised (COR-02, SEC-01).
-      # Build as the runner user, run the test binaries as root.
-      - name: build sandbox test binaries
-        run: cargo test -p pantheon-eval --test sandbox_runner --test sandbox_secrets --no-run --locked
-      - name: run as root
-        run: |
-          for t in sandbox_runner sandbox_secrets; do
-            bin=$(cargo test -p pantheon-eval --test "$t" --no-run --locked --message-format=json \
-              | jq -r 'select(.reason=="compiler-artifact" and .executable!=null) | .executable' | tail -1)
-            sudo env HOME=/root PATH=/usr/bin:/bin "$bin"
-          done
-
   build:
     name: release build
     runs-on: ubuntu-latest
@@ -160,8 +131,7 @@ jobs:
 
   cross-platform:
     name: cross-platform tests
-    # Platform branches (pantheon-helper's tasklist/sc, sandbox path
-    # handling, dotenv permissions, oauth, self-update) are compiled on
+    # Platform branches (pantheon-helper's tasklist/sc, dotenv permissions, oauth, self-update) are compiled on
     # Windows and macOS by the release matrix but have never been *tested*
     # there. This job runs the crates that actually branch on platform.
     #

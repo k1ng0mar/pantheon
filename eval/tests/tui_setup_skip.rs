@@ -82,8 +82,9 @@ fn detect_binary(detect_cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Baseline answers: provider + model picked, recommended provider
-/// answers for the groups that stay on, Voice off, nothing skipped.
+/// Baseline answers: provider + model and an explicit Direct terminal
+/// picked, recommended provider answers for the groups that stay on,
+/// Voice off, nothing skipped.
 fn recommended_answers() -> SetupAnswers {
     let websearch = default_answer(&recommended_row(&setup_providers::websearch_providers()));
     let browser = default_answer(&recommended_row(&setup_providers::browser_providers()));
@@ -108,11 +109,9 @@ fn recommended_answers() -> SetupAnswers {
         tts: None,
         memory: Some(memory),
         computer: Some(computer),
-        sandbox_backend: None,
-        sandbox_profile: None,
-        sandbox_docker_image: None,
-        sandbox_ssh_host: None,
-        sandbox_ssh_port: None,
+        terminal_backend: Some("direct".to_string()),
+        terminal_ssh_host: None,
+        terminal_ssh_port: None,
         key: None,
         custom_provider: None,
         skipped_tools: Vec::new(),

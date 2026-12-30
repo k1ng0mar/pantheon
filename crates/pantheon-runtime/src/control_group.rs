@@ -1661,7 +1661,7 @@ pub mod computer {
         // which is not on PATH in every shell (complaint 55): present
         // there is installed, not missing.
         on_path.or_else(|| {
-            let candidate = pantheon_exec::sandbox::home_dir()?
+            let candidate = pantheon_exec::sensitive::home_dir()?
                 .join(".local/bin")
                 .join(name);
             candidate.is_file().then_some(candidate)
@@ -1730,11 +1730,6 @@ pub mod computer {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
-            // Local desktop automation over stdio (screenshot, click,
-            // keys via the local GUI): no URL, no env, nothing in the
-            // wiring asks for host network, and a driver holding screen
-            // contents is exactly what must not get egress by default.
-            network: false,
         })
     }
 
