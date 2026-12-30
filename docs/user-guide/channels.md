@@ -27,7 +27,7 @@ Two things are required, no exceptions: your chat app tokens (the setup wizard s
 
 Replies go out with `pantheon run --say ... --deliver telegram|discord`. Outgoing messages are saved first, so they get delivered even if the gateway was down when they were queued.
 
-When an action needs your approval, the message carries three buttons: Grant, Deny, and Always. Grant allows that one call. Deny refuses it, and the assistant works around the refusal. Always allows it, and the same tool call with the same arguments in the same workspace for 90 days, without asking again. Tapping one updates the message with the decision and removes the buttons. Approvals are never posted or decided in group chats, where every member could read the arguments: decide those from a private chat, the dashboard, or the CLI.
+When an action needs your approval, the message carries three buttons: Grant, Deny, and Always. Grant allows that one call. Deny refuses it, and the assistant works around the refusal. Always allows it, and stops asking for the same tool call with the same arguments in the same workspace for 90 days. Tapping one updates the message with the decision and removes the buttons. Approvals are never posted or decided in group chats, where every member could read the arguments: decide those from a private chat, the dashboard, or the CLI.
 
 ### Multiple bots, multiple agents
 

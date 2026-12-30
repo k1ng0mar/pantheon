@@ -36,6 +36,18 @@ Writing memories needs permission (the Memory tool group, or an approval for tha
 
 Usually a typo in its manifest file. Run `pantheon doctor <dir>` first, then `pantheon extensions` to see what actually loaded.
 
+### The dashboard rejects your hostname
+
+Requests to the dashboard (or its `/agui` routes) answer `403 Host does not match the dashboard bind address`, or `Host is not an allowed dashboard host`. The dashboard binds to `127.0.0.1` and only trusts the hostname it was bound to, unless you list yours. That is the case behind a tunnel or reverse proxy: the request arrives under your public hostname.
+
+Set `PANTHEON_DASHBOARD_TRUSTED_HOSTS` in the dashboard's environment (a systemd unit or the container env) and restart it:
+
+```sh
+PANTHEON_DASHBOARD_TRUSTED_HOSTS=dash.example.com
+```
+
+Comma-separate more than one hostname. The mobile app reports the same refusal as "Server refused this hostname".
+
 ### The gateway refuses everyone
 
 `PANTHEON_GATEWAY_ALLOW` is required, and it lists who may talk to it. Anyone not on the list is turned away before the assistant ever sees the message.

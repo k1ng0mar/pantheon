@@ -3455,10 +3455,10 @@ pub mod runs {
             ("approvals", "open pending approvals", "runtime"),
             (
                 "approve",
-                "approve a pending approval: /approve <n>",
+                "approve a parked call: /approve <n>",
                 "runtime",
             ),
-            ("deny", "deny a pending approval: /deny <n>", "runtime"),
+            ("deny", "deny a parked call: /deny <n>", "runtime"),
             (
                 "steer",
                 "redirect the running turn: /steer <text>",

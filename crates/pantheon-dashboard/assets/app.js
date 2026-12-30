@@ -742,7 +742,7 @@ renderers.overview = async function () {
       "<td class='mono' style='max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(headTail(a.args, 90)) + "</td>" +
       "<td><span class='btn-row'><button class='btn small danger' data-deny='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Deny</button>" +
       "<button class='btn small' data-grant='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Approve</button>" +
-      "<button class='btn small' data-always='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Always allow</button></span></td></tr>"
+      "<button class='btn small' data-always='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Always allow, stop asking</button></span></td></tr>"
     ).join("");
     $("#ov-approvals").innerHTML = approvals
       ? '<div class="card-body flush"><table class="agent-table"><thead><tr><th>Tool</th><th>Arguments</th><th></th></tr></thead><tbody>' +
@@ -1538,12 +1538,12 @@ function wireApprovalButtons(root) {
       const id = b.dataset.grant || b.dataset.deny || b.dataset.always;
       const granted = always || !!b.dataset.grant;
       const ok = await confirmDialog({
-        title: (always ? "Always allow" : granted ? "Approve" : "Deny") + " approval?",
+        title: always ? "Stop asking for this call?" : granted ? "Approve this call?" : "Deny this call?",
         body: '<p class="m-sub mono">' + esc(b.dataset.label || id) + "</p>" +
           (always
             ? "<p>This call is granted, and the same tool call with the same arguments stops asking in this workspace for 90 days. A different call, different arguments, or a different workspace still asks.</p>"
             : ""),
-        confirmLabel: always ? "Always allow" : granted ? "Approve" : "Deny",
+        confirmLabel: always ? "Stop asking" : granted ? "Approve" : "Deny",
         danger: !granted,
       });
       if (!ok) return;
@@ -1591,7 +1591,7 @@ renderers.approvals = async function () {
           "<td class='mono' style='max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + esc(a.args) + "'>" + esc(headTail(a.args, 160)) + "</td>" +
           "<td><span class='btn-row'><button class='btn small danger' data-deny='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Deny</button>" +
           "<button class='btn small' data-grant='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Approve</button>" +
-          "<button class='btn small' data-always='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Always allow</button></span></td></tr>"
+          "<button class='btn small' data-always='" + esc(a.id) + "' data-label='" + esc(a.tool + " " + a.args) + "'>Always allow, stop asking</button></span></td></tr>"
         ).join("") + "</tbody></table></div></div>" + alwaysHtml);
       wireApprovalButtons();
     }
@@ -2497,7 +2497,7 @@ renderers.mcp = async function () {
         catch (e) { toast(e.message, "err"); }
       });
       $$("#mcp-body [data-mdel]").forEach((b) => b.onclick = async () => {
-        const ok = await confirmDialog({ title: "Delete server " + b.dataset.mdel + "?", body: '<p class="m-sub">Removes the declaration. This cannot be undone.</p>', confirmLabel: "Delete", danger: true });
+        const ok = await confirmDialog({ title: "Delete server " + b.dataset.mdel + "?", body: '<p class="m-sub">Removes the declaration. Its tools stop working. This cannot be undone.</p>', confirmLabel: "Delete", danger: true });
         if (!ok) return;
         try { await api("DELETE", "/api/mcp/servers/" + encodeURIComponent(b.dataset.mdel)); toast("Deleted", "ok"); load(); }
         catch (e) { toast(e.message, "err"); }
@@ -4029,7 +4029,7 @@ renderers.devices = async function () {
     });
     $$("[data-dev-del]").forEach((b) => {
       b.onclick = async () => {
-        const ok = await confirmDialog({ title: "Remove device?", body: '<p class="m-sub">' + esc(b.dataset.label) + "</p>", confirmLabel: "Remove", danger: true });
+        const ok = await confirmDialog({ title: "Remove device?", body: '<p class="m-sub">' + esc(b.dataset.label) + " is removed from the registered devices list. It can register again from the mobile app.</p>", confirmLabel: "Remove", danger: true });
         if (!ok) return;
         try { await api("DELETE", "/api/devices/" + encodeURIComponent(b.dataset.devDel)); renderers.devices(); }
         catch (e) { toast(e.message, "err"); }

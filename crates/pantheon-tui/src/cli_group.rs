@@ -1949,12 +1949,12 @@ pub mod commands {
             },
             CommandMeta {
                 name: "approve",
-                desc: "approve a pending approval by index",
+                desc: "approve a parked call by index",
                 category: "runtime",
             },
             CommandMeta {
                 name: "deny",
-                desc: "deny a pending approval by index",
+                desc: "deny a parked call by index",
                 category: "runtime",
             },
             CommandMeta {
@@ -3727,7 +3727,7 @@ pub mod acp {
                     let approve = node["approve"]["label"].as_str().unwrap_or("approve");
                     let deny = node["deny"]["label"].as_str().unwrap_or("deny");
                     parts.push(format!(
-                        "**{title}** - {detail}\n\nThe client decides: **{approve}** or {deny}."
+                        "**{title}** - {detail}\n\nYou decide: **{approve}** or {deny}."
                     ));
                 }
                 other if !other.is_empty() => parts.push(format!("\u{ab}{other}\u{bb}")),
