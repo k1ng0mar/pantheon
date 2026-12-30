@@ -108,9 +108,11 @@ fn unsupported(op: &str) -> PantheonError {
 /// the same capability, provenance, secret-scan and validation gates as the
 /// SQLite store, and writes the file back atomically.
 ///
-/// One file per namespace: the default namespace is `MEMORY.md`; any other
-/// agent namespace is `memory/<name>.md`. Non-agent layers are refused
-/// rather than silently dropped on the next write.
+/// One file per namespace: the default namespace is `MEMORY.md`; a profile
+/// namespace (`agent:<name>`) is `<data_dir>/profiles/<name>/MEMORY.md`,
+/// inside that profile's own folder; any other namespace is
+/// `memory/<name>.md`. Non-agent layers are refused rather than silently
+/// dropped on the next write.
 #[derive(Debug)]
 pub struct MarkdownMemory {
     data_dir: std::path::PathBuf,
@@ -120,6 +122,21 @@ pub struct MarkdownMemory {
     /// Serializes read-modify-write cycles within this process; the sidecar
     /// lock file in `lock_namespace` serializes them across processes.
     write_lock: std::sync::Mutex<()>,
+}
+
+/// Filename-safe form of a namespace or profile name: anything that is not
+/// alphanumeric, `-` or `_` becomes `_`, so a name can never walk out of
+/// its directory.
+fn safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 impl MarkdownMemory {
@@ -180,17 +197,30 @@ impl MarkdownMemory {
         if namespace == "anonymous" || namespace == "nyx" {
             return self.data_dir.join("MEMORY.md");
         }
-        let safe: String = namespace
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        // A profile namespace lives in that profile's own folder,
+        // the way every other per-agent file does: a profile is its own
+        // directory (<data_dir>/profiles/<name>/), memory included.
+        if let Some(name) = namespace.strip_prefix("agent:") {
+            let safe = safe_name(name);
+            return self.data_dir.join("profiles").join(safe).join("MEMORY.md");
+        }
+        let safe = safe_name(namespace);
         self.data_dir.join("memory").join(format!("{safe}.md"))
+    }
+
+    /// Where a namespace's file lived before profiles got their own
+    /// folder: `memory/<sanitized-full-namespace>.md` (`agent:zeus` →
+    /// `agent_zeus.md`, the old rule). Only read as a fallback so an
+    /// install that predates the move keeps its memories.
+    fn legacy_file_for(&self, namespace: &str) -> Option<std::path::PathBuf> {
+        if !namespace.starts_with("agent:") {
+            return None;
+        }
+        Some(
+            self.data_dir
+                .join("memory")
+                .join(format!("{}.md", safe_name(namespace))),
+        )
     }
 
     fn load(&self, namespaces: &[&str]) -> Result<MemoryStore, PantheonError> {
@@ -199,6 +229,13 @@ impl MarkdownMemory {
             let path = self.file_for(ns);
             if path.exists() {
                 crate::markdown::import_agent(&store, &self.load_policy, ns, &path)?;
+            } else if let Some(legacy) = self.legacy_file_for(ns) {
+                // One release of grace: a profile whose memory still sits
+                // at the pre-folder path keeps working; the next write
+                // lands at the new location.
+                if legacy.exists() {
+                    crate::markdown::import_agent(&store, &self.load_policy, ns, &legacy)?;
+                }
             }
         }
         Ok(store)
@@ -328,6 +365,71 @@ mod markdown_backend_tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("scratch dir");
         p
+    }
+
+    #[test]
+    fn a_profile_namespace_lives_in_its_profile_folder() {
+        // A profile is its own directory: its memory sits with the rest of
+        // its files, not in a flat shared memory/ dir.
+        let dir = scratch("profile-folder");
+        let mem = MarkdownMemory::new(dir.clone());
+        let mut p = proposal(LayerKind::Agent, "build", "npm run");
+        p.namespace = "agent:atlas".into();
+        mem.write(&policy(), p, 1024).expect("write");
+
+        let profile_memory = dir.join("profiles").join("atlas").join("MEMORY.md");
+        assert!(profile_memory.exists(), "memory lives in the profile folder");
+        assert!(
+            !dir.join("memory").join("agent_atlas.md").exists(),
+            "no flat memory/ file for a profile namespace"
+        );
+        // The anonymous store is untouched, still the root file.
+        assert!(!dir.join("MEMORY.md").exists());
+
+        let reopened = MarkdownMemory::new(dir.clone());
+        let rows = reopened.list_agent("agent:atlas").expect("list");
+        assert!(
+            rows.iter().any(|(k, v)| k == "build" && v.contains("npm run")),
+            "{rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_flat_memory_file_still_reads_and_moves_on_write() {
+        // Memory written before the per-profile folder is still recalled;
+        // the next write lands at the new path.
+        let dir = scratch("legacy-memory");
+        let old = dir.join("memory");
+        std::fs::create_dir_all(&old).expect("dir");
+        // Seed a legacy file by writing through the backend with the old
+        // path semantics, so the file format is the real one.
+        let seed_mem = MarkdownMemory::new(dir.clone());
+        let mut p = proposal(LayerKind::Agent, "ship", "deploy fridays");
+        p.namespace = "agent:zeus".into();
+        // Write via the pre-folder path: memory/<ns>.md.
+        let store = MemoryStore::open_in_memory().expect("store");
+        write_via(&seed_mem, &policy(), p, 1024).expect("seed write");
+        let _ = store;
+        // Move the written profile file to the legacy flat path to emulate
+        // an install that predates the per-profile folder.
+        let new_path = dir.join("profiles").join("zeus").join("MEMORY.md");
+        let legacy_path = old.join("agent_zeus.md");
+        std::fs::create_dir_all(&old).expect("legacy dir");
+        std::fs::rename(&new_path, &legacy_path).expect("move to legacy");
+        std::fs::remove_dir_all(dir.join("profiles")).expect("drop new dir");
+
+        let mem = MarkdownMemory::new(dir.clone());
+        let rows = mem.list_agent("agent:zeus").expect("list");
+        assert!(
+            rows.iter().any(|(k, _)| k == "ship"),
+            "legacy file must still recall: {rows:?}"
+        );
+        let mut p = proposal(LayerKind::Agent, "owner", "lead");
+        p.namespace = "agent:zeus".into();
+        mem.write(&policy(), p, 1024).expect("write");
+        assert!(dir.join("profiles").join("zeus").join("MEMORY.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

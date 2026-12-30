@@ -1790,6 +1790,52 @@ pub mod uploads {
         ImagePart::from_bytes(&info.name, &bytes).map_err(|e| format!("\"{}\": {e}", info.name))
     }
 
+    /// `GET /api/uploads`: every stored upload, newest first. Reads the
+    /// `<id>.json` sidecars (the same ones `resolve` uses), so a half-written
+    /// or orphaned data file is never listed and no path can escape the dir.
+    pub fn list(app: &App) -> Response {
+        let dir = uploads_dir(app);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return crate::json_ok(serde_json::json!({"uploads": []}));
+        };
+        let mut rows = Vec::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            // Skip `.env`-style or lock files; upload ids are `upl_...`
+            // (or the legacy `up_...`): only a sidecar whose matching data
+            // file resolves is a real upload.
+            let Some(info) = resolve_in(&dir, id) else {
+                continue;
+            };
+            let updated_ms = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            rows.push(serde_json::json!({
+                "id": info.id,
+                "name": info.name,
+                "mime": info.mime,
+                "size_bytes": info.size_bytes,
+                "updated_ms": updated_ms,
+                "is_image": info.mime.starts_with("image/"),
+                "url": format!("/api/uploads/{}", info.id),
+            }));
+        }
+        rows.sort_by(|a, b| {
+            let am = a.get("updated_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let bm = b.get("updated_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            bm.cmp(&am)
+        });
+        crate::json_ok(serde_json::json!({"uploads": rows}))
+    }
+
     /// `GET /api/uploads/:id`: raw bytes w/ the stored mime as content type.
     /// 404 `UPLOAD_NOT_FOUND` for unknown ids.
     pub fn download(app: &App, id: &str) -> Response {
