@@ -37,7 +37,8 @@ pub mod approval {
     pub const PRIVILEGE_WARNING: &str = "\
     WARNING: '{name}' is third-party code, and Pantheon does not sandbox plugins.\n\
     \n\
-    If you approve this plugin, it will run with your FULL user privileges:\n\
+    If you approve this plugin, it will run as a Direct plugin with your FULL user privileges.\n\
+    Resource limits are not isolation. It can:\n\
     - read and write your files\n\
     - access the network\n\
     - execute commands as you\n\
@@ -51,13 +52,17 @@ pub mod approval {
     the plugin running with your full privileges.";
 
     const APPROVALS_FILE: &str = ".approvals.json";
+    /// Domain-separate plugin directory approvals from every other hash use.
+    /// Changing the execution trust model requires fresh informed consent.
+    const PLUGIN_APPROVAL_DOMAIN: &[u8] = b"pantheon.plugin-approval.execution-v2\0";
 
     /// bound to the content hash, so editing the plugin means asking again.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ApprovalRecord {
         pub plugin: String,
         pub version: String,
-        /// sha256 over the plugin dir (relative paths + contents)
+        /// execution-v2 domain-separated sha256 over the plugin dir
+        /// (relative paths + contents)
         pub dir_hash: String,
         /// unix millis when the operator approved
         pub approved_at_ms: u64,
@@ -70,7 +75,9 @@ pub mod approval {
         pub dir: PathBuf,
     }
 
-    /// sha256 over a plugin dir: sorted relative paths + contents.
+    /// sha256 over the plugin-approval execution-v2 domain separator followed
+    /// by sorted relative paths + contents. The domain makes approvals issued
+    /// under the legacy execution model lapse; [`bytes_hash`] is unchanged.
     ///
     /// each file is opened once. the open resolves any symlink and bytes
     /// come off that fd, never from a second path lookup - so retargeting
@@ -119,11 +126,14 @@ pub mod approval {
         dir: &Path,
         ovr: Option<(&Path, &[u8], &std::fs::Metadata)>,
     ) -> Result<String, PantheonError> {
+        // This prefix is shared by dir_hash and dir_hash_with_override, so
+        // normal and pinned-runner checks always inhabit the new domain.
+        let mut h = Sha256::new();
+        h.update(PLUGIN_APPROVAL_DOMAIN);
         let mut files: Vec<PathBuf> = Vec::new();
         collect_files(dir, &mut files)
             .map_err(|e| merr("APPROVAL_HASH", format!("walk {}: {e}", dir.display())))?;
         files.sort();
-        let mut h = Sha256::new();
         for f in &files {
             let rel = f.strip_prefix(dir).unwrap_or(f);
             h.update(rel.to_string_lossy().as_bytes());
@@ -1109,6 +1119,64 @@ pub mod approval {
                 h1, h2,
                 "renaming a target (same inode) must not lapse the approval"
             );
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+
+        #[test]
+        fn execution_v2_domain_separates_directory_approvals_only() {
+            let scratch = test_dir("execution-domain");
+            let plugin = scratch.join("plugin");
+            std::fs::create_dir_all(&plugin).unwrap();
+            let contents = b"echo one";
+            std::fs::write(plugin.join("run.sh"), contents).unwrap();
+
+            // Reproduce the legacy unprefixed digest independently.
+            let mut legacy = Sha256::new();
+            legacy.update(b"run.sh");
+            legacy.update([0u8]);
+            legacy.update((contents.len() as u64).to_le_bytes());
+            legacy.update(contents);
+            legacy.update([1u8]);
+            let legacy = hex_of(legacy.finalize());
+
+            let mut expected = Sha256::new();
+            expected.update(PLUGIN_APPROVAL_DOMAIN);
+            expected.update(b"run.sh");
+            expected.update([0u8]);
+            expected.update((contents.len() as u64).to_le_bytes());
+            expected.update(contents);
+            expected.update([1u8]);
+            let expected = hex_of(expected.finalize());
+
+            let current = dir_hash(&plugin).unwrap();
+            assert_eq!(current, expected, "the domain must prefix the digest");
+            assert_ne!(current, legacy, "the legacy digest must not collide");
+            let metadata = std::fs::metadata(plugin.join("run.sh")).unwrap();
+            assert_eq!(
+                dir_hash_with_override(&plugin, Path::new("run.sh"), contents, &metadata).unwrap(),
+                current,
+                "pinned-runner hashing must use the same domain"
+            );
+
+            // A store record carrying the old digest does not approve the same
+            // bytes when the adapter supplies the new domain-separated hash.
+            let mut store = ApprovalStore::open(&scratch);
+            store
+                .record(ApprovalRecord {
+                    plugin: "p".into(),
+                    version: "1".into(),
+                    dir_hash: legacy.clone(),
+                    approved_at_ms: 0,
+                })
+                .unwrap();
+            assert!(store.is_approved("p", "1", &legacy));
+            assert!(!store.is_approved("p", "1", &current));
+
+            // Raw-byte users, including bundled build support, keep their old
+            // domain and digest.
+            let mut raw = Sha256::new();
+            raw.update(contents);
+            assert_eq!(bytes_hash(contents), hex_of(raw.finalize()));
             let _ = std::fs::remove_dir_all(&scratch);
         }
 

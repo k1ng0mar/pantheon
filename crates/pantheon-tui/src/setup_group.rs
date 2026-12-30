@@ -1,12 +1,13 @@
 pub mod setup {
     //! `pantheon setup`: first-run configuration wizard.
     //!
-    //! Recommended asks for a provider, a model, then the recommended backends
-    //! for web search, browser, memory and computer use. Full asks every screen,
-    //! including Tools and the optional gateway tokens; Blank provisions the
-    //! runtime without configuring an agent. Non-interactive friendly: every
-    //! step can be preset with a flag, so scripted setup never blocks on stdin.
-    //! Anything missing after the flags is prompted for.
+    //! A fresh install offers "Set up now" or "Set up later". Later writes
+    //! the minimal config and provisions the runtime without configuring an
+    //! agent. Now asks for a provider, a model, and an explicit Direct/SSH
+    //! terminal, then every remaining screen, including Tools and the optional
+    //! gateway tokens. Non-interactive friendly: every step can be preset with
+    //! a flag, so scripted setup never blocks on stdin. A missing terminal
+    //! answer is refused rather than silently defaulted.
     //!
     //! Provider-backed groups (web search, browser, STT, TTS, memory)
     //! enumerate the owning crate's registry, so each picker lists every
@@ -96,17 +97,15 @@ pub mod setup {
         /// durable - not a string only the wizard remembers. `None` = the
         /// Custom row was never picked.
         pub custom_provider: Option<CustomProviderSpec>,
-        /// Sandbox backend + profile from the wizard's sandbox screen.
-        /// Written to `[sandbox]`; `None` = the screen never ran (the
-        /// flags path, Blank Slate), so the existing section is kept
-        /// and a fresh install gets the bubblewrap / workspace defaults.
-        pub sandbox_backend: Option<String>,
-        pub sandbox_profile: Option<String>,
-        /// Docker image and SSH host/port from the same screen. `None` =
-        /// the screen never ran, or the backend does not need the field.
-        pub sandbox_docker_image: Option<String>,
-        pub sandbox_ssh_host: Option<String>,
-        pub sandbox_ssh_port: Option<u16>,
+        /// Explicit Direct/SSH backend from the wizard's terminal screen.
+        /// Written to `[terminal]`; `None` = the screen never ran, so an
+        /// existing section is kept. A fresh interactive setup must collect
+        /// an explicit choice rather than inferring Direct from absence.
+        pub terminal_backend: Option<String>,
+        /// SSH host/port from the same screen. The host is required for SSH;
+        /// the port is optional and uses the SSH client's default when absent.
+        pub terminal_ssh_host: Option<String>,
+        pub terminal_ssh_port: Option<u16>,
         /// Tool groups the wizard's Skip row left unconfigured. The wizard
         /// already removed them from `tools`, so no section is written and
         /// the runtime never registers them; this is the done-summary
@@ -192,21 +191,18 @@ pub mod setup {
         );
     }
 
-    /// Run the wizard. `stdin` is only touched for missing answers.
+    /// Run the wizard. `stdin` is only touched for missing interactive answers.
     ///
-    /// A provider and model are the user's choice, so with neither flag
-    /// setup prompts. But `--provider` + `--model` together are the
-    /// scripted form: that run is fully non-interactive - the API-key
-    /// env prompt, the provider-group pickers, the skill-deps screen
-    /// and the review confirm all resolve without touching stdin
-    /// (recommended rows, no key env unless `--api-key-env`/`--key`
-    /// named one), so `setup --provider X --model Y` never blocks a
-    /// script or CI job on a prompt nobody can answer.
+    /// Provider, model, and terminal transport are the user's choices.
+    /// `--provider` + `--model` select the scripted, no-stdin resolution for
+    /// provider groups and review; a fresh scripted run also needs an explicit
+    /// `terminal_backend` answer. A missing terminal answer is refused rather
+    /// than defaulted to Direct, so scripts never block or silently widen execution.
     pub fn run_setup(data_dir: &Path, answers: SetupAnswers) -> Config {
-        // Both halves named (and non-empty) outside the wizard =
+        // Provider and model named (and non-empty) outside the wizard =
         // scripted, non-interactive. The wizard has its own Review
         // screen, so it shares the no-stdin resolution below without
-        // being a scripted run.
+        // being a scripted run. Fresh setup validates the terminal separately.
         let scripted = !answers.from_wizard
             && answers
                 .provider
@@ -534,24 +530,26 @@ pub mod setup {
             gateway: None,
             // Live voice mode stays off unless the user opts in later.
             voice: None,
-            // Only a given backend/profile writes the section: the flags
-            // path and Blank Slate leave it absent, so the defaults
-            // (bubblewrap / workspace) apply.
-            sandbox: match (
-                &answers.sandbox_backend,
-                &answers.sandbox_profile,
-                &answers.sandbox_docker_image,
-                &answers.sandbox_ssh_host,
-                &answers.sandbox_ssh_port,
+            // Only an explicit terminal answer writes the section. Absence
+            // never means Direct: a rerun keeps its existing section, while
+            // the fresh-setup path below requires a choice before saving.
+            terminal: match (
+                &answers.terminal_backend,
+                &answers.terminal_ssh_host,
+                &answers.terminal_ssh_port,
             ) {
-                (None, None, None, None, None) => None,
-                (backend, profile, docker_image, ssh_host, ssh_port) => {
-                    Some(crate::config::SandboxSection {
+                (None, None, None) => None,
+                (backend, ssh_host, ssh_port) => {
+                    let direct = backend
+                        .as_deref()
+                        .and_then(pantheon_exec::execution::TerminalBackend::parse)
+                        == Some(pantheon_exec::execution::TerminalBackend::Direct);
+                    Some(crate::config::TerminalSection {
                         backend: backend.clone(),
-                        profile: profile.clone(),
-                        docker_image: docker_image.clone(),
-                        ssh_host: ssh_host.clone(),
-                        ssh_port: *ssh_port,
+                        // Direct is a complete transport choice: do not leave
+                        // stale SSH settings behind when replacing SSH.
+                        ssh_host: if direct { None } else { ssh_host.clone() },
+                        ssh_port: if direct { None } else { *ssh_port },
                     })
                 }
             },
@@ -568,7 +566,9 @@ pub mod setup {
         // "group off" - is authoritative and overwrites.
         //
         // A config that exists but doesn't parse aborts setup, so a bad file is never
-        // replaced by a fresh default.
+        // replaced by a fresh default. In particular, CONFIG_LEGACY_SANDBOX keeps
+        // its remediation instead of being rewritten as an implicit Direct choice.
+        let fresh_install = !Config::path(data_dir).exists();
         let mut cfg = match Config::load(data_dir) {
             Ok(c) => c,
             Err(e) if e.code == "CONFIG_OPEN" => Config::default(),
@@ -578,6 +578,22 @@ pub mod setup {
                 std::process::exit(1);
             }
         };
+        // Validate an answer through the same resolver the runtime uses. This
+        // rejects unknown backends, SSH without a host, and invalid ports before
+        // any config write; it never supplies a backend for an absent answer.
+        if let Some(terminal) = &fresh.terminal {
+            if let Err(e) = pantheon_exec::execution::resolve_terminal_section(terminal) {
+                eprintln!("setup: refusing terminal configuration: {}", e.cause);
+                eprintln!("setup: fix: {}", e.remediation);
+                std::process::exit(2);
+            }
+        } else if fresh_install {
+            eprintln!("setup: a fresh setup requires an explicit Direct or SSH terminal choice");
+            eprintln!(
+                "setup: fix: choose Local or SSH in the wizard, or pass --terminal-backend direct|ssh (with --ssh-host for SSH)"
+            );
+            std::process::exit(2);
+        }
         // Snapshot for the review screen: what the file holds now, so the
         // review lists real changes rather than restating the answers.
         let before = cfg.clone();
@@ -600,7 +616,7 @@ pub mod setup {
             keep("[tui]", cfg.tui.is_some());
             keep("[gateway]", cfg.gateway.is_some());
             keep("[voice]", cfg.voice.is_some());
-            keep("[sandbox]", cfg.sandbox.is_some());
+            keep("[terminal]", cfg.terminal.is_some());
             keep("[agents.*]", !cfg.agents.is_empty());
             keep("[custom_providers.*]", !cfg.custom_providers.is_empty());
             keep("[plugins]", !cfg.plugins.is_empty());
@@ -644,10 +660,11 @@ pub mod setup {
         cfg.server = fresh.server;
         cfg.tools = fresh.tools;
         cfg.skill_deps = fresh.skill_deps;
-        // The sandbox screen ran only in the wizard: a scripted run
-        // leaves the existing section alone, like [mcp] above.
-        if fresh.sandbox.is_some() {
-            cfg.sandbox = fresh.sandbox;
+        // The terminal screen ran only in the wizard: a scripted run
+        // leaves the existing section alone, like [mcp] above. An explicit
+        // answer replaces it; absence never invents a Direct backend.
+        if fresh.terminal.is_some() {
+            cfg.terminal = fresh.terminal;
         }
         // The wizard only adds a custom endpoint row; existing rows are preserved.
         if let Some(spec) = &answers.custom_provider {
@@ -685,8 +702,8 @@ pub mod setup {
         if before.skill_deps != cfg.skill_deps {
             changed.push("skill deps");
         }
-        if before.sandbox != cfg.sandbox {
-            changed.push("sandbox");
+        if before.terminal != cfg.terminal {
+            changed.push("terminal");
         }
         if changed.is_empty() {
             return cfg;
@@ -1060,9 +1077,13 @@ pub mod setup {
         eprintln!("  --tts-provider ID       [--tts-key-env NAME]       [--tts-url URL]");
         eprintln!("  --memory ID            memory backend");
         eprintln!("  --computer ID          computer-use driver");
+        eprintln!("  --terminal-backend ID  explicit terminal backend: direct (or local) or ssh");
+        eprintln!("  --ssh-host HOST        SSH host (user@host), required for ssh");
+        eprintln!("  --ssh-port PORT        SSH port (optional; the client default is 22)");
         eprintln!();
-        eprintln!("--provider + --model together run fully non-interactively");
-        eprintln!("(recommended backends, no prompts). Without them the wizard prompts");
+        eprintln!("--provider + --model + --terminal-backend run fully non-interactively");
+        eprintln!("(recommended backends, no prompts). Fresh scripted setup requires an");
+        eprintln!("explicit terminal choice. Without them the wizard prompts");
         eprintln!("interactively. Re-running setup merges: the wizard rewrites the");
         eprintln!("sections it manages and keeps everything else ([budget],");
         eprintln!("[nightly], [agents.*], [custom_providers.*], aux pins, ...).");
@@ -1100,6 +1121,9 @@ pub mod setup {
                 "tts-url",
                 "memory",
                 "computer",
+                "terminal-backend",
+                "ssh-host",
+                "ssh-port",
                 "key",
                 "help",
                 "h",
@@ -1129,6 +1153,9 @@ pub mod setup {
                 "tts-url",
                 "memory",
                 "computer",
+                "terminal-backend",
+                "ssh-host",
+                "ssh-port",
                 "key",
             ];
             let toks: &[String] = raw.get(1..).unwrap_or(&[]);
@@ -1170,6 +1197,9 @@ pub mod setup {
             && std::io::stdout().is_terminal()
             && parsed.flag("provider").is_none()
             && parsed.flag("model").is_none()
+            && parsed.flag("terminal-backend").is_none()
+            && parsed.flag("ssh-host").is_none()
+            && parsed.flag("ssh-port").is_none()
         {
             let dir = crate::terminal::data_dir();
             crate::setup_wizard::run_setup_flow(&dir);
@@ -1215,6 +1245,12 @@ pub mod setup {
             url: flag("tts-url"),
             ..Default::default()
         });
+        let terminal_ssh_port = flag("ssh-port").map(|value| {
+            value.parse::<u16>().unwrap_or_else(|_| {
+                eprintln!("setup: --ssh-port must be a number between 1 and 65535");
+                std::process::exit(2);
+            })
+        });
         let answers = SetupAnswers {
             provider: flag("provider"),
             model: flag("model"),
@@ -1236,11 +1272,9 @@ pub mod setup {
             }),
             key: flag("key"),
             custom_provider: None,
-            sandbox_backend: None,
-            sandbox_profile: None,
-            sandbox_docker_image: None,
-            sandbox_ssh_host: None,
-            sandbox_ssh_port: None,
+            terminal_backend: flag("terminal-backend"),
+            terminal_ssh_host: flag("ssh-host"),
+            terminal_ssh_port,
             // The flags path never skips: skip is a wizard-screen decision.
             skipped_tools: Vec::new(),
             skipped_stt: false,
@@ -1249,10 +1283,10 @@ pub mod setup {
             mcp_servers: Vec::new(),
             from_wizard: false,
         };
-        // --provider + --model together are scripted: run_setup then
-        // never prompts. Anything less and the missing answers are
-        // asked for - Pantheon does not choose a provider or model
-        // for the user.
+        // --provider + --model select the scripted no-stdin provider flow;
+        // fresh setup also requires --terminal-backend. Anything less is
+        // asked for interactively or refused - Pantheon does not choose a
+        // provider, model, or terminal transport for the user.
         run_setup(&crate::terminal::data_dir(), answers);
     }
 }
@@ -1268,17 +1302,16 @@ pub mod setup_wizard {
     //! than a fixed step count that a skipped screen would make a lie. The
     //! part name comes from one table shared by every screen.
     //!
-    //! Three entry modes. Recommended asks the fewest questions that give a
-    //! working agent: provider, model, then the recommended providers for web
-    //! search, browser, memory, and computer use - no Tools screen, no
-    //! STT/TTS. Full Setup runs the Tools screen pre-ticked, and its answers
-    //! gate the provider screens (STT+TTS when Voice is on). Full Setup also
-    //! has a Gateway screen for the optional Telegram/Discord bot tokens;
-    //! they land in the secrets store, never in config.toml. Both agent modes
-    //! end with a service-install permission screen: the platform's install
-    //! mechanism is shown before the question is asked, and the gateway
-    //! installs as an always-on service only on explicit confirmation.
-    //! Blank Slate provisions the runtime without configuring an agent at all.
+    //! Two choices on a fresh install. "Set up later" writes the minimal
+    //! config and opens the app with nothing configured. "Set up now" runs
+    //! the full setup: provider, model, and an explicit Direct/SSH terminal
+    //! first, then the Tools screen pre-ticked, whose answers gate the
+    //! provider screens (STT+TTS when Voice is on). It also has a Gateway
+    //! screen for the optional Telegram/Discord bot tokens; they land in the
+    //! secrets store, never in config.toml. Setup ends with a
+    //! service-install permission screen: the platform's install mechanism is
+    //! shown before the question is asked, and the gateway installs as an
+    //! always-on service only on explicit confirmation.
     //!
     //! Auxiliary model pins are not asked here: they are managed
     //! anytime with `pantheon model`, which the done summary mentions.
@@ -1310,10 +1343,9 @@ pub mod setup_wizard {
     /// previous screen; Esc on the first screen cancels the wizard.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum SetupStep {
-        Mode,
         Provider,
         Model,
-        Sandbox,
+        Terminal,
     }
 
     /// Where Esc from `step` goes: `None` on the first screen cancels
@@ -1323,10 +1355,9 @@ pub mod setup_wizard {
     /// global picker behaviour changes.
     fn esc_step(step: SetupStep) -> Option<SetupStep> {
         match step {
-            SetupStep::Mode => None,
-            SetupStep::Provider => Some(SetupStep::Mode),
+            SetupStep::Provider => None,
             SetupStep::Model => Some(SetupStep::Provider),
-            SetupStep::Sandbox => Some(SetupStep::Model),
+            SetupStep::Terminal => Some(SetupStep::Model),
         }
     }
 
@@ -1527,11 +1558,9 @@ pub mod setup_wizard {
                 computer: None,
                 key: None,
                 custom_provider: None,
-                sandbox_backend: None,
-                sandbox_profile: None,
-                sandbox_docker_image: None,
-                sandbox_ssh_host: None,
-                sandbox_ssh_port: None,
+                terminal_backend: None,
+                terminal_ssh_host: None,
+                terminal_ssh_port: None,
                 skipped_tools: Vec::new(),
                 skipped_stt: false,
                 skipped_tts: false,
@@ -1549,10 +1578,12 @@ pub mod setup_wizard {
     /// No model and no provider, and every tool group written off, so the
     /// capability policy is ask-by-default and nothing runs unasked. Every
     /// feature that needs configuration then says so on its own surface,
-    /// instead of failing in a way that reads as a broken agent.
+    /// instead of failing in a way that reads as a broken agent. A fresh
+    /// deferred install also leaves `[terminal]` unconfigured: deferral is
+    /// not consent to Direct, and a later full setup asks explicitly.
     ///
-    /// A config that exists but does not parse is refused, never replaced:
-    /// the operator's evidence of what went wrong has to survive.
+    /// A config that exists but does not parse or cannot be read is refused,
+    /// never replaced: the operator's evidence of what went wrong has to survive.
     pub fn setup_later(data_dir: &Path) {
         let mut cfg = match Config::load(data_dir) {
             Ok(cfg) => cfg,
@@ -1663,43 +1694,26 @@ pub mod setup_wizard {
             }
             None => return,
         }
-        // --- Mode → provider → key → model, with back navigation --------
-        // Asked first, because mode decides every other screen. Blank
-        // Slate skips the whole agent section, so it short-circuits
-        // before any agent question is asked.
+        // --- Provider → key → model → every remaining question, with back
+        // navigation. There is no mode menu: "Set up now" is the full setup
+        // and "Set up later" (chosen above) is the blank one.
         //
         // Order matters: the model step fetches the live `/models` list
-        // *with* the key, so the key env has to be chosen first. Both
-        // agent modes start here; Recommended fills in everything else,
-        // Full goes on to ask it.
-        let mut step = SetupStep::Mode;
-        let mut mode = Mode::Recommended;
+        // *with* the key, so the key env has to be chosen first.
+        let mut step = SetupStep::Provider;
         let mut provider = String::new();
         let mut custom: Option<CustomProviderSpec> = None;
         let mut model_choice: Option<String> = None;
         let mut api_key_env_choice: Option<String> = None;
-        // Set by the sandbox screen, the last step before the commit:
-        // the loop cannot reach a commit without passing through it.
-        let sandbox: SandboxChoice;
+        // Set by the terminal screen, the last step before the commit:
+        // the loop cannot reach a commit without an explicit Direct/SSH choice.
+        let terminal: TerminalChoice;
         // The chosen provider's note (OAuth-only, a missing local runtime).
         // Shown on the next screen instead of printed: a `println!` between two
         // screens is wiped by the next draw.
         let mut provider_note = String::new();
         loop {
             match step {
-                SetupStep::Mode => match pick_mode() {
-                    Some(m) => {
-                        if m == Mode::Blank {
-                            // No agent, no model, no tools. Provision the
-                            // runtime and stop.
-                            commit_blank(data_dir);
-                            return;
-                        }
-                        mode = m;
-                        step = SetupStep::Provider;
-                    }
-                    None => return,
-                },
                 SetupStep::Provider => match pick_provider() {
                     Some((p, c, note)) => {
                         provider = p;
@@ -1724,7 +1738,7 @@ pub mod setup_wizard {
                         Some(model) => {
                             model_choice = Some(model);
                             api_key_env_choice = api_key_env;
-                            step = SetupStep::Sandbox;
+                            step = SetupStep::Terminal;
                         }
                         None => match esc_step(step) {
                             Some(prev) => step = prev,
@@ -1732,28 +1746,17 @@ pub mod setup_wizard {
                         },
                     }
                 }
-                SetupStep::Sandbox => match pick_sandbox(data_dir) {
+                SetupStep::Terminal => match pick_terminal(data_dir) {
                     Some(choice) => {
-                        sandbox = choice;
-                        if mode == Mode::Recommended {
-                            run_recommended(
-                                data_dir,
-                                provider,
-                                model_choice,
-                                custom,
-                                api_key_env_choice,
-                                sandbox,
-                            );
-                        } else {
-                            run_full(
-                                data_dir,
-                                provider,
-                                model_choice,
-                                custom,
-                                api_key_env_choice,
-                                sandbox,
-                            );
-                        }
+                        terminal = choice;
+                        run_full(
+                            data_dir,
+                            provider,
+                            model_choice,
+                            custom,
+                            api_key_env_choice,
+                            terminal,
+                        );
                         return;
                     }
                     None => match esc_step(step) {
@@ -1879,144 +1882,6 @@ pub mod setup_wizard {
         Some(name)
     }
 
-    /// Recommended mode: minimum decisions. The toolset is fixed (every
-    /// group except Voice - STT/TTS are skipped entirely), and each
-    /// provider screen resolves the recommended row with NO picker: only
-    /// the kind-driven follow-ups run (key env var, URL, local
-    /// detect+install-or-skip).
-    fn run_recommended(
-        data_dir: &Path,
-        provider: String,
-        model: Option<String>,
-        custom: Option<CustomProviderSpec>,
-        api_key_env: Option<String>,
-        sandbox: SandboxChoice,
-    ) {
-        // Skip is offered in the follow-ups: a skipped group comes off the toolset, so
-        // no section is written and the runtime never registers the tool. A cancelled
-        // follow-up falls back to the shared setup path's recommended default.
-        let mut tools = recommended_tools();
-        let mut skipped: Vec<ToolGroup> = Vec::new();
-        let websearch_pick = setup_providers::complete_recommended(
-            "Web search",
-            setup_providers::websearch_providers(),
-        );
-        let browser_pick =
-            setup_providers::complete_recommended("Browser", setup_providers::browser_providers());
-        // Memory gets a picker (not the silent recommended default): the
-        // backend choice matters and bridges need a URL.
-        let memory_pick = setup_providers::pick_provider(
-            "Memory",
-            "Choose a memory backend \u{2014} bring your own: pantheon memory backend scaffold NAME [http|stdio]",
-            setup_providers::memory_providers(data_dir),
-        );
-        let computer_pick = setup_providers::complete_recommended(
-            "Computer use",
-            setup_providers::computer_providers(),
-        );
-        // Pick → paste → next group: keyed answers collect their value now.
-        collect_pick_key(data_dir, &websearch_pick, "Web search");
-        collect_pick_key(data_dir, &browser_pick, "Browser");
-        collect_pick_key(data_dir, &memory_pick, "Memory");
-        collect_pick_key(data_dir, &computer_pick, "Computer use");
-        let websearch = setup_providers::apply_pick(
-            &mut tools,
-            &mut skipped,
-            ToolGroup::WebSearch,
-            &websearch_pick,
-        );
-        let browser = setup_providers::apply_pick(
-            &mut tools,
-            &mut skipped,
-            ToolGroup::Browser,
-            &browser_pick,
-        );
-        let memory =
-            setup_providers::apply_pick(&mut tools, &mut skipped, ToolGroup::Memory, &memory_pick);
-        let computer = setup_providers::apply_pick(
-            &mut tools,
-            &mut skipped,
-            ToolGroup::ComputerUse,
-            &computer_pick,
-        );
-        // Owned labels before the commit moves the answers.
-        let ids = (
-            answer_summary(&websearch_pick),
-            answer_summary(&browser_pick),
-            answer_summary(&memory_pick),
-            answer_summary(&computer_pick),
-        );
-        // Skill dependencies apply in every mode: the skills work the same
-        // no matter which provider screens ran.
-        let skill_deps_skipped = run_skill_deps_screen_tui();
-        // The service-install permission screen: the last question in
-        // Recommended too, so an always-on background service never
-        // installs without explicit consent on any agent path.
-        pick_gateway_service_install(data_dir);
-
-        commit(
-            data_dir,
-            SetupAnswers {
-                provider: Some(provider),
-                model,
-                api_key_env,
-                // Fallback chains live under `pantheon fallback`, never in
-                // setup: these stay None so `run_setup` writes no fallback.
-                fallback_provider: None,
-                fallback_model: None,
-                tools: Some(tools),
-                websearch,
-                browser,
-                stt: None,
-                tts: None,
-                memory,
-                computer,
-                key: None,
-                custom_provider: custom,
-                sandbox_backend: Some(sandbox.backend),
-                sandbox_profile: sandbox.profile,
-                sandbox_docker_image: sandbox.docker_image,
-                sandbox_ssh_host: sandbox.ssh_host,
-                sandbox_ssh_port: sandbox.ssh_port,
-                skipped_tools: skipped,
-                skipped_stt: false,
-                skipped_tts: false,
-                skill_deps_skipped,
-                mcp_servers: Vec::new(),
-                from_wizard: false,
-            },
-        );
-        // The recommended set, actually configured. `commit` already printed
-        // the "wrote ..." and "model is ..." lines above these.
-        println!("pantheon: web search: {}", ids.0);
-        println!("pantheon: browser: {}", ids.1);
-        println!("pantheon: memory: {}", ids.2);
-        println!("pantheon: computer use: {}", ids.3);
-        println!("pantheon: voice: off");
-    }
-
-    /// The recommended toolset: every group except Voice. STT/TTS are not
-    /// part of the recommended setup at all.
-    fn recommended_tools() -> Vec<ToolGroup> {
-        ToolGroup::all()
-            .into_iter()
-            .filter(|g| *g != ToolGroup::Voice)
-            .collect()
-    }
-
-    /// One-line id (or skip state) for the done summary. `Skipped` means
-    /// the user left the tool unconfigured; `Cancelled` means the user
-    /// pressed Esc in the follow-ups, so the shared setup path resolves
-    /// the recommended default itself.
-    fn answer_summary(p: &setup_providers::ProviderPick) -> String {
-        match p {
-            setup_providers::ProviderPick::Chosen(a) if a.skipped => "skipped".to_string(),
-            setup_providers::ProviderPick::Chosen(a) => a.id.clone(),
-            setup_providers::ProviderPick::Skipped => "skipped".to_string(),
-            setup_providers::ProviderPick::Cancelled => "recommended default".to_string(),
-        }
-    }
-
     /// Full Setup: everything, skipping anything that does not apply. The
     /// Tools screen runs pre-ticked, and its answers gate the provider
     /// screens: browser, web search, and speech (STT+TTS) get their
@@ -2027,7 +1892,7 @@ pub mod setup_wizard {
         model: Option<String>,
         custom: Option<CustomProviderSpec>,
         api_key_env: Option<String>,
-        sandbox: SandboxChoice,
+        terminal: TerminalChoice,
     ) {
         // The branch is computed, not assumed. After the Tools screen it is
         // recomputed, because the tool answers gate the provider screens:
@@ -2200,11 +2065,9 @@ pub mod setup_wizard {
                 computer,
                 key: None,
                 custom_provider: custom,
-                sandbox_backend: Some(sandbox.backend),
-                sandbox_profile: sandbox.profile,
-                sandbox_docker_image: sandbox.docker_image,
-                sandbox_ssh_host: sandbox.ssh_host,
-                sandbox_ssh_port: sandbox.ssh_port,
+                terminal_backend: Some(terminal.backend.as_str().to_string()),
+                terminal_ssh_host: terminal.ssh_host,
+                terminal_ssh_port: terminal.ssh_port,
                 skipped_tools: skipped,
                 skipped_stt: voice.skipped_stt,
                 skipped_tts: voice.skipped_tts,
@@ -2242,16 +2105,14 @@ pub mod setup_wizard {
         if let Some(m) = &cfg.model {
             println!("pantheon: model is {}/{}", m.provider, m.model);
         }
-        if let Some(sandbox) = &cfg.sandbox {
-            match sandbox.profile.as_deref() {
-                Some(profile) => println!(
-                    "pantheon: sandbox: {} ({profile})",
-                    sandbox.backend.as_deref().unwrap_or("bubblewrap")
+        if let Some(terminal) = &cfg.terminal {
+            match terminal.backend.as_deref() {
+                Some("ssh") => println!(
+                    "pantheon: terminal: ssh ({})",
+                    terminal.ssh_host.as_deref().unwrap_or("host required")
                 ),
-                None => println!(
-                    "pantheon: sandbox: {}",
-                    sandbox.backend.as_deref().unwrap_or("bubblewrap")
-                ),
+                Some(backend) => println!("pantheon: terminal: {backend}"),
+                None => println!("pantheon: terminal: unconfigured"),
             }
         }
         // Auxiliary model pins are not asked in the wizard: they are managed
@@ -2279,7 +2140,7 @@ pub mod setup_wizard {
     fn pick_setup_now() -> Option<bool> {
         let items = vec![
             Item::new("Set up now", "now")
-                .desc("pick a provider and a model, then the tool groups you want"),
+                .desc("pick a provider, model, Direct/SSH terminal, and the tool groups you want"),
             Item::new("Set up later", "later")
                 .desc("open the app now; nothing is configured, and every tool asks first"),
         ];
@@ -2290,246 +2151,123 @@ pub mod setup_wizard {
             .map(|v| v == "now")
     }
 
-    /// The mode screen. `None` means Esc: the user changed their mind
-    /// about being here, so the wizard cancels instead of inventing an
-    /// answer: proceeding with a default mode the user never picked
-    /// would write a config they did not ask for.
-    fn pick_mode() -> Option<Mode> {
-        let items = vec![
-            Item::new("Recommended", "recommended")
-                .desc("pick your provider and model; everything else gets recommended defaults"),
-            Item::new("Full Setup", "full")
-                .desc("everything, skipping anything that does not apply"),
-            Item::new("Blank Slate", "blank")
-                .desc("create the runtime without configuring an agent"),
-        ];
-        let chrome = Chrome::part("Setup")
-            .question("How much setup do you want?")
-            .status(
-                "Recommended asks provider, model and sandbox, then optional extras you can skip · Full asks everything that applies · Blank creates the runtime only. The step count follows the screens your choices actually open.",
-            );
-        crate::prompt::pick_with_hint(chrome, items, "↑↓ move · enter select · esc cancel").map(
-            |v| match v.as_str() {
-                "full" => Mode::Full,
-                "blank" => Mode::Blank,
-                _ => Mode::Recommended,
-            },
-        )
-    }
-
-    /// The wizard's sandbox screen answer: backend + (for bubblewrap) the
-    /// profile, (for docker) the image, (for ssh) the host and port.
-    /// Defaults are local / no profile: Local is the first row
-    /// and the default on a fresh install, so an Esc that never reaches
-    /// this screen changes nothing. (The runtime default with no config
-    /// at all stays bubblewrap / workspace; this default is only the
-    /// wizard's.)
+    /// The wizard's terminal screen answer. There is deliberately no
+    /// `Default`: a fresh setup must receive an explicit Direct or SSH choice.
     #[derive(Debug, Clone)]
-    struct SandboxChoice {
+    struct TerminalChoice {
         backend: String,
-        profile: Option<String>,
-        docker_image: Option<String>,
         ssh_host: Option<String>,
         ssh_port: Option<u16>,
     }
 
-    impl Default for SandboxChoice {
-        fn default() -> Self {
+    impl TerminalChoice {
+        fn direct() -> Self {
             Self {
                 backend: "direct".into(),
-                profile: None,
-                docker_image: None,
                 ssh_host: None,
                 ssh_port: None,
             }
         }
+
+        fn ssh(host: String, port: Option<u16>) -> Self {
+            Self {
+                backend: "ssh".into(),
+                ssh_host: Some(host),
+                ssh_port: port,
+            }
+        }
     }
 
-    /// The sandbox screen: backend first, then the backend's own setup.
-    /// The probe runs after the backend is picked: a failing probe names
-    /// the cause in plain language and offers retry, direct, or
-    /// keep-anyway, so a backend that will fail on first use is never
-    /// set silently. `None` is Esc: step back. `data_dir` is read for
-    /// the saved backend, so a rerun shows what is currently saved and
-    /// can keep it untouched.
-    ///
-    /// The profile screen is strictly a bubblewrap screen: the three
-    /// profiles map directly to bwrap namespace flags, so Local skips
-    /// it entirely (a bwrap probe and loopback-vs-host-network question
-    /// make no sense when commands run directly on the host), and so do
-    /// Docker and SSH, which carry their own isolation. Only bubblewrap
-    /// shows it, pre-selected on Workspace: a coding agent started in
-    /// read-only mode breaks file edits on its first tool call.
-    fn pick_sandbox(data_dir: &Path) -> Option<SandboxChoice> {
-        use pantheon_exec::sandbox::TerminalBackend;
-        let saved = Config::load(data_dir).ok().and_then(|cfg| cfg.sandbox);
+    /// The terminal screen: choose Direct (Local) or SSH, then collect the
+    /// SSH host when needed. `None` is Esc: step back without writing. Saved
+    /// settings are read through `Config::load`, so a legacy or broken config
+    /// is refused with its own remediation rather than treated as a fresh
+    /// Direct choice.
+    fn pick_terminal(data_dir: &Path) -> Option<TerminalChoice> {
+        use pantheon_exec::execution::TerminalBackend;
+
+        let saved = match Config::load(data_dir) {
+            Ok(cfg) => cfg.terminal,
+            Err(e) if e.code == "CONFIG_OPEN" => None,
+            Err(e) => {
+                eprintln!("setup: refusing to change the terminal: {}", e.cause);
+                eprintln!("setup: fix: {}", e.remediation);
+                return None;
+            }
+        };
         let existing_backend = saved.as_ref().and_then(|s| s.backend.clone());
-        let existing_profile = saved.as_ref().and_then(|s| s.profile.clone());
-        let existing_image = saved.as_ref().and_then(|s| s.docker_image.clone());
         let existing_host = saved.as_ref().and_then(|s| s.ssh_host.clone());
         let existing_port = saved.as_ref().and_then(|s| s.ssh_port);
-        let backend = pick_sandbox_backend(existing_backend.as_deref())?;
+        if let Some(name) = existing_backend.as_deref() {
+            if TerminalBackend::parse(name).is_none() {
+                eprintln!(
+                    "setup: saved terminal backend {name:?} is invalid; choose Direct or SSH explicitly"
+                );
+                return None;
+            }
+        }
+
+        let backend = pick_terminal_backend(existing_backend.as_deref())?;
         if backend == "keep" {
-            return Some(SandboxChoice {
-                backend: existing_backend
-                    .unwrap_or_else(|| TerminalBackend::Direct.as_str().to_string()),
-                profile: existing_profile,
-                docker_image: existing_image,
+            // Keep is offered only when a valid saved backend exists. Do not
+            // use unwrap_or_default here: absence is not permission to run Direct.
+            let backend = existing_backend?;
+            return Some(TerminalChoice {
+                backend,
                 ssh_host: existing_host,
                 ssh_port: existing_port,
             });
         }
-        if backend == TerminalBackend::Direct.as_str() {
-            return Some(SandboxChoice::default());
+        match TerminalBackend::parse(&backend)? {
+            TerminalBackend::Direct => Some(TerminalChoice::direct()),
+            TerminalBackend::Ssh => pick_terminal_ssh(existing_host.as_deref(), existing_port),
         }
-        if backend == TerminalBackend::Docker.as_str() {
-            return pick_sandbox_docker(existing_image.as_deref());
-        }
-        if backend == TerminalBackend::Ssh.as_str() {
-            return pick_sandbox_ssh(existing_host.as_deref(), existing_port);
-        }
-        if backend != TerminalBackend::Bubblewrap.as_str() {
-            // A disabled row cannot submit, so anything else here is not
-            // a choice the screen offered: step back instead of inventing
-            // a backend.
-            return None;
-        }
-        // Probe first, profile second: the profile screen shows whether
-        // the probe passed, and a failed probe gets its own screen.
-        let mut probe = pantheon_exec::sandbox::probe_bubblewrap();
-        while probe.userns_allowed != Some(true) {
-            match pick_backend_probe_failed(
-                first_sentence(&probe.reason),
-                probe.short_fix(),
-                "Keep bubblewrap anyway",
-                "shell calls will fail until the sandbox is fixed",
-            ) {
-                Some(action) if action == "retry" => {
-                    probe = pantheon_exec::sandbox::probe_bubblewrap();
-                }
-                Some(action) if action == "direct" => {
-                    return Some(SandboxChoice::default());
-                }
-                Some(action) if action == "keep" => break,
-                _ => return None,
-            }
-        }
-        let profile = pick_sandbox_profile(first_sentence(&probe.reason))?;
-        Some(SandboxChoice {
-            backend,
-            profile: Some(profile),
-            docker_image: None,
-            ssh_host: None,
-            ssh_port: None,
-        })
     }
 
-    /// Docker's setup: probe the daemon and the image, with the same
-    /// retry / direct / keep-anyway options as bubblewrap. The image is
-    /// the saved one, or `ubuntu:24.04` on a fresh install; a missing
-    /// image fails the probe instead of starting a download the operator
-    /// did not ask for.
-    fn pick_sandbox_docker(existing_image: Option<&str>) -> Option<SandboxChoice> {
-        use pantheon_exec::sandbox::TerminalBackend;
-        let image = existing_image
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or("ubuntu:24.04")
-            .to_string();
-        let mut probe = pantheon_exec::sandbox::probe_docker(&image);
-        while !probe.ok {
-            match pick_backend_probe_failed(
-                first_sentence(&probe.reason),
-                &format!("start the Docker daemon, or pull the image with `docker pull {image}`"),
-                "Keep docker anyway",
-                "shell calls will fail until Docker is fixed",
-            ) {
-                Some(action) if action == "retry" => {
-                    probe = pantheon_exec::sandbox::probe_docker(&image);
-                }
-                Some(action) if action == "direct" => {
-                    return Some(SandboxChoice::default());
-                }
-                Some(action) if action == "keep" => {
-                    return Some(SandboxChoice {
-                        backend: TerminalBackend::Docker.as_str().to_string(),
-                        profile: None,
-                        docker_image: Some(image),
-                        ssh_host: None,
-                        ssh_port: None,
-                    });
-                }
-                _ => return None,
-            }
-        }
-        Some(SandboxChoice {
-            backend: TerminalBackend::Docker.as_str().to_string(),
-            profile: None,
-            docker_image: Some(image),
-            ssh_host: None,
-            ssh_port: None,
-        })
-    }
-
-    /// SSH's setup: ask for the host, then probe the connection. The
-    /// host is `user@host`, with an optional `:port`. An empty answer
-    /// keeps the saved host on a rerun, and steps back on a fresh
-    /// install. The probe is key-based only: a host that needs a
-    /// password fails here with the fix, instead of hanging the wizard.
-    fn pick_sandbox_ssh(
+    /// SSH's setup: ask for a non-empty host, then probe the connection. The
+    /// host is `user@host`, with an optional `:port`. An empty answer keeps
+    /// the saved host on a rerun, and steps back on a fresh install. A failed
+    /// probe offers retry or an explicit Keep SSH; it never switches to Direct.
+    fn pick_terminal_ssh(
         existing_host: Option<&str>,
         existing_port: Option<u16>,
-    ) -> Option<SandboxChoice> {
-        use pantheon_exec::sandbox::TerminalBackend;
+    ) -> Option<TerminalChoice> {
         let placeholder = match existing_host {
             Some(host) => format!("{host} (enter to keep)"),
             None => "user@host".to_string(),
         };
-        let chrome = Chrome::part("Sandbox")
+        let chrome = Chrome::part("Terminal")
             .question("SSH host")
             .subtitle("Where shell commands run. Key-based login only, no password prompt.");
         let typed = crate::prompt::text_with(chrome, &placeholder);
         let (host, port) = match typed.as_deref().map(str::trim) {
-            // Enter on an empty field keeps the saved host on a rerun;
-            // Esc steps back instead of keeping anything.
             Some("") if existing_host.is_some() => {
                 (existing_host.unwrap().to_string(), existing_port)
             }
             Some(text) if !text.is_empty() => parse_ssh_host(text)?,
             _ => return None,
         };
-        let mut probe = pantheon_exec::sandbox::probe_ssh(Some(&host), port);
+        if !pantheon_exec::execution::valid_ssh_host(&host) || port == Some(0) {
+            eprintln!("setup: SSH requires a valid, non-empty host and a non-zero port");
+            return None;
+        }
+
+        let mut probe = pantheon_exec::execution::probe_ssh(Some(&host), port);
         while !probe.ok {
-            match pick_backend_probe_failed(
+            match pick_terminal_probe_failed(
                 first_sentence(&probe.reason),
                 "check the host, the port, and the key, then retry",
-                "Keep ssh anyway",
-                "shell calls will fail until SSH is fixed",
             ) {
                 Some(action) if action == "retry" => {
-                    probe = pantheon_exec::sandbox::probe_ssh(Some(&host), port);
-                }
-                Some(action) if action == "direct" => {
-                    return Some(SandboxChoice::default());
+                    probe = pantheon_exec::execution::probe_ssh(Some(&host), port);
                 }
                 Some(action) if action == "keep" => {
-                    return Some(SandboxChoice {
-                        backend: TerminalBackend::Ssh.as_str().to_string(),
-                        profile: None,
-                        docker_image: None,
-                        ssh_host: Some(host),
-                        ssh_port: port,
-                    });
+                    return Some(TerminalChoice::ssh(host, port));
                 }
                 _ => return None,
             }
         }
-        Some(SandboxChoice {
-            backend: TerminalBackend::Ssh.as_str().to_string(),
-            profile: None,
-            docker_image: None,
-            ssh_host: Some(host),
-            ssh_port: port,
-        })
+        Some(TerminalChoice::ssh(host, port))
     }
 
     /// Split `user@host` or `user@host:port` into host and port. A
@@ -2542,9 +2280,10 @@ pub mod setup_wizard {
         }
         if let Some((host, port)) = text.rsplit_once(':') {
             if !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(port) = port.parse::<u16>() {
-                    return Some((host.to_string(), Some(port)));
-                }
+                return match port.parse::<u16>() {
+                    Ok(port) if port != 0 => Some((host.to_string(), Some(port))),
+                    _ => None,
+                };
             }
         }
         Some((text.to_string(), None))
@@ -2556,125 +2295,56 @@ pub mod setup_wizard {
         text[..end].trim()
     }
 
-    /// The backend rows for the setup wizard's backend screen, with the
-    /// cursor's starting row. Pure, so the order, the radio state and the
-    /// availability tags are unit-testable without a terminal.
-    ///
-    /// Local first, and the default on a fresh install. The radio shows
-    /// what is currently saved, the cursor shows what the user is
-    /// hovering over, and the two are independent. Bubblewrap is tagged
-    /// "not installed" and disabled when no `bwrap` binary is on PATH,
-    /// and Docker the same when no `docker` binary is on PATH, so a
-    /// backend that fails on first use cannot be picked. SSH is always
-    /// selectable: whether a host answers is probed after the host is
-    /// typed, not from the list. On a rerun, a "Keep current" row is
-    /// appended with the cursor on it.
-    fn sandbox_backend_items(
-        existing: Option<&str>,
-        bwrap_found: bool,
-        docker_found: bool,
-    ) -> (Vec<Item>, usize) {
-        use pantheon_exec::sandbox::TerminalBackend;
-        let current = match existing {
-            Some(name) => TerminalBackend::parse(name).unwrap_or_default(),
-            None => TerminalBackend::Direct,
-        };
+    /// The two terminal rows and the cursor's starting row. Fresh setup has
+    /// no saved radio selection: the cursor is only a navigation aid, and the
+    /// operator must press Enter on Local or SSH to make a choice. On a rerun
+    /// a valid saved backend carries the radio and a Keep current row is added.
+    fn terminal_backend_items(existing: Option<&str>) -> (Vec<Item>, usize) {
+        use pantheon_exec::execution::TerminalBackend;
+
+        let current = existing.and_then(TerminalBackend::parse);
         let mut items = vec![
             Item::new("Local", TerminalBackend::Direct.as_str())
                 .desc(TerminalBackend::Direct.description())
-                .radio(current == TerminalBackend::Direct),
-            Item::new("Bubblewrap", TerminalBackend::Bubblewrap.as_str())
-                .desc(TerminalBackend::Bubblewrap.description())
-                .radio(current == TerminalBackend::Bubblewrap),
-            Item::new("Docker", TerminalBackend::Docker.as_str())
-                .desc(TerminalBackend::Docker.description())
-                .radio(current == TerminalBackend::Docker),
+                .radio(current == Some(TerminalBackend::Direct)),
             Item::new("SSH", TerminalBackend::Ssh.as_str())
                 .desc(TerminalBackend::Ssh.description())
-                .radio(current == TerminalBackend::Ssh),
+                .radio(current == Some(TerminalBackend::Ssh)),
         ];
-        if !bwrap_found {
-            items[1] = Item::new("Bubblewrap", TerminalBackend::Bubblewrap.as_str())
-                .desc(TerminalBackend::Bubblewrap.description())
-                .radio(current == TerminalBackend::Bubblewrap)
-                .disabled()
-                .tag("not installed");
-        }
-        if !docker_found {
-            items[2] = Item::new("Docker", TerminalBackend::Docker.as_str())
-                .desc(TerminalBackend::Docker.description())
-                .radio(current == TerminalBackend::Docker)
-                .disabled()
-                .tag("not installed");
-        }
-        let initial = match existing {
-            Some(_) => {
-                let label = match current {
-                    TerminalBackend::Bubblewrap => "bubblewrap",
+        let initial = match (existing, current) {
+            (Some(_), Some(backend)) => {
+                let label = match backend {
                     TerminalBackend::Direct => "local",
-                    TerminalBackend::Docker => "docker",
                     TerminalBackend::Ssh => "ssh",
                 };
                 items.push(
                     Item::new(format!("Keep current ({label})"), "keep")
-                        .desc("Leave existing backend configuration unchanged"),
+                        .desc("Leave existing terminal configuration unchanged"),
                 );
                 items.len() - 1
             }
-            None => 0,
+            _ => 0,
         };
         (items, initial)
     }
 
-    fn pick_sandbox_backend(existing: Option<&str>) -> Option<String> {
-        let (items, initial) = sandbox_backend_items(
-            existing,
-            pantheon_exec::sandbox::bwrap_found(),
-            pantheon_exec::sandbox::docker_found(),
-        );
-        let chrome = Chrome::part("Sandbox")
+    fn pick_terminal_backend(existing: Option<&str>) -> Option<String> {
+        let (items, initial) = terminal_backend_items(existing);
+        let chrome = Chrome::part("Terminal")
             .question("Select terminal backend")
-            .subtitle("Choose where shell and terminal commands execute.");
+            .subtitle("Choose Direct (Local) or SSH explicitly; no backend is assumed.");
         crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", initial)
     }
 
-    /// The profile screen, bubblewrap only. The probe result is the
-    /// subtitle, so the screen says plainly whether the sandbox works;
-    /// the cursor starts on Workspace, not Restricted, so a fresh setup
-    /// can write files. Compact modal, three fixed rows, no filter hint.
-    fn pick_sandbox_profile(probe_line: &str) -> Option<String> {
-        use pantheon_exec::sandbox::TerminalProfile;
-        let items = vec![
-            Item::new("Restricted", TerminalProfile::Restricted.as_str())
-                .desc(TerminalProfile::Restricted.description()),
-            Item::new("Workspace", TerminalProfile::Workspace.as_str())
-                .desc(TerminalProfile::Workspace.description()),
-            Item::new("Network", TerminalProfile::Network.as_str())
-                .desc(TerminalProfile::Network.description()),
-        ];
-        let chrome = Chrome::part("Sandbox")
-            .question("Choose a sandbox profile")
-            .subtitle(probe_line.to_string());
-        crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", 1)
-    }
-
-    /// A failed backend probe: the cause as the subtitle, the fix on the
-    /// retry row, and an explicit keep-anyway so a broken backend is a
-    /// choice, not an accident. Three fixed rows in a compact modal, no
-    /// filter hint.
-    fn pick_backend_probe_failed(
-        reason_line: &str,
-        retry_fix: &str,
-        keep_label: &str,
-        keep_desc: &str,
-    ) -> Option<String> {
+    /// A failed SSH probe: retry or explicitly keep the selected SSH transport.
+    /// There is no Direct fallback row and no implicit transport change.
+    fn pick_terminal_probe_failed(reason_line: &str, retry_fix: &str) -> Option<String> {
         let items = vec![
             Item::new("Fix it and retry the probe", "retry").desc(retry_fix.to_string()),
-            Item::new("Use the direct backend instead", "direct")
-                .desc("commands run without isolation"),
-            Item::new(keep_label, "keep").desc(keep_desc.to_string()),
+            Item::new("Keep SSH anyway", "keep")
+                .desc("SSH commands will fail until the connection is fixed"),
         ];
-        let chrome = Chrome::part("Sandbox")
+        let chrome = Chrome::part("Terminal")
             .question("Backend check failed")
             .subtitle(reason_line.to_string());
         crate::prompt::pick_compact(chrome, items, "↑↓ move · enter select · esc back", 0)
@@ -2916,7 +2586,7 @@ pub mod setup_wizard {
             );
             let chrome = Chrome::part("Agent")
                 .answer("part", "provider")
-                .status("esc back to mode · enter on a provider keeps its catalog URL");
+                .status("esc leaves setup · enter on a provider keeps its catalog URL");
             let chosen = crate::prompt::pick_with(chrome, items)?;
             if chosen == "__show_all__" {
                 match pick_provider_full() {
@@ -3798,8 +3468,8 @@ pub mod setup_wizard {
             auth: None,
             scopes: Vec::new(),
             client_id: None,
+            pinned_version: None,
             writable: false,
-            network: transport == "stdio",
         };
         match transport.as_str() {
             "stdio" => {
@@ -3992,8 +3662,8 @@ pub mod setup_wizard {
                 auth: None,
                 scopes: Vec::new(),
                 client_id: None,
+                pinned_version: None,
                 writable: false,
-                network: false,
             }
         }
 
@@ -4035,105 +3705,86 @@ pub mod setup_wizard {
         #[test]
         fn wizard_esc_cancels_first_and_steps_back_later() {
             use super::{esc_step, SetupStep};
-            assert_eq!(esc_step(SetupStep::Mode), None);
-            assert_eq!(esc_step(SetupStep::Provider), Some(SetupStep::Mode));
+            assert_eq!(esc_step(SetupStep::Provider), None);
             assert_eq!(esc_step(SetupStep::Model), Some(SetupStep::Provider));
-            assert_eq!(esc_step(SetupStep::Sandbox), Some(SetupStep::Model));
+            assert_eq!(esc_step(SetupStep::Terminal), Some(SetupStep::Model));
         }
 
         #[test]
-        fn sandbox_choice_defaults_to_local() {
-            use super::SandboxChoice;
-            let choice = SandboxChoice::default();
-            assert_eq!(choice.backend, "direct");
-            assert_eq!(choice.profile.as_deref(), None);
-            assert_eq!(choice.docker_image, None);
-            assert_eq!(choice.ssh_host, None);
-            assert_eq!(choice.ssh_port, None);
+        fn wizard_starts_on_the_provider_screen() {
+            // "Set up now" is the full setup, so the wizard's spine begins
+            // at the provider: there is no mode step to begin on.
+            use super::SetupStep;
+            let first = [SetupStep::Provider, SetupStep::Model, SetupStep::Terminal]
+                .into_iter()
+                .find(|step| super::esc_step(*step).is_none())
+                .expect("some screen must be the first one");
+            assert_eq!(first, SetupStep::Provider);
         }
 
         #[test]
-        fn backend_screen_lists_local_first_with_the_radio_on_it() {
-            use super::sandbox_backend_items;
-            let (items, initial) = sandbox_backend_items(None, true, true);
-            assert_eq!(items.len(), 4, "no Keep row on a fresh install");
+        fn terminal_choice_is_explicit_for_direct_and_ssh() {
+            use super::TerminalChoice;
+            let direct = TerminalChoice::direct();
+            assert_eq!(direct.backend, "direct");
+            assert_eq!(direct.ssh_host, None);
+            assert_eq!(direct.ssh_port, None);
+
+            let ssh = TerminalChoice::ssh("user@remote".into(), Some(2222));
+            assert_eq!(ssh.backend, "ssh");
+            assert_eq!(ssh.ssh_host.as_deref(), Some("user@remote"));
+            assert_eq!(ssh.ssh_port, Some(2222));
+        }
+
+        #[test]
+        fn backend_screen_lists_only_local_and_ssh_without_a_fresh_default() {
+            use super::terminal_backend_items;
+            let (items, initial) = terminal_backend_items(None);
+            assert_eq!(items.len(), 2, "no Keep row on a fresh install");
             assert_eq!(items[0].label, "Local");
             assert_eq!(items[0].value, "direct");
-            assert_eq!(items[0].desc, "Run commands directly on this machine");
-            assert_eq!(items[0].radio, Some(true), "Local is the fresh default");
-            assert_eq!(items[1].label, "Bubblewrap");
-            assert_eq!(items[1].radio, Some(false));
-            assert_eq!(items[2].label, "Docker");
-            assert!(items[2].enabled, "Docker is a real backend now");
-            assert_eq!(items[2].radio, Some(false));
-            assert_eq!(items[3].label, "SSH");
-            assert!(items[3].enabled, "SSH is a real backend now");
-            assert_eq!(items[3].radio, Some(false));
-            assert_eq!(initial, 0, "cursor starts on Local");
-        }
-
-        #[test]
-        fn backend_screen_tags_unavailable_backends_not_installed() {
-            use super::sandbox_backend_items;
-            // Neither binary on PATH: both rows disabled with the tag,
-            // so a backend that fails on first use cannot be picked.
-            let (items, _) = sandbox_backend_items(None, false, false);
-            assert!(!items[1].enabled);
-            assert_eq!(items[1].tag, "not installed");
-            assert!(!items[2].enabled);
-            assert_eq!(items[2].tag, "not installed");
-            // SSH is always selectable: whether a host answers is probed
-            // after the host is typed, not from the list.
-            assert!(items[3].enabled);
-            // Docker present, bwrap missing: only the bwrap row is tagged.
-            let (items, _) = sandbox_backend_items(None, false, true);
-            assert!(!items[1].enabled);
-            assert_eq!(items[1].tag, "not installed");
-            assert!(items[2].enabled);
+            assert_eq!(items[0].desc, "Run commands directly in this environment");
+            assert_eq!(items[1].label, "SSH");
+            assert_eq!(items[1].value, "ssh");
+            assert_eq!(items[1].desc, "Run terminal commands on a remote host");
+            assert!(items.iter().all(|item| item.enabled));
+            assert!(
+                items.iter().all(|item| item.radio == Some(false)),
+                "an absent answer must not preselect Direct"
+            );
+            assert_eq!(initial, 0, "the cursor is navigation, not a saved choice");
         }
 
         #[test]
         fn backend_screen_on_a_rerun_marks_the_saved_backend_and_offers_keep() {
-            use super::sandbox_backend_items;
-            let (items, initial) = sandbox_backend_items(Some("bubblewrap"), true, true);
-            assert_eq!(items.len(), 5, "Keep row appears on a rerun");
-            assert_eq!(
-                items[1].radio,
-                Some(true),
-                "saved Bubblewrap carries the radio"
-            );
-            assert_eq!(items[0].radio, Some(false));
-            let keep = &items[4];
-            assert_eq!(keep.label, "Keep current (bubblewrap)");
-            assert_eq!(keep.value, "keep");
-            assert_eq!(keep.radio, None, "Keep has no radio of its own");
-            assert_eq!(initial, 4, "cursor starts on Keep current");
-        }
-
-        #[test]
-        fn backend_screen_rerun_with_local_saved_marks_local() {
-            use super::sandbox_backend_items;
-            let (items, initial) = sandbox_backend_items(Some("direct"), true, true);
+            use super::terminal_backend_items;
+            let (items, initial) = terminal_backend_items(Some("direct"));
+            assert_eq!(items.len(), 3, "Keep row appears on a rerun");
             assert_eq!(items[0].radio, Some(true));
-            assert_eq!(items[4].label, "Keep current (local)");
-            assert_eq!(initial, 4);
+            assert_eq!(items[1].radio, Some(false));
+            assert_eq!(items[2].label, "Keep current (local)");
+            assert_eq!(items[2].value, "keep");
+            assert_eq!(items[2].radio, None);
+            assert_eq!(initial, 2);
+
+            let (items, initial) = terminal_backend_items(Some("ssh"));
+            assert_eq!(items[0].radio, Some(false));
+            assert_eq!(items[1].radio, Some(true));
+            assert_eq!(items[2].label, "Keep current (ssh)");
+            assert_eq!(initial, 2);
         }
 
         #[test]
-        fn backend_screen_rerun_with_docker_or_ssh_saved_marks_it() {
-            use super::sandbox_backend_items;
-            let (items, initial) = sandbox_backend_items(Some("docker"), true, true);
-            assert_eq!(items[2].radio, Some(true));
-            assert_eq!(items[4].label, "Keep current (docker)");
-            assert_eq!(initial, 4);
-            let (items, initial) = sandbox_backend_items(Some("ssh"), true, true);
-            assert_eq!(items[3].radio, Some(true));
-            assert_eq!(items[4].label, "Keep current (ssh)");
-            assert_eq!(initial, 4);
+        fn backend_screen_does_not_turn_an_unknown_backend_into_direct() {
+            use super::terminal_backend_items;
+            let (items, initial) = terminal_backend_items(Some("unknown"));
+            assert_eq!(items.len(), 2, "no Keep row for an invalid saved value");
+            assert!(items.iter().all(|item| item.radio == Some(false)));
+            assert_eq!(initial, 0);
         }
 
         #[test]
-        fn ssh_host_parses_an_optional_port() {
+        fn ssh_host_parses_an_optional_port_and_rejects_zero() {
             use super::parse_ssh_host;
             assert_eq!(
                 parse_ssh_host("user@host"),
@@ -4149,6 +3800,8 @@ pub mod setup_wizard {
             );
             assert_eq!(parse_ssh_host(""), None);
             assert_eq!(parse_ssh_host("   "), None);
+            assert_eq!(parse_ssh_host("user@host:0"), None);
+            assert_eq!(parse_ssh_host("user@host:65536"), None);
         }
 
         /// A fresh data dir per test, unique per process so parallel
@@ -4161,7 +3814,7 @@ pub mod setup_wizard {
             dir
         }
 
-        fn sandbox_answers(backend: Option<&str>, profile: Option<&str>) -> super::SetupAnswers {
+        fn terminal_answers(backend: Option<&str>) -> super::SetupAnswers {
             super::SetupAnswers {
                 provider: Some("local".into()),
                 model: Some("default".into()),
@@ -4178,11 +3831,9 @@ pub mod setup_wizard {
                 computer: None,
                 key: None,
                 custom_provider: None,
-                sandbox_backend: backend.map(str::to_string),
-                sandbox_profile: profile.map(str::to_string),
-                sandbox_docker_image: None,
-                sandbox_ssh_host: None,
-                sandbox_ssh_port: None,
+                terminal_backend: backend.map(str::to_string),
+                terminal_ssh_host: None,
+                terminal_ssh_port: None,
                 skipped_tools: Vec::new(),
                 skipped_stt: false,
                 skipped_tts: false,
@@ -4198,7 +3849,7 @@ pub mod setup_wizard {
             // wizard run resolve to the recommended rows silently; this
             // test would hang on stdin if run_setup re-asked.
             let dir = test_data_dir("wizard-no-cli");
-            let mut answers = sandbox_answers(Some("direct"), None);
+            let mut answers = terminal_answers(Some("direct"));
             answers.tools = Some(vec![pantheon_api::config::ToolGroup::Voice]);
             answers.from_wizard = true;
             let cfg = crate::setup::run_setup(&dir, answers);
@@ -4214,15 +3865,13 @@ pub mod setup_wizard {
         }
 
         #[test]
-        fn scripted_provider_and_model_never_prompt() {
-            // `setup --provider X --model Y` is the scripted form: no
-            // API-key-env prompt, no provider-group pickers, no review
-            // confirm - missing answers resolve to the recommended
-            // rows and no key env is recorded. With every group on and
-            // every answer missing, any stdin prompt here would hang
-            // a script (the eval suite drives exactly this form).
+        fn scripted_provider_model_and_terminal_never_prompt() {
+            // The scripted form has an explicit terminal answer as well as a
+            // provider and model: no API-key-env prompt, provider-group
+            // pickers, or review confirm. Other missing answers resolve to
+            // the recommended rows and no key env is recorded.
             let dir = test_data_dir("scripted-no-prompt");
-            let mut answers = sandbox_answers(None, None);
+            let mut answers = terminal_answers(Some("direct"));
             answers.api_key_env = None;
             answers.tools = None;
             let cfg = crate::setup::run_setup(&dir, answers);
@@ -4230,6 +3879,10 @@ pub mod setup_wizard {
             assert_eq!(model.provider, "local");
             assert_eq!(model.model, "default");
             assert_eq!(model.api_key_env, None, "no key env was named");
+            assert_eq!(
+                cfg.terminal.as_ref().and_then(|t| t.backend.as_deref()),
+                Some("direct")
+            );
             assert!(cfg.websearch.is_some(), "recommended websearch");
             assert_eq!(
                 cfg.browser.is_some(),
@@ -4253,62 +3906,78 @@ pub mod setup_wizard {
         }
 
         #[test]
-        fn run_setup_writes_the_sandbox_section() {
-            let dir = test_data_dir("sandbox-write");
-            let cfg = crate::setup::run_setup(&dir, sandbox_answers(Some("direct"), None));
-            let saved = cfg.sandbox.clone().expect("[sandbox] is written");
+        fn run_setup_writes_the_terminal_section() {
+            let dir = test_data_dir("terminal-write");
+            let mut answers = terminal_answers(Some("direct"));
+            answers.terminal_ssh_host = Some("stale@remote".into());
+            answers.terminal_ssh_port = Some(2222);
+            let cfg = crate::setup::run_setup(&dir, answers);
+            let saved = cfg.terminal.clone().expect("[terminal] is written");
             assert_eq!(saved.backend.as_deref(), Some("direct"));
-            assert_eq!(saved.profile, None);
+            assert_eq!(saved.ssh_host, None);
+            assert_eq!(saved.ssh_port, None);
             // The file on disk agrees: a fresh session loads it back.
             let reloaded = crate::config::Config::load(&dir).expect("config loads");
-            assert_eq!(reloaded.sandbox, cfg.sandbox);
-        }
-
-        #[test]
-        fn run_setup_writes_docker_and_ssh_settings() {
-            let dir = test_data_dir("sandbox-docker");
-            let mut answers = sandbox_answers(Some("docker"), None);
-            answers.sandbox_docker_image = Some("myimage:1".into());
-            let cfg = crate::setup::run_setup(&dir, answers);
-            let saved = cfg.sandbox.clone().expect("[sandbox] is written");
-            assert_eq!(saved.backend.as_deref(), Some("docker"));
-            assert_eq!(saved.docker_image.as_deref(), Some("myimage:1"));
-            assert_eq!(saved.ssh_host, None);
-            let reloaded = crate::config::Config::load(&dir).expect("config loads");
-            assert_eq!(reloaded.sandbox, cfg.sandbox);
-
-            let dir = test_data_dir("sandbox-ssh");
-            let mut answers = sandbox_answers(Some("ssh"), None);
-            answers.sandbox_ssh_host = Some("user@remote".into());
-            answers.sandbox_ssh_port = Some(2222);
-            let cfg = crate::setup::run_setup(&dir, answers);
-            let saved = cfg.sandbox.clone().expect("[sandbox] is written");
-            assert_eq!(saved.backend.as_deref(), Some("ssh"));
-            assert_eq!(saved.ssh_host.as_deref(), Some("user@remote"));
-            assert_eq!(saved.ssh_port, Some(2222));
+            assert_eq!(reloaded.terminal, cfg.terminal);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
-        fn run_setup_without_a_sandbox_answer_keeps_the_existing_section() {
-            let dir = test_data_dir("sandbox-keep");
+        fn run_setup_writes_ssh_settings() {
+            let dir = test_data_dir("terminal-ssh");
+            let mut answers = terminal_answers(Some("ssh"));
+            answers.terminal_ssh_host = Some("user@remote".into());
+            answers.terminal_ssh_port = Some(2222);
+            let cfg = crate::setup::run_setup(&dir, answers);
+            let saved = cfg.terminal.clone().expect("[terminal] is written");
+            assert_eq!(saved.backend.as_deref(), Some("ssh"));
+            assert_eq!(saved.ssh_host.as_deref(), Some("user@remote"));
+            assert_eq!(saved.ssh_port, Some(2222));
+            let reloaded = crate::config::Config::load(&dir).expect("config loads");
+            assert_eq!(reloaded.terminal, cfg.terminal);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn terminal_answers_use_the_runtime_validation() {
+            use pantheon_api::config::TerminalSection;
+            let missing_host = TerminalSection {
+                backend: Some("ssh".into()),
+                ..Default::default()
+            };
+            let error = pantheon_exec::execution::resolve_terminal_section(&missing_host)
+                .expect_err("SSH without a host must be refused");
+            assert_eq!(error.code, "EXEC_SSH_UNAVAILABLE");
+
+            let unknown = TerminalSection {
+                backend: Some("unknown".into()),
+                ..Default::default()
+            };
+            let error = pantheon_exec::execution::resolve_terminal_section(&unknown)
+                .expect_err("an unknown backend must be refused");
+            assert_eq!(error.code, "EXEC_BACKEND_INVALID");
+        }
+
+        #[test]
+        fn run_setup_without_a_terminal_answer_keeps_the_existing_section() {
+            let dir = test_data_dir("terminal-keep");
             let existing = crate::config::Config {
-                sandbox: Some(crate::config::SandboxSection {
-                    backend: Some("bubblewrap".into()),
-                    profile: Some("restricted".into()),
-                    docker_image: None,
-                    ssh_host: None,
-                    ssh_port: None,
+                terminal: Some(crate::config::TerminalSection {
+                    backend: Some("ssh".into()),
+                    ssh_host: Some("user@remote".into()),
+                    ssh_port: Some(2222),
                 }),
                 ..Default::default()
             };
             existing.save(&dir).expect("seed config saves");
-            let cfg = crate::setup::run_setup(&dir, sandbox_answers(None, None));
+            let cfg = crate::setup::run_setup(&dir, terminal_answers(None));
             let kept = cfg
-                .sandbox
-                .expect("[sandbox] survives a run without the screen");
-            assert_eq!(kept.backend.as_deref(), Some("bubblewrap"));
-            assert_eq!(kept.profile.as_deref(), Some("restricted"));
+                .terminal
+                .expect("[terminal] survives a run without the screen");
+            assert_eq!(kept.backend.as_deref(), Some("ssh"));
+            assert_eq!(kept.ssh_host.as_deref(), Some("user@remote"));
+            assert_eq!(kept.ssh_port, Some(2222));
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         // --- first-run provider picker rows ---------------------------------
@@ -4502,8 +4171,7 @@ pub mod setup_graph {
         Model,
         Reasoning,
         Workspace,
-        Execution,
-        DockerNetwork,
+        Terminal,
         Gateways,
         Tools,
         /// The skill-dependencies screen: every third-party package the
@@ -4532,8 +4200,7 @@ pub mod setup_graph {
                 Section::Model => "model",
                 Section::Reasoning => "reasoning",
                 Section::Workspace => "workspace",
-                Section::Execution => "execution",
-                Section::DockerNetwork => "network",
+                Section::Terminal => "terminal",
                 Section::Gateways => "gateways",
                 Section::Tools => "tools",
                 Section::SkillDeps => "skill-deps",
@@ -4554,8 +4221,8 @@ pub mod setup_graph {
     /// Which entry mode the user chose.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Mode {
-        /// Minimum decisions: pick provider+model, everything else gets
-        /// recommended defaults.
+        /// Minimum decisions: pick provider+model and an explicit Direct/SSH
+        /// terminal; everything else gets recommended defaults.
         Recommended,
         /// Complete runtime, skipping irrelevant sections automatically.
         Full,
@@ -4567,7 +4234,6 @@ pub mod setup_graph {
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct Answers {
         pub mode: Option<Mode>,
-        pub execution_is_docker: bool,
         /// Tool groups the user enabled. Browser, web search, and speech are
         /// tool groups, so they gate their own provider screens.
         pub browser_enabled: bool,
@@ -4588,17 +4254,17 @@ pub mod setup_graph {
     /// Resolve the ordered section list for the current answers.
     ///
     /// The point of this function is that the count is *derived*, never
-    /// hardcoded. Turning off Docker removes a screen; turning off the browser
-    /// tool removes its provider screen. Any screen whose runtime consumer does
-    /// not exist yet is omitted, so setup can never offer a choice the runtime
-    /// cannot honor.
+    /// hardcoded. Turning off the browser tool removes its provider screen.
+    /// Any screen whose runtime consumer does not exist yet is omitted, so
+    /// setup can never offer a choice the runtime cannot honor.
     pub fn sections(a: &Answers) -> Vec<Section> {
         let mode = a.mode.unwrap_or(Mode::Recommended);
         let mut out = vec![Section::Entry];
 
         match mode {
             Mode::Blank => {
-                // No agent configuration at all. Runtime and workspace only.
+                // No agent configuration at all. Runtime and workspace only;
+                // a deferred install also leaves the terminal unconfigured.
                 out.extend([
                     Section::Workspace,
                     Section::Review,
@@ -4616,6 +4282,7 @@ pub mod setup_graph {
                 out.extend([
                     Section::Provider,
                     Section::Model,
+                    Section::Terminal,
                     Section::WebSearch,
                     Section::Browser,
                     Section::Memory,
@@ -4643,10 +4310,7 @@ pub mod setup_graph {
             out.push(Section::Reasoning);
         }
         out.push(Section::Workspace);
-        out.push(Section::Execution);
-        if a.execution_is_docker {
-            out.push(Section::DockerNetwork);
-        }
+        out.push(Section::Terminal);
         if a.gateways_enabled {
             out.push(Section::Gateways);
         }

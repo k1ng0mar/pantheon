@@ -1,6 +1,5 @@
 //! Behavioral / integration tests moved out of the crate per the test-hygiene policy.
 //! Run with `cargo test -p pantheon-eval`.
-use pantheon_exec::sandbox::{SandboxLevel, SandboxProfile};
 use pantheon_tools::builtins::{register_builtins_with, BuiltinOptions};
 use pantheon_tools::tools::ToolRegistry;
 
@@ -142,72 +141,94 @@ fn write_file_unsafe_fallback_when_no_state_dir() {
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "hi\n");
 }
 
+/// The shell tool resolves its own data dir's `[terminal]` section at call
+/// time. Three arms of one contract:
+/// - an explicit Direct config in the temp data dir runs the command and
+///   returns its output;
+/// - an absent config stays unconfigured - a refusal, never a silent
+///   local run;
+/// - a legacy sandbox env var is rejected outright even when a valid
+///   Direct config is present; it must never be read as a fallback.
 #[test]
-fn shell_result_states_whether_the_sandbox_actually_ran() {
-    // Fail-closed contract: on a host where user namespaces are unavailable
-    // (most EC2/container instances - `bwrap` fails with "setting up uid
-    // map: Permission denied"), `run_sandboxed` returns SANDBOX_UNAVAILABLE
-    // instead of silently running un-isolated. The shell tool surfaces that
-    // error; only an explicit opt-in (`PANTHEON_SANDBOX_FALLBACK=allow`)
-    // restores the old degraded run, and then the result says so loudly.
+fn shell_runs_only_through_an_explicit_terminal_config() {
+    // Backend resolution reads PANTHEON_TERMINAL_BACKEND and rejects
+    // legacy sandbox env vars, so pin the environment for these arms.
+    // Env mutation is process-global and tests run on threads.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap();
-
-    let mut reg = ToolRegistry::default();
-    pantheon_tools::builtins::register_builtins(&mut reg);
-    let args = serde_json::json!({ "command": "echo pantheon-sandbox-probe" }).to_string();
-
-    let probe = pantheon_exec::sandbox::runner::run_sandboxed(
-        &SandboxProfile::from(SandboxLevel::High),
-        "sh",
-        &["-c", "true"],
-        &std::env::temp_dir().to_string_lossy(),
-    );
-    let sandbox_works = probe.map(|r| r.sandboxed).unwrap_or(false);
-
-    // Make sure the opt-in is off for the fail-closed assertion.
-    let saved = std::env::var("PANTHEON_SANDBOX_FALLBACK").ok();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved_backend = std::env::var_os("PANTHEON_TERMINAL_BACKEND");
+    let saved_fallback = std::env::var_os("PANTHEON_SANDBOX_FALLBACK");
+    std::env::remove_var("PANTHEON_TERMINAL_BACKEND");
     std::env::remove_var("PANTHEON_SANDBOX_FALLBACK");
+    let restore = || {
+        match saved_backend {
+            Some(v) => std::env::set_var("PANTHEON_TERMINAL_BACKEND", v),
+            None => std::env::remove_var("PANTHEON_TERMINAL_BACKEND"),
+        }
+        match saved_fallback {
+            Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
+            None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
+        }
+    };
 
-    if sandbox_works {
-        let out = reg.execute("shell", &args).expect("shell must run");
-        assert!(
-            out.contains("pantheon-sandbox-probe"),
-            "the command must actually have run, got {out:?}"
-        );
-        assert!(
-            !out.contains("WITHOUT namespace isolation"),
-            "no degraded-isolation notice expected when the sandbox ran, got {out:?}"
-        );
-    } else {
-        let err = reg
-            .execute("shell", &args)
-            .expect_err("shell must fail closed when the sandbox is unavailable");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("SANDBOX_UNAVAILABLE"),
-            "expected SANDBOX_UNAVAILABLE, got {msg}"
-        );
+    let work = fresh("shell-direct");
+    let data = fresh("shell-direct-data");
+    std::fs::write(
+        data.join("config.toml"),
+        "[terminal]\nbackend = \"direct\"\n",
+    )
+    .unwrap();
+    let args = serde_json::json!({ "command": "echo pantheon-direct-probe" }).to_string();
+    let out = reg_with_data_dir(&work, &data)
+        .execute("shell", &args)
+        .expect("shell must run through the explicit Direct config");
+    assert!(
+        out.contains("pantheon-direct-probe"),
+        "the command must actually have run, got {out:?}"
+    );
 
-        // Explicit opt-in restores the degraded run, loudly.
-        std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
-        let out = reg
-            .execute("shell", &args)
-            .expect("shell must run degraded once the direct fallback is explicitly opted in");
-        assert!(
-            out.contains("pantheon-sandbox-probe"),
-            "the command must actually have run, got {out:?}"
-        );
-        assert!(
-            out.contains("WITHOUT namespace isolation"),
-            "the degraded-isolation notice must appear on the opted-in fallback, got {out:?}"
-        );
-    }
+    // No config in the data dir: unconfigured is a refusal, never an
+    // implicit Direct run.
+    let unconfigured_work = fresh("shell-unconfigured");
+    let unconfigured_data = fresh("shell-unconfigured-data");
+    let err = reg_with_data_dir(&unconfigured_work, &unconfigured_data)
+        .execute("shell", &args)
+        .expect_err("absent config must not silently run Direct");
+    assert_eq!(err.code, "EXEC_BACKEND_UNCONFIGURED", "{err}");
 
-    match saved {
-        Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
-        None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
-    }
+    // A legacy sandbox opt-in is rejected even though the valid Direct
+    // config from the first arm is still in place; it must never widen
+    // into a fallback.
+    std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+    let err = reg_with_data_dir(&work, &data)
+        .execute("shell", &args)
+        .expect_err("legacy sandbox env must be rejected");
+    restore();
+    assert_eq!(err.code, "EXEC_LEGACY_CONFIG", "{err}");
+}
+
+fn reg_with_data_dir(work: &std::path::Path, data_dir: &std::path::Path) -> ToolRegistry {
+    let mut reg = ToolRegistry::new();
+    register_builtins_with(
+        &mut reg,
+        BuiltinOptions {
+            enable_terminal: true,
+            enable_files: true,
+            enable_ask_user: true,
+            enable_plugins: true,
+            enable_harness: true,
+            data_dir: Some(data_dir.to_path_buf()),
+            safewrite_state_dir: None,
+            workspace: Some(std::sync::Arc::new(
+                pantheon_api::workspace::WorkspaceRoot::new(work.to_path_buf()),
+            )),
+            shell_child_hook: None,
+            shell_env_hook: None,
+            formatter: None,
+            pty_manager: None,
+        },
+    );
+    reg
 }
 
 fn reg_in(work: &std::path::Path) -> ToolRegistry {

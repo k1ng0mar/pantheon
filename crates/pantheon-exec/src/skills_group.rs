@@ -2834,17 +2834,13 @@ pub mod skills {
             // ancestor of the data dir.
             let raw = "---\nname: ../../evil\nexec:\n  - name: probe-it\n    command: scripts/probe.sh\n    writable: true\n---\nBody.\n";
             let skill = parse_skill(raw, Path::new("/tmp/probe/SKILL.md")).expect("parse");
-            let err = crate::skill_exec::run_skill_exec(&skill, &skill.meta.exec[0], &[], false)
+            let err = crate::skill_exec::run_skill_exec(&skill, &skill.meta.exec[0], &[])
                 .expect_err("traversal name refused");
             assert_eq!(err.code, "SKILL_BAD_NAME");
         }
 
-        /// Audit F1: the skill_exec profile must not inherit `High`'s
-        /// network-on, unmasked defaults. Without this, a skill executable
-        /// egressed without the `shell.network` capability and read the data dir
-        /// and `~/.ssh`, which the shell tool masks.
         #[test]
-        fn skill_exec_profile_is_offline_and_masked_by_default() {
+        fn skill_exec_profile_preserves_timeout_and_resource_limits() {
             let exec = SkillExec {
                 name: "probe-it".into(),
                 description: String::new(),
@@ -2856,44 +2852,18 @@ pub mod skills {
                 network: false,
                 writable: false,
             };
-            let offline = crate::skill_exec::skill_exec_profile(&exec, false);
-            assert!(!offline.network, "network must be off unless requested");
-            assert!(
-                !offline.allow_env_fallback,
-                "PANTHEON_SANDBOX_FALLBACK must not un-sandbox skill code"
-            );
-            assert!(
-                !offline.hidden_paths.is_empty(),
-                "the data dir and credential paths must be masked"
-            );
-            assert!(
-                offline.hidden_paths.iter().any(|p| p.ends_with(".ssh")),
-                "~/.ssh must be masked: {:?}",
-                offline.hidden_paths
-            );
-            assert!(
-                offline
-                    .hidden_paths
-                    .iter()
-                    .any(|p| p == &pantheon_api::data_dir::resolve().to_string_lossy()),
-                "the data dir must be masked: {:?}",
-                offline.hidden_paths
-            );
+            let profile = crate::skill_exec::skill_exec_profile(&exec);
             assert_eq!(
-                offline.level,
-                crate::sandbox::SandboxLevel::High,
-                "masking must not weaken the isolation level"
+                profile.wall_clock_ms,
+                SKILL_EXEC_DEFAULT_TIMEOUT_SECS.saturating_mul(1000)
             );
-
-            // An explicit network request is honoured, and still masked.
-            let online = crate::skill_exec::skill_exec_profile(&exec, true);
-            assert!(online.network);
-            assert_eq!(online.hidden_paths, offline.hidden_paths);
+            assert_eq!(profile.max_memory_mb, Some(4096));
+            assert_eq!(profile.max_pids, Some(256));
+            assert!(profile.no_new_privs);
         }
 
-        /// The `network` flag travels in the tool arguments, so parsing it is
-        /// the gate between "offline by default" and "the approval the
-        /// operator saw".
+        /// The `network` flag travels in the tool arguments so the capability
+        /// gate can request approval. It does not block egress at the OS level.
         #[test]
         fn anatomy_accepts_a_body_with_both_sections() {
             let body = "## Ideal State\n\n- parser handles CRLF\n- 376 tests pass\n\n## Anti-criteria\n\n- never drop a user message\n";
@@ -3886,13 +3856,14 @@ pub mod bundled_skills {
     }
 }
 pub mod skill_exec {
-    //! Run skill-declared executables through the exec sandbox.
+    //! Run skill-declared executables as local child processes.
     //!
     //! `skill_exec` is the declared path for executing skill content: the
     //! script (or npx spec) comes from the skill's `exec:` frontmatter,
     //! arguments arrive as argv elements - never shell-interpolated - and the
-    //! run inherits the HIGH sandbox profile the `shell` tool uses, with the
-    //! wall clock set to the executable's declared `timeout_secs`.
+    //! run uses standard process resource limits with the wall clock set to
+    //! the executable's declared `timeout_secs`. These limits are not filesystem
+    //! or network isolation; the process inherits the user's OS permissions.
     //!
     //! Third-party skills that never declared `exec:` (prose invocation like
     //! `"${CLAUDE_SKILL_DIR}/scripts/..."`) are NOT run here; the agent runs
@@ -3902,12 +3873,11 @@ pub mod skill_exec {
     //! its own args, so a declared executable can accept skill-relative paths
     //! written in the third-party convention.
 
-    use crate::sandbox::runner::run_sandboxed;
+    use crate::execution::{run_local, ExecutionProfile};
     use crate::skills_group::skills::{
         resolve_skill_exec_target, skill_dir, valid_slug, Skill, SkillExec, SkillExecRuntime,
         SkillExecTarget,
     };
-    use crate::{SandboxLevel, SandboxProfile};
     use pantheon_api::error::{Layer, PantheonError};
     use std::path::Path;
 
@@ -3923,14 +3893,15 @@ pub mod skill_exec {
     }
 
     /// Cap for one `skill_exec` run's captured stdout+stderr (256 KiB). The
-    /// sandbox runner already caps at 2 MiB; this is the tighter skill_exec
+    /// execution runner already caps at 2 MiB; this is the tighter skill_exec
     /// budget, applied after the run merges both streams.
     pub const SKILL_EXEC_OUTPUT_CAP: usize = 256 * 1024;
 
-    /// Whether a `skill_exec` call asked for network access (`"network": true`).
+    /// Whether a `skill_exec` call requested network approval (`"network": true`).
     /// Mirrors `tools_group::builtins::shell_network_requested`: the same
-    /// capability (`other.shell.network`) gates both paths, so a skill
-    /// executable cannot quietly become the offline-mode escape hatch.
+    /// capability (`other.shell.network`) gates both paths. This is an approval
+    /// input, not technical egress prevention; local processes inherit the
+    /// user's network permissions.
     pub fn skill_exec_network_requested(args: &str) -> bool {
         if args.trim().is_empty() {
             return false;
@@ -3941,29 +3912,12 @@ pub mod skill_exec {
             .unwrap_or(false)
     }
 
-    /// Sandbox profile for a skill executable: HIGH isolation like `shell`, wall clock
-    /// from the declared `timeout_secs` (1..=600s, enforced at parse time).
-    ///
-    /// Network is off unless the call explicitly asks for it (and the caller's policy
-    /// granted `other.shell.network`), and the credential locations the shell tool
-    /// masks are masked here too. Inheriting `network: true` and an empty
-    /// `hidden_paths` from [`SandboxLevel::High`] would make `skill_exec` a second
-    /// execution path that skips the shell tool's network capability gate and can read
-    /// `~/.ssh` and the data dir.
-    pub fn skill_exec_profile(exec: &SkillExec, network: bool) -> SandboxProfile {
-        let mut p = SandboxProfile::from(SandboxLevel::High);
-        p.network = network;
-        // Skill code is third-party: the ambient env fallback must not
-        // silently un-sandbox it, same as plugin/hook/MCP spawns.
-        p.allow_env_fallback = false;
-        p.wall_clock_ms = exec.timeout_secs.saturating_mul(1000);
-        let home = crate::sandbox::home_dir();
-        p.hidden_paths =
-            crate::sandbox::sensitive_paths(&pantheon_api::data_dir::resolve(), home.as_deref())
-                .into_iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect();
-        p
+    /// Resource profile for a skill executable, with the wall clock from the
+    /// declared `timeout_secs` (1..=600s, enforced at parse time). Network and
+    /// filesystem access are governed by capability approvals and OS permissions,
+    /// not by this profile.
+    pub fn skill_exec_profile(exec: &SkillExec) -> ExecutionProfile {
+        ExecutionProfile::standard().with_wall_clock_ms(exec.timeout_secs.saturating_mul(1000))
     }
 
     /// Expand the de-facto skill-dir placeholders in one argument:
@@ -4014,15 +3968,14 @@ pub mod skill_exec {
         skill: &Skill,
         exec: &SkillExec,
         args: &[String],
-        network: bool,
     ) -> Result<String, PantheonError> {
-        let mut profile = skill_exec_profile(exec, network || exec.network);
+        let profile = skill_exec_profile(exec);
         if exec.writable {
-            // Per-skill work dir, bound writable; the skill dir itself
-            // stays read-only so a script cannot rewrite its own code.
-            // The name is frontmatter-controlled: it must be one safe
-            // segment, or `../../..` makes the writable bind an
-            // ancestor of the data dir.
+            // Per-skill work dir used for ${PANTHEON_SKILL_WORK}. This is a
+            // functional directory, not a filesystem boundary; the skill dir
+            // and other user-accessible paths are not made read-only.
+            // The name is frontmatter-controlled: it must be one safe segment
+            // so the work dir cannot escape the data dir.
             if !valid_slug(&skill.meta.name) {
                 return Err(serr(
                     "SKILL_BAD_NAME",
@@ -4041,9 +3994,6 @@ pub mod skill_exec {
                     format!("cannot create skill work dir {}: {e}", work.display()),
                 )
             })?;
-            profile
-                .writable_paths
-                .push(work.to_string_lossy().into_owned());
             let expanded: Vec<String> = args
                 .iter()
                 .map(|a| a.replace("${PANTHEON_SKILL_WORK}", &work.to_string_lossy()))
@@ -4053,11 +4003,9 @@ pub mod skill_exec {
         run_skill_exec_with(&profile, skill, exec, args)
     }
 
-    /// Inner run parameterized by profile so tests can use the InProcess
-    /// boundary (no bwrap on dev/CI machines) without weakening production,
-    /// which always uses [`skill_exec_profile`].
+    /// Inner run parameterized by its resource profile.
     fn run_skill_exec_with(
-        profile: &SandboxProfile,
+        profile: &ExecutionProfile,
         skill: &Skill,
         exec: &SkillExec,
         args: &[String],
@@ -4123,15 +4071,8 @@ pub mod skill_exec {
         };
         let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let cwd = dir.to_string_lossy().to_string();
-        let result = run_sandboxed(profile, &program, &argv_refs, &cwd)?;
+        let result = run_local(profile, &program, &argv_refs, &cwd)?;
         let code = result.exit_code;
-        // Same honesty notice as the `shell` tool: a direct-spawn fallback
-        // (explicitly opted in) must not be presented as sandboxed.
-        let notice = if result.sandboxed {
-            String::new()
-        } else {
-            "[sandbox unavailable on this host: ran WITHOUT namespace isolation]\n".to_string()
-        };
         let output = cap_output(&result.output);
         // Exit code rides in the result text (the `shell` convention): the
         // model sees non-zero exits and can react, instead of the call
@@ -4141,7 +4082,7 @@ pub mod skill_exec {
         } else {
             format!("{output}\n(exit {code})")
         };
-        Ok(format!("{notice}{raw}"))
+        Ok(raw)
     }
 
     /// Truncate captured output to [`SKILL_EXEC_OUTPUT_CAP`] bytes at a char

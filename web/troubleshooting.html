@@ -196,6 +196,13 @@
 <p class="my-3 leading-relaxed">Writing memories needs permission (the Memory tool group, or an approval for that exact write). Anything the model suggests stays <code>untrusted</code> until you confirm it.</p>
 <h3 id="a-plugin-will-not-load" class="font-bold mt-6 mb-2">A plugin will not load</h3>
 <p class="my-3 leading-relaxed">Usually a typo in its manifest file. Run <code>pantheon doctor &lt;dir&gt;</code> first, then <code>pantheon extensions</code> to see what actually loaded.</p>
+<h3 id="the-dashboard-rejects-your-hostname" class="font-bold mt-6 mb-2">The dashboard rejects your hostname</h3>
+<p class="my-3 leading-relaxed">Requests to the dashboard (or its <code>/agui</code> routes) answer <code>403 Host does not match the dashboard bind address</code>, or <code>Host is not an allowed dashboard host</code>. The dashboard binds to <code>127.0.0.1</code> and only trusts the hostname it was bound to, unless you list yours. That is the case behind a tunnel or reverse proxy: the request arrives under your public hostname.</p>
+<p class="my-3 leading-relaxed">Set <code>PANTHEON_DASHBOARD_TRUSTED_HOSTS</code> in the dashboard&#x27;s environment (a systemd unit or the container env) and restart it:</p>
+<pre><code>
+PANTHEON_DASHBOARD_TRUSTED_HOSTS=dash.example.com
+</code></pre>
+<p class="my-3 leading-relaxed">Comma-separate more than one hostname. The mobile app reports the same refusal as &quot;Server refused this hostname&quot;.</p>
 <h3 id="the-gateway-refuses-everyone" class="font-bold mt-6 mb-2">The gateway refuses everyone</h3>
 <p class="my-3 leading-relaxed"><code>PANTHEON_GATEWAY_ALLOW</code> is required, and it lists who may talk to it. Anyone not on the list is turned away before the assistant ever sees the message.</p>
 <h2 id="diagnostics" class="text-xl font-bold tracking-tight mt-10 mb-3">Diagnostics</h2>

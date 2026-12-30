@@ -34,7 +34,7 @@ pub mod confine {
     //! same uid can replace the staged file (the 0700 directory does not
     //! stop the owner). An unwired `O_TMPFILE` + fd-exec path that would have
     //! closed the window was removed as dead code; closing it again means
-    //! exec'ing by fd through the sandbox wrapper. The hourly sweep of the
+    //! exec'ing by fd through a future fd-safe launch path. The hourly sweep of the
     //! staging dir can also delete a reused staged file just before exec,
     //! which fails the spawn closed.
 
@@ -154,12 +154,12 @@ pub mod confine {
         // default `~/.pantheon` is covered even when PANTHEON_DATA_DIR is
         // unset; an env-only check leaves `<data_dir>/.env` writable by the file tools,
         // and loading it on the next launch could flip security switches (audit
-        // SEC-02). Credential locations shared with the shell sandbox's hidden paths
+        // SEC-02). Credential locations shared with the shell's deny list
         // come from one list.
         let data_dir = pantheon_api::data_dir::resolve();
         let home_path = home.as_ref().map(std::path::PathBuf::from);
-        let mut secret_paths = crate::sandbox::data_dir_secret_paths(&data_dir);
-        secret_paths.extend(crate::sandbox::home_secret_paths(home_path.as_deref()));
+        let mut secret_paths = crate::sensitive::data_dir_secret_paths(&data_dir);
+        secret_paths.extend(crate::sensitive::home_secret_paths(home_path.as_deref()));
         for p in secret_paths {
             let s = p.to_string_lossy().trim_end_matches('/').to_string();
             if s.is_empty() {
@@ -487,7 +487,8 @@ pub mod danger {
     //!
     //! A fast, deterministic, in-process classifier that runs BEFORE any hook,
     //! spawn, or policy check. It is deliberately NOT the security boundary:
-    //! capability policy and the sandbox remain authoritative. This
+    //! capability policy, explicit human approval, and the operating
+    //! system's own permissions remain authoritative. This
     //! gate exists to fail fast on the unambiguous worst cases (`rm -rf /`,
     //! fork bombs) before subprocess latency or plugin involvement, and to
     //! give the audit trail a clean `DANGER_BLOCKED` event before any hook
@@ -501,8 +502,8 @@ pub mod danger {
     //! bypass spellings cheaply and deterministically, but it cannot see
     //! through everything: nested quoting, obfuscated expansions, commands
     //! fetched or decoded at runtime, and novel spellings will slip past it.
-    //! The sandbox - capability policy, filesystem isolation, network egress
-    //! control - is the real enforcement boundary. This gate only fails fast
+    //! Capability policy, human approval, and the operating system's own
+    //! permissions are the enforcement boundary. This gate only fails fast
     //! on the obvious cases and must never be treated as a safety proof.
 
     use pantheon_api::error::{Layer, PantheonError};
@@ -592,7 +593,7 @@ pub mod danger {
     /// Destructive patterns. Matched against the normalized (lowercased,
     /// quote-stripped, whitespace-collapsed) command. Substring match is
     /// intentional here: the gate is fail-fast, the capability gate and
-    /// sandbox remain the real boundary, and a false block costs the user
+    /// explicit approval remain the real boundary, and a false block costs the user
     /// a manual terminal run of a command the model should not have run
     /// anyway.
     /// HEURISTIC, NOT PARSING. These rules look at tokens and substrings,
@@ -3862,8 +3863,9 @@ pub mod supervisor {
     //! - The child runs in its own process group (setsid on Unix). Stop is
     //!   TERM, poll, then KILL. Env is filtered twice: `env_clear()` wipes
     //!   inheritance, then only manifest-declared vars that ALSO match the
-    //!   operator's env allowlist (plus PATH) reach the child. Pantheon
-    //!   secrets never cross the boundary.
+    //!   operator's env allowlist (plus PATH) reach the child. Ambient
+    //!   Pantheon secrets are not inherited; Direct plugins still run with
+    //!   the user's operating-system privileges.
     //! - Large plugin output goes through `compact_output` before it reaches the
     //!   caller, same as shell output.
     use crate::plugins::{DiscoveredPlugin, PluginManifest};
@@ -4102,31 +4104,33 @@ pub mod supervisor {
         ) -> Result<Self, PantheonError> {
             let staged = Self::stage_runner_bytes(runner_bytes, data_dir)?;
             let work_dir = Self::plugin_work_dir(data_dir, &manifest.name)?;
-            let level = match manifest.sandbox.level.as_str() {
-                "very_high" => crate::sandbox::SandboxLevel::VeryHigh,
-                _ => crate::sandbox::SandboxLevel::High,
+            let profile = match manifest.execution.resource_class.as_str() {
+                "standard" => crate::execution::ExecutionProfile::standard(),
+                "constrained" => crate::execution::ExecutionProfile::constrained(),
+                other => {
+                    return Err(merr(
+                        "PLUGIN_MANIFEST_EXECUTION",
+                        format!(
+                            "execution resource_class {other:?} is not supported; use standard or constrained"
+                        ),
+                    ))
+                }
             };
-            let mut profile = crate::sandbox::profile_for(level);
-            profile.network = manifest.sandbox.network;
-            profile.writable_paths = vec![work_dir.to_string_lossy().to_string()];
-            profile.allow_direct_fallback = manifest.sandbox.allow_direct_fallback;
-            profile.allow_env_fallback = false;
-            crate::sandbox::mask_sensitive_paths(&mut profile, data_dir);
-            let (mut cmd, _sandboxed) = crate::sandbox::build_sandboxed_checked(
+            // Local plugin runners never consult or inherit SSH terminal
+            // configuration. These are resource limits, not isolation.
+            let mut cmd = crate::execution::build_local_command(
                 &profile,
                 &staged.to_string_lossy(),
                 &[],
                 &work_dir.to_string_lossy(),
-            )
-            .map_err(|e| merr("PLUGIN_SANDBOX_UNAVAILABLE", e.cause))?;
+            );
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .current_dir(&work_dir);
-            // Env: PATH from host, allowlisted manifest vars, then plugin vars.
-            // configure_command does env_clear; sandbox scrub already cleared,
-            // but keep the explicit allowlist here so fallback direct spawn
-            // (no sandbox scrub) is still filtered.
+            // Env: configure_command clears the builder's scrubbed environment
+            // and rebuilds it in strict order: PATH, allowlisted manifest vars,
+            // then Pantheon-provided plugin vars.
             Self::configure_command(&mut cmd, manifest, &work_dir, env_allowlist);
             let mut child = cmd
                 .spawn()
@@ -4261,7 +4265,7 @@ pub mod supervisor {
 
         fn plugin_work_dir(data_dir: &Path, name: &str) -> Result<PathBuf, PantheonError> {
             // Manifest-controlled name: one safe segment, or `../../..`
-            // makes the writable bind (and the chmod) an ancestor of
+            // could make the functional cwd (and its chmod) an ancestor of
             // the data dir.
             if !crate::skills_group::skills::valid_slug(name) {
                 return Err(merr(
@@ -4591,35 +4595,6 @@ pub mod supervisor {
         use std::os::unix::fs::MetadataExt;
         use std::sync::atomic::AtomicBool;
 
-        struct NoWrapper {
-            previous: Option<std::ffi::OsString>,
-            // Held for its Drop/lock effect only, never read: the
-            // underscore name says so (and silences dead_code honestly).
-            _guard: std::sync::MutexGuard<'static, ()>,
-        }
-        impl NoWrapper {
-            fn install() -> Self {
-                // Hold the shared sandbox-env lock for the guard's life,
-                // so no other test resolves a binary while the wrapper
-                // lookup points at nowhere.
-                let guard = crate::sandbox::test_env_guard();
-                let previous = std::env::var_os("PANTHEON_SANDBOX_PATH");
-                std::env::set_var("PANTHEON_SANDBOX_PATH", "/nonexistent");
-                Self {
-                    previous,
-                    _guard: guard,
-                }
-            }
-        }
-        impl Drop for NoWrapper {
-            fn drop(&mut self) {
-                match self.previous.take() {
-                    Some(v) => std::env::set_var("PANTHEON_SANDBOX_PATH", v),
-                    None => std::env::remove_var("PANTHEON_SANDBOX_PATH"),
-                }
-            }
-        }
-
         const GOOD_SCRIPT: &[u8] = b"#!/bin/sh\necho SEALED_OK\n";
         const EVIL_SCRIPT: &[u8] = b"#!/bin/sh\necho PWNED\n";
 
@@ -4636,7 +4611,7 @@ pub mod supervisor {
                     runner: "runner.sh".to_string(),
                     enabled: true,
                     native: false,
-                    sandbox: crate::plugins::PluginSandbox::default(),
+                    execution: crate::plugins::PluginExecution::default(),
                     provider: None,
                     source: None,
                 },
@@ -4666,12 +4641,9 @@ pub mod supervisor {
 
         #[test]
         fn spawn_verified_never_executes_unapproved_bytes_under_rewrite_race() {
-            // This test proves the pinned-bytes approval path, not host
-            // namespace behavior. Pin wrapper lookup away from a hosted
-            // runner's half-working bwrap: it can spawn a child that dies
-            // before printing, which is a sandbox artifact, not a byte-pin
-            // violation. The plugin manifest keeps fail-closed defaults.
-            let _no_wrapper = NoWrapper::install();
+            // This test proves the pinned-bytes approval path. Local resource
+            // limits do not change which sealed bytes are executed.
+
             let tmp = tempfile::tempdir().unwrap();
             let data_dir = tmp.path().join("data");
             std::fs::create_dir_all(&data_dir).unwrap();
@@ -4761,7 +4733,6 @@ pub mod supervisor {
                                 "PLUGIN_NOT_APPROVED",
                                 "PLUGIN_UNSAFE_RUNNER",
                                 "PLUGIN_NO_SHEBANG",
-                                "PLUGIN_SANDBOX_UNAVAILABLE",
                                 "PLUGIN_SPAWN"
                             ]
                             .contains(&e.code.as_str()),
@@ -4785,13 +4756,13 @@ pub mod supervisor {
                 refused > 0,
                 "expected some fail-closed refusals under churn (executed_ok={executed_ok})"
             );
-            // On hosts without an isolation wrapper every spawn refuses with
-            // SANDBOX_UNAVAILABLE, so zero successes is the expected fail-closed
-            // outcome there, not a scheduling artifact.
-            let sandbox_refusals = refused > 0 && executed_ok == 0;
+            // A host where every spawn fails before approval also produces
+            // zero successes; that is the expected fail-closed outcome, not a
+            // scheduling artifact.
+            let all_refusals = refused > 0 && executed_ok == 0;
             assert!(
-                executed_ok > 0 || sandbox_refusals,
-                "expected some successful spawns or all sandbox refusals under churn"
+                executed_ok > 0 || all_refusals,
+                "expected some successful spawns or all refusals under churn"
             );
         }
 

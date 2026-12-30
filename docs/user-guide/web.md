@@ -58,6 +58,6 @@ vault_key_secret = "GSD_BROWSER_VAULT_KEY"
 
 `browser_act` is the one browser tool that acts without a verified target: it clicks the top semantic-intent candidate (`accept_cookies`, `primary_cta`, ...) with no minimum confidence threshold upstream. It carries the `browser.act` capability, which the default policies mark as approval - the run parks for your permission before it runs. The safer pattern, which the tool description steers the model toward, is snapshot → verify the ref → `browser_click_ref`. Leave `act_require_approval = true` unless you trust autonomous low-confidence clicks.
 
-### Sandboxing
+### Browser subprocess
 
-The browser subprocess intentionally runs outside Pantheon's namespace sandbox: a browser that can't reach the network or its own Unix socket can't browse. The capability gate (`browser` / `browser.act`) is the authorization boundary, and the binary is user-installed trusted software, like the browser itself.
+The browser subprocess runs as a normal local process, because a browser that can't reach the network or its own Unix socket can't browse. The capability gate (`browser` / `browser.act`) is the authorization boundary, and the binary is user-installed trusted software, like the browser itself.

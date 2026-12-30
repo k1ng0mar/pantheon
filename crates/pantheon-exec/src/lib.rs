@@ -8,16 +8,13 @@
 //! tools and register helpers) is in `pantheon-tools` - capability != tool,
 //! and that crate depends on this one (Tools -> Exec).
 
+pub mod execution;
 pub mod plugin_approval;
 pub mod plugins;
-pub mod sandbox;
 pub mod sandbox_group;
+pub mod sensitive;
 pub mod skills_group;
 pub mod tools_group;
-
-// re-exported at crate root: these were `pantheon_sandbox::...` paths before
-// the sandbox merged into exec.
-pub use sandbox::{Enforcement, ExecutionBoundary, SandboxLevel, SandboxProfile};
 
 // crate-root shims for modules moved into groups by the exec merge. external
 // paths (`pantheon_exec::confine::...` etc.) keep working; same as providers.

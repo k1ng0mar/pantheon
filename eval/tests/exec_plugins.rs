@@ -73,6 +73,70 @@ fn manifest_with_key_is_rejected_fail_closed() {
 }
 
 #[test]
+fn legacy_sandbox_manifest_is_rejected_by_parser_and_direct_serde() {
+    let legacy = concat!(
+        "name: legacy\n",
+        "sandbox:\n",
+        "  level: very_high\n",
+        "  network: true\n",
+        "  writable_paths: [plugin_work]\n",
+        "  allow_direct_fallback: true\n",
+    );
+    let err = parse_manifest(legacy).expect_err("legacy sandbox must be rejected");
+    assert_eq!(err.code, "PLUGIN_MANIFEST_SANDBOX_REMOVED");
+    assert!(err.cause.contains("execution.resource_class"));
+
+    // Bundled/external callers sometimes deserialize directly. The legacy key
+    // must not disappear silently through Serde on those paths either.
+    let direct = serde_yaml::from_str::<PluginManifest>(legacy)
+        .expect_err("direct deserialization must reject legacy sandbox");
+    assert!(direct
+        .to_string()
+        .contains("PLUGIN_MANIFEST_SANDBOX_REMOVED"));
+
+    // Presence, not the legacy value, is what is forbidden.
+    for text in [
+        "name: legacy\nsandbox: null\n",
+        "name: legacy\nsandbox: {}\n",
+    ] {
+        assert_eq!(
+            parse_manifest(text).unwrap_err().code,
+            "PLUGIN_MANIFEST_SANDBOX_REMOVED"
+        );
+        assert!(serde_yaml::from_str::<PluginManifest>(text).is_err());
+    }
+
+    let d = tempdir().unwrap();
+    let data = d.path().join("data");
+    let plugins = data.join("plugins").join("legacy");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(plugins.join("manifest.yaml"), legacy).unwrap();
+    let found = discover_plugins(&data, d.path());
+    assert!(found.iter().all(|p| p.manifest.name != "legacy"));
+}
+
+#[test]
+fn execution_resource_class_defaults_round_trips_and_validates() {
+    let default = parse_manifest("name: plain\nfuture_field: retained-as-unknown\n")
+        .expect("default execution and unknown fields parse");
+    assert_eq!(default.execution.resource_class, "standard");
+
+    let constrained = parse_manifest("name: tight\nexecution:\n  resource_class: constrained\n")
+        .expect("constrained execution parses");
+    assert_eq!(constrained.execution.resource_class, "constrained");
+    let yaml = serde_yaml::to_string(&constrained).unwrap();
+    assert!(yaml.contains("execution:"));
+    assert!(yaml.contains("resource_class: constrained"));
+    assert!(!yaml.contains("sandbox:"));
+    let round_trip: PluginManifest = serde_yaml::from_str(&yaml).unwrap();
+    assert_eq!(round_trip, constrained);
+
+    let err = parse_manifest("name: bad\nexecution:\n  resource_class: very_high\n")
+        .expect_err("legacy level names are not resource classes");
+    assert_eq!(err.code, "PLUGIN_MANIFEST_EXECUTION");
+}
+
+#[test]
 fn discover_ignores_dirs_without_manifest() {
     let d = tempdir().unwrap();
     let data = d.path().join("data");
@@ -275,7 +339,7 @@ fn write_plugin(dir: &Path, name: &str, runner: &str, caps: Vec<ToolCapability>)
         runner: runner.into(),
         enabled: false,
         native: false,
-        sandbox: PluginSandbox::default(),
+        execution: PluginExecution::default(),
         provider: None,
         source: None,
     };
@@ -315,7 +379,7 @@ fn plugin_with_runner(root: &Path, runner: &str) -> DiscoveredPlugin {
             runner: runner.into(),
             enabled: false,
             native: false,
-            sandbox: PluginSandbox::default(),
+            execution: PluginExecution::default(),
             provider: None,
             source: None,
         },

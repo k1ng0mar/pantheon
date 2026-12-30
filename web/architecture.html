@@ -186,7 +186,7 @@
                    +---------------+----------------+
               AGENT ENGINE                  EXECUTION ENGINE
          parents · specialists           tools · processes
-         swarms · delegation             sandboxes · files/git
+         swarms · delegation             execution · files/git
                                              browser/MCP
                    +---------------+----------------+
                            PERMISSION PLANE
@@ -205,7 +205,7 @@
 <h2 id="permissions" class="text-xl font-bold tracking-tight mt-10 mb-3">Permissions</h2>
 <p class="my-3 leading-relaxed">The security backbone: fine-grained capabilities (<code>filesystem.read</code>, <code>shell.execute</code>, <code>git.push</code>, <code>memory.write</code>, <code>agent.spawn</code>, ...) mapped through per-agent policies. Knowing something never means being allowed to do something: skills, memories, and tool descriptions inform; only the policy permits.</p>
 <h2 id="execution" class="text-xl font-bold tracking-tight mt-10 mb-3">Execution</h2>
-<p class="my-3 leading-relaxed">Tools run inside sandbox boundaries chosen by the policy (process isolation up to containers and strict namespace jails - there is no VM backend). A boundary that cannot start fails closed: the tool reports <code>SANDBOX_UNAVAILABLE</code> instead of running unconfined. File writes go through atomic apply with checkpoints and rollback.</p>
+<p class="my-3 leading-relaxed">Tools run through the configured Direct or SSH execution backend. Direct execution uses your user privileges; resource limits are not isolation. There is no per-command sandbox, and shell or plugin children inherit the local or remote user&#x27;s normal operating-system permissions. File writes go through atomic apply with checkpoints and rollback.</p>
 <h2 id="design-studio" class="text-xl font-bold tracking-tight mt-10 mb-3">Design Studio</h2>
 <p class="my-3 leading-relaxed">Artboards are HTML files in the checkout under <code>.pantheon/design/</code>, flat or in a</p>
 <p class="my-3 leading-relaxed">studio folder, so turn changes, diffs and worktree merges cover them like any</p>
@@ -231,7 +231,7 @@
 <h2 id="providers" class="text-xl font-bold tracking-tight mt-10 mb-3">Providers</h2>
 <p class="my-3 leading-relaxed">Transport adapters only: OpenAI-compatible and Anthropic behind one <code>ModelTurn</code> interface, no SDKs above the provider crate. Default model, failure-only backup chain, per-job helper models. No routing; agents never pick models.</p>
 <h2 id="surfaces" class="text-xl font-bold tracking-tight mt-10 mb-3">Surfaces</h2>
-<p class="my-3 leading-relaxed">Terminal app, terminal commands, web (<code>serve</code>), and chat gateways (Discord, Telegram) all drive the same assistant off the same record. Extensions add hooks and tools through a manifest + stdio contract, fail-open by default (gates fail closed); foreign plugin formats load through a compat adapter in <code>pantheon-migration</code> that only maps real matches. Tool plugins run behind the capability gate inside the sandbox runner (High by default, VeryHigh when the manifest asks), with a scrubbed environment, a private work directory as the only writable path, and no network unless the manifest enables it; there is no direct-spawn fallback unless the manifest itself opts in. Hook plugins run behind the capability policy at the VeryHigh sandbox level whenever a policy is configured, and spawn directly only when no policy is configured. Either way secrets are scrubbed from the child environment, and enabling a third-party plugin requires explicit recorded approval.</p>
+<p class="my-3 leading-relaxed">Terminal app, terminal commands, web (<code>serve</code>), and chat gateways (Discord, Telegram) all drive the same assistant off the same record. Extensions add hooks and tools through a manifest + stdio contract, fail-open by default (gates fail closed); foreign plugin formats load through a compat adapter in <code>pantheon-migration</code> that only maps real matches. Tool plugins run locally with the resource class from the manifest (<code>standard</code> by default, <code>constrained</code> opt in), and Hook plugins always use the constrained profile. Neither adds a namespace, filesystem, or network boundary; children inherit your operating-system permissions. Secrets are scrubbed from the child environment, and enabling a third-party plugin requires explicit recorded approval.</p>
 <h2 id="migration" class="text-xl font-bold tracking-tight mt-10 mb-3">Migration</h2>
 <p class="my-3 leading-relaxed"><code>pantheon migrate hermes|openclaw|omp|claude</code>: detect → plan → approve → backup → apply → validate. The apply is transactional (stage → validate → commit): everything found is imported or archived with a reason, nothing silently dropped, credentials never written outside <code>&lt;data_dir&gt;/.env</code>.</p>
 <h2 id="locked-decisions" class="text-xl font-bold tracking-tight mt-10 mb-3">Locked decisions</h2>
@@ -249,7 +249,7 @@
 <tr><td><code>pantheon-storage</code></td><td>The record, claims, leases, session search</td></tr>
 <tr><td><code>pantheon-runtime</code></td><td>Supervisor, recovery, sessions, Runtime API (<code>serve</code>/<code>rpc</code>), swarm coordination</td></tr>
 <tr><td><code>pantheon-agent</code></td><td>Agent loop, permission gate, budgets, capability policy/role maps</td></tr>
-<tr><td><code>pantheon-exec</code></td><td>Process/file execution engine, skills, plugins, supervision, sandbox levels + enforcement</td></tr>
+<tr><td><code>pantheon-exec</code></td><td>Process/file execution engine, skills, plugins, supervision, execution profiles + enforcement</td></tr>
 <tr><td><code>pantheon-tools</code></td><td>Callable tools + registry (builtins, memory/vault/session-search/skill tools)</td></tr>
 <tr><td><code>pantheon-web</code></td><td>Browser automation + web search</td></tr>
 <tr><td><code>pantheon-design</code></td><td>Design Studio: artboards, design systems, the model-free gate and its repairs, versions, export. The renderer and the critic are host-implemented seams</td></tr>

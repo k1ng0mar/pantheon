@@ -575,9 +575,9 @@ pub mod doctor {
                             "info",
                             "USES_NET_OR_EXEC",
                             format!(
-                            "__init__.py mentions '{pat}': hook plugins run behind the capability \
-                             gate and the VeryHigh sandbox; tool plugins run with your \
-                             full privileges and no namespace sandbox. Approve only what you trust"
+                            "__init__.py mentions '{pat}': hook and tool plugins run with your \
+                             full user privileges. Capability gates and resource limits are not \
+                             filesystem or network isolation. Approve only what you trust"
                         ),
                         ));
                     }
@@ -1969,8 +1969,8 @@ pub mod manager {
 
         fn scratch(tag: &str) -> PathBuf {
             let n = SEQ.fetch_add(1, Ordering::SeqCst);
-            // Sandboxed plugins get a private /tmp; fixtures (and the
-            // marker files they probe) must live somewhere visible.
+            // Unique fixture directories keep concurrent tests separate;
+            // marker files must remain visible to the local child.
             let root = std::env::var_os("CARGO_TARGET_TMPDIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
@@ -2118,12 +2118,6 @@ pub mod manager {
 
         #[test]
         fn context_error_bumps_streak_and_does_not_consume_once_per_session() {
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             let root = scratch("streak");
             let ext = root.join("ext");
             let dir = ext.join("flaky");
@@ -2162,12 +2156,6 @@ pub mod manager {
 
         #[test]
         fn transform_error_envelope_bumps_streak() {
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             let root = scratch("transform");
             let ext = root.join("ext");
             let dir = ext.join("boom");
@@ -2197,12 +2185,6 @@ pub mod manager {
 
         #[test]
         fn hook_fire_receives_project_root_in_extra() {
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             let root = scratch("projroot");
             let ext = root.join("ext");
             let dir = ext.join("echo");
@@ -2363,10 +2345,7 @@ pub mod python_runner {
     use crate::manifest::PluginManifest;
     use pantheon_api::capability::{Capability, Policy};
     use pantheon_api::error::{Layer, PantheonError};
-    use pantheon_exec::sandbox::{
-        build_sandboxed_checked, enforce, mask_sensitive_paths, profile_for, Enforcement,
-        SandboxLevel,
-    };
+    use pantheon_exec::execution::{build_local_command, enforce, Enforcement, ExecutionProfile};
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -2478,12 +2457,12 @@ pub mod python_runner {
         /// self-improving-agent resolve their learnings dir from it). The
         /// child env is otherwise still scrubbed to PATH only.
         pub data_dir: Option<PathBuf>,
-        /// Capability policy gating plugin spawns. `Some` = every spawn goes
-        /// through [`enforce`] first: `Deny` refuses the spawn, `Approval`
-        /// holds it at the boundary, `Allow` runs it inside the enforcement's
-        /// sandbox profile. `None` = no policy configured: no capability
-        /// gate, but the spawn still runs masked inside the VeryHigh
-        /// boundary - isolation is not part of the gate exception.
+        /// Capability policy gating plugin spawns. `Some` = every non-bundled
+        /// spawn goes through [`enforce`] first: `Deny` refuses the spawn,
+        /// `Approval` requires operator approval, and `Allow` runs it.
+        /// `None` skips only that capability gate. Every hook uses the same
+        /// constrained resource profile; resource limits are not isolation,
+        /// and Direct hooks run with the user's operating-system privileges.
         pub policy: Option<Policy>,
     }
 
@@ -2797,15 +2776,13 @@ print(json.dumps(result))
         }
         let payload = serde_json::to_string(input)
             .map_err(|e| xerr("EXT_INPUT_ENCODE", e.to_string(), false))?;
-        // Sandbox enforcement: the capability policy owns *whether* the
-        // plugin process may run at all. `None` = no policy configured:
-        // the spawn proceeds un-gated but still isolated (below).
-        let mut profile = match cfg.policy.as_ref() {
-            // Bundled, already-enabled plugins were authorized when the
-            // operator shipped/enabled them; re-gating every spawn with the
-            // agent's plugin.enable approval would silence a default-on hook.
-            Some(policy) if !plugin.bundled => match enforce(policy, &Capability::PluginEnable) {
-                Enforcement::Run(profile) => Some(profile),
+        // Capability enforcement decides only *whether* a non-bundled plugin
+        // may run. It carries no resource profile. Bundled plugins were
+        // authorized by the operator's enablement decision; no policy skips
+        // only this gate, never a claim of isolation (there is none).
+        if let Some(policy) = cfg.policy.as_ref().filter(|_| !plugin.bundled) {
+            match enforce(policy, &Capability::PluginEnable) {
+                Enforcement::Run => {}
                 Enforcement::Deny { reason, .. } => {
                     return Err(xerr(
                         "EXT_DENIED",
@@ -2820,47 +2797,16 @@ print(json.dumps(result))
                         false,
                     ))
                 }
-            },
-            // Bundled and already enabled: no approval gate, but the
-            // spawn still runs inside the same VeryHigh boundary as a
-            // third-party hook. Shipped bytes are verified, yet a shipped
-            // hook bug must not mean unsandboxed host access with the
-            // data dir handed over.
-            Some(_) if plugin.bundled => Some(profile_for(SandboxLevel::VeryHigh)),
-            // No policy configured (standalone/gateway/operator-direct
-            // use): no spawn gate, but the same masked VeryHigh boundary
-            // as a gated spawn. The exception is the capability check,
-            // never the isolation.
-            _ => Some(profile_for(SandboxLevel::VeryHigh)),
-        };
-        // Plugin and hook spawns never honor the ambient env fallback:
-        // PANTHEON_SANDBOX_FALLBACK=allow is a deployment-level opt-in for
-        // the operator's own commands, not a way to downgrade plugin
-        // isolation from the environment. A plugin that needs the direct
-        // fallback says so in its own manifest (allow_direct_fallback),
-        // which is config, not ambient state. Tool plugins already force
-        // this off at spawn; hooks get the same treatment here.
-        if let Some(p) = profile.as_mut() {
-            p.allow_env_fallback = false;
-            // Mask credential locations inside the boundary, like shell
-            // and skill spawns. The plugin dir itself is the cwd, which
-            // the runner binds back read-only; the rest of the data dir
-            // and home credential stores stay hidden.
+            }
+        }
+        if plugin.bundled {
+            // Functional behavior, not a writable security bind: shipped
+            // hooks such as self-improving-agent store learnings here.
             let data_dir = cfg
                 .data_dir
                 .clone()
                 .unwrap_or_else(pantheon_api::data_dir::resolve);
-            mask_sensitive_paths(p, &data_dir);
-            if plugin.bundled {
-                // The one data-dir write shipped hooks make: learnings
-                // under `<data_dir>/.learnings`. Bind exactly that dir
-                // writable so masking the data dir does not break it.
-                let learnings = data_dir.join(".learnings");
-                if std::fs::create_dir_all(&learnings).is_ok() {
-                    p.writable_paths
-                        .push(learnings.to_string_lossy().into_owned());
-                }
-            }
+            let _ = std::fs::create_dir_all(data_dir.join(".learnings"));
         }
         let arg_dir = {
             // Re-verify immediately before spawn: canonicalize, prove
@@ -2882,20 +2828,17 @@ print(json.dumps(result))
             expected_sha.as_str(),
         ];
         // The plugin runs in its own directory; canonicalize always yields an
-        // absolute path, so it is a valid cwd for build_sandboxed.
+        // absolute path. Local hook processes never consult SSH terminal
+        // configuration. Constrained resource limits are not isolation.
         let cwd = arg_dir.clone();
-        // `build_sandboxed_checked` applies the same fail-closed gate as
-        // `run_sandboxed`: a boundary that needs a wrapper which cannot
-        // initialize refuses the spawn (`EXT_SANDBOX`) unless the direct
-        // fallback is opted in - the policy gate above decides *whether*,
-        // this guarantees *how isolated*. The checked build confines the
-        // child via pre_exec setsid(), so it is a process-group leader
-        // and run_drained may killpg the group on a stuck drain.
-        let profile = profile.expect("every hook spawn has a sandbox profile");
-        let (mut cmd, _sandboxed) = build_sandboxed_checked(&profile, &cfg.python, &args, &cwd)
-            .map_err(|e| xerr("EXT_SANDBOX", e.cause, false))?;
+        let profile = ExecutionProfile::constrained();
+        let mut cmd = build_local_command(&profile, &cfg.python, &args, &cwd);
+        // build_local_command still calls setsid() on Unix, so run_drained may
+        // safely kill the owned process group on a stuck drain.
         let group_leader = true;
-        // Third-party plugin code: no ambient host env crosses the boundary.
+        // Third-party plugin code: no ambient host env is inherited.
+        // minimal_child_env runs after the builder and restores PATH after
+        // its clear; the optional PANTHEON_DATA_DIR exception follows below.
         crate::minimal_child_env(&mut cmd);
         // One allowlisted exception: the data dir, so plugins can resolve
         // operator-owned state (learnings, plans) instead of falling back to
@@ -2941,8 +2884,8 @@ print(json.dumps(result))
     /// still trips the timeout and is killed.
     ///
     /// `group_leader` must be true exactly when the child was spawned as a
-    /// process-group leader - every `build_sandboxed` command is, via
-    /// `setsid()` in `pre_exec`; a direct spawn is not. Only then may we
+    /// process-group leader - every `build_local_command` child is, via
+    /// `setsid()` in `pre_exec`; a raw `Command` spawn is not. Only then may we
     /// `killpg` the group when a pipe-holding grandchild outlives the child:
     /// signalling a pid that is not a group leader could hit unrelated
     /// processes.
@@ -2987,7 +2930,7 @@ print(json.dumps(result))
         /// [`POST_EXIT_DRAIN_GRACE`] for EOF, then stop waiting and return
         /// the bytes captured so far. On expiry, when `group_leader` is set,
         /// SIGKILL the child's process group first (with the same
-        /// never-signal-init-or-ourselves guard the sandbox runner uses), so
+        /// never-signal-init-or-ourselves guard local execution uses), so
         /// a pipe-holding grandchild dies and the drainer can still observe
         /// EOF - then a short tail wait for its last bytes. Never hangs; in
         /// the worst case a blocked reader thread is left behind instead of
@@ -3081,9 +3024,8 @@ print(json.dumps(result))
         /// `pre_llm_call` handler floods stderr with 200KB (well past the
         /// 64KiB pipe buffer) and then answers cleanly.
         fn chatty_plugin_dir() -> PathBuf {
-            // StrictNamespaces bwrap mounts a private /tmp, so a fixture
-            // under temp_dir() vanishes before the child chdir. Cargo's
-            // target tmpdir lives inside the checkout and stays visible.
+            // Cargo's target tmpdir gives each fixture a stable, unique path
+            // that remains visible to the local child.
             let root = std::env::var_os("CARGO_TARGET_TMPDIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
@@ -3157,7 +3099,7 @@ print(json.dumps(result))
 
         /// Item 3: a grandchild that inherits the pipe must not hang the
         /// drain. The child calls `os.setsid()` (so it is its own process
-        /// group, like every `build_sandboxed` child), spawns `sleep 60`
+        /// group, like every `build_local_command` child), spawns `sleep 60`
         /// with the pipe as its stdout - the grandchild holds the write end
         /// open - then prints its answer and exits at once. The pipe never
         /// hits EOF while the grandchild lives, and CPython fds are
@@ -3197,12 +3139,6 @@ print(json.dumps(result))
         /// pipe buffer still completes with its answer instead of timing out.
         #[test]
         fn hook_full_completes_despite_chatty_stderr() {
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             let dir = chatty_plugin_dir();
             let plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
             let cfg = RunnerConfig {
@@ -3230,23 +3166,11 @@ print(json.dumps(result))
             std::fs::remove_dir_all(&dir).ok();
         }
 
-        /// Item 2: a policy that allows `plugin.enable` lets the spawn
-        /// proceed through the sandbox profile - the gate was consulted and
-        /// passed.
-        ///
-        /// `PluginEnable` maps to `VeryHigh`, so this needs a working bwrap
-        /// user namespace. Hosts that refuse the uid map fail closed by
-        /// design, which is not what this test is about: it is about the
-        /// policy gate letting the spawn through. Skip when the host cannot
-        /// provide the boundary, and say so.
+        /// Item 2: a policy that allows `plugin.enable` lets the local spawn
+        /// proceed with constrained resources - the gate was consulted and
+        /// passed. No host namespace or wrapper is a prerequisite.
         #[test]
         fn hook_full_proceeds_when_policy_allows_plugin_enable() {
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             let dir = chatty_plugin_dir();
             let plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
             let policy = Policy::default().allow(Capability::PluginEnable);
@@ -3260,35 +3184,32 @@ print(json.dumps(result))
             std::fs::remove_dir_all(&dir).ok();
         }
 
-        /// Env half of the same gate: PANTHEON_SANDBOX_FALLBACK=allow must
-        /// not downgrade a plugin spawn to a direct run. With the boundary
-        /// unavailable the spawn fails closed (EXT_SANDBOX) instead of
-        /// proceeding degraded. Skipped where the boundary works: there
-        /// the env var is never consulted because the sandbox initializes.
+        /// Local hook execution must not inherit the terminal transport.
+        /// Invalid SSH settings would fail a terminal-builder call immediately;
+        /// the local builder ignores them and the hook still answers.
         #[test]
-        fn hook_full_ignores_env_fallback_when_boundary_unavailable() {
-            if pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host builds the StrictNamespaces boundary, so the env fallback is never consulted");
-                return;
-            }
+        fn hook_full_ignores_ssh_terminal_configuration() {
             let dir = chatty_plugin_dir();
             let plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
-            let policy = Policy::default().allow(Capability::PluginEnable);
             let cfg = RunnerConfig {
                 timeout: Duration::from_secs(30),
-                ..RunnerConfig::default().with_policy(policy)
+                ..RunnerConfig::default()
             };
-            let saved = std::env::var_os("PANTHEON_SANDBOX_FALLBACK");
-            std::env::set_var("PANTHEON_SANDBOX_FALLBACK", "allow");
+            let saved_backend = std::env::var_os("PANTHEON_TERMINAL_BACKEND");
+            let saved_host = std::env::var_os("PANTHEON_SSH_HOST");
+            std::env::set_var("PANTHEON_TERMINAL_BACKEND", "ssh");
+            std::env::set_var("PANTHEON_SSH_HOST", "not a valid ssh host");
             let out = fire_hook_full(&plugin, Hook::PreLlmCall, &hook_input(), &cfg);
-            match saved {
-                Some(v) => std::env::set_var("PANTHEON_SANDBOX_FALLBACK", v),
-                None => std::env::remove_var("PANTHEON_SANDBOX_FALLBACK"),
+            match saved_backend {
+                Some(v) => std::env::set_var("PANTHEON_TERMINAL_BACKEND", v),
+                None => std::env::remove_var("PANTHEON_TERMINAL_BACKEND"),
             }
-            let err = out.expect_err("env fallback must not downgrade a plugin spawn");
-            assert_eq!(err.code, "EXT_SANDBOX", "unexpected error: {err:?}");
+            match saved_host {
+                Some(v) => std::env::set_var("PANTHEON_SSH_HOST", v),
+                None => std::env::remove_var("PANTHEON_SSH_HOST"),
+            }
+            let out = out.expect("local hook must ignore SSH terminal configuration");
+            assert_eq!(out.context.as_deref(), Some("plugin-says-hi"));
             std::fs::remove_dir_all(&dir).ok();
         }
 
@@ -3341,12 +3262,6 @@ print(json.dumps(result))
 
         #[test]
         fn bundled_hook_fires_when_config_has_no_entry_for_it() {
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             let (root, dir) = toggle_fixture_dir();
             let mut plugin = PythonPlugin::load(&dir).expect("fixture plugin loads");
             plugin.bundled = true;
@@ -3359,6 +3274,10 @@ print(json.dumps(result))
             let out = fire_hook_full(&plugin, Hook::PreLlmCall, &hook_input(), &cfg)
                 .expect("no config entry means the manifest default applies");
             assert_eq!(out.context.as_deref(), Some("toggle-hi"));
+            assert!(
+                dd.join(".learnings").is_dir(),
+                "bundled hooks keep their functional learnings directory"
+            );
             std::fs::remove_dir_all(&root).ok();
         }
     }

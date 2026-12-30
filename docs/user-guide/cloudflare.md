@@ -26,8 +26,8 @@ and scrubs everything else from the child environment.
 (`pantheon skills import <source>`); nothing is cloned automatically.
 
 `pantheon doctor` does **not** carry a Cloudflare section. The closest
-signal it reports is `security.exec_sandbox`, which tells you whether the
-sandboxed shell the `cf` CLI runs under is available; a missing
+signal it reports is `security.exec_sandbox`, which names the configured
+Direct or SSH terminal backend; a missing
 `CLOUDFLARE_API_TOKEN` is reported by `cf` itself, not by the doctor.
 
 ## Authentication and the token path
@@ -42,7 +42,7 @@ The token reaches a `cf` child process through one sanctioned path:
    provided as a vault secret under that name). There is no
    `[cloudflare].enabled` switch — the credential is present or it is not.
 2. The shell tool's env hook injects it only for `cf` commands, past the
-   sandbox's env scrub, into the child's environment.
+   environment scrub, into the child's environment.
 
 The token never appears in the ledger, logs, or tool output. Passing it
 inline as an `env` prefix on the command defeats the redaction layer and
@@ -104,7 +104,7 @@ declare no capabilities, so an import adds knowledge, not permissions.
 ## Current status
 
 Implemented and tested: classification (12 tests incl. a live-verified
-surface table), capability gating, token injection through the sandbox,
+surface table), capability gating, token injection through the shell env hook,
 the cf-ops plugin (live-smoked against a real account), the
 cloudflare-docs bundled MCP row, header auth on remote MCP entries,
 config section with round-trip test, doctor section, skills import.

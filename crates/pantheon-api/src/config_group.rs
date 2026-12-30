@@ -1090,17 +1090,16 @@ pub mod dotenv {
         // reversed + set-if-absent = last occurrence wins, exports still win.
         for (key, value) in parse_dotenv(&text).into_iter().rev() {
             if is_dotenv_refused_env_key(&key) {
-                // Refused outright, not logged-and-honored: these pick the
-                // sandbox backend/profile, the docker image, the ssh host,
-                // the wrapper lookup path, or the data dir itself. A
-                // planted line here would silently turn isolation off or
-                // point it at attacker code on every future launch. The
-                // operator sets them in the shell or in `[sandbox]` config.
+                // Refused outright, not logged-and-honored: these select the
+                // terminal transport, SSH destination, executable lookup path,
+                // or data dir itself. Legacy sandbox keys remain refused so a
+                // planted line cannot silently choose a removed isolation mode.
+                // The operator sets current keys in the shell or `[terminal]`.
                 eprintln!(
                     "pantheon: {}/.env sets {key}, which is refused from this file \
-                     (it selects the sandbox boundary or the data dir). Export it \
-                     in the shell that starts pantheon, or use the [sandbox] \
-                     config section.",
+                     (it selects the terminal transport or the data dir). Export it \
+                     in the shell that starts pantheon, or use the [terminal] \
+                     config section; legacy sandbox keys are migration errors.",
                     data_dir.display()
                 );
                 continue;
@@ -1147,17 +1146,17 @@ pub mod dotenv {
 
     /// keys refused from `<data_dir>/.env` outright. Unlike the
     /// logged-and-honored list above, these have a sanctioned operator
-    /// surface that is not this file (the shell environment, `[sandbox]`
-    /// config), and each one moves a boundary: backend `direct` turns
-    /// isolation off, profile `network` opens egress, the docker image and
-    /// ssh host choose where commands run, `PANTHEON_SANDBOX_PATH`/`PATH`
-    /// choose which `bwrap`/`docker`/`ssh` binary is the wrapper, and
-    /// `PANTHEON_DATA_DIR`/`HOME`/`XDG_DATA_HOME` choose where approvals
-    /// and secrets live. `PANTHEON_PYTHON`, `PANTHEON_BROWSER_BINARY` and
-    /// `SHELL` choose which binary runs plugin/browser/shell code, and
-    /// `PANTHEON_EXT_DIR`/`PANTHEON_SKILLS_DIR` choose where loadable
-    /// plugin and skill code is read from. No setup flow writes any of
-    /// these to this file; the shell environment is their surface.
+    /// surface that is not this file (the shell environment or `[terminal]`
+    /// config). `PANTHEON_TERMINAL_BACKEND` and `PANTHEON_SSH_HOST`/`PORT`
+    /// choose where commands run; legacy sandbox keys are retained here so
+    /// they are refused rather than silently honored. `PATH` chooses binary
+    /// lookup, and `PANTHEON_DATA_DIR`/`HOME`/`XDG_DATA_HOME` choose where
+    /// approvals and secrets live. `PANTHEON_PYTHON`,
+    /// `PANTHEON_BROWSER_BINARY` and `SHELL` choose which binary runs
+    /// plugin/browser/shell code, and `PANTHEON_EXT_DIR`/`PANTHEON_SKILLS_DIR`
+    /// choose where loadable plugin and skill code is read from. No setup
+    /// flow writes any of these to this file; the shell environment is their
+    /// surface.
     const DOTENV_REFUSED_ENV_KEYS: &[&str] = &[
         "PANTHEON_SANDBOX_FALLBACK",
         "PANTHEON_CATALOG",
@@ -1165,6 +1164,7 @@ pub mod dotenv {
         "LD_LIBRARY_PATH",
         "DYLD_INSERT_LIBRARIES",
         "DYLD_LIBRARY_PATH",
+        "PANTHEON_TERMINAL_BACKEND",
         "PANTHEON_SANDBOX_BACKEND",
         "PANTHEON_SANDBOX_PROFILE",
         "PANTHEON_SANDBOX_DOCKER_IMAGE",
@@ -1525,6 +1525,25 @@ pub mod dotenv {
             match saved_shell {
                 Some(v) => std::env::set_var("SHELL", v),
                 None => std::env::remove_var("SHELL"),
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn terminal_backend_is_refused_from_dotenv() {
+            assert!(is_dotenv_refused_env_key("PANTHEON_TERMINAL_BACKEND"));
+            let dir = scratch_dir("terminal-backend");
+            std::fs::write(dir.join(".env"), "PANTHEON_TERMINAL_BACKEND=direct\n").unwrap();
+            let saved = std::env::var_os("PANTHEON_TERMINAL_BACKEND");
+            std::env::remove_var("PANTHEON_TERMINAL_BACKEND");
+            load_dotenv(&dir);
+            assert!(
+                std::env::var_os("PANTHEON_TERMINAL_BACKEND").is_none(),
+                "a planted .env must not choose the terminal transport"
+            );
+            match saved {
+                Some(value) => std::env::set_var("PANTHEON_TERMINAL_BACKEND", value),
+                None => std::env::remove_var("PANTHEON_TERMINAL_BACKEND"),
             }
             let _ = std::fs::remove_dir_all(dir);
         }

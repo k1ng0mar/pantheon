@@ -41,10 +41,8 @@ RUN cargo build --release --locked -p pantheon-tui --bin pantheon \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    # bubblewrap is the sandbox the shell tool runs commands under; without it
-    # every shell call is refused (fail-closed) unless the operator opts into
-    # the unsandboxed fallback.
-    && apt-get install -y --no-install-recommends ca-certificates curl tini bubblewrap git nodejs python3 libssl3 \
+    # openssh-client supports the SSH terminal backend; Direct runs locally.
+    && apt-get install -y --no-install-recommends ca-certificates curl tini openssh-client git nodejs python3 libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin pantheon \
     && mkdir -p /data \

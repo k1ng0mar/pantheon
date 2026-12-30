@@ -27,7 +27,7 @@ Consistency rulings where screens disagreed:
 | Chat: tool cards, approval inline, stop, steer/queue/stop-and-send | Exists: run detail timeline, queue routes, cancel, approvals. |
 | Message actions: copy, branch, save to memory, retry other model | Exists: fork, memory add, model switch, retry. |
 | Slash commands in composer | Exists: TUI command set; clients send the same text as a message. |
-| Agents list, agent detail, persona, memory scope, approvals, sandbox, tools | Exists: profiles routes, config, approvals, tool groups. |
+| Agents list, agent detail, persona, memory scope, approvals, terminal, tools | Exists: profiles routes, config, approvals, tool groups. |
 | Expert teams, lanes, shared notes, steer/stop team | Exists: teams and swarm routes with transcripts. |
 | Activity feed, catch up, needs you, finished, upcoming | Built: `GET /api/activity`. |
 | Failure detail with fix, timeline, cost | Exists: run detail, stats, ideas with accept/dismiss. |

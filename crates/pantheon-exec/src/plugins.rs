@@ -18,10 +18,10 @@
 //!
 //! Security model:
 //! - Manifests are parsed before any code runs.
-//! - Required env vars are declared upfront; the runtime never injects
-//!   secrets into the plugin process - the plugin reads them from its own
-//!   environment at startup.
-//! - Plugins never get access to the Pantheon config or API keys.
+//! - Required env vars are declared upfront; only declared variables that the
+//!   operator also allowlists cross the scrubbed child environment.
+//! - Direct plugins run with the user's operating-system privileges. Resource
+//!   limits and environment scrubbing are not filesystem or network isolation.
 //! - Each tool carries its capability requirement; the loop denies calls that
 //!   exceed the session's policy.
 use pantheon_api::capability::{Capability, Decision, Policy};
@@ -76,46 +76,32 @@ pub enum PluginLocation {
     Project,
 }
 
-/// Sandbox declaration for a tool plugin. Bound into approval by the
-/// directory hash, so changing it requires re-approval.
+/// Resource limits for a tool plugin. This is not an isolation declaration:
+/// Direct plugins run with the user's privileges, and network access is
+/// authorized through tool capabilities rather than a process profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginSandbox {
-    /// Required sandbox level: `high` or `very_high`. Default `high`.
-    #[serde(default = "default_sandbox_level")]
-    pub level: String,
-    /// Whether the plugin may use the network. Default false.
-    #[serde(default)]
-    pub network: bool,
-    /// Writable paths. Only `plugin_work` is accepted in Phase 1.
-    #[serde(default = "default_writable_paths")]
-    pub writable_paths: Vec<String>,
-    /// Per plugin opt in to direct spawn when the wrapper is unavailable.
-    /// Default false. Never enabled globally by default.
-    #[serde(default)]
-    pub allow_direct_fallback: bool,
+pub struct PluginExecution {
+    /// `standard` preserves the old high limits; `constrained` preserves the
+    /// old very_high limits. Defaults to `standard`.
+    #[serde(default = "default_resource_class")]
+    pub resource_class: String,
 }
 
-impl Default for PluginSandbox {
+impl Default for PluginExecution {
     fn default() -> Self {
         Self {
-            level: default_sandbox_level(),
-            network: false,
-            writable_paths: default_writable_paths(),
-            allow_direct_fallback: false,
+            resource_class: default_resource_class(),
         }
     }
 }
 
-fn default_sandbox_level() -> String {
-    "high".to_string()
-}
-
-fn default_writable_paths() -> Vec<String> {
-    vec!["plugin_work".to_string()]
+fn default_resource_class() -> String {
+    "standard".to_string()
 }
 
 /// A plugin manifest. Describes the plugin, its tools, and what it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PluginManifestWire")]
 pub struct PluginManifest {
     /// Plugin name (also the directory / registry key). Required.
     pub name: String,
@@ -140,8 +126,9 @@ pub struct PluginManifest {
     /// What the plugin needs to run.
     #[serde(default)]
     pub capabilities: Vec<ToolCapability>,
-    /// Environment variables the plugin reads at startup.
-    /// The runtime does NOT populate these - the user must set them.
+    /// Environment variables the plugin reads at startup. The runtime passes
+    /// a host value only when the manifest declares it and the operator also
+    /// allowlists it; all other ambient variables remain scrubbed.
     #[serde(default)]
     pub env_vars: Vec<EnvVarDecl>,
     /// Executable to run (relative to the plugin dir, or a shell command).
@@ -157,14 +144,82 @@ pub struct PluginManifest {
     /// the tool list. False for every plugin with a runner.
     #[serde(default)]
     pub native: bool,
-    /// Sandbox declaration. Defaults to high, network denied, work dir only.
+    /// Resource-limit declaration. Defaults to the standard class. These
+    /// limits do not isolate the plugin from the user's files or network.
     #[serde(default)]
-    pub sandbox: PluginSandbox,
+    pub execution: PluginExecution,
     /// Optional provider registration. When present, this plugin registers
     /// a model provider without recompiling Pantheon. OpenAI compatible
     /// endpoints only in Phase 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderRegistration>,
+}
+
+/// Deserialization mirror for [`PluginManifest`]. The explicit legacy field
+/// rejects `sandbox:` even when callers invoke Serde directly instead of
+/// [`parse_manifest`]. Other unknown fields retain their historical behavior.
+#[derive(Deserialize)]
+struct PluginManifestWire {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    sha: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    maintainer: String,
+    #[serde(default)]
+    capabilities: Vec<ToolCapability>,
+    #[serde(default)]
+    env_vars: Vec<EnvVarDecl>,
+    #[serde(default = "default_runner")]
+    runner: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    native: bool,
+    #[serde(default)]
+    execution: PluginExecution,
+    #[serde(default)]
+    provider: Option<ProviderRegistration>,
+    #[serde(
+        default,
+        rename = "sandbox",
+        deserialize_with = "reject_legacy_sandbox"
+    )]
+    _legacy_sandbox: (),
+}
+
+impl From<PluginManifestWire> for PluginManifest {
+    fn from(wire: PluginManifestWire) -> Self {
+        Self {
+            name: wire.name,
+            description: wire.description,
+            version: wire.version,
+            sha: wire.sha,
+            source: wire.source,
+            maintainer: wire.maintainer,
+            capabilities: wire.capabilities,
+            env_vars: wire.env_vars,
+            runner: wire.runner,
+            enabled: wire.enabled,
+            native: wire.native,
+            execution: wire.execution,
+            provider: wire.provider,
+        }
+    }
+}
+
+fn reject_legacy_sandbox<'de, D>(_deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::custom(
+        "PLUGIN_MANIFEST_SANDBOX_REMOVED: top-level `sandbox` was removed; use `execution.resource_class: standard` or `constrained` (resource limits are not isolation)",
+    ))
 }
 
 /// Provider registration declared in a plugin manifest.
@@ -197,9 +252,9 @@ fn default_runner() -> String {
     "run.sh".into()
 }
 
-/// Parse a tool-plugin `manifest.yaml`, rejecting a top-level `key`
-/// field fail-closed. Serde would otherwise silently ignore the
-/// unknown field, leaving a credential sitting in a manifest that can
+/// Parse a tool-plugin `manifest.yaml`, rejecting top-level `key` and legacy
+/// `sandbox` fields fail-closed. Serde would otherwise silently ignore the
+/// unknown `key` field, leaving a credential sitting in a manifest that can
 /// be shared - while nothing ever reads it, so the operator would
 /// believe the plugin is authenticated when it is not, and the secret
 /// would leak with the manifest. A plugin that needs a credential
@@ -214,27 +269,25 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, PantheonError> {
                 "manifest sets a `key`: API keys must never live in plugin manifests, which can be shared; declare the credential in `env_vars` and provide it through the secrets broker instead".to_string(),
             ));
         }
+        if map.contains_key(serde_yaml::Value::String("sandbox".to_string())) {
+            return Err(merr(
+                "PLUGIN_MANIFEST_SANDBOX_REMOVED",
+                "top-level `sandbox` was removed; use `execution.resource_class: standard` or `constrained`. Resource limits are not isolation; Direct plugins run with user privileges and network access belongs in capabilities".to_string(),
+            ));
+        }
     }
     let manifest: PluginManifest =
         serde_yaml::from_str(text).map_err(|e| merr("PLUGIN_MANIFEST_PARSE", e.to_string()))?;
-    if manifest.sandbox.level != "high" && manifest.sandbox.level != "very_high" {
+    if manifest.execution.resource_class != "standard"
+        && manifest.execution.resource_class != "constrained"
+    {
         return Err(merr(
-            "PLUGIN_MANIFEST_SANDBOX",
+            "PLUGIN_MANIFEST_EXECUTION",
             format!(
-                "sandbox level '{}' is not supported; use high or very_high",
-                manifest.sandbox.level
+                "execution resource_class '{}' is not supported; use standard or constrained",
+                manifest.execution.resource_class
             ),
         ));
-    }
-    for path in &manifest.sandbox.writable_paths {
-        if path != "plugin_work" {
-            return Err(merr(
-                "PLUGIN_MANIFEST_SANDBOX",
-                format!(
-                    "writable path '{path}' is not allowed; only plugin_work is accepted in Phase 1"
-                ),
-            ));
-        }
     }
     check_forbidden_capabilities(&manifest)?;
     Ok(manifest)
@@ -554,7 +607,7 @@ fn load_package_json(path: &Path, loc: PluginLocation) -> Option<DiscoveredPlugi
             runner,
             enabled: extra.enabled,
             native: false,
-            sandbox: PluginSandbox::default(),
+            execution: PluginExecution::default(),
             provider: None,
             source: None,
         },
@@ -977,7 +1030,7 @@ pub fn install_github(spec: &str, data_dir: &Path) -> Result<(), PantheonError> 
             runner: "run.sh".into(),
             enabled: false,
             native: false,
-            sandbox: PluginSandbox::default(),
+            execution: PluginExecution::default(),
             provider: None,
             source: Some(source),
         }),
@@ -1492,7 +1545,7 @@ fn write_catalog_manifest(entry: &CatalogEntry, dest: &Path) -> Result<(), Panth
         runner: "run.sh".into(),
         enabled: false,
         native: false,
-        sandbox: PluginSandbox::default(),
+        execution: PluginExecution::default(),
         provider: None,
         source: Some("catalog".to_string()),
     };
@@ -1626,7 +1679,10 @@ fn parse_bundled_info(entry: &BundledPlugin) -> Option<BundledPluginInfo> {
     let manifest = entry.files.iter().find(|f| f.path == entry.manifest_file)?;
     let (name, version, description, enabled) = match kind {
         BundledPluginKind::Tool => {
-            let m: PluginManifest = serde_yaml::from_str(manifest.content).ok()?;
+            // Use the validating loader even for embedded content: direct
+            // Serde deserialization must not bypass legacy-field rejection or
+            // resource-class validation.
+            let m = parse_manifest(manifest.content).ok()?;
             (m.name, m.version, m.description, m.enabled)
         }
         BundledPluginKind::Hook => {

@@ -989,9 +989,10 @@ pub mod entry {
     /// The full three-way read of the install state.
     ///
     /// `Config::load` distinguishes "no file" (`CONFIG_OPEN`) from "file does
-    /// not parse" (`CONFIG_PARSE`); collapsing both into "not configured" sent
-    /// users with a typo'd config into the setup wizard, which refuses to
-    /// overwrite the file and left them stranded with no diagnosis.
+    /// not parse" (`CONFIG_PARSE`) and a removed legacy table
+    /// (`CONFIG_LEGACY_SANDBOX`). The latter two are repair cases, never a
+    /// fresh setup or an implicit Direct conversion; collapsing them into
+    /// "not configured" stranded users without a diagnosis.
     pub fn config_state(data_dir: &Path) -> ConfigState {
         // `load`, not `load_or_report`: the reporting variant exits the process on
         // a parse error, which makes it unusable here and untestable. The exit
@@ -1047,6 +1048,17 @@ pub mod entry {
                 }
             }
             Entry::Repair => {
+                // A removed [sandbox] table is a migration refusal, not a
+                // fresh install and never an implicit Direct choice. Show the
+                // config API's explicit remediation before the generic repair
+                // guidance; no setup write or command execution has occurred.
+                if let Err(error) = crate::config::Config::load(&data_dir) {
+                    if error.code == "CONFIG_LEGACY_SANDBOX" {
+                        eprintln!("pantheon: {}", error.cause);
+                        eprintln!("pantheon: fix: {}", error.remediation);
+                        std::process::exit(2);
+                    }
+                }
                 // The config exists but does not parse. Print the doctor's
                 // findings in human-readable form and stop with a non-zero
                 // exit. This is the "invalid config" arm of the bare-command
@@ -2230,7 +2242,7 @@ pub mod prompt {
 
     thread_local! {
         /// Screens presented by the active setup run. There is deliberately
-        /// no denominator: provider, sandbox, tool and follow-up branches
+        /// no denominator: provider, terminal, tool and follow-up branches
         /// change how many screens exist, so a fixed total would lie.
         static SETUP_STEP: Cell<Option<usize>> = const { Cell::new(None) };
     }
@@ -2714,7 +2726,7 @@ pub mod mentions {
                 Ok(p) => p,
                 Err(_) => {
                     // Name the common case honestly: a mention that matches
-                    // nothing is "no such file", not a sandbox violation.
+                    // nothing is "no such file", not a command refusal.
                     let reason = if disk.symlink_metadata().is_err() {
                         "no such file"
                     } else {
@@ -4311,12 +4323,6 @@ pub mod acp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
-            // The client may opt out explicitly; absent means the
-            // stdio default (host network on).
-            network: entry
-                .get("network")
-                .and_then(Value::as_bool)
-                .unwrap_or(transport == McpTransport::Stdio),
         })
     }
 

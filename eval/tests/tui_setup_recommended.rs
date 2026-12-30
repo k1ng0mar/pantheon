@@ -111,11 +111,9 @@ fn recommended_answers() -> SetupAnswers {
         tts: None,
         memory: Some(memory),
         computer: Some(computer),
-        sandbox_backend: None,
-        sandbox_profile: None,
-        sandbox_docker_image: None,
-        sandbox_ssh_host: None,
-        sandbox_ssh_port: None,
+        terminal_backend: Some("direct".to_string()),
+        terminal_ssh_host: None,
+        terminal_ssh_port: None,
         key: None,
         custom_provider: None,
         skipped_tools: Vec::new(),
@@ -141,6 +139,11 @@ fn expect_recommended_setup_with_answers(value: &toml::Value, answers: &SetupAns
     let websearch_id = recommended_row(&setup_providers::websearch_providers()).id;
     let browser_id = recommended_row(&setup_providers::browser_providers()).id;
     let computer_id = recommended_row(&setup_providers::computer_providers()).id;
+    assert_eq!(
+        value["terminal"]["backend"].as_str(),
+        answers.terminal_backend.as_deref(),
+        "[terminal] must persist the explicit backend answer"
+    );
 
     // A recommended local backend whose binary is missing is skipped
     // and writes no section (honest setup, complaints 54/55); when it

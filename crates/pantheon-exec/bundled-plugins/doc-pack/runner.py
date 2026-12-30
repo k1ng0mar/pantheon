@@ -85,20 +85,21 @@ class DocPackError(Exception):
 def _work_dir():
     d = os.environ.get("PANTHEON_DATA_DIR", "").strip()
     if not d:
-        # Fail closed: without a data dir there is no confinement root,
-        # so refusing is the only safe answer (an unset dir used to mean
-        # "no confinement", letting paths land anywhere).
+        # Fail closed: without a declared work dir the runner cannot apply
+        # its own path policy, so refuse rather than letting paths land
+        # anywhere. This runner policy is not operating-system isolation.
         raise DocPackError(
             "DOC_PACK_NO_DATA_DIR",
             "PANTHEON_DATA_DIR is not set; refusing to read or write "
-            "outside a confined work directory",
+            "outside the runner's declared work directory",
         )
     return os.path.realpath(d)
 
 def resolve_out_path(path):
-    """Output path confined to the plugin work dir. Absolute paths outside
-    the work dir are refused so the sandbox read only root cannot be
-    bypassed and the real data dir is never a writable workspace."""
+    """Restrict outputs to the functional plugin work dir by runner policy.
+    Absolute paths outside that dir are refused. This application-level
+    path check is not process isolation; Direct plugins retain user
+    privileges."""
     if not isinstance(path, str) or not path:
         raise DocPackError("DOC_PACK_BAD_ARGS", "path must be a non-empty string")
     path = os.path.expanduser(path)
@@ -479,9 +480,9 @@ def handle_request(req):
                 "error": {"code": "DOC_PACK_UNKNOWN_TOOL",
                           "cause": "unknown tool %r (have: %s)" % (tool, ", ".join(sorted(TOOLS)))}}
     try:
-        # Fail closed on confinement before anything else: without a
-        # data dir the answer is DOC_PACK_NO_DATA_DIR even when a
-        # document library is also missing.
+        # Fail closed on the runner's path policy before anything else:
+        # without a data dir the answer is DOC_PACK_NO_DATA_DIR even when
+        # a document library is also missing.
         _work_dir()
         return {"call_id": call_id, "result": fn(args)}
     except DocPackError as e:

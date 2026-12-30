@@ -1,3 +1,70 @@
+#[cfg(test)]
+static TERMINAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TerminalTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<(
+        pantheon_exec::execution::TerminalBackend,
+        pantheon_exec::execution::TerminalSettings,
+    )>,
+    env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(test)]
+pub(crate) fn terminal_test_backend(
+    backend: pantheon_exec::execution::TerminalBackend,
+    settings: pantheon_exec::execution::TerminalSettings,
+) -> TerminalTestGuard {
+    use pantheon_exec::execution::{apply_terminal_config, terminal_config};
+    const KEYS: &[&str] = &[
+        "PANTHEON_TERMINAL_BACKEND",
+        "PANTHEON_SSH_HOST",
+        "PANTHEON_SSH_PORT",
+        "PANTHEON_SANDBOX_BACKEND",
+        "PANTHEON_SANDBOX_PROFILE",
+        "PANTHEON_SANDBOX_DOCKER_IMAGE",
+        "PANTHEON_SANDBOX_FALLBACK",
+        "PANTHEON_SANDBOX_PATH",
+        "PATH",
+    ];
+    let lock = TERMINAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let env = KEYS
+        .iter()
+        .map(|key| (*key, std::env::var_os(key)))
+        .collect();
+    for key in KEYS {
+        if *key != "PATH" {
+            std::env::remove_var(key);
+        }
+    }
+    let previous = terminal_config().ok();
+    apply_terminal_config(backend, settings);
+    TerminalTestGuard {
+        _lock: lock,
+        previous,
+        env,
+    }
+}
+
+#[cfg(test)]
+impl Drop for TerminalTestGuard {
+    fn drop(&mut self) {
+        pantheon_exec::execution::terminal::clear_terminal_config();
+        for (key, value) in self.env.drain(..) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        if let Some((backend, settings)) = self.previous.take() {
+            pantheon_exec::execution::apply_terminal_config(backend, settings);
+        }
+    }
+}
+
 pub mod builtins {
     //! built-in tools: shell, read_file, write_file, list_dir. each maps to
     //! its capability and compacts output before it hits context.
@@ -13,8 +80,8 @@ pub mod builtins {
     use pantheon_api::workspace::WorkspaceRoot;
     use pantheon_exec::compact_output;
     use pantheon_exec::confine::confine;
+    use pantheon_exec::execution::ExecutionProfile;
     use pantheon_exec::safewrite::{atomic_write, FileEdit, SafeWriter};
-    use pantheon_exec::sandbox::{SandboxLevel, SandboxProfile};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -37,7 +104,7 @@ pub mod builtins {
 
     /// per-call extra env for the shell child: command text -> named vars the
     /// child may receive. the single sanctioned gate for secrets into a
-    /// sandboxed shell child (the Cloudflare token path).
+    /// shell child (the Cloudflare token path).
     pub type ShellEnvHook = Arc<dyn Fn(&str) -> Vec<(String, String)> + Send + Sync>;
 
     /// options for `register_builtins`. empty defaults keep old call sites
@@ -81,7 +148,7 @@ pub mod builtins {
         /// per-call extra env for the shell child, resolved by the host at call
         /// time. called with the command text; returns named vars the child may
         /// get (empty = none). the single sanctioned gate for secrets into a
-        /// sandboxed shell child: host resolves through the secrets broker, the
+        /// shell child: host resolves through the secrets broker, the
         /// hook decides, the runner injects past the scrub. `None` = no extras.
         pub shell_env_hook: Option<ShellEnvHook>,
         /// opt-in post-write formatter. `None` = writes byte-for-byte untouched.
@@ -209,15 +276,13 @@ pub mod builtins {
             reg.register_with(
         ToolSchema {
             name: "shell".into(),
-            description: "Run a shell command with a timeout. Returns compacted stdout+stderr. \
-                The command runs offline in a sandbox; set \"network\": true when it needs the \
-                network (package installs, git fetch, curl). Network follows the Terminal tool \
-                policy; a policy that gates it asks once and remembers it for the session.".into(),
+            description: "Run a shell command with a timeout through the selected Direct or SSH terminal backend. Returns compacted stdout+stderr. \
+                Set \"network\": true to request network approval for package installs, git fetch, curl, and similar commands. This is an approval input, not an OS network block; commands inherit the local or remote user's permissions.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command to run" },
-                    "network": { "type": "boolean", "description": "Allow network access for this command (default false)" }
+                    "network": { "type": "boolean", "description": "Request network approval for this command (default false); not an OS network block" }
                 },
                 "required": ["command"]
             }),
@@ -232,9 +297,10 @@ pub mod builtins {
             let v = parse_args(args)?;
             let command = crate::tools::arg_str(&v, "command")?;
             pantheon_exec::danger::gate(&command)?;
-            // The harness's own state is refused before any spawn: the shell
-            // already runs confined to the workspace, and naming the data dir
-            // is not needed for any task.
+            // Refuse explicit references to the harness's own state before any
+            // spawn to reduce accidental exposure. This is not a filesystem
+            // security boundary: Direct and SSH children inherit the local or
+            // remote user's OS permissions.
             if let Some(dd) = shell_data_dir.as_deref() {
                 if pantheon_api::authority::shell_mentions_authority(dd, &command) {
                     return Err(crate::tools::tool_err(
@@ -254,6 +320,7 @@ pub mod builtins {
                 shell_child_hook.as_ref(),
                 shell_env_hook.as_ref().map(|h| h(command.as_str())).unwrap_or_default().as_slice(),
                 &shell_workspace,
+                shell_data_dir.as_deref(),
             )
         },
         Some(Box::new(|args: &str| {
@@ -271,12 +338,9 @@ pub mod builtins {
                 return Vec::new();
             };
             let mut caps = Vec::new();
-            // network is opt-in per call (audit SEC-01, decision D1): it needs
-            // general NetworkOutbound AND the shell network capability, which
-            // coder policy approval-gates so a session can grant it once.
-            // effective, not raw: the terminal profile caps the request
-            // (restricted drops it, network defaults it on).
-            if shell_network_effective(&v) {
+            // Network is an approval request, not proof of an OS egress block.
+            // It needs general NetworkOutbound AND the shell network capability.
+            if shell_network_requested(&v) {
                 caps.push(Capability::NetworkOutbound);
                 caps.push(Capability::Other(SHELL_NETWORK_CAP.into()));
             }
@@ -1279,68 +1343,26 @@ pub mod builtins {
         Ok(paths.join("\n"))
     }
 
-    /// run a shell command, optionally with a caller-supplied extra-env list
-    /// (see `run_sandboxed_with_env`). Cloudflare hands the broker-resolved API
-    /// token to `cf` children this way; the default path passes an empty list
-    /// and children get nothing beyond the scrub allowlist.
-    /// capability token for network from shell/terminal tools. separate from
-    /// `network.outbound` so a policy can allow the HTTP tools while still
-    /// asking before a shell command goes online.
+    /// Run a shell command with optional explicitly approved extra environment.
+    /// Cloudflare hands the broker-resolved API token to `cf` children this way
+    /// on Direct. SSH refuses extra environment rather than exposing values in
+    /// the local ssh argv.
+    /// Capability token for network from shell/terminal tools. Separate from
+    /// `network.outbound` so a policy can allow HTTP tools while still asking
+    /// before a shell command requests network approval.
     pub const SHELL_NETWORK_CAP: &str = "shell.network";
 
-    /// whether a shell call asked for network (`"network": true`).
+    /// Whether a shell call requested network approval (`"network": true`).
+    /// This is not technical egress prevention.
     pub fn shell_network_requested(v: &serde_json::Value) -> bool {
         v.get("network").and_then(|n| n.as_bool()).unwrap_or(false)
     }
 
-    /// sandbox profile for a model-run shell/terminal command: High, offline
-    /// unless `network` (already cap-gated), every credential location masked
-    /// (audit SEC-01). The operator's terminal backend and profile
-    /// ([`pantheon_exec::sandbox::terminal`], `[sandbox]` in config) shape
-    /// it: restricted never grants network and leaves the workspace
-    /// read-only, network defaults network on, direct opts into the
-    /// direct-spawn fallback (the config form of
-    /// `PANTHEON_SANDBOX_FALLBACK=allow`).
-    pub fn shell_profile(network: bool) -> SandboxProfile {
-        let (backend, profile) = pantheon_exec::sandbox::terminal_config();
-        shell_profile_for(network, backend, profile)
-    }
-
-    /// Pure form, for tests: the backend and profile are arguments, so
-    /// no globals or env reads are involved.
-    pub fn shell_profile_for(
-        network: bool,
-        backend: pantheon_exec::sandbox::TerminalBackend,
-        profile: pantheon_exec::sandbox::TerminalProfile,
-    ) -> SandboxProfile {
-        let mut sandbox = SandboxProfile::from(SandboxLevel::High);
-        sandbox.network = pantheon_exec::sandbox::effective_shell_network_for(network, profile);
-        if backend == pantheon_exec::sandbox::TerminalBackend::Direct {
-            sandbox.allow_direct_fallback = true;
-        }
-        // The shell tool is the terminal-backend surface: when the
-        // operator chose Docker or SSH, this profile is what routes the
-        // command through that backend instead of the bwrap boundary.
-        // Every other profile keeps the bwrap boundary.
-        sandbox.terminal_transport = true;
-        let home = pantheon_exec::sandbox::home_dir();
-        sandbox.hidden_paths = pantheon_exec::sandbox::sensitive_paths(
-            &pantheon_api::data_dir::resolve(),
-            home.as_deref(),
-        )
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-        sandbox
-    }
-
-    /// Effective network for one shell call: the call's `network: true`
-    /// request, capped by the terminal profile (restricted drops it,
-    /// network defaults it on). The capability gate must use this, not
-    /// the raw request, or the network profile would grant network
-    /// without the shell.network capability check.
-    pub fn shell_network_effective(v: &serde_json::Value) -> bool {
-        pantheon_exec::sandbox::effective_shell_network(shell_network_requested(v))
+    /// Standard resource limits for a model-run shell/terminal command. The
+    /// selected Direct or SSH backend is applied by the terminal runner, not
+    /// by this profile.
+    pub fn shell_profile() -> ExecutionProfile {
+        ExecutionProfile::standard()
     }
 
     fn run_shell_with_env(
@@ -1348,23 +1370,16 @@ pub mod builtins {
         child_hook: Option<&ShellChildHook>,
         extra_env: &[(String, String)],
         workspace: &WorkspaceRoot,
+        data_dir: Option<&Path>,
     ) -> Result<String, PantheonError> {
         let v = parse_args(args)?;
         let command = crate::tools::arg_str(&v, "command")?;
-        // shell runs at HIGH isolation: bwrap with dropped caps + no-new-privs
-        // + rlimits. cap gate already ran before we're here, including network
-        // caps when the call asked for them.
-        let mut profile = shell_profile(shell_network_requested(&v));
-        // resolve against session root, not process cwd. read the root here so
-        // a worktree move takes effect on the next call.
+        // Capability gates ran before this point. The process inherits the
+        // local or remote user's OS permissions; resource limits are not isolation.
+        let profile = shell_profile();
+        // Resolve against the session root at call time so a worktree move
+        // takes effect on the next call.
         let cwd = workspace.path().to_string_lossy().to_string();
-        // docs promise shell writes stay confined to the workspace, but a real
-        // bwrap binds the host root read-only and mounts a private /tmp.
-        // without this bind every file write fails on a real sandbox host and
-        // only passes where direct fallback silently ran unsandboxed.
-        // restricted leaves the workspace read-only: no writable bind.
-        profile.writable_paths = pantheon_exec::sandbox::shell_writable_paths(&cwd);
-        let network_dropped = shell_network_requested(&v) && !profile.network;
 
         // spawn hook fires synchronously on this thread right after spawn; pid
         // doubles as the process-group id (runner does setsid() pre-exec).
@@ -1378,14 +1393,28 @@ pub mod builtins {
                 hook(ShellChildEvent::Spawned, pid);
             }
         });
-        let result = pantheon_exec::sandbox::runner::run_sandboxed_with_spawn_hook_and_env(
-            &profile,
-            "sh",
-            &["-c", &command],
-            &cwd,
-            spawn_hook.as_ref().map(|f| f as &dyn Fn(u32)),
-            extra_env,
-        );
+        let result = match data_dir {
+            Some(dir) => {
+                let section = pantheon_exec::execution::terminal_section_for_data_dir(dir)?;
+                pantheon_exec::execution::run_terminal_with_section_and_spawn_hook_and_env(
+                    &profile,
+                    "sh",
+                    &["-c", &command],
+                    &cwd,
+                    spawn_hook.as_ref().map(|f| f as &dyn Fn(u32)),
+                    extra_env,
+                    section.as_ref(),
+                )
+            }
+            None => pantheon_exec::execution::run_terminal_with_spawn_hook_and_env(
+                &profile,
+                "sh",
+                &["-c", &command],
+                &cwd,
+                spawn_hook.as_ref().map(|f| f as &dyn Fn(u32)),
+                extra_env,
+            ),
+        };
         if let (Some(hook), Some(pid)) = (child_hook, spawned.get()) {
             // fires on every terminal path (exit, timeout kill, wait error):
             // pid is stale now - unregister it.
@@ -1399,29 +1428,7 @@ pub mod builtins {
         } else {
             format!("{}\n(exit {code})", result.output)
         };
-        // runner reports whether isolation actually happened. fails closed by
-        // default: on a host without a working wrapper (common - most
-        // EC2/container instances block `bwrap`'s uid map) the call above
-        // already returned SANDBOX_UNAVAILABLE. `sandboxed == false` only
-        // happens with the direct fallback explicitly opted in
-        // (PANTHEON_SANDBOX_FALLBACK=allow or allow_direct_fallback); say so
-        // rather than silently presenting degraded isolation as HIGH.
-        let notice = if result.sandboxed {
-            String::new()
-        } else {
-            "[sandbox unavailable on this host: ran WITHOUT namespace isolation]\n".to_string()
-        };
-        // a restricted profile drops a network request instead of
-        // granting it: say so in the result, or the model retries the
-        // same call wondering why the network never worked.
-        let notice = if network_dropped {
-            format!(
-                "{notice}[network not granted: terminal profile is restricted (loopback only)]\n"
-            )
-        } else {
-            notice
-        };
-        let compacted = compact_output(&format!("{notice}{raw}"), &Default::default());
+        let compacted = compact_output(&raw, &Default::default());
         Ok(compacted.text)
     }
 
@@ -2083,63 +2090,23 @@ pub mod builtins {
         }
 
         #[test]
-        fn terminal_profile_shapes_the_shell_sandbox() {
-            use pantheon_exec::sandbox::{TerminalBackend, TerminalProfile};
-            // restricted: offline even when the call asks, and no direct
-            // fallback.
-            let p = super::shell_profile_for(
-                true,
-                TerminalBackend::Bubblewrap,
-                TerminalProfile::Restricted,
-            );
-            assert!(!p.network);
-            assert!(!p.allow_direct_fallback);
-            // workspace: network only when the call asks.
-            let p = super::shell_profile_for(
-                false,
-                TerminalBackend::Bubblewrap,
-                TerminalProfile::Workspace,
-            );
-            assert!(!p.network);
-            let p = super::shell_profile_for(
-                true,
-                TerminalBackend::Bubblewrap,
-                TerminalProfile::Workspace,
-            );
-            assert!(p.network);
-            assert!(!p.allow_direct_fallback);
-            // network: network on even without the call asking.
-            let p = super::shell_profile_for(
-                false,
-                TerminalBackend::Bubblewrap,
-                TerminalProfile::Network,
-            );
-            assert!(p.network);
-            // direct: the profile itself opts into the direct fallback,
-            // the config form of PANTHEON_SANDBOX_FALLBACK=allow.
-            let p = super::shell_profile_for(
-                false,
-                TerminalBackend::Direct,
-                TerminalProfile::Workspace,
-            );
-            assert!(p.allow_direct_fallback);
+        fn shell_profile_preserves_standard_resource_limits() {
+            let profile = super::shell_profile();
+            assert_eq!(profile.wall_clock_ms, 600_000);
+            assert_eq!(profile.max_memory_mb, Some(4096));
+            assert_eq!(profile.max_pids, Some(256));
+            assert!(profile.no_new_privs);
         }
 
         #[test]
-        fn shell_network_effective_follows_the_profile_not_the_raw_request() {
-            use pantheon_exec::sandbox::TerminalProfile;
-            assert!(!pantheon_exec::sandbox::effective_shell_network_for(
-                true,
-                TerminalProfile::Restricted
+        fn shell_network_request_is_an_approval_input() {
+            assert!(super::shell_network_requested(
+                &serde_json::json!({"network": true})
             ));
-            assert!(pantheon_exec::sandbox::effective_shell_network_for(
-                false,
-                TerminalProfile::Network
+            assert!(!super::shell_network_requested(
+                &serde_json::json!({"network": false})
             ));
-            assert!(!pantheon_exec::sandbox::effective_shell_network_for(
-                false,
-                TerminalProfile::Workspace
-            ));
+            assert!(!super::shell_network_requested(&serde_json::json!({})));
         }
 
         /// Harness plugin off: the three tools are absent from the
@@ -3706,10 +3673,10 @@ pub mod lsp_tools {
     use pantheon_api::capability::Capability;
     use pantheon_api::error::{Layer, PantheonError};
     use pantheon_api::message::ToolSchema;
+    use pantheon_exec::execution::ExecutionProfile;
     use pantheon_exec::lsp::{
         language_for, path_uri, resolve_workspace_root, server_for, LspClient,
     };
-    use pantheon_exec::sandbox::{SandboxLevel, SandboxProfile};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -3724,21 +3691,10 @@ pub mod lsp_tools {
         pub root_uri: Option<String>,
         /// Handshake + diagnostics wait timeout.
         pub timeout: Duration,
-        /// Sandbox level the language server runs at.
-        ///
-        /// `None` is the caller-gated exception and spawns un-isolated; the
-        /// default is [`SandboxLevel::High`], the level the shell tool runs
-        /// at, because `lsp.open` is model-triggered process execution just
-        /// like the shell. With a declared level the spawn goes through
-        /// `build_sandboxed_checked`: it refuses (`SANDBOX_UNAVAILABLE`) when
-        /// the boundary's wrapper cannot initialize instead of starting the
-        /// server un-isolated, and an opted-in direct fallback is announced
-        /// on stderr rather than being silent.
-        ///
-        /// Declared here rather than read from config because the command
-        /// table (`server_for`) is in-tree: the policy question is *how
-        /// isolated*, never *which binary*.
-        pub sandbox_profile: Option<SandboxProfile>,
+        /// Resource limits for the language-server process. These are not
+        /// filesystem or network isolation; every server uses the common local
+        /// builder and inherits the user's OS permissions.
+        pub execution_profile: ExecutionProfile,
     }
 
     /// Register the LSP diagnostics toolset on a registry. The shared client
@@ -3753,7 +3709,7 @@ pub mod lsp_tools {
             Self {
                 root_uri: None,
                 timeout: Duration::from_secs(20),
-                sandbox_profile: Some(SandboxLevel::High.profile()),
+                execution_profile: ExecutionProfile::standard(),
             }
         }
     }
@@ -3765,7 +3721,7 @@ pub mod lsp_tools {
         }));
         let timeout = opts.timeout;
         // Cloned into each tool closure: `ensure` borrows it for the spawn.
-        let profile = opts.sandbox_profile;
+        let profile = opts.execution_profile;
         let server: Arc<Mutex<Option<Arc<LspClient>>>> = Arc::new(Mutex::new(None));
         // Tracks the root the live server was initialized against. A language
         // server only fully analyzes files that belong to its own workspace,
@@ -3785,7 +3741,7 @@ pub mod lsp_tools {
             target_root: Option<&str>,
             default_root_uri: &str,
             timeout: Duration,
-            profile: Option<&SandboxProfile>,
+            profile: &ExecutionProfile,
         ) -> Result<Arc<LspClient>, PantheonError> {
             let want_root = target_root.unwrap_or(default_root_uri).to_string();
             let mut g = server.lock().unwrap_or_else(|p| p.into_inner());
@@ -3883,7 +3839,7 @@ pub mod lsp_tools {
                 Some(explicit) => Some(path_uri(Path::new(explicit))),
                 None => Some(path_uri(&resolve_workspace_root(&cpath))),
             };
-            let client = ensure(&s1, &a1, &lang, target_root.as_deref(), &d1, timeout, p1.as_ref())?;
+            let client = ensure(&s1, &a1, &lang, target_root.as_deref(), &d1, timeout, &p1)?;
             let text = std::fs::read_to_string(&cpath).map_err(|e| {
                 err(
                     "LSP_READ",
@@ -3938,7 +3894,7 @@ pub mod lsp_tools {
                 .map(|s| s.to_string())
                 .or_else(|| l2.lock().unwrap_or_else(|p| p.into_inner()).clone())
                 .ok_or_else(|| err("LSP_NO_LANG", "no language in scope; pass 'language'".to_string(), "pass 'language' explicitly"))?;
-            let client = ensure(&s2, &a2, &lang, None, &d2, timeout, p2.as_ref())?;
+            let client = ensure(&s2, &a2, &lang, None, &d2, timeout, &p2)?;
             let maybe_uri = v.get("path").and_then(|x| x.as_str()).map(|p| path_uri(Path::new(p)));
             let out: Vec<_> = match maybe_uri {
                 Some(uri) => client.diagnostics(&uri).into_iter().collect(),
@@ -4051,7 +4007,7 @@ pub mod lsp_tools {
                     target_root.as_deref(),
                     &n1d,
                     timeout,
-                    n1p.as_ref(),
+                    &n1p,
                 )?;
                 let text = std::fs::read_to_string(&cpath).map_err(|e| {
                     err(
@@ -4115,7 +4071,7 @@ pub mod lsp_tools {
                     Some(explicit) => Some(path_uri(Path::new(explicit))),
                     None => Some(path_uri(&resolve_workspace_root(&cpath))),
                 };
-                let client = ensure(&n2, &n2a, &lang, target_root.as_deref(), &n2d, timeout, n2p.as_ref())?;
+                let client = ensure(&n2, &n2a, &lang, target_root.as_deref(), &n2d, timeout, &n2p)?;
                 let text = std::fs::read_to_string(&cpath).map_err(|e| {
                     err("LSP_READ", format!("read {path}: {e}"), "check the file path")
                 })?;
@@ -4183,7 +4139,7 @@ pub mod lsp_tools {
                     target_root.as_deref(),
                     &n3d,
                     timeout,
-                    n3p.as_ref(),
+                    &n3p,
                 )?;
                 let text = std::fs::read_to_string(&cpath).map_err(|e| {
                     err(
@@ -4240,7 +4196,7 @@ pub mod lsp_tools {
                     target_root.as_deref(),
                     &n4d,
                     timeout,
-                    n4p.as_ref(),
+                    &n4p,
                 )?;
                 let text = std::fs::read_to_string(&cpath).map_err(|e| {
                     err(
@@ -5761,67 +5717,78 @@ pub mod pty_tools {
 
     pub struct PtyManager {
         root: Mutex<PathBuf>,
+        data_dir: Option<PathBuf>,
         sessions: Mutex<HashMap<String, PtySession>>,
         next_id: AtomicU64,
     }
 
     impl PtyManager {
         pub fn new(root: PathBuf) -> Self {
+            Self::with_data_dir(root, None)
+        }
+
+        /// Create a manager whose terminals resolve `[terminal]` from this
+        /// session's data dir rather than process-global state. `None`
+        /// retains the standalone explicit-global behavior.
+        pub fn with_data_dir(root: PathBuf, data_dir: Option<PathBuf>) -> Self {
             let root = root.canonicalize().unwrap_or(root);
             Self {
                 root: Mutex::new(root),
+                data_dir,
                 sessions: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
             }
         }
 
-        /// The PTY child, inside the same boundary as the `shell` tool
-        /// (audit SEC-03): bwrap at the High level with credentials masked
-        /// and the network off unless the call asked (and was approved)
-        /// for it, and the scrubbed child environment. Spawning the login shell straight
-        /// on the host would let `terminal_open` bypass every sandbox guarantee the
-        /// `shell` tool has. Fails closed (SANDBOX_UNAVAILABLE) exactly like the shell
-        /// tool. The profile's rlimits are not carried over (portable-pty owns the fork);
-        /// the namespace and env boundaries are.
-        fn sandboxed_pty_command(
+        /// Build a PTY command for the selected Direct or SSH terminal backend.
+        /// SSH uses `-tt` so the remote shell receives a PTY. `portable-pty`
+        /// supplies `setsid()` and the controlling terminal, but its API cannot
+        /// carry the std::Command rlimit/NO_NEW_PRIVS hooks; those limits are
+        /// therefore not claimed for PTY children. Environment scrubbing is
+        /// preserved, and SSH failures never fall back to a local shell.
+        fn pty_command(
+            &self,
             shell: &str,
             command: Option<&str>,
             cwd: &Path,
-            network: bool,
         ) -> Result<CommandBuilder, PantheonError> {
-            if cfg!(windows) {
-                let mut cmd = CommandBuilder::new(shell);
-                if let Some(command) = command {
-                    cmd.arg("/C");
-                    cmd.arg(command);
-                }
-                cmd.cwd(cwd);
-                return Ok(cmd);
-            }
             let mut args: Vec<&str> = Vec::new();
             if let Some(command) = command {
-                args.push("-lc");
+                if cfg!(windows) {
+                    args.push("/C");
+                } else {
+                    args.push("-lc");
+                }
                 args.push(command);
             }
-            let mut profile = crate::tools_group::builtins::shell_profile(network);
-            profile.writable_paths =
-                pantheon_exec::sandbox::shell_writable_paths(&cwd.to_string_lossy());
-            let (std_cmd, _sandboxed) = pantheon_exec::sandbox::build_sandboxed_checked(
-                &profile,
-                shell,
-                &args,
-                &cwd.to_string_lossy(),
-            )?;
-            let mut cmd = CommandBuilder::new(std_cmd.get_program());
-            cmd.args(std_cmd.get_args());
-            cmd.env_clear();
-            for (k, v) in std_cmd.get_envs() {
-                if let Some(v) = v {
-                    cmd.env(k, v);
+            let spec = match self.data_dir.as_deref() {
+                Some(dir) => {
+                    let section = pantheon_exec::execution::terminal_section_for_data_dir(dir)?;
+                    pantheon_exec::execution::terminal_command_for_section(
+                        shell,
+                        &args,
+                        &cwd.to_string_lossy(),
+                        &[],
+                        true,
+                        section.as_ref(),
+                    )?
                 }
+                None => pantheon_exec::execution::terminal_command(
+                    shell,
+                    &args,
+                    &cwd.to_string_lossy(),
+                    &[],
+                    true,
+                )?,
+            };
+            let mut cmd = CommandBuilder::new(&spec.program);
+            cmd.args(&spec.args);
+            cmd.env_clear();
+            for (key, value) in &spec.env {
+                cmd.env(key, value);
             }
             cmd.env("TERM", "xterm-256color");
-            cmd.cwd(cwd);
+            cmd.cwd(&spec.cwd);
             Ok(cmd)
         }
 
@@ -5848,7 +5815,6 @@ pub mod pty_tools {
             cwd: Option<&str>,
             rows: u16,
             cols: u16,
-            network: bool,
         ) -> Result<String, PantheonError> {
             if let Some(command) = command {
                 pantheon_exec::danger::gate(command)?;
@@ -5869,7 +5835,7 @@ pub mod pty_tools {
                 })
                 .map_err(|e| perr("PTY_OPEN", format!("open pty: {e}")))?;
             let shell = default_shell();
-            let cmd = Self::sandboxed_pty_command(&shell, command, &cwd, network)?;
+            let cmd = self.pty_command(&shell, command, &cwd)?;
             let child = pair
                 .slave
                 .spawn_command(cmd)
@@ -6222,7 +6188,7 @@ pub mod pty_tools {
                 "properties": {
                     "command": {"type": "string", "description": "Optional command to run; omit for an interactive shell."},
                     "cwd": {"type": "string", "description": "Optional working directory inside the workspace."},
-                    "network": {"type": "boolean", "description": "Allow network access in this terminal (default false; may need approval)."},
+                    "network": {"type": "boolean", "description": "Request network approval for this terminal (default false); not an OS network block."},
                     "rows": {"type": "integer", "minimum": 1, "maximum": 500},
                     "cols": {"type": "integer", "minimum": 1, "maximum": 500}
                 }
@@ -6236,7 +6202,6 @@ pub mod pty_tools {
                 jstr(&v, "cwd").as_deref(),
                 ju16(&v, "rows", 24),
                 ju16(&v, "cols", 80),
-                crate::tools_group::builtins::shell_network_requested(&v),
             )?;
             Ok(format!(
                 "{id}\nUse terminal_read {id} to collect output and terminal_write {id} to send input."
@@ -6252,7 +6217,7 @@ pub mod pty_tools {
                 return Vec::new();
             };
             let mut caps = Vec::new();
-            if crate::tools_group::builtins::shell_network_effective(&v) {
+            if crate::tools_group::builtins::shell_network_requested(&v) {
                 caps.push(Capability::NetworkOutbound);
                 caps.push(Capability::Other(
                     crate::tools_group::builtins::SHELL_NETWORK_CAP.into(),
@@ -6415,26 +6380,97 @@ pub mod pty_tools {
             dir
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn ssh_pty_command_allocates_a_remote_pty() {
+            use std::os::unix::fs::PermissionsExt;
+            let _terminal = crate::tools_group::terminal_test_backend(
+                pantheon_exec::execution::TerminalBackend::Ssh,
+                pantheon_exec::execution::TerminalSettings {
+                    ssh_host: Some("user@example.test".into()),
+                    ssh_port: Some(2222),
+                },
+            );
+            let dir = temp_root();
+            let fake_ssh = dir.join("ssh");
+            std::fs::write(&fake_ssh, "#!/bin/sh\nexit 99\n").unwrap();
+            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var("PATH", &dir);
+
+            let manager = PtyManager::new(dir.clone());
+            let command = manager
+                .pty_command("/bin/sh", Some("echo hi"), Path::new("/tmp"))
+                .expect("build SSH PTY argv");
+            let argv: Vec<String> = command
+                .get_argv()
+                .iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
+            assert!(argv[0].ends_with("/ssh"), "{argv:?}");
+            assert!(argv.iter().any(|value| value == "-tt"), "{argv:?}");
+            assert!(argv.iter().any(|value| value == "-p"), "{argv:?}");
+            assert!(argv.iter().any(|value| value == "2222"), "{argv:?}");
+            assert!(
+                argv.iter().any(|value| value == "user@example.test"),
+                "{argv:?}"
+            );
+            let remote = argv.last().expect("remote command");
+            assert!(
+                remote.contains("cd '/tmp' && '/bin/sh' '-lc' 'echo hi'"),
+                "{remote}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn ssh_pty_missing_host_never_falls_back_to_local() {
+            let _terminal = crate::tools_group::terminal_test_backend(
+                pantheon_exec::execution::TerminalBackend::Ssh,
+                Default::default(),
+            );
+            let dir = temp_root();
+            let manager = PtyManager::new(dir.clone());
+            let error = manager
+                .pty_command("/bin/sh", None, Path::new("/tmp"))
+                .expect_err("missing SSH host must fail");
+            assert_eq!(error.code, "EXEC_SSH_UNAVAILABLE");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn ssh_extra_environment_is_refused_instead_of_exposed_in_argv() {
+            let _terminal = crate::tools_group::terminal_test_backend(
+                pantheon_exec::execution::TerminalBackend::Ssh,
+                pantheon_exec::execution::TerminalSettings {
+                    ssh_host: Some("user@example.test".into()),
+                    ssh_port: None,
+                },
+            );
+            let error = pantheon_exec::execution::terminal_command(
+                "/bin/sh",
+                &["-c", "echo hi"],
+                "/tmp",
+                &[("SECRET_TOKEN".into(), "do-not-expose".into())],
+                false,
+            )
+            .expect_err("SSH extra environment must be refused");
+            assert_eq!(error.code, "EXEC_SSH_ENV_UNSUPPORTED");
+            assert!(!error.cause.contains("do-not-expose"));
+        }
+
         #[test]
         fn opens_writes_reads_and_closes_a_persistent_shell() {
             if cfg!(windows) {
                 return;
             }
+            let _terminal = crate::tools_group::terminal_test_backend(
+                pantheon_exec::execution::TerminalBackend::Direct,
+                Default::default(),
+            );
             let root = temp_root();
             let manager = PtyManager::new(root.clone());
-            // The PTY runs inside the shell sandbox (audit SEC-03): on a
-            // host where bwrap cannot create a user namespace it fails
-            // closed, like the `shell` tool.
-            let id = match manager.open(None, None, 24, 80, false) {
-                Ok(id) => id,
-                Err(e) if e.code == "SANDBOX_UNAVAILABLE" => {
-                    eprintln!("skip: {}", e.cause);
-                    return;
-                }
-                Err(e) => panic!("{e:?}"),
-            };
+            let id = manager.open(None, None, 24, 80).expect("open a Direct PTY");
             assert!(manager.list().unwrap().iter().any(|v| v["id"] == id));
-            // Inside the sandbox: the data dir's secrets are masked.
             manager.write(&id, "printf pty-ok\\n\n").unwrap();
             let mut text = String::new();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -6464,9 +6500,13 @@ pub mod pty_tools {
 
         #[test]
         fn cwd_is_confined_to_the_workspace() {
+            let _terminal = crate::tools_group::terminal_test_backend(
+                pantheon_exec::execution::TerminalBackend::Direct,
+                Default::default(),
+            );
             let root = temp_root();
             let manager = PtyManager::new(root.clone());
-            let err = manager.open(None, Some("/etc"), 24, 80, false).unwrap_err();
+            let err = manager.open(None, Some("/etc"), 24, 80).unwrap_err();
             assert!(err.to_string().contains("CONFINE"));
             let _ = std::fs::remove_dir_all(root);
         }

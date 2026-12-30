@@ -777,14 +777,14 @@ mod tests {
         assert_eq!(height(&state, 80), 1, "a short warning is one line");
         // A long toast wraps instead of clipping (complaint 63).
         state.startup_warning = Some((
-            "sandbox fallback is active because bubblewrap cannot mount proc on this host, so commands run with reduced isolation until the host is fixed"
+            "SSH terminal failed because the host key was rejected; no local fallback was attempted and the command did not run"
                 .to_string(),
             std::time::Instant::now(),
         ));
         state.sync_activity();
         assert!(height(&state, 60) > 1, "long toast wraps to more rows");
         let drawn = text(&state);
-        assert!(drawn.contains("reduced isolation"), "{drawn}");
+        assert!(drawn.contains("no local fallback"), "{drawn}");
         // Expired or replaced: the strip keeps no stale line, and the
         // transcript never had one.
         state.startup_warning = None;

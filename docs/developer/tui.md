@@ -135,8 +135,8 @@ Removed from the surface: `/memory` (`/remember` covers it), `/policy`,
 | MEMORY RECALL | `◇ Memory · recalled 7` with score list, provenance line |
 | MEMORY WRITE | one-liner `✓ memory stored: {topic}` |
 | CONFLICT | `⚠ memory conflict` two entries side by side, resolution prompt |
-| SANDBOX | tool card footer `sandbox: docker/pantheon-4f21` |
-| ESCALATION | `⚠ agent requested access outside sandbox` → permission flow |
+| TERMINAL | tool card footer `backend: direct/ssh` |
+| ESCALATION | `⚠ agent requested access outside the workspace` → permission flow |
 | RESOURCES | /status panel: model, tokens in/out, context window; local: device, VRAM, tok/s |
 | ROUTER VIEW | /model browser: providers → models, search across both, ctx window per model |
 
@@ -319,7 +319,7 @@ malformed tool output · prompt-injection in tool results · contradictory
 memories · low-trust result used as instruction · swarm deadlock · recursive
 spawning · runaway tokens/tools · terminal closed mid-run · power loss ·
 process crash · corrupted checkpoint · invalid patch · failing tests · merge
-conflict · sandbox timeout · permission denied · secret in output · mid-session
+conflict · terminal timeout · permission denied · secret in output · mid-session
 model change. Each maps to a RECOVERY or CONTROL state above; none may render
 as a bare "error: something went wrong".
 

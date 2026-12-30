@@ -26,6 +26,61 @@ fn catalog_is_empty_since_time_gap_went_native() {
 }
 
 #[test]
+fn embedded_tool_manifests_use_execution_resource_classes() {
+    let manifests = [
+        (
+            "cf-ops",
+            include_str!("../../crates/pantheon-exec/bundled-plugins/cf-ops/manifest.yaml"),
+        ),
+        (
+            "doc-pack",
+            include_str!("../../crates/pantheon-exec/bundled-plugins/doc-pack/manifest.yaml"),
+        ),
+        (
+            "harness",
+            include_str!("../../crates/pantheon-exec/bundled-plugins/harness/manifest.yaml"),
+        ),
+        (
+            "hermes-web-search-plus",
+            include_str!(
+                "../../crates/pantheon-exec/bundled-plugins/hermes-web-search-plus/manifest.yaml"
+            ),
+        ),
+        (
+            "skill-vetter",
+            include_str!("../../crates/pantheon-exec/bundled-plugins/skill-vetter/manifest.yaml"),
+        ),
+    ];
+    for (name, text) in &manifests {
+        let value: serde_yaml::Value = serde_yaml::from_str(text).unwrap();
+        assert!(
+            !value
+                .as_mapping()
+                .is_some_and(|map| map.contains_key(serde_yaml::Value::String("sandbox".into()))),
+            "{name} still has a legacy sandbox block"
+        );
+        let parsed = pantheon_exec::plugins::parse_manifest(text)
+            .unwrap_or_else(|e| panic!("{name} manifest must parse: {e}"));
+        assert_eq!(
+            parsed.execution.resource_class, "standard",
+            "{name} must preserve its old high/default resource choice"
+        );
+        // Direct bundled deserialization remains valid for the new schema.
+        let direct: pantheon_exec::plugins::PluginManifest = serde_yaml::from_str(text).unwrap();
+        assert_eq!(direct, parsed, "{name} direct/parse views diverged");
+    }
+
+    // Network authority stays in capabilities, not a process isolation flag.
+    for text in [manifests[3].1, manifests[4].1] {
+        let manifest = pantheon_exec::plugins::parse_manifest(text).unwrap();
+        assert!(manifest
+            .capabilities
+            .iter()
+            .any(|cap| cap.capability == Capability::NetworkOutbound));
+    }
+}
+
+#[test]
 fn set_enabled_writes_nothing_without_catalog_entries() {
     // With an empty catalog every name is unknown, so no config is
     // written. The write path itself is exercised the moment a catalog

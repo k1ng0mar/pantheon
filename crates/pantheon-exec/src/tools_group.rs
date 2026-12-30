@@ -582,7 +582,7 @@ pub mod cloudflare {
     /// Drop leading wrappers, assignments and variable command words
     /// so the caller sees the real command word.
     ///
-    /// This must agree with the wrapper table in `sandbox_group`: when the two
+    /// This must agree with the wrapper table in the command classifier: when the two
     /// disagree, a wrapped command slips past classification. Peeling only
     /// `env`/`sudo`/`nohup` misses `timeout 30 cf workers delete`, so the destroy
     /// classification never runs, no `cloudflare.destroy` capability is required,
@@ -1319,14 +1319,14 @@ pub mod lsp {
     //! notifications into cache entries. Anything richer (completion,
     //! references, code actions) is out of scope here; this is the
     //! diagnostics-only path that unblocks "did my edit break the build".
-    use crate::sandbox::{build_sandboxed_checked, SandboxProfile};
+    use crate::execution::{build_local_command, ExecutionProfile};
     use pantheon_api::error::{Layer, PantheonError};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::process::{Child, ChildStdin, ChildStdout, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1385,11 +1385,10 @@ pub mod lsp {
         server_alive: Arc<std::sync::atomic::AtomicBool>,
     }
 
-    /// Working directory for a sandboxed language-server spawn: the path the
-    /// `root_uri` names when it is an existing absolute directory, otherwise
-    /// the process cwd. The namespace wrappers `--chdir` into this, so it has
-    /// to be absolute; falling back to the process cwd keeps a synthetic root
-    /// (a URI whose directory was never created) from failing the spawn.
+    /// Working directory for a language-server spawn: the path the `root_uri`
+    /// names when it is an existing absolute directory, otherwise the process
+    /// cwd. Falling back keeps a synthetic root (a URI whose directory was
+    /// never created) from failing the spawn.
     fn cwd_for_root(root_uri: &str) -> String {
         let path = root_uri.strip_prefix("file://").unwrap_or("");
         let p = Path::new(path);
@@ -1406,37 +1405,20 @@ pub mod lsp {
         /// handshake. Fails hard when the server cannot start or does not
         /// answer the handshake within `timeout`.
         ///
-        /// `profile` is the sandbox level the server runs at, and it is the
-        /// whole point of the argument: an LSP server is model-triggered
-        /// process execution, so it must not be the one spawn left outside
-        /// the sandbox. `Some(profile)` routes through
-        /// [`build_sandboxed_checked`], which refuses (`SANDBOX_UNAVAILABLE`)
-        /// when the boundary's wrapper cannot initialize and the direct
-        /// fallback is not opted in, and announces an opted-in degraded spawn
-        /// on stderr - the same gate the shell tool, the MCP client and the
-        /// Python plugin runner use. `None` is the caller-gated exception and
-        /// inherits the process cwd exactly as this function always did.
+        /// `profile` supplies resource limits only. Every language server uses
+        /// the common local builder, including environment scrubbing and process
+        /// setup; there is no raw-spawn bypass. Filesystem and network access
+        /// remain governed by capability approvals and OS permissions.
         pub fn start(
             program: &str,
             args: &[String],
             server_name: &str,
             root_uri: &str,
             timeout: Duration,
-            profile: Option<&SandboxProfile>,
+            profile: &ExecutionProfile,
         ) -> Result<Arc<Self>, PantheonError> {
-            let mut cmd = match profile {
-                Some(profile) => {
-                    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-                    let (cmd, _sandboxed) =
-                        build_sandboxed_checked(profile, program, &argv, &cwd_for_root(root_uri))?;
-                    cmd
-                }
-                None => {
-                    let mut cmd = Command::new(program);
-                    cmd.args(args);
-                    cmd
-                }
-            };
+            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut cmd = build_local_command(profile, program, &argv, &cwd_for_root(root_uri));
             let mut child = cmd
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

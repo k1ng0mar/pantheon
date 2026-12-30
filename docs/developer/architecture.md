@@ -14,7 +14,7 @@
                    +---------------+----------------+
               AGENT ENGINE                  EXECUTION ENGINE
          parents · specialists           tools · processes
-         swarms · delegation             sandboxes · files/git
+         swarms · delegation             execution · files/git
                                              browser/MCP
                    +---------------+----------------+
                            PERMISSION PLANE
@@ -42,7 +42,7 @@ The security backbone: fine-grained capabilities (`filesystem.read`, `shell.exec
 
 ## Execution
 
-Tools run inside sandbox boundaries chosen by the policy (process isolation up to containers and strict namespace jails - there is no VM backend). A boundary that cannot start fails closed: the tool reports `SANDBOX_UNAVAILABLE` instead of running unconfined. File writes go through atomic apply with checkpoints and rollback.
+Tools run through the configured Direct or SSH execution backend. Direct execution uses your user privileges; resource limits are not isolation. There is no per-command sandbox, and shell or plugin children inherit the local or remote user's normal operating-system permissions. File writes go through atomic apply with checkpoints and rollback.
 
 ## Design Studio
 
@@ -80,7 +80,7 @@ Transport adapters only: OpenAI-compatible and Anthropic behind one `ModelTurn` 
 
 ## Surfaces
 
-Terminal app, terminal commands, web (`serve`), and chat gateways (Discord, Telegram) all drive the same assistant off the same record. Extensions add hooks and tools through a manifest + stdio contract, fail-open by default (gates fail closed); foreign plugin formats load through a compat adapter in `pantheon-migration` that only maps real matches. Tool plugins run behind the capability gate inside the sandbox runner (High by default, VeryHigh when the manifest asks), with a scrubbed environment, a private work directory as the only writable path, and no network unless the manifest enables it; there is no direct-spawn fallback unless the manifest itself opts in. Hook plugins run behind the capability policy at the VeryHigh sandbox level whenever a policy is configured, and spawn directly only when no policy is configured. Either way secrets are scrubbed from the child environment, and enabling a third-party plugin requires explicit recorded approval.
+Terminal app, terminal commands, web (`serve`), and chat gateways (Discord, Telegram) all drive the same assistant off the same record. Extensions add hooks and tools through a manifest + stdio contract, fail-open by default (gates fail closed); foreign plugin formats load through a compat adapter in `pantheon-migration` that only maps real matches. Tool plugins run locally with the resource class from the manifest (`standard` by default, `constrained` opt in), and Hook plugins always use the constrained profile. Neither adds a namespace, filesystem, or network boundary; children inherit your operating-system permissions. Secrets are scrubbed from the child environment, and enabling a third-party plugin requires explicit recorded approval.
 
 ## Migration
 
@@ -105,7 +105,7 @@ Terminal app, terminal commands, web (`serve`), and chat gateways (Discord, Tele
 | `pantheon-storage` | The record, claims, leases, session search |
 | `pantheon-runtime` | Supervisor, recovery, sessions, Runtime API (`serve`/`rpc`), swarm coordination |
 | `pantheon-agent` | Agent loop, permission gate, budgets, capability policy/role maps |
-| `pantheon-exec` | Process/file execution engine, skills, plugins, supervision, sandbox levels + enforcement |
+| `pantheon-exec` | Process/file execution engine, skills, plugins, supervision, execution profiles + enforcement |
 | `pantheon-tools` | Callable tools + registry (builtins, memory/vault/session-search/skill tools) |
 | `pantheon-web` | Browser automation + web search |
 | `pantheon-design` | Design Studio: artboards, design systems, the model-free gate and its repairs, versions, export. The renderer and the critic are host-implemented seams |

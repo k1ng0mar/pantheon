@@ -6,7 +6,7 @@
 //! Everything behavioral - filesystem, stores, processes - lives here and
 //! runs via `cargo test -p pantheon-eval`.
 
-use pantheon_api::approval::{self, ApprovalStore};
+use pantheon_api::approval::{self, ApprovalRecord, ApprovalStore};
 use std::path::Path;
 use tempfile::tempdir;
 
@@ -40,6 +40,49 @@ fn hash_is_stable_for_unchanged_code() {
     assert_eq!(
         approval::dir_hash(&p).unwrap(),
         approval::dir_hash(&p).unwrap()
+    );
+}
+
+#[test]
+fn legacy_directory_hash_does_not_satisfy_execution_v2_approval() {
+    let scope = tempdir().unwrap();
+    let plugin = plugin_dir(scope.path(), "p", "echo one");
+    // SHA-256 of the old unprefixed `run.sh` record for these exact bytes.
+    let legacy = "e3853ef52eaf833267515e40bc7601654c7ebeeeed3b07bb2a5b3a75b8d99c31";
+    let current = approval::dir_hash(&plugin).unwrap();
+    assert_eq!(
+        current, "ce1bf6b358d6acd239c708f1362fb72a9b14908abf62ab4297acaaddcd359bde",
+        "the execution-v2 domain separator must be applied"
+    );
+    assert_ne!(current, legacy);
+
+    // Pinning the runner bytes must use the same new domain.
+    let metadata = std::fs::metadata(plugin.join("run.sh")).unwrap();
+    let pinned =
+        approval::dir_hash_with_override(&plugin, Path::new("run.sh"), b"echo one", &metadata)
+            .unwrap();
+    assert_eq!(pinned, current);
+
+    // Simulate a store left behind by the old execution model. The record is
+    // valid JSON and contains the correct legacy digest, but it must not
+    // approve the same bytes when the adapter supplies the new hash.
+    let mut store = ApprovalStore::open(scope.path());
+    store
+        .record(ApprovalRecord {
+            plugin: "p".into(),
+            version: "1.0".into(),
+            dir_hash: legacy.into(),
+            approved_at_ms: 0,
+        })
+        .unwrap();
+    assert!(store.is_approved("p", "1.0", legacy));
+    assert!(!store.is_approved("p", "1.0", &current));
+    assert!(!store.is_approved("p", "1.0", &pinned));
+
+    // Raw-byte hashing is a different domain and remains byte-for-byte stable.
+    assert_eq!(
+        approval::bytes_hash(b"echo one"),
+        "5d103558eaead1115ccc8d98a33ccff8bb622fde768a7cfcef2cc9f7cf455f49"
     );
 }
 
@@ -127,7 +170,7 @@ fn store_survives_reopen() {
 
 // --- exec adapter: DiscoveredPlugin mapping onto the shared store ---
 
-use pantheon_exec::plugins::{discover_plugins, DiscoveredPlugin, PluginLocation, PluginSandbox};
+use pantheon_exec::plugins::{discover_plugins, DiscoveredPlugin, PluginExecution, PluginLocation};
 
 fn write_exec_plugin(dir: &Path, name: &str) {
     let p = dir.join(name);
@@ -143,7 +186,7 @@ fn write_exec_plugin(dir: &Path, name: &str) {
         runner: "run.sh".into(),
         enabled: false,
         native: false,
-        sandbox: PluginSandbox::default(),
+        execution: PluginExecution::default(),
         provider: None,
         source: None,
     };

@@ -7,8 +7,8 @@ separate.
 ## World 1: declared executables (`exec:` frontmatter + `skill_exec`)
 
 A skill declares executables in its frontmatter. This is the first-class
-Pantheon path: declared, validated at discovery, sandboxed at run time,
-attributed on the timeline.
+Pantheon path: declared, validated at discovery, executed with resource limits
+at run time, attributed on the timeline.
 
 ```yaml
 exec:
@@ -31,7 +31,7 @@ Rules, enforced fail-closed:
   discovery cannot escape (`SKILL_EXEC_ESCAPE`).
 - `command` for `npx` is a package spec: `[@scope/]name[/subpath][@version]`,
   lowercase ASCII only. It is **never** resolved to a local file.
-- `timeout_secs` must be 1..=600. The sandbox wall clock is set from it.
+- `timeout_secs` must be 1..=600. The execution wall clock is set from it.
 - `side_effects` defaults to `write`. `npx` is always `write`, even when
   declared `read` - fetching and running remote code is a side effect.
 - One bad entry fails the **whole skill** at discovery (`SKILL_BAD_EXEC`,
@@ -53,13 +53,13 @@ Registered whenever at least one skill is installed. Arguments:
 - `${CLAUDE_SKILL_DIR}`, `${SKILL_DIR}` and `$SKILL_DIR` in args expand to
   the skill's absolute directory (the de-facto third-party convention;
   expansion is pure string substitution, still argv, never a shell).
-- Runs under the HIGH sandbox profile (`bwrap`), wall clock from
-  `timeout_secs`. Output capped at 256 KiB with a truncation marker; the
-  exit code rides in the result text (`(exit 3)`), timeouts are errors
-  (`SANDBOX_TIMEOUT`).
-- If the sandbox binary is unavailable the call fails closed
-  (`SANDBOX_UNAVAILABLE`), unless the operator explicitly opted into the
-  direct-spawn fallback - which is then labeled honestly in the output.
+- Runs locally with the standard execution profile and a wall clock from
+  `timeout_secs`. Output is capped at 256 KiB with a truncation marker; the
+  exit code rides in the result text (`(exit 3)`), and timeouts are errors
+  (`EXEC_TIMEOUT`).
+- There is no per-command sandbox. The child inherits the local user's
+  normal operating-system permissions; the resource limits are hygiene, not
+  isolation.
 
 ### Capability gating
 
@@ -115,7 +115,7 @@ agent (and the audit trail) relies on.
 ## Supply-chain notes
 
 - **npx**: runs remote code at invocation time. Always `write`
-  side-effects, always approval-gated, always sandboxed. Prefer vendored
+  side-effects, always approval-gated, always resource-limited. Prefer vendored
   scripts for anything the skill runs routinely.
 - **First-run download**: some third-party skills ship a launcher that
   downloads its real payload on first run (observed: `impeccable`). Treat

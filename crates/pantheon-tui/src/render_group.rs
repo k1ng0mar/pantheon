@@ -838,13 +838,10 @@ pub mod render {
         fn backend_rows() -> Vec<Row> {
             let mut state = ListState::new(vec![
                 Item::new("Local", "direct")
-                    .desc("Run commands directly on this machine")
+                    .desc("Run commands directly in this environment")
                     .radio(true),
-                Item::new("Bubblewrap", "bubblewrap")
-                    .desc("Isolated Linux user-namespace sandbox")
-                    .radio(false),
-                Item::new("Docker", "docker")
-                    .desc("Isolated container environment")
+                Item::new("SSH", "ssh")
+                    .desc("Run terminal commands on a remote host")
                     .radio(false),
             ]);
             state.clamp();
@@ -857,22 +854,22 @@ pub mod render {
         #[test]
         fn radio_rows_show_cursor_and_saved_state_separately() {
             let rows = backend_rows();
-            assert_eq!(rows.len(), 3);
+            assert_eq!(rows.len(), 2);
             // Row 0 is selected (cursor) and saved (radio on).
             assert!(line_text(&row_line(&rows[0], 10)).starts_with("› (●) Local"));
             // Row 1 is neither selected nor saved.
-            assert!(line_text(&row_line(&rows[1], 10)).starts_with("  (○) Bubblewrap"));
+            assert!(line_text(&row_line(&rows[1], 10)).starts_with("  (○) SSH"));
             // A row that is saved but not hovered shows the radio with no cursor.
             let mut saved = rows[1].clone();
             saved.radio = Some(true);
-            assert!(line_text(&row_line(&saved, 10)).starts_with("  (●) Bubblewrap"));
+            assert!(line_text(&row_line(&saved, 10)).starts_with("  (●) SSH"));
             // A row with no radio keeps the old cursor-only marker.
             let mut plain = rows[0].clone();
             plain.radio = None;
             assert!(line_text(&row_line(&plain, 10)).starts_with("● Local"));
             let mut plain_idle = rows[1].clone();
             plain_idle.radio = None;
-            assert!(line_text(&row_line(&plain_idle, 10)).starts_with("  Bubblewrap"));
+            assert!(line_text(&row_line(&plain_idle, 10)).starts_with("  SSH"));
         }
 
         /// Unselected rows keep their marker indent on screen: wrap
@@ -910,16 +907,16 @@ pub mod render {
         #[test]
         fn disabled_rows_with_a_tag_skip_the_unavailable_suffix() {
             let mut state = ListState::new(vec![
-                Item::new("Docker", "docker")
+                Item::new("Remote", "remote")
                     .disabled()
                     .tag("not installed"),
                 Item::new("Old", "old").disabled(),
             ]);
             state.clamp();
             let rows = rows_for(&state, None);
-            let docker = line_text(&row_line(&rows[0], 6));
-            assert!(docker.contains("[not installed]"), "{docker}");
-            assert!(!docker.contains("(unavailable)"), "{docker}");
+            let remote = line_text(&row_line(&rows[0], 6));
+            assert!(remote.contains("[not installed]"), "{remote}");
+            assert!(!remote.contains("(unavailable)"), "{remote}");
             let old = line_text(&row_line(&rows[1], 6));
             assert!(old.contains("(unavailable)"), "{old}");
         }
@@ -955,11 +952,11 @@ pub mod render {
             let desktop = compact_rows_height(&rows, 66);
             let phone = compact_rows_height(&rows, 36);
             assert_eq!(phone, desktop, "phone {phone} vs desktop {desktop}");
-            assert_eq!(desktop, 3, "one line per row on a desktop: {desktop}");
+            assert_eq!(desktop, 2, "one line per row on a desktop: {desktop}");
             let phone_row = row_lines_at_width(&rows[1], 10, 36);
             assert_eq!(phone_row.len(), 1);
             let text = line_text(&phone_row[0]);
-            assert!(text.contains("Bubblewrap"), "{text}");
+            assert!(text.contains("SSH"), "{text}");
             assert!(text.chars().count() <= 36, "{text}");
             assert_eq!(compact_rows_height(&[], 40), 1, "empty list is one line");
         }
@@ -970,7 +967,7 @@ pub mod render {
         fn long_subtitle_wraps_instead_of_clipping() {
             let backend = TestBackend::new(40, 24);
             let mut terminal = Terminal::new(backend).unwrap();
-            let chrome = Chrome::part("Setup")
+            let chrome = Chrome::part("Terminal")
                 .question("Backend check failed")
                 .subtitle(
                     "ssh to user@remote failed: kex_exchange_identification: \
@@ -981,8 +978,8 @@ pub mod render {
                 vec![
                     Item::new("Fix it and retry the probe", "retry")
                         .desc("check the host, the port, and the key, then retry"),
-                    Item::new("Use the direct backend instead", "direct")
-                        .desc("commands run without isolation"),
+                    Item::new("Keep SSH anyway", "keep")
+                        .desc("SSH commands will fail until the connection is fixed"),
                 ],
             )
             .hint("↑↓ move · enter select · esc back".to_string())
@@ -1011,6 +1008,14 @@ pub mod render {
                     .any(|l| l.contains("Fix it and retry the probe")),
                 "rows must still fit below the wrapped subtitle: {lines:?}"
             );
+            assert!(
+                lines.iter().any(|l| l.contains("Keep SSH anyway")),
+                "SSH can be kept explicitly: {lines:?}"
+            );
+            assert!(
+                !joined.contains("Use the direct backend instead"),
+                "a failed SSH probe must not offer a Direct fallback: {lines:?}"
+            );
         }
 
         /// The compact select draws a tight modal on a real backend: at
@@ -1021,23 +1026,17 @@ pub mod render {
             for width in [40u16, 66, 120] {
                 let backend = TestBackend::new(width, 24);
                 let mut terminal = Terminal::new(backend).unwrap();
-                let chrome = Chrome::part("Setup")
+                let chrome = Chrome::part("Terminal")
                     .question("Select terminal backend")
-                    .subtitle("Choose where shell and terminal commands execute.");
+                    .subtitle("Choose Direct (Local) or SSH explicitly; no backend is assumed.");
                 let mut select = Select::new(
                     "setup",
                     vec![
                         Item::new("Local", "direct")
-                            .desc("Run commands directly on this machine")
-                            .radio(true),
-                        Item::new("Bubblewrap", "bubblewrap")
-                            .desc("Isolated Linux user-namespace sandbox")
-                            .radio(false),
-                        Item::new("Docker", "docker")
-                            .desc("Isolated container environment")
+                            .desc("Run commands directly in this environment")
                             .radio(false),
                         Item::new("SSH", "ssh")
-                            .desc("Run commands on a remote host")
+                            .desc("Run terminal commands on a remote host")
                             .radio(false),
                     ],
                 )
@@ -1076,10 +1075,11 @@ pub mod render {
                     !lines.iter().any(|l| l.contains("type to filter")),
                     "filter hint must be gone at {width} cols"
                 );
-                // The rows themselves are all visible, cursor on Local.
+                // Both rows are visible. The cursor on Local is not a saved
+                // choice: a fresh screen has no radio selected.
                 assert!(
-                    lines.iter().any(|l| l.contains("› (●) Local")),
-                    "cursor + radio missing at {width} cols"
+                    lines.iter().any(|l| l.contains("› (○) Local")),
+                    "cursor + unselected radio missing at {width} cols"
                 );
                 assert!(
                     lines.iter().any(|l| l.contains("(○) SSH")),
@@ -3878,7 +3878,7 @@ pub mod transcript {
     /// Short human form of a tool error for the collapsed card: the
     /// "tool error " prefix goes, the first clause (up to the first
     /// `;`) is the error, the rest — remediation, causes — lives
-    /// behind expand. A one-line sandbox error used to print in full.
+    /// behind expand. A one-line terminal error used to print in full.
     pub fn short_tool_error(line: &str) -> String {
         let line = line.strip_prefix("tool error ").unwrap_or(line).trim();
         let first = line.split(';').next().unwrap_or(line).trim();
@@ -4271,7 +4271,7 @@ pub mod transcript {
         #[test]
         fn tool_card_shows_a_short_error_first_and_the_full_one_expanded() {
             let th = theme();
-            let error = "tool error SANDBOX_UNAVAILABLE: sandbox wrapper for Container boundary unavailable and direct fallback not opted in (set PANTHEON_SANDBOX_FALLBACK=allow or allow_direct_fallback); refusing to run unsandboxed: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted; remediation: check sandbox profile and system dependencies (bwrap/unshare)".to_string();
+            let error = "tool error EXEC_SSH_UNAVAILABLE: SSH is selected but no host is configured; set [terminal] ssh_host or PANTHEON_SSH_HOST; no local fallback was attempted; remediation: run `pantheon setup` and choose Local or SSH; cause: kex_exchange_identification: Connection reset by peer".to_string();
             let mut v = ToolCard {
                 name: "shell".to_string(),
                 display_name: "Execute".to_string(),
@@ -4285,19 +4285,22 @@ pub mod transcript {
             };
             let body = text(&v.lines(&th, 80));
             assert!(body.contains("$ pwd"), "got: {body}");
-            assert!(body.contains("SANDBOX_UNAVAILABLE"), "got: {body}");
+            assert!(body.contains("EXEC_SSH_UNAVAILABLE"), "got: {body}");
             assert!(
                 !body.contains("remediation:"),
                 "remediation hides behind expand: {body}"
             );
             assert!(
-                !body.contains("RTM_NEWADDR"),
+                !body.contains("kex_exchange_identification"),
                 "cause detail hides behind expand: {body}"
             );
             v.expanded = true;
             let full = text(&v.lines(&th, 80));
             assert!(full.contains("remediation:"), "expanded shows all: {full}");
-            assert!(full.contains("RTM_NEWADDR"), "expanded shows all: {full}");
+            assert!(
+                full.contains("kex_exchange_identification"),
+                "expanded shows all: {full}"
+            );
         }
 
         #[test]

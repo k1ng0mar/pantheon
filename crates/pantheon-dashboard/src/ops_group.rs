@@ -3453,11 +3453,7 @@ pub mod runs {
             ("clear", "clear the queued message", "session"),
             ("help", "list slash commands", "session"),
             ("approvals", "open pending approvals", "runtime"),
-            (
-                "approve",
-                "approve a parked call: /approve <n>",
-                "runtime",
-            ),
+            ("approve", "approve a parked call: /approve <n>", "runtime"),
             ("deny", "deny a parked call: /deny <n>", "runtime"),
             (
                 "steer",

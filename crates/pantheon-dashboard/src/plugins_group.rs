@@ -3260,11 +3260,12 @@ pub mod mcp {
         mcp_catalog::find(name).is_some()
     }
 
-    /// Canonical-recipe comparison, mirroring the manager's
-    /// `is_canonical_bundled`: a config entry counts as bundled only when
-    /// it matches the catalog recipe exactly (transport, command, args,
-    /// env, url). A name-colliding custom entry is a custom server, not
-    /// first-party, even though it borrows a bundled name.
+    /// Canonical-recipe comparison for the dashboard's existing approval
+    /// domain: transport, command, args, env, and url must match the catalog
+    /// recipe. `pinned_version` is display metadata and is deliberately not
+    /// compared; the executable command and args remain approval-bound. A
+    /// name-colliding custom entry is not first-party, even though it
+    /// borrows a bundled name.
     fn is_canonical_bundled_entry(name: &str, e: &pantheon_api::config::McpServerEntry) -> bool {
         let Some(recipe) = mcp_catalog::find(name) else {
             return false;
@@ -3275,7 +3276,6 @@ pub mod mcp {
             && canonical.args == e.args
             && canonical.env == e.env
             && canonical.url == e.url
-            && canonical.network == e.network
     }
     use pantheon_migration::{read_mcp_declarations, server_readiness, McpServer};
     use std::collections::HashMap;
@@ -3320,13 +3320,41 @@ pub mod mcp {
             || name.contains(".."))
     }
 
+    fn config_error_message(path: &Path, error: pantheon_api::error::PantheonError) -> String {
+        format!(
+            "{}: {}: {}; fix: {}",
+            path.display(),
+            error.code,
+            error.cause,
+            error.remediation
+        )
+    }
+
+    /// Production MCP reads and writes share the runtime's legacy-safety
+    /// checks. In particular, removed [sandbox] tables and unknown MCP entry
+    /// keys (including legacy network declarations) are errors, not keys to
+    /// ignore or preserve indefinitely.
+    fn parse_config(path: &Path, text: &str) -> Result<pantheon_api::config::Config, String> {
+        pantheon_api::config::Config::parse(text).map_err(|e| config_error_message(path, e))
+    }
+
+    fn parse_config_doc(path: &Path, text: &str) -> Result<toml::Value, String> {
+        parse_config(path, text)?;
+        toml::from_str(text).map_err(|e| format!("parse {}: {e}", path.display()))
+    }
+
+    fn mcp_config_error(message: &str) -> Response {
+        err_json(500, "MCP_CONFIG", message)
+    }
+
     /// Parse `config.toml` as a TOML document for surgical edits. A missing
-    /// file is an empty document; a file that exists but does not parse is
-    /// an error (fail closed - never guess at enablement).
+    /// file is an empty document; a file that exists but is malformed or
+    /// uses removed configuration is an error (fail closed - never guess at
+    /// enablement or rewrite past it).
     fn read_config_doc(data_dir: &Path) -> Result<toml::Value, String> {
         let path = config_path(data_dir);
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display())),
+            Ok(text) => parse_config_doc(&path, &text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok(toml::Value::Table(toml::map::Map::new()))
             }
@@ -3340,7 +3368,9 @@ pub mod mcp {
     /// segment by segment to the raw text (server names are literal keys,
     /// so dots inside a name are not path separators). Only if that
     /// preserving edit cannot land does the write fall back to the valid
-    /// re-serialization, which loses comments but never corrupts.
+    /// re-serialization, which loses comments but never corrupts. Both the
+    /// input and output pass through Config::parse so a surgical edit can
+    /// neither hide an existing legacy key nor introduce one.
     fn write_config_doc(data_dir: &Path, doc: &toml::Value) -> Result<(), String> {
         let path = config_path(data_dir);
         let raw = match std::fs::read_to_string(&path) {
@@ -3351,12 +3381,15 @@ pub mod mcp {
         let old: toml::Value = if raw.is_empty() {
             toml::Value::Table(toml::map::Map::new())
         } else {
-            toml::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?
+            parse_config_doc(&path, &raw)?
         };
+        let serialized = toml::to_string_pretty(doc).map_err(|e| format!("serialize: {e}"))?;
+        parse_config(&path, &serialized)?;
         let text = match crate::config::write_doc_preserving(&raw, &old, doc) {
             Ok(text) => text,
-            Err(_) => toml::to_string_pretty(doc).map_err(|e| format!("serialize: {e}"))?,
+            Err(_) => serialized,
         };
+        parse_config(&path, &text)?;
         crate::util::atomic_write(&path, &text)
     }
 
@@ -3415,10 +3448,6 @@ pub mod mcp {
                 table.insert("url".to_string(), toml::Value::String(url.clone()));
             }
         }
-        if !shape.network && !table.contains_key("network") {
-            // Network defaults on; only the offline opt-out is written.
-            table.insert("network".to_string(), toml::Value::Boolean(false));
-        }
         if !shape.requires_env.is_empty() && !table.contains_key("env") {
             let mut env_table = toml::map::Map::new();
             for name in &shape.requires_env {
@@ -3436,9 +3465,6 @@ pub mod mcp {
         args: Vec<String>,
         url: Option<String>,
         requires_env: Vec<String>,
-        /// Stdio host network. Defaults on; declarations carry no such
-        /// field, so they get the default too.
-        network: bool,
     }
 
     impl ServerShape {
@@ -3450,7 +3476,6 @@ pub mod mcp {
                 url: s.url.clone(),
                 // Secret *names* the recipe needs; values are never stored.
                 requires_env: s.requires_env.clone(),
-                network: s.network,
             }
         }
 
@@ -3461,7 +3486,6 @@ pub mod mcp {
                 args: e.args.clone(),
                 url: e.url.clone(),
                 requires_env: e.env.keys().cloned().collect(),
-                network: e.network,
             }
         }
 
@@ -3472,7 +3496,6 @@ pub mod mcp {
                 args: s.args.clone(),
                 url: s.url.clone(),
                 requires_env: s.requires_env.clone(),
-                network: s.transport == "stdio",
             }
         }
 
@@ -3544,9 +3567,8 @@ pub mod mcp {
     /// True when `command` is a launcher shim rather than the server
     /// itself: the program on the command line fetches (npx/uvx/bunx) or
     /// runs (docker/podman) a packaged server instead of being the server
-    /// code. Mirrors `pantheon_mcp::manager`'s fingerprint - the two must
-    /// stay in lockstep, because the approve endpoint records the hash and
-    /// the launcher's approval gate checks it.
+    /// code. Keep this classification in lockstep with the manager so the
+    /// preflight and recorded approval agree on when args identify code.
     fn is_launcher_shim(command: &str) -> bool {
         let base = Path::new(command)
             .file_name()
@@ -3555,13 +3577,15 @@ pub mod mcp {
         matches!(base, "npx" | "bunx" | "pnpx" | "uvx" | "docker" | "podman")
     }
 
-    /// Content hash the approval binds, mirroring
-    /// `pantheon_mcp::manager`'s fingerprint: the server binary (plus script
-    /// args) for stdio - except when the command is a launcher shim
-    /// (`npx`, `uvx`, `docker`, ...), where the hash covers the command
-    /// plus the full argument list instead, so a pin bump or an arg change
-    /// lapses the approval - or the endpoint URL for remote transports.
-    /// Computed locally - no process spawned, no connection opened.
+    /// Local approval-preflight fingerprint; the manager independently
+    /// computes the authoritative hash from the full spec when recording
+    /// consent. Stdio uses the manager's Direct execution domain separator,
+    /// so the removed isolation domain cannot carry consent forward; remote
+    /// transports keep their existing endpoint domain. For launcher shims
+    /// (`npx`, `uvx`, `docker`, ...), the command and full argument list bind
+    /// the requested code, so an arg/pin bump changes the hash. The
+    /// display-only `pinned_version` field is not an input. No process is
+    /// spawned and no connection is opened here.
     ///
     /// Honest limit: for launcher shims this binds the *requested* package
     /// spec, not the bytes the registry served - registry-fetched code can
@@ -3571,6 +3595,7 @@ pub mod mcp {
             "stdio" => {
                 let cmd = shape.command.as_deref().unwrap_or("");
                 let mut bytes = Vec::new();
+                bytes.extend_from_slice(b"mcp-stdio-execution-v2\0");
                 if is_launcher_shim(cmd) {
                     // Bind what determines the code, not the shim binary.
                     bytes.extend_from_slice(b"mcp-launcher-shim\0");
@@ -3624,7 +3649,6 @@ pub mod mcp {
             "args": s.args,
             "url": s.url,
             "requires_env": s.requires_env,
-            "network": s.transport == "stdio",
             "needs_credentials": s.needs_credentials,
             "enabled": s.enabled,
             "bundled": false,
@@ -3650,10 +3674,11 @@ pub mod mcp {
             "args": e.args,
             "url": e.url,
             "requires_env": e.env.keys().cloned().collect::<Vec<_>>(),
-            "network": e.network,
             "needs_credentials": false,
             "enabled": e.enabled,
             "bundled": bundled,
+            // Informational only: command/args, not this stamp, bind approval.
+            "pinned_version": e.pinned_version,
             "readiness": e.problems(name).into_iter().next(),
             // Only a canonical bundled recipe is first-party: no consent
             // record needed, the enabled flag is the only gate. A
@@ -3687,7 +3712,6 @@ pub mod mcp {
             "args": s.args.clone(),
             "url": s.url.clone(),
             "requires_env": s.requires_env.clone(),
-            "network": s.network,
             "needs_credentials": !s.requires_env.is_empty(),
             "enabled": false,
             "bundled": true,
@@ -3701,16 +3725,23 @@ pub mod mcp {
         })
     }
 
-    /// Config-defined servers, primary over declarations.
-    fn config_servers(data_dir: &Path) -> Vec<(String, pantheon_api::config::McpServerEntry)> {
-        let raw = std::fs::read_to_string(config_path(data_dir)).unwrap_or_default();
-        let cfg: Result<pantheon_api::config::Config, _> = toml::from_str(&raw);
-        cfg.map(|c| {
-            c.mcp
-                .map(|m| m.servers.into_iter().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
+    /// Config-defined servers, primary over declarations. A missing file is
+    /// empty; an unreadable, malformed, or legacy config is an explicit
+    /// error rather than an empty server list.
+    fn config_servers(
+        data_dir: &Path,
+    ) -> Result<Vec<(String, pantheon_api::config::McpServerEntry)>, String> {
+        let path = config_path(data_dir);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        let cfg = parse_config(&path, &raw)?;
+        Ok(cfg
+            .mcp
+            .map(|m| m.servers.into_iter().collect::<Vec<_>>())
+            .unwrap_or_default())
     }
 
     /// `GET /api/mcp/servers` - bundled catalog entries, config-section
@@ -3719,14 +3750,17 @@ pub mod mcp {
     /// state; declarations shadowed by the config show under the config
     /// group instead of twice.
     pub fn list(app: &App) -> Response {
-        json_ok(list_json(app))
+        match list_json(app) {
+            Ok(body) => json_ok(body),
+            Err(e) => mcp_config_error(&e),
+        }
     }
 
-    fn list_json(app: &App) -> serde_json::Value {
+    fn list_json(app: &App) -> Result<serde_json::Value, String> {
         let decls = read_mcp_declarations(&app.data_dir);
         let live = live_map(&app.data_dir);
         let approved = approved_names(&app.data_dir);
-        let cfg_servers = config_servers(&app.data_dir);
+        let cfg_servers = config_servers(&app.data_dir)?;
         let config_names: Vec<&str> = cfg_servers.iter().map(|(n, _)| n.as_str()).collect();
         let catalog = mcp_catalog::bundled_catalog();
         let bundled_group: Vec<serde_json::Value> = catalog
@@ -3781,11 +3815,11 @@ pub mod mcp {
             .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some("unapproved"))
             .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
             .collect();
-        serde_json::json!({
+        Ok(serde_json::json!({
             "servers": out,
             "pending_approval": pending,
             "note": "a server launches iff enabled AND (bundled OR approved); live health comes from the session launcher's mcp/live.json snapshot",
-        })
+        }))
     }
 
     /// `GET /api/mcp/health` - the launcher's live snapshot verbatim
@@ -3811,23 +3845,27 @@ pub mod mcp {
     }
 
     /// Find a server's shape from any source: config first, then the
-    /// bundled catalog, then declarations.
-    fn find_shape(data_dir: &Path, name: &str) -> Option<(ServerShape, &'static str)> {
-        if let Some((_, e)) = config_servers(data_dir)
+    /// bundled catalog, then declarations. Config failures are distinct
+    /// from an unknown server so callers never fall through and hide them.
+    fn find_shape(
+        data_dir: &Path,
+        name: &str,
+    ) -> Result<Option<(ServerShape, &'static str)>, String> {
+        if let Some((_, e)) = config_servers(data_dir)?
             .into_iter()
             .find(|(n, _)| n == name)
         {
-            return Some((ServerShape::from_config(&e), "config"));
+            return Ok(Some((ServerShape::from_config(&e), "config")));
         }
         if let Some(s) = mcp_catalog::find(name) {
-            return Some((ServerShape::from_catalog(&s), "bundled"));
+            return Ok(Some((ServerShape::from_catalog(&s), "bundled")));
         }
         for d in read_mcp_declarations(data_dir) {
             if let Some(s) = d.servers.iter().find(|s| s.name == name) {
-                return Some((ServerShape::from_declaration(s), "declaration"));
+                return Ok(Some((ServerShape::from_declaration(s), "declaration")));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Write the bundled-catalog enablement state. Materialization funnels
@@ -3895,15 +3933,23 @@ pub mod mcp {
     /// Writes the config enablement state; the response is the refreshed
     /// server list.
     pub fn set_enabled(app: &App, name: &str, enabled: bool) -> Response {
+        if !safe_name(name) {
+            return bad_json("unsafe server name");
+        }
+        if let Err(e) = config_servers(&app.data_dir) {
+            return mcp_config_error(&e);
+        }
         match write_enabled(&app.data_dir, name, enabled) {
-            Ok(origin) => {
-                let mut body = list_json(app);
-                body["toggled"] =
-                    serde_json::json!({"name": name, "enabled": enabled, "via": origin});
-                json_ok(body)
-            }
+            Ok(origin) => match list_json(app) {
+                Ok(mut body) => {
+                    body["toggled"] =
+                        serde_json::json!({"name": name, "enabled": enabled, "via": origin});
+                    json_ok(body)
+                }
+                Err(e) => mcp_config_error(&e),
+            },
             Err(e) if e == "no server by that name" => err_json(404, "NOT_FOUND", &e),
-            Err(e) => bad_json(&e),
+            Err(e) => mcp_config_error(&e),
         }
     }
 
@@ -3913,7 +3959,11 @@ pub mod mcp {
         if !safe_name(name) {
             return bad_json("unsafe server name");
         }
-        let currently = config_servers(&app.data_dir)
+        let configured = match config_servers(&app.data_dir) {
+            Ok(servers) => servers,
+            Err(e) => return mcp_config_error(&e),
+        };
+        let currently = configured
             .into_iter()
             .find(|(n, _)| n == name)
             .map(|(_, e)| e.enabled)
@@ -3935,6 +3985,12 @@ pub mod mcp {
     }
 
     fn parse_new_server(body: &serde_json::Value) -> Result<ServerShape, String> {
+        if body.get("network").is_some() {
+            return Err(
+                "`network` isolation declarations were removed; stdio servers run locally with the user's OS and network permissions (ExecutionProfile::constrained() is not network isolation)"
+                    .to_string(),
+            );
+        }
         let name = body
             .get("name")
             .and_then(|v| v.as_str())
@@ -3987,10 +4043,6 @@ pub mod mcp {
             args,
             url,
             requires_env,
-            network: body
-                .get("network")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(transport == "stdio"),
         };
         // Validate the shape WITHOUT a live handshake: a stdio command must
         // resolve on PATH (or be an existing path); an sse/http URL must
@@ -4003,8 +4055,8 @@ pub mod mcp {
     }
 
     /// `POST /api/mcp/servers` - `{name, transport, command?, args?, url?,
-    /// requires_env?, network?, confirm: true}`. `network` defaults
-    /// on for stdio; pass `network: false` to spawn it offline.
+    /// requires_env?, confirm: true}`. Legacy `network` declarations are
+    /// rejected explicitly; stdio uses local execution with user permissions.
     ///
     /// Custom servers are added disabled into `[mcp.servers.<name>]` in
     /// `config.toml` (the one enablement state). The shape is validated
@@ -4035,8 +4087,12 @@ pub mod mcp {
                 "'{name}' is a bundled server: enable the catalog entry instead of adding a custom one"
             ));
         }
-        if find_shape(&app.data_dir, name).is_some() {
-            return bad_json(&format!("a server named '{name}' already exists"));
+        match find_shape(&app.data_dir, name) {
+            Ok(Some(_)) => {
+                return bad_json(&format!("a server named '{name}' already exists"));
+            }
+            Ok(None) => {}
+            Err(e) => return mcp_config_error(&e),
         }
         let shape = match parse_new_server(&body) {
             Ok(s) => s,
@@ -4044,19 +4100,22 @@ pub mod mcp {
         };
         let mut doc = match read_config_doc(&app.data_dir) {
             Ok(d) => d,
-            Err(e) => return err_json(500, "MCP", &e),
+            Err(e) => return mcp_config_error(&e),
         };
         let table = match server_table(&mut doc, name) {
             Ok(t) => t,
-            Err(e) => return err_json(500, "MCP", &e),
+            Err(e) => return mcp_config_error(&e),
         };
         materialize_shape(table, &shape);
         // Disabled by default: consent and enabling are separate explicit acts.
         table.insert("enabled".to_string(), toml::Value::Boolean(false));
         if let Err(e) = write_config_doc(&app.data_dir, &doc) {
-            return err_json(500, "MCP", &e);
+            return mcp_config_error(&e);
         }
-        let mut body = list_json(app);
+        let mut body = match list_json(app) {
+            Ok(body) => body,
+            Err(e) => return mcp_config_error(&e),
+        };
         body["added"] = serde_json::json!({"name": name, "enabled": false});
         json_ok(body)
     }
@@ -4064,27 +4123,29 @@ pub mod mcp {
     /// Build the manager spec for dashboard approval: the config entry
     /// when one exists, else the legacy declaration (whose `requires_env`
     /// names become `env:` refs, exactly as the launcher's resolver does).
-    /// `None` when the server is unknown to both, or its transport does
-    /// not parse.
+    /// `Ok(None)` means the server is unknown to both or its transport does
+    /// not parse; config read/parse failures remain distinct errors.
     fn build_approve_spec(
         data_dir: &Path,
         name: &str,
-    ) -> Option<pantheon_mcp::manager::McpServerSpec> {
+    ) -> Result<Option<pantheon_mcp::manager::McpServerSpec>, String> {
         use pantheon_mcp::manager::{McpAuth, McpServerSpec, McpTransport};
-        if let Some((_, e)) = config_servers(data_dir)
+        if let Some((_, e)) = config_servers(data_dir)?
             .into_iter()
             .find(|(n, _)| n == name)
         {
-            return McpServerSpec::from_entry(name, &e);
+            return Ok(McpServerSpec::from_entry(name, &e));
         }
         for d in read_mcp_declarations(data_dir) {
             if let Some(s) = d.servers.iter().find(|s| s.name == name) {
-                let transport = McpTransport::parse(s.transport.as_str())?;
+                let Some(transport) = McpTransport::parse(s.transport.as_str()) else {
+                    return Ok(None);
+                };
                 let mut env = HashMap::new();
                 for var in &s.requires_env {
                     env.insert(var.clone(), format!("env:{var}"));
                 }
-                return Some(McpServerSpec {
+                return Ok(Some(McpServerSpec {
                     name: name.to_string(),
                     transport,
                     command: s.command.clone(),
@@ -4098,22 +4159,22 @@ pub mod mcp {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
-                    network: transport == McpTransport::Stdio,
-                });
+                }));
             }
         }
-        None
+        Ok(None)
     }
 
     /// `POST /api/mcp/servers/:name/approve` - `{confirm: true}`.
     ///
     /// Record operator consent for a custom server in the unified
-    /// approval store, binding the server's name to its content hash (the
-    /// binary bytes, or the URL bytes for remote transports). The version
-    /// the server reports on handshake is recorded for DISPLAY only: the
-    /// launcher's gate is hash-bound, so a version string can never gate
-    /// (or lapse) execution on its own - exactly like
-    /// `pantheon mcp approve`. The handshake runs here (a process spawn
+    /// approval store, binding the server's name to the manager's
+    /// approval-domain hash of its code or endpoint and execution-relevant
+    /// configuration, including the actual command and args. `pinned_version`
+    /// and the version reported on handshake are DISPLAY metadata only: the
+    /// launcher's gate is hash-bound, so neither display string can gate (or
+    /// lapse) execution on its own - exactly like `pantheon mcp approve`.
+    /// The handshake runs here (a process spawn
     /// for stdio, a connection for remote transports); a failed handshake
     /// records nothing and returns 502.
     ///
@@ -4136,18 +4197,26 @@ pub mod mcp {
             return bad_json("unsafe server name");
         }
         let (shape, origin) = match find_shape(&app.data_dir, name) {
-            Some(found) => found,
-            None => return err_json(404, "NOT_FOUND", "no server by that name"),
+            Ok(Some(found)) => found,
+            Ok(None) => return err_json(404, "NOT_FOUND", "no server by that name"),
+            Err(e) => return mcp_config_error(&e),
         };
         // Only a canonical bundled recipe skips consent (409). A bundled
         // name with a modified shape is a custom server: it goes through
         // approval here instead of being unapprovable via the dashboard
         // while the list claims approved:true.
-        let canonical_bundled = origin == "bundled"
-            || config_servers(&app.data_dir)
+        let canonical_bundled = if origin == "bundled" {
+            true
+        } else {
+            let configured = match config_servers(&app.data_dir) {
+                Ok(servers) => servers,
+                Err(e) => return mcp_config_error(&e),
+            };
+            configured
                 .into_iter()
                 .find(|(n, _)| n == name)
-                .is_some_and(|(_, e)| is_canonical_bundled_entry(name, &e));
+                .is_some_and(|(_, e)| is_canonical_bundled_entry(name, &e))
+        };
         if canonical_bundled {
             return err_json(
                 409,
@@ -4170,8 +4239,9 @@ pub mod mcp {
         };
         let _ = hash;
         let spec = match build_approve_spec(&app.data_dir, name) {
-            Some(s) => s,
-            None => return bad_json("cannot build a server spec for approval"),
+            Ok(Some(s)) => s,
+            Ok(None) => return bad_json("cannot build a server spec for approval"),
+            Err(e) => return mcp_config_error(&e),
         };
         // Handshake like `pantheon mcp approve`: connect, then record the
         // server's reported version (DISPLAY only) bound to its content
@@ -4223,41 +4293,44 @@ pub mod mcp {
                 "bundled servers cannot be deleted; disable the catalog entry instead",
             );
         }
-        // Config entry first: it is the primary store.
-        if let Ok(mut doc) = read_config_doc(&app.data_dir) {
-            let removed = doc
+        // Config entry first: it is the primary store. Never ignore a bad
+        // config and fall through to a declaration with the same name.
+        let mut doc = match read_config_doc(&app.data_dir) {
+            Ok(doc) => doc,
+            Err(e) => return mcp_config_error(&e),
+        };
+        let removed = doc
+            .as_table_mut()
+            .and_then(|r| r.get_mut("mcp"))
+            .and_then(|m| m.as_table_mut())
+            .and_then(|m| m.get_mut("servers"))
+            .and_then(|s| s.as_table_mut())
+            .map(|t| t.remove(name).is_some())
+            .unwrap_or(false);
+        if removed {
+            // Prune now-empty parents so the file does not accumulate
+            // empty `[mcp.servers]` tables.
+            if let Some(mcp) = doc
                 .as_table_mut()
                 .and_then(|r| r.get_mut("mcp"))
                 .and_then(|m| m.as_table_mut())
-                .and_then(|m| m.get_mut("servers"))
-                .and_then(|s| s.as_table_mut())
-                .map(|t| t.remove(name).is_some())
-                .unwrap_or(false);
-            if removed {
-                // Prune now-empty parents so the file does not accumulate
-                // empty `[mcp.servers]` tables.
-                if let Some(mcp) = doc
-                    .as_table_mut()
-                    .and_then(|r| r.get_mut("mcp"))
-                    .and_then(|m| m.as_table_mut())
-                {
-                    let servers_empty = mcp
-                        .get("servers")
-                        .and_then(|s| s.as_table())
-                        .map(|t| t.is_empty())
-                        .unwrap_or(false);
-                    if servers_empty {
-                        mcp.remove("servers");
-                    }
-                    if mcp.is_empty() {
-                        doc.as_table_mut().map(|r| r.remove("mcp"));
-                    }
+            {
+                let servers_empty = mcp
+                    .get("servers")
+                    .and_then(|s| s.as_table())
+                    .map(|t| t.is_empty())
+                    .unwrap_or(false);
+                if servers_empty {
+                    mcp.remove("servers");
                 }
-                if let Err(e) = write_config_doc(&app.data_dir, &doc) {
-                    return err_json(500, "MCP", &e);
+                if mcp.is_empty() {
+                    doc.as_table_mut().map(|r| r.remove("mcp"));
                 }
-                return list(app);
             }
+            if let Err(e) = write_config_doc(&app.data_dir, &doc) {
+                return mcp_config_error(&e);
+            }
+            return list(app);
         }
         // Fall back to legacy declaration files.
         let decls = read_mcp_declarations(&app.data_dir);
@@ -4295,8 +4368,9 @@ pub mod mcp {
     /// alongside.
     pub fn test(app: &App, name: &str) -> Response {
         let (shape, origin) = match find_shape(&app.data_dir, name) {
-            Some(found) => found,
-            None => return err_json(404, "NOT_FOUND", "no server by that name"),
+            Ok(Some(found)) => found,
+            Ok(None) => return err_json(404, "NOT_FOUND", "no server by that name"),
+            Err(e) => return mcp_config_error(&e),
         };
         if let Some(blocker) = shape.problems(name).into_iter().next() {
             return json_ok(serde_json::json!({
@@ -4452,10 +4526,9 @@ pub mod mcp {
         /// Scratch data dir without adding a dev-dependency: unique per
         /// test recipe, removed afterwards.
         fn scratch_dir(tag: &str) -> PathBuf {
-            // The handshake spawn is sandboxed with a private /tmp, so a
-            // fixture server script under temp_dir() vanishes before the
-            // child opens it. Cargo's target tmpdir lives inside the
-            // checkout and stays visible.
+            // Prefer Cargo's target tmpdir for consistent fixture cleanup.
+            // Direct local handshakes inherit the user's normal filesystem
+            // permissions and can read the fixture script normally.
             let root = std::env::var_os("CARGO_TARGET_TMPDIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
@@ -4476,6 +4549,41 @@ pub mod mcp {
                 .and_then(|s| s.get(name))
                 .cloned()
                 .expect("server table present")
+        }
+
+        fn response_json(response: Response) -> (u16, serde_json::Value) {
+            match response {
+                Response::Buffered { status, body, .. } => (
+                    status,
+                    serde_json::from_slice(&body).expect("JSON response body"),
+                ),
+                _ => panic!("expected a buffered response"),
+            }
+        }
+
+        fn assert_mcp_config_error(response: Response, expected_message: &str) {
+            let (status, body) = response_json(response);
+            assert_eq!(status, 500, "unexpected response: {body}");
+            assert_eq!(
+                body["error"]["code"],
+                serde_json::json!("MCP_CONFIG"),
+                "unexpected response: {body}"
+            );
+            let message = body["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(expected_message),
+                "error {message:?} does not contain {expected_message:?}"
+            );
+        }
+
+        fn post_request(path: &str, body: serde_json::Value) -> Request {
+            Request {
+                method: "POST".to_string(),
+                path: path.to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&body).expect("request JSON"),
+            }
         }
 
         /// #7: enabling the same bundled server through the dashboard write
@@ -4543,24 +4651,211 @@ for line in sys.stdin:
             }
         }
 
+        #[test]
+        fn new_server_rejects_legacy_network_json() {
+            for network in [
+                serde_json::json!(false),
+                serde_json::json!(true),
+                serde_json::json!(null),
+            ] {
+                let body = serde_json::json!({
+                    "name": "legacy",
+                    "transport": "stdio",
+                    "command": "/bin/true",
+                    "network": network,
+                });
+                let error = match parse_new_server(&body) {
+                    Ok(_) => panic!("legacy network declaration was accepted: {body}"),
+                    Err(e) => e,
+                };
+                assert!(error.contains("`network`"), "unclear error: {error}");
+                assert!(
+                    error.contains("not network isolation"),
+                    "error must describe Direct execution accurately: {error}"
+                );
+            }
+        }
+
+        #[test]
+        fn legacy_network_config_propagates_through_mcp_endpoints() {
+            let dir = scratch_dir("legacy-network-errors");
+            let original =
+                "[mcp.servers.legacy]\nenabled = false\ncommand = \"/bin/true\"\nnetwork = false\n";
+            std::fs::write(config_path(&dir), original).expect("seed legacy config");
+            let app = scratch_app(dir.clone());
+
+            assert_mcp_config_error(list(&app), "network");
+            assert_mcp_config_error(set_enabled(&app, "legacy", true), "network");
+            assert_mcp_config_error(toggle(&app, "legacy"), "network");
+            assert_mcp_config_error(test(&app, "legacy"), "network");
+            assert_mcp_config_error(delete(&app, "legacy"), "network");
+            assert_mcp_config_error(
+                approve(
+                    &app,
+                    "legacy",
+                    &post_request(
+                        "/api/mcp/servers/legacy/approve",
+                        serde_json::json!({"confirm": true}),
+                    ),
+                ),
+                "network",
+            );
+            assert_mcp_config_error(
+                add(
+                    &app,
+                    &post_request(
+                        "/api/mcp/servers",
+                        serde_json::json!({
+                            "name": "new-server",
+                            "transport": "stdio",
+                            "command": "/bin/true",
+                            "confirm": true,
+                        }),
+                    ),
+                ),
+                "network",
+            );
+            let error = match find_shape(&app.data_dir, "legacy") {
+                Ok(_) => panic!("legacy config was treated as a valid shape"),
+                Err(e) => e,
+            };
+            assert!(error.contains("network"), "unclear error: {error}");
+            assert_eq!(
+                std::fs::read_to_string(config_path(&dir)).expect("read config"),
+                original,
+                "rejected operations must not rewrite legacy config"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn malformed_config_is_not_an_empty_server_list() {
+            let dir = scratch_dir("malformed-config");
+            std::fs::write(config_path(&dir), "[mcp.servers\n").expect("seed malformed config");
+            let app = scratch_app(dir.clone());
+            assert_mcp_config_error(list(&app), "CONFIG_PARSE");
+            assert_mcp_config_error(toggle(&app, "anything"), "CONFIG_PARSE");
+            assert!(config_servers(&dir).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn surgical_config_io_rejects_legacy_keys_without_writing() {
+            for (tag, legacy, expected) in [
+                (
+                    "legacy-sandbox",
+                    "[sandbox]\nbackend = \"direct\"\n",
+                    "CONFIG_LEGACY_SANDBOX",
+                ),
+                (
+                    "legacy-network",
+                    "[mcp.servers.legacy]\ncommand = \"/bin/true\"\nnetwork = false\n",
+                    "network",
+                ),
+            ] {
+                let dir = scratch_dir(tag);
+                std::fs::write(config_path(&dir), legacy).expect("seed legacy config");
+                let read_error = match read_config_doc(&dir) {
+                    Ok(_) => panic!("legacy config was accepted for surgical editing"),
+                    Err(e) => e,
+                };
+                assert!(
+                    read_error.contains(expected),
+                    "unclear read error: {read_error}"
+                );
+
+                let replacement: toml::Value = toml::from_str(
+                    "[mcp.servers.replacement]\ncommand = \"/bin/true\"\nenabled = false\n",
+                )
+                .expect("valid replacement doc");
+                let write_error = match write_config_doc(&dir, &replacement) {
+                    Ok(()) => panic!("legacy config was overwritten by a surgical edit"),
+                    Err(e) => e,
+                };
+                assert!(
+                    write_error.contains(expected),
+                    "unclear write error: {write_error}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(config_path(&dir)).expect("read config"),
+                    legacy,
+                    "rejected write changed the original config"
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            let dir = scratch_dir("legacy-new-doc");
+            let network_doc: toml::Value =
+                toml::from_str("[mcp.servers.legacy]\ncommand = \"/bin/true\"\nnetwork = false\n")
+                    .expect("legacy doc parses as TOML");
+            let error = match write_config_doc(&dir, &network_doc) {
+                Ok(()) => panic!("write introduced a legacy MCP key"),
+                Err(e) => e,
+            };
+            assert!(error.contains("network"), "unclear error: {error}");
+            assert!(!config_path(&dir).exists());
+
+            let sandbox_doc: toml::Value =
+                toml::from_str("[sandbox]\nbackend = \"direct\"\n").expect("legacy TOML doc");
+            let error = match write_config_doc(&dir, &sandbox_doc) {
+                Ok(()) => panic!("write introduced a legacy sandbox table"),
+                Err(e) => e,
+            };
+            assert!(
+                error.contains("CONFIG_LEGACY_SANDBOX"),
+                "unclear error: {error}"
+            );
+            assert!(!config_path(&dir).exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn recipe_pin_is_display_only_and_args_remain_approval_bound() {
+            let recipe = mcp_catalog::bundled_catalog()
+                .into_iter()
+                .find(|recipe| {
+                    recipe.package.is_some()
+                        && recipe.command.as_deref().is_some_and(is_launcher_shim)
+                })
+                .expect("a pinned launcher recipe");
+            let mut entry = recipe.to_config_entry();
+            assert!(is_canonical_bundled_entry(&recipe.name, &entry));
+            let baseline = content_hash(&ServerShape::from_config(&entry)).expect("baseline hash");
+
+            entry.pinned_version = Some("display-only@0".to_string());
+            assert!(
+                is_canonical_bundled_entry(&recipe.name, &entry),
+                "display metadata must not change recipe identity"
+            );
+            assert_eq!(
+                content_hash(&ServerShape::from_config(&entry)).expect("pinned hash"),
+                baseline,
+                "display metadata must not change the approval preflight hash"
+            );
+            let live: HashMap<String, serde_json::Value> = HashMap::new();
+            let approved: Vec<String> = Vec::new();
+            let json = config_server_json(&recipe.name, &entry, &live, &approved);
+            assert_eq!(json["pinned_version"], serde_json::json!("display-only@0"));
+
+            entry.args.push("--changed".to_string());
+            assert!(
+                !is_canonical_bundled_entry(&recipe.name, &entry),
+                "an args change must make the entry custom"
+            );
+            assert_ne!(
+                content_hash(&ServerShape::from_config(&entry)).expect("changed args hash"),
+                baseline,
+                "actual args must remain approval-bound"
+            );
+        }
+
         /// Cluster 1 (b): dashboard approve must handshake like CLI
         /// approve. Before the fix it recorded version "unverified"
-        /// without connecting, and the launcher's post-handshake gate
-        /// (exact reported version + hash) never matched - so a
-        /// dashboard-approved server stayed unapproved with 0 tools.
-        /// After the fix the record carries the handshaked version and
-        /// passes the launcher's own `is_approved` check.
+        /// without connecting. The record now carries the handshaked
+        /// display version and the manager's content hash, and passes the
+        /// launcher's hash-only approval gate.
         #[test]
         fn dashboard_approve_handshakes_and_records_real_version() {
-            // The handshake spawn is sandboxed even with no policy
-            // configured; a host that cannot build the boundary fails
-            // closed by design, so there is no handshake to assert on.
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             let dir = scratch_dir("approve-handshake");
             let script = dir.join("fake_mcp.py");
             std::fs::write(&script, FAKE_MCP_PY).expect("write fake server");
@@ -4591,15 +4886,16 @@ for line in sys.stdin:
             assert_eq!(status, 200, "approve must handshake successfully: {body}");
             assert_eq!(body["approved"], serde_json::json!(true));
             assert_eq!(body["version"], serde_json::json!("9.9.9"));
-            // The launcher's own gate must now pass: exact version + hash.
+            // The reported version is display metadata; the launcher gates
+            // on the manager's approval-domain content hash.
             let store = ApprovalStore::open(&mcp_dir(&dir));
             let rec = store.get("fake").expect("approval record written");
             assert_eq!(rec.version, "9.9.9");
             assert_ne!(rec.version, "unverified");
             assert!(!rec.dir_hash.is_empty());
             assert!(
-                store.is_approved("fake", &rec.version, &rec.dir_hash),
-                "record must pass the launcher's post-handshake gate"
+                store.is_approved_for_hash("fake", &rec.dir_hash),
+                "record must pass the launcher's hash-only approval gate"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }

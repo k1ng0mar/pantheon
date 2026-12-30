@@ -128,10 +128,7 @@ pub mod client {
     };
     use pantheon_api::capability::{Capability, Policy};
     use pantheon_api::message::ToolSchema;
-    use pantheon_exec::sandbox::{
-        build_sandboxed_checked, enforce, mask_sensitive_paths, Enforcement, SandboxLevel,
-        SandboxProfile,
-    };
+    use pantheon_exec::execution::{build_local_command, enforce, Enforcement, ExecutionProfile};
     use serde_json::Value;
     use std::collections::HashMap;
     use std::fmt;
@@ -176,12 +173,9 @@ pub mod client {
         /// so this struct never sees a ref it cannot resolve. Never logged:
         /// only the variable names travel in errors.
         pub env: HashMap<String, String>,
-        /// Declared writable state: cwd is a per-server work dir under
-        /// the data dir, bound writable in the sandbox.
+        /// When true, use a per-server working directory under the data dir.
+        /// This selects a cwd; it is not a filesystem write boundary.
         pub writable: bool,
-        /// Host network for the server process. Default true; set
-        /// false to spawn it offline.
-        pub network: bool,
     }
 
     impl McpServerConfig {
@@ -195,7 +189,6 @@ pub mod client {
                 max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
                 env: HashMap::new(),
                 writable: false,
-                network: true,
             }
         }
 
@@ -218,45 +211,26 @@ pub mod client {
             self.writable = writable;
             self
         }
-
-        pub fn with_network(mut self, network: bool) -> Self {
-            self.network = network;
-            self
-        }
     }
 
-    /// Sandbox profile for one stdio spawn. The policy decides *whether*
-    /// the server may run; isolation is not optional: with no policy
-    /// configured (dashboard approval handshake, operator-direct CLI
-    /// manager, standalone embedder) the spawn still runs masked inside
-    /// the VeryHigh boundary, it just skips the capability gate. Network defaults on for stdio servers (the
-    /// operator opted out per server with `network = false`), and the
-    /// ambient env fallback never un-sandboxes a server.
-    fn spawn_profile(
-        config: &McpServerConfig,
-        policy: Option<&Policy>,
-    ) -> Result<SandboxProfile, McpError> {
-        let mut profile = match policy {
+    /// Authorize one stdio spawn and return its resource profile. The policy
+    /// decides whether the server may run; the profile supplies resource limits
+    /// only. With no policy configured, the operator-direct path still uses the
+    /// constrained local profile. Filesystem and network access inherit the
+    /// user's OS permissions.
+    fn spawn_profile(policy: Option<&Policy>) -> Result<ExecutionProfile, McpError> {
+        match policy {
             Some(policy) => match enforce(policy, &Capability::McpEnable) {
-                Enforcement::Run(profile) => profile,
+                Enforcement::Run => Ok(ExecutionProfile::constrained()),
                 Enforcement::Deny { reason, .. } => {
-                    return Err(McpError::PolicyDenied(format!("mcp.enable: {reason}")))
+                    Err(McpError::PolicyDenied(format!("mcp.enable: {reason}")))
                 }
-                Enforcement::RequireApproval { scope, .. } => {
-                    return Err(McpError::PolicyDenied(format!(
-                        "mcp.enable requires approval (scope: {scope})"
-                    )))
-                }
+                Enforcement::RequireApproval { scope, .. } => Err(McpError::PolicyDenied(format!(
+                    "mcp.enable requires approval (scope: {scope})"
+                ))),
             },
-            None => SandboxLevel::VeryHigh.profile(),
-        };
-        profile.network = config.network;
-        profile.allow_env_fallback = false;
-        // Mask credential locations inside the boundary, like shell
-        // and skill spawns: an approved server still must not read
-        // the data dir's secrets or ~/.ssh through the root bind.
-        mask_sensitive_paths(&mut profile, &pantheon_api::data_dir::resolve());
-        Ok(profile)
+            None => Ok(ExecutionProfile::constrained()),
+        }
     }
 
     /// Structured errors from the client. Every failure mode is a variant, so
@@ -291,7 +265,7 @@ pub mod client {
         Unauthorized(String),
         /// The capability gate denied the call. The server never saw it.
         GateDenied(String),
-        /// The sandbox policy denied the spawn (or held it for approval).
+        /// Capability policy denied the spawn or held it for approval.
         /// The server process was never started.
         PolicyDenied(String),
     }
@@ -324,7 +298,7 @@ pub mod client {
                 McpError::Unauthorized(e) => write!(f, "mcp: authentication required: {e}"),
                 McpError::GateDenied(e) => write!(f, "mcp: capability gate denied the call: {e}"),
                 McpError::PolicyDenied(e) => {
-                    write!(f, "mcp: sandbox policy denied the spawn: {e}")
+                    write!(f, "mcp: capability policy denied the spawn: {e}")
                 }
             }
         }
@@ -418,17 +392,15 @@ pub mod client {
     }
 
     impl McpClient {
-        /// Spawn the server and run the `initialize` handshake. The child is a
-        /// third-party process: its environment is cleared down to `PATH` plus
-        /// the explicitly configured `env` entries, so host secrets never leak
-        /// across the boundary except the ones the operator declared.
+        /// Spawn the server and run the `initialize` handshake. The child's
+        /// environment is cleared down to `PATH` plus explicitly configured
+        /// `env` entries, reducing accidental secret inheritance. This does not
+        /// prevent the process from reading user-accessible files.
         ///
-        /// `policy` gates the spawn through the sandbox enforcement bridge:
-        /// `Deny` / `RequireApproval` abort before the process starts
-        /// ([`McpError::PolicyDenied`]); `Allow` runs the server inside the
-        /// enforcement's sandbox profile. `None` = no policy configured:
-        /// no capability gate, but the spawn still runs masked inside the
-        /// VeryHigh boundary (see `spawn_profile`).
+        /// `policy` gates the spawn: `Deny` / `RequireApproval` abort before the
+        /// process starts ([`McpError::PolicyDenied`]); `Allow` uses the
+        /// constrained local resource profile. `None` means no capability gate
+        /// on the operator-direct path, with the same local profile.
         pub fn connect(
             config: &McpServerConfig,
             policy: Option<&Policy>,
@@ -443,15 +415,15 @@ pub mod client {
             policy: Option<&Policy>,
             elicitation: Option<ElicitationHandler>,
         ) -> Result<Self, McpError> {
-            let mut profile = spawn_profile(config, policy)?;
+            let profile = spawn_profile(policy)?;
             let args: Vec<&str> = config.args.iter().map(|s| s.as_str()).collect();
-            // Declared writable state: per-server work dir as cwd, bound
-            // writable. Otherwise inheriting the process cwd preserves
-            // the previous (unset-cwd) behavior.
+            // `writable` selects a per-server cwd. It is not a write boundary.
+            // Otherwise inheriting the process cwd preserves the previous
+            // (unset-cwd) behavior.
             let cwd = if config.writable {
                 // Server name must be one path segment (dots are fine,
-                // separators and `..` are not): it becomes a writable
-                // bind under the data dir.
+                // separators and `..` are not): it becomes a work dir under
+                // the data dir.
                 let name_path = std::path::Path::new(&config.name);
                 let single_segment = matches!(
                     name_path.components().collect::<Vec<_>>().as_slice(),
@@ -473,24 +445,16 @@ pub mod client {
                         work.display()
                     ))
                 })?;
-                profile
-                    .writable_paths
-                    .push(work.to_string_lossy().into_owned());
                 work.to_string_lossy().into_owned()
             } else {
                 std::env::current_dir()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| ".".to_string())
             };
-            // `build_sandboxed_checked` applies the same fail-closed
-            // gate as `run_sandboxed`: a boundary that needs a wrapper
-            // which cannot initialize refuses to spawn
-            // (`SANDBOX_UNAVAILABLE`) unless the direct fallback is
-            // opted in - the policy gate above is what decides
-            // *whether*, this is what guarantees *how isolated*.
-            let mut cmd = build_sandboxed_checked(&profile, &config.command, &args, &cwd)
-                .map(|(cmd, _sandboxed)| cmd)
-                .map_err(|e| McpError::Spawn(e.cause))?;
+            // Always use the common local builder; MCP never inherits the
+            // SSH terminal backend. The final env_clear below intentionally
+            // leaves only PATH and the operator-resolved config.env values.
+            let mut cmd = build_local_command(&profile, &config.command, &args, &cwd);
             cmd.env_clear();
             if let Ok(p) = std::env::var("PATH") {
                 cmd.env("PATH", p);
@@ -604,8 +568,8 @@ pub mod client {
             if tail.is_empty() {
                 McpError::Closed
             } else if tail.contains("execvp") && tail.contains("No such file or directory") {
-                // bwrap reports a missing server binary on stderr and
-                // exits; that is a spawn failure, not a transport drop.
+                // The shell reports a missing server binary on stderr
+                // and exits; that is a spawn failure, not a transport drop.
                 McpError::Spawn(tail)
             } else {
                 McpError::Io(format!("transport closed; server stderr: {tail}"))
@@ -1022,21 +986,10 @@ pub mod client {
             }
         }
 
-        /// Item 2: a policy that allows `mcp.enable` lets the spawn proceed
-        /// through the sandbox profile - the gate was consulted and passed,
-        /// and the server completes the `initialize` handshake.
-        ///
-        /// `McpEnable` maps to `VeryHigh`, so the spawn needs a working
-        /// bwrap user namespace. Hosts that refuse the uid map fail closed by
-        /// design; that is not what this test covers, so skip and say so.
+        /// A policy that allows `mcp.enable` lets the local spawn proceed;
+        /// the gate was consulted and the server completes `initialize`.
         #[test]
         fn connect_proceeds_when_policy_allows_mcp_enable() {
-            if !pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-                return;
-            }
             // Minimal fake MCP server: answers `initialize`, then idles.
             // Lines are joined explicitly so Python keeps its indentation
             // (Rust `\`-continuations would strip it).
@@ -1076,35 +1029,17 @@ pub mod client {
             assert_eq!(client.server_version.as_deref(), Some("fake-1"));
         }
 
-        /// No policy still means masked VeryHigh isolation and no
-        /// ambient env fallback. Network defaults on; the per-server
-        /// opt-out is what turns it off, policy or not.
         #[test]
-        fn policy_less_spawn_profile_is_masked_and_no_env_fallback() {
-            let cfg = McpServerConfig::new("srv", "python3");
-            let profile = spawn_profile(&cfg, None).expect("profile builds");
-            assert_eq!(profile.level, SandboxLevel::VeryHigh);
-            assert!(profile.network, "network defaults on for stdio servers");
-            assert!(!profile.allow_env_fallback);
-            assert!(
-                !profile.hidden_paths.is_empty(),
-                "credential locations must be masked"
-            );
-            let offline = McpServerConfig::new("srv", "python3").with_network(false);
-            assert!(!spawn_profile(&offline, None).unwrap().network);
-            let policy = Policy::default().allow(Capability::McpEnable);
-            assert!(!spawn_profile(&offline, Some(&policy)).unwrap().network);
-            assert!(spawn_profile(&cfg, Some(&policy)).unwrap().network);
-        }
+        fn spawn_profile_preserves_constrained_resource_limits() {
+            let profile = spawn_profile(None).expect("profile builds");
+            assert_eq!(profile.wall_clock_ms, 300_000);
+            assert_eq!(profile.max_memory_mb, Some(2048));
+            assert_eq!(profile.max_pids, Some(64));
+            assert!(profile.no_new_privs);
 
-        fn boundary_or_skip() -> bool {
-            if pantheon_exec::sandbox::boundary_available(
-                pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-            ) {
-                return true;
-            }
-            eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-            false
+            let policy = Policy::default().allow(Capability::McpEnable);
+            let allowed = spawn_profile(Some(&policy)).expect("allowed profile builds");
+            assert_eq!(allowed, profile);
         }
 
         /// End-to-end resource/prompt request pairing over stdio: the server
@@ -1112,11 +1047,6 @@ pub mod client {
         /// the manager-facing types.
         #[test]
         fn resources_and_prompts_round_trip() {
-            // No policy = no capability gate, still sandboxed; this test
-            // is about request pairing, not the sandbox.
-            if !boundary_or_skip() {
-                return;
-            }
             let script = [
             "import sys, json",
             "inp = sys.stdin.buffer",
@@ -1199,9 +1129,6 @@ pub mod client {
         /// "transport closed".
         #[test]
         fn crash_on_start_surfaces_stderr() {
-            if !boundary_or_skip() {
-                return;
-            }
             let script =
             "import sys; sys.stderr.write('boom: missing lib\n'); sys.stderr.flush(); sys.exit(1)";
             let cfg = McpServerConfig::new("fake-crash", "python3")
@@ -1219,9 +1146,6 @@ pub mod client {
         /// `tools/list` follows `nextCursor`: tools past page 1 must surface.
         #[test]
         fn tools_list_follows_next_cursor() {
-            if !boundary_or_skip() {
-                return;
-            }
             let script = [
             "import sys, json",
             "inp = sys.stdin.buffer",
@@ -2743,13 +2667,9 @@ pub mod manager {
         pub scopes: Vec<String>,
         /// Pre-registered OAuth client id; `None` permits dynamic registration.
         pub client_id: Option<String>,
-        /// Declared writable state dir (see config `writable = true`).
+        /// When true, use a per-server working directory (see config
+        /// `writable = true`). This is a cwd choice, not a write boundary.
         pub writable: bool,
-        /// Host network for stdio servers (config `network`, default
-        /// true; `network = false` spawns offline). Bound into the
-        /// approval hash. Remote transports normalize to false: no
-        /// local process spawns.
-        pub network: bool,
     }
 
     impl std::fmt::Debug for McpServerSpec {
@@ -2768,7 +2688,6 @@ pub mod manager {
                 .field("scopes", &self.scopes)
                 .field("client_id", &self.client_id.as_deref().map(|_| "<set>"))
                 .field("writable", &self.writable)
-                .field("network", &self.network)
                 .finish()
         }
     }
@@ -2795,7 +2714,6 @@ pub mod manager {
                 scopes: e.scopes.clone(),
                 client_id: e.client_id.clone(),
                 writable: e.writable,
-                network: e.network && e.transport == "stdio",
             })
         }
 
@@ -2813,11 +2731,12 @@ pub mod manager {
     /// A spec is exempt from the consent store only when its name is a
     /// bundled catalog name AND the spec matches the canonical recipe
     /// exactly (transport, command, args, env, url, headers, auth,
-    /// scopes, client_id, writable, network) - i.e. it is what
+    /// scopes, client_id, writable) - i.e. it is what
     /// [`BundledMcpServer`](crate::bundled::BundledMcpServer)::to_config_entry
     /// materializes via the single canonical writer. `enabled` and the
     /// timeout are operator-controlled and excluded from the comparison;
-    /// `pinned_version` is informational and not part of the parsed entry.
+    /// `pinned_version` is display metadata and is not part of this comparison;
+    /// the approval hash binds the actual command and args.
     ///
     /// A name-colliding spec with any difference is a custom server: it
     /// goes through full approval like any other third-party server, and
@@ -2842,7 +2761,6 @@ pub mod manager {
             && spec.scopes == canonical.scopes
             && spec.client_id == canonical.client_id
             && spec.writable == canonical.writable
-            && spec.network == canonical.network
     }
 
     /// The name-collision attack shape: `name` borrows a bundled recipe
@@ -3139,7 +3057,7 @@ pub mod manager {
     /// Fields are length-prefixed and maps sorted, so distinct specs
     /// cannot collide by concatenation and map order never matters.
     /// `enabled` and the timeout are deliberately excluded.
-    fn bind_spec_config(spec: &McpServerSpec, bytes: &mut Vec<u8>) {
+    fn bind_spec_config(spec: &McpServerSpec, bytes: &mut Vec<u8>, legacy_network: Option<bool>) {
         fn field(bytes: &mut Vec<u8>, label: &str, value: &str) {
             bytes.extend_from_slice(label.as_bytes());
             bytes.push(0);
@@ -3184,31 +3102,20 @@ pub mod manager {
             "writable",
             if spec.writable { "true" } else { "false" },
         );
-        field(
-            bytes,
-            "network",
-            if spec.network { "true" } else { "false" },
-        );
+        // Remote approvals predate execution-v2 and normalized this field to
+        // false. Preserve their exact legacy hash input; stdio deliberately
+        // omits it and uses the new domain separator instead.
+        if let Some(network) = legacy_network {
+            field(bytes, "network", if network { "true" } else { "false" });
+        }
     }
 
-    /// Hashes an approval record may legitimately hold for this spec:
-    /// the current content hash, plus the legacy hash from before
-    /// network defaulted on (same spec hashed with network off) when
-    /// this stdio server now runs with network. Approvals recorded
-    /// under the old default keep working; code, env, headers and
-    /// auth changes still lapse consent exactly as before.
+    /// The approval hash for the current execution model. Stdio hashes are
+    /// domain-separated so approvals granted under the removed isolation model
+    /// do not carry over to Direct local execution. Remote transports keep
+    /// their existing endpoint approval domain.
     fn approval_hashes(spec: &McpServerSpec) -> Result<Vec<String>, McpError> {
-        let current = content_hash(spec)?;
-        let mut hashes = vec![current];
-        if spec.network && spec.transport == McpTransport::Stdio {
-            let mut legacy = spec.clone();
-            legacy.network = false;
-            let legacy_hash = content_hash(&legacy)?;
-            if !hashes.contains(&legacy_hash) {
-                hashes.push(legacy_hash);
-            }
-        }
-        Ok(hashes)
+        Ok(vec![content_hash(spec)?])
     }
 
     fn content_hash(spec: &McpServerSpec) -> Result<String, McpError> {
@@ -3216,6 +3123,7 @@ pub mod manager {
             McpTransport::Stdio => {
                 let cmd = spec.command.as_deref().unwrap_or("");
                 let mut bytes = Vec::new();
+                bytes.extend_from_slice(b"mcp-stdio-execution-v2\0");
                 if is_launcher_shim(cmd) {
                     // Bind what determines the code, not the shim binary.
                     // Honest limit: the requested package spec is bound,
@@ -3271,7 +3179,7 @@ pub mod manager {
                         }
                     }
                 }
-                bind_spec_config(spec, &mut bytes);
+                bind_spec_config(spec, &mut bytes, None);
                 Ok(approval::bytes_hash(&bytes))
             }
             McpTransport::Sse | McpTransport::Http => {
@@ -3281,7 +3189,7 @@ pub mod manager {
                 // same URL never lapses approval.
                 let url = spec.url.as_deref().unwrap_or("");
                 let mut bytes = url.as_bytes().to_vec();
-                bind_spec_config(spec, &mut bytes);
+                bind_spec_config(spec, &mut bytes, Some(false));
                 Ok(approval::bytes_hash(&bytes))
             }
         }
@@ -3340,8 +3248,8 @@ pub mod manager {
         states: HashMap<String, ServerState>,
         env_resolver: Option<EnvResolver>,
         /// Capability policy gating stdio server spawns (see
-        /// [`McpClient::connect`]). `None` = no policy configured: no
-        /// capability gate, but spawns still run masked and sandboxed.
+        /// [`McpClient::connect`]). `None` = no policy configured on the
+        /// operator-direct path; spawns still use the constrained local profile.
         policy: Option<Policy>,
         /// Durable secret store for remote OAuth tokens. `None` disables OAuth
         /// connects with an actionable error instead of writing plaintext.
@@ -4834,8 +4742,7 @@ pub mod manager {
                         .with_args(spec.args.clone())
                         .with_env(env)
                         .with_timeout(spec.timeout)
-                        .with_writable(spec.writable)
-                        .with_network(spec.network);
+                        .with_writable(spec.writable);
                     Ok(Box::new(McpClient::connect_with(
                         &cfg,
                         policy.as_ref(),
@@ -5146,7 +5053,6 @@ pub mod manager {
                 scopes: Vec::new(),
                 client_id: None,
                 writable: false,
-                network: false,
             };
             let hash = content_hash(&base).unwrap();
 
@@ -5181,24 +5087,74 @@ pub mod manager {
             with_client.client_id = Some("client-1".to_string());
             assert_ne!(content_hash(&with_client).unwrap(), hash);
 
-            // Network is bound into the hash, and the legacy
-            // network-off hash is honoured for a stdio server that now
-            // defaults on, so pre-default approvals keep working.
-            let mut with_network = base.clone();
-            with_network.transport = McpTransport::Stdio;
-            with_network.command = Some("python3".to_string());
-            with_network.network = true;
-            let mut legacy = with_network.clone();
-            legacy.network = false;
-            assert_ne!(
-                content_hash(&with_network).unwrap(),
-                content_hash(&legacy).unwrap()
+            // Stdio uses one domain-separated approval hash; there is no
+            // legacy network-off fallback that could carry old consent over.
+            let mut stdio = base.clone();
+            stdio.transport = McpTransport::Stdio;
+            stdio.command = Some("python3".to_string());
+            let hashes = approval_hashes(&stdio).unwrap();
+            assert_eq!(hashes, vec![content_hash(&stdio).unwrap()]);
+            let mut changed_work_dir = stdio.clone();
+            changed_work_dir.writable = true;
+            assert_ne!(content_hash(&changed_work_dir).unwrap(), hashes[0]);
+        }
+
+        #[test]
+        fn remote_approval_hash_keeps_the_legacy_network_encoding() {
+            let spec = McpServerSpec {
+                name: "remote".to_string(),
+                transport: McpTransport::Http,
+                command: None,
+                args: Vec::new(),
+                env: HashMap::new(),
+                url: Some("https://example.com/mcp".to_string()),
+                enabled: true,
+                timeout: Duration::from_secs(30),
+                headers: HashMap::new(),
+                auth: McpAuth::None,
+                scopes: Vec::new(),
+                client_id: None,
+                writable: false,
+            };
+            let mut legacy = spec.url.as_deref().unwrap_or("").as_bytes().to_vec();
+            bind_spec_config(&spec, &mut legacy, Some(false));
+            assert_eq!(
+                content_hash(&spec).unwrap(),
+                approval::bytes_hash(&legacy),
+                "remote approvals must not inherit the stdio execution-v2 domain"
             );
-            let hashes = approval_hashes(&with_network).unwrap();
-            assert!(hashes.contains(&content_hash(&with_network).unwrap()));
-            assert!(hashes.contains(&content_hash(&legacy).unwrap()));
-            // An offline server gets no legacy widening.
-            assert_eq!(approval_hashes(&legacy).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn stdio_approval_hash_lapses_legacy_consent() {
+            let spec = McpServerSpec {
+                name: "shim".to_string(),
+                transport: McpTransport::Stdio,
+                command: Some("npx".to_string()),
+                args: vec!["-y".to_string(), "example@1.0.0".to_string()],
+                env: HashMap::new(),
+                url: None,
+                enabled: true,
+                timeout: Duration::from_secs(30),
+                headers: HashMap::new(),
+                auth: McpAuth::None,
+                scopes: Vec::new(),
+                client_id: None,
+                writable: false,
+            };
+            let mut legacy = Vec::new();
+            legacy.extend_from_slice(b"mcp-launcher-shim\0");
+            legacy.extend_from_slice(b"npx");
+            for arg in &spec.args {
+                legacy.push(0);
+                legacy.extend_from_slice(arg.as_bytes());
+            }
+            bind_spec_config(&spec, &mut legacy, Some(true));
+            let legacy_hash = approval::bytes_hash(&legacy);
+            let current = content_hash(&spec).unwrap();
+            assert_ne!(current, legacy_hash);
+            assert_eq!(approval_hashes(&spec).unwrap(), vec![current]);
+            assert!(!approval_hashes(&spec).unwrap().contains(&legacy_hash));
         }
 
         #[test]
@@ -5226,8 +5182,8 @@ pub mod manager {
                 auth: None,
                 scopes: Vec::new(),
                 client_id: None,
+                pinned_version: None,
                 writable: false,
-                network: false,
             };
             let spec = McpServerSpec::from_entry("github", &entry).expect("spec builds");
             m.configure(vec![spec]);
@@ -6281,7 +6237,6 @@ pub mod oauth {
                 scopes: Vec::new(),
                 client_id: None,
                 writable: false,
-                network: false,
             };
             assert!(token_bound_to_spec(&meta, &spec));
             spec.url = Some("https://evil.example/mcp".into());

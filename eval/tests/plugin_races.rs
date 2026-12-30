@@ -16,7 +16,7 @@
 
 use pantheon_api::capability::Capability;
 use pantheon_exec::plugins::{
-    DiscoveredPlugin, EnvVarDecl, PluginLocation, PluginManifest, PluginSandbox, ToolCapability,
+    DiscoveredPlugin, EnvVarDecl, PluginExecution, PluginLocation, PluginManifest, ToolCapability,
 };
 use pantheon_exec::supervisor::PluginSupervisor;
 use pantheon_extensions::hooks::Hook;
@@ -31,18 +31,6 @@ use tempfile::TempDir;
 // ---------------------------------------------------------------------------
 // Tool-plugin fixtures
 // ---------------------------------------------------------------------------
-
-/// Hook plugins spawn sandboxed; a host that cannot build the
-/// boundary fails closed by design, so live-fire tests skip there.
-fn boundary_or_skip() -> bool {
-    if pantheon_exec::sandbox::boundary_available(
-        pantheon_exec::sandbox::ExecutionBoundary::StrictNamespaces,
-    ) {
-        return true;
-    }
-    eprintln!("SKIP: host cannot build the StrictNamespaces boundary (bwrap userns)");
-    false
-}
 
 fn tool_manifest(name: &str) -> PluginManifest {
     PluginManifest {
@@ -61,7 +49,7 @@ fn tool_manifest(name: &str) -> PluginManifest {
         runner: "run.sh".into(),
         enabled: true,
         native: false,
-        sandbox: PluginSandbox::default(),
+        execution: PluginExecution::default(),
         provider: None,
         source: None,
     }
@@ -339,9 +327,6 @@ fn approved_hook_plugin(ext_dir: &Path, victim: &Path) -> PythonPlugin {
 
 #[test]
 fn hook_fire_fails_closed_on_swapped_bytes() {
-    if !boundary_or_skip() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext_dir = tmp.path().join("ext");
     let victim = ext_dir.join("victim");
@@ -368,9 +353,6 @@ fn hook_fire_fails_closed_on_swapped_bytes() {
 
 #[test]
 fn hook_fire_uses_canonical_plugin_dir() {
-    if !boundary_or_skip() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let real_ext = tmp.path().join("real").join("ext");
     let victim = real_ext.join("victim");

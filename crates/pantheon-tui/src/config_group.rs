@@ -1176,7 +1176,6 @@ pub mod config {
                     scopes: e.scopes.clone(),
                     client_id: e.client_id.clone(),
                     writable: e.writable,
-                    network: e.network,
                 });
             }
         } else if !declarations.is_empty() {
@@ -1247,9 +1246,6 @@ pub mod config {
                     scopes: Vec::new(),
                     client_id: None,
                     writable: false,
-                    // Declarations carry no network field: stdio gets
-                    // the default (on), remote spawns nothing local.
-                    network: transport == McpTransport::Stdio,
                 });
             }
         }
@@ -1687,9 +1683,7 @@ pub mod config_verb {
     ) -> Result<(), String> {
         let input: toml::Value = toml::from_str(&doc.to_string())
             .map_err(|e| format!("config: cannot parse edited config as TOML: {e}"))?;
-        let cfg: pantheon_api::config::Config = input
-            .clone()
-            .try_into()
+        let cfg = pantheon_api::config::Config::parse(&doc.to_string())
             .map_err(|e| format!("config: cannot set {key:?}: {e}"))?;
         let output = toml::Value::try_from(&cfg)
             .map_err(|e| format!("config: internal error re-serializing config: {e}"))?;
@@ -1723,7 +1717,7 @@ pub mod config_verb {
     /// Parse + deserialize + validate candidate config text. Used by `edit`
     /// before the edited file is allowed to replace the real one.
     fn validate_config_text(text: &str) -> Result<pantheon_api::config::Config, String> {
-        let cfg: pantheon_api::config::Config = toml::from_str(text)
+        let cfg = pantheon_api::config::Config::parse(text)
             .map_err(|e| format!("config: edited file is not valid config: {e}"))?;
         let problems = cfg.validate();
         if !problems.is_empty() {
@@ -1818,7 +1812,7 @@ pub mod config_verb {
         // implicates the key being set. Otherwise a value the schema accepts but the
         // document rejects (bad reasoning level, empty provider, zero aux timeout)
         // lands on disk and only surfaces later in doctor.
-        let cfg: pantheon_api::config::Config = toml::from_str(&doc.to_string())
+        let cfg = pantheon_api::config::Config::parse(&doc.to_string())
             .map_err(|e| format!("config: cannot parse edited config as TOML: {e}"))?;
         let problems: Vec<String> = cfg
             .validate()
@@ -8527,7 +8521,6 @@ pub mod mcp {
                         scopes: e.scopes.clone(),
                         client_id: e.client_id.clone(),
                         writable: e.writable,
-                        network: e.network,
                     },
                     decl_blocker: Some(blocker),
                 });
@@ -8576,7 +8569,6 @@ pub mod mcp {
             scopes: Vec::new(),
             client_id: None,
             writable: false,
-            network: s.transport == "stdio",
         }
     }
 
@@ -9213,9 +9205,9 @@ pub mod mcp {
             println!("SECURITY NOTICE — REA reverse-engineering tools:");
             println!("  - Tracing tools (trace_*, capture_*, observe_*) EXECUTE the");
             println!("    analyzed binary on this machine to observe its behavior.");
-            println!("  - MCP server processes currently run UNSANDBOXED with your");
-            println!("    user privileges. Approval does NOT provide process");
-            println!("    isolation or containment.");
+            println!("  - MCP server processes run as Direct local processes with");
+            println!("    your user privileges. Approval does NOT provide process");
+            println!("    isolation or containment; resource limits are not a sandbox.");
             println!("  - Each tracing call parks for your explicit approval before");
             println!("    it runs, but approval of the call is not a sandbox.");
             println!("  Only analyze software you trust, from sources you trust.");
@@ -9400,10 +9392,8 @@ pub mod mcp {
             auth,
             scopes: Vec::new(),
             client_id: None,
+            pinned_version: None,
             writable: false,
-            // Network defaults on for stdio; `network = false` in
-            // config spawns the server offline.
-            network: true,
         })
     }
 
@@ -10607,7 +10597,7 @@ pub mod plugin_toggle {
     /// The trust distinction, shown on every render. Condensed from the
     /// `pantheon_extensions::bundled` module docs.
     pub(crate) const TRUST_NOTE: &str =
-        "trust: a plugin is code Pantheon runs on your machine with your user privileges - \
+        "trust: Direct plugins run with user privileges; resource limits are not isolation. \
     Pantheon does not sandbox plugins, so enabling one is consent to run its code. \
     MCP servers are different: integrations Pantheon talks to, never code it runs.";
 
@@ -10814,6 +10804,14 @@ pub mod plugin_toggle {
             assert!(
                 TRUST_NOTE.contains("does not sandbox"),
                 "trust note must state the no-sandbox fact"
+            );
+            assert!(
+                TRUST_NOTE.contains("resource limits are not isolation"),
+                "trust note must not present resource limits as isolation"
+            );
+            assert!(
+                TRUST_NOTE.contains("Direct plugins run with user privileges"),
+                "trust note must state Direct plugin privileges"
             );
             assert!(
                 TRUST_NOTE.contains("MCP"),
@@ -11436,18 +11434,10 @@ pub mod plugins_verb {
             }
         );
         println!(
-            "  network     {}",
-            if m.sandbox.network {
-                "requested"
-            } else {
-                "denied"
-            }
+            "  resources   {} · resource limits are not isolation",
+            m.execution.resource_class
         );
-        println!(
-            "  sandbox     {} · writable {}",
-            m.sandbox.level,
-            m.sandbox.writable_paths.join(", ")
-        );
+        println!("  privileges  Direct plugins run with user privileges");
         if !m.env_vars.is_empty() {
             println!(
                 "  env         {}",
@@ -11532,7 +11522,7 @@ pub mod plugins_verb {
     }
 
     /// What an update changed, shown before the new bytes can be approved:
-    /// pin, hash, tools, network. The update itself lands disabled.
+    /// pin, hash, tools, resource class. The update itself lands disabled.
     fn update_diff(
         before: Option<&pantheon_exec::plugins::DiscoveredPlugin>,
         data_dir: &Path,
@@ -11560,8 +11550,8 @@ pub mod plugins_verb {
                 tools(&after).join(", ")
             );
             println!(
-                "              network {} -> {}",
-                before.manifest.sandbox.network, after.manifest.sandbox.network
+                "              resources {} -> {} (limits are not isolation)",
+                before.manifest.execution.resource_class, after.manifest.execution.resource_class
             );
             println!("  the new hash is not approved; it stays disabled until you approve it");
         }
