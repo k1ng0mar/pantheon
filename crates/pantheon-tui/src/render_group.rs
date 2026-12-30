@@ -4844,6 +4844,16 @@ pub mod ui_render {
                 // fallback is the honest render.
                 render_component(&c.fallback.component, th, width, out, indent);
             }
+            Component::OpenUi(o) => {
+                // The TUI has no OpenUI renderer: name it, never dump the program.
+                if let Some(t) = &o.title {
+                    title_line(t, th, &pad, out);
+                }
+                out.push(Line::from(Span::styled(
+                    format!("{pad}(OpenUI component not rendered in the TUI)"),
+                    Style::default().fg(th.dim),
+                )));
+            }
         }
     }
 
@@ -4995,7 +5005,10 @@ pub mod ui_render {
         }
         let avail = width.saturating_sub(pad.len()).max(20);
         match c.chart_type {
-            ChartType::Bar => {
+            ChartType::Bar
+            | ChartType::HorizontalBar
+            | ChartType::StackedBar
+            | ChartType::Radial => {
                 let max = c
                     .series
                     .iter()
@@ -5036,7 +5049,7 @@ pub mod ui_render {
                     }
                 }
             }
-            ChartType::Line => {
+            ChartType::Line | ChartType::Area => {
                 // Sparkline per series.
                 const GLYPHS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
                 for s in &c.series {
@@ -5090,6 +5103,22 @@ pub mod ui_render {
                         Span::styled("█".repeat(n), Style::default().fg(th.primary)),
                         Span::styled(format!(" {pct:.1}%"), Style::default().fg(th.body)),
                     ]));
+                }
+            }
+            ChartType::Scatter | ChartType::Radar => {
+                // No glyph plot in the TUI: name the points.
+                for s in &c.series {
+                    out.push(Line::from(Span::styled(
+                        format!("{pad}{}", fit(&s.name, 24)),
+                        Style::default().fg(th.dim),
+                    )));
+                    for (li, label) in c.labels.iter().enumerate() {
+                        let v = s.values.get(li).copied().unwrap_or(0.0);
+                        out.push(Line::from(Span::styled(
+                            format!("{pad}  {} {v}", fit(label, 16)),
+                            Style::default().fg(th.body),
+                        )));
+                    }
                 }
             }
         }

@@ -7837,7 +7837,8 @@ pub mod ui_tool {
                 a document back until it is complete. \
                 Arguments: {{\"document\": {{<component>}}, \"ui_id\": \"optional id of a published document to revise\"}}. \
                 A document is {{\"version\": 1, \"id\": \"<slug>\", \"root\": {{\"id\": \"<slug>\", \"type\": \"<table|chart|form|...>\", ...}}}}. \
-                Component types: markdown, table, chart (line|bar|pie), metrics, list, code, refs, \
+                Component types: markdown, table, chart (line|bar|pie|area|horizontal_bar|stacked_bar|scatter|radar|radial), metrics, list, code, refs, \
+                openui (a raw OpenUI Lang program, rendered by clients that support it), \
                 suggestions (up to 4 follow-ups in the user's words; a tap fills their composer), \
                 checklist (the user's own list; on_change is a tool action the ticks call with \
                 {{item, done}}), form (validated fields + submit action), task_list, progress, \

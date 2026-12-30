@@ -104,6 +104,9 @@ pub const MAX_DIFF_FILES: usize = 5;
 pub const MAX_DIFF_LINES: usize = 200;
 /// Maximum serialized bytes of a `Custom` payload.
 pub const MAX_CUSTOM_BYTES: usize = 16_384;
+
+/// Max characters in an `openui` component's Lang program.
+pub const MAX_OPENUI_LEN: usize = 32_768;
 /// Maximum action params entries per submission.
 pub const MAX_ACTION_PARAMS: usize = 30;
 
@@ -248,6 +251,8 @@ pub enum Component {
     Approval(ApprovalCard),
     Layout(Layout),
     Custom(Custom),
+    #[serde(rename = "openui")]
+    OpenUi(OpenUi),
 }
 
 impl Component {
@@ -271,6 +276,7 @@ impl Component {
             Component::Approval(_) => "approval",
             Component::Layout(_) => "layout",
             Component::Custom(_) => "custom",
+            Component::OpenUi(_) => "openui",
         }
     }
 
@@ -494,6 +500,18 @@ impl Component {
                 }
                 c.fallback.validate_tree(2)?;
             }
+            Component::OpenUi(o) => {
+                check_len("openui.program", &o.program, MAX_OPENUI_LEN)?;
+                if let Some(t) = &o.title {
+                    check_len("openui.title", t, MAX_SHORT_LEN)?;
+                }
+                if o.program.trim().is_empty() {
+                    return Err(UiError::BadField {
+                        name: "openui".to_string(),
+                        reason: "empty program",
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -543,11 +561,17 @@ pub struct Chart {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ChartType {
     Line,
     Bar,
     Pie,
+    Area,
+    HorizontalBar,
+    StackedBar,
+    Scatter,
+    Radar,
+    Radial,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1071,6 +1095,17 @@ pub struct Custom {
     pub fallback: Box<UiNode>,
 }
 
+/// A raw OpenUI Lang program (the openui.dev DSL), rendered client side
+/// by the host's OpenUI renderer. The runtime does not parse it: only a
+/// length cap applies, and no actions bind through it. Clients that do
+/// not declare `openui` in their caps get a plain note instead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenUi {
+    pub program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 // --- document validation ---------------------------------------------------
 
 impl UiDocument {
@@ -1274,6 +1309,7 @@ fn scrub_unknown_tags(value: &mut serde_json::Value, out: &mut Vec<String>) {
         "approval",
         "layout",
         "custom",
+        "openui",
     ];
     match value {
         serde_json::Value::Object(map) => {
@@ -1522,6 +1558,7 @@ impl ClientCaps {
                 "approval".to_string(),
                 "layout".to_string(),
                 "custom".to_string(),
+                "openui".to_string(),
             ],
             max_version: UI_PROTOCOL_VERSION,
         }
@@ -2304,5 +2341,58 @@ mod tests {
             s.validate_against(&d),
             Err(UiError::UnknownAction { .. })
         ));
+    }
+
+    #[test]
+    fn chart_types_cover_the_openui_set() {
+        for (text, want) in [
+            ("line", ChartType::Line),
+            ("bar", ChartType::Bar),
+            ("pie", ChartType::Pie),
+            ("area", ChartType::Area),
+            ("horizontal_bar", ChartType::HorizontalBar),
+            ("stacked_bar", ChartType::StackedBar),
+            ("scatter", ChartType::Scatter),
+            ("radar", ChartType::Radar),
+            ("radial", ChartType::Radial),
+        ] {
+            let got: ChartType = serde_json::from_value(json!(text)).unwrap();
+            assert_eq!(got, want, "{text}");
+        }
+        let d = doc(Component::Chart(Chart {
+            chart_type: ChartType::Radar,
+            labels: vec!["a".into(), "b".into()],
+            series: vec![Series {
+                name: "s".into(),
+                values: vec![1.0, 2.0],
+            }],
+            title: None,
+        }));
+        assert!(d.validate().is_ok());
+    }
+
+    #[test]
+    fn openui_component_validates_and_degrades() {
+        let d = doc(Component::OpenUi(OpenUi {
+            program: "root = Card(\"hi\")".into(),
+            title: Some("cards".into()),
+        }));
+        assert!(d.validate().is_ok());
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["root"]["type"], "openui");
+        let back: UiDocument = serde_json::from_value(json).unwrap();
+        assert_eq!(d, back);
+        let big = doc(Component::OpenUi(OpenUi {
+            program: "x".repeat(MAX_OPENUI_LEN + 1),
+            title: None,
+        }));
+        assert!(matches!(big.validate(), Err(UiError::TooLong { .. })));
+        let empty = doc(Component::OpenUi(OpenUi {
+            program: "   ".into(),
+            title: None,
+        }));
+        assert!(matches!(empty.validate(), Err(UiError::BadField { .. })));
+        let degraded = degrade_for(&d, &ClientCaps::minimal());
+        assert_eq!(degraded.root.component.tag(), "markdown");
     }
 }

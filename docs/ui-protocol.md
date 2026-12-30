@@ -16,9 +16,12 @@ readable text.
 
 ## Component catalogue
 
-markdown, table, chart (line/bar/pie), metrics, list, code, refs,
-form, task_list, progress, details, diff, approval, layout
-(stack/columns/tabs), custom (controlled, mandatory fallback).
+markdown, table, chart (line, bar, pie, area, horizontal_bar, stacked_bar,
+scatter, radar, radial), metrics, list, code, refs, form, task_list,
+progress, details, diff, approval, layout (stack/columns/tabs),
+custom (controlled, mandatory fallback), openui (a raw OpenUI Lang
+program rendered by clients that declare `openui` in their caps; the
+runtime only length checks it and binds no actions through it).
 
 ## Actions
 
