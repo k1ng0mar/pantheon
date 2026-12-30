@@ -40,7 +40,7 @@ interface SettingsOptions {
   projects?: { list(): Project[]; remove(id: string): Promise<void> };
   /** Named agent teams and the classic Team setup switch. */
   teams?: Omit<AgentTeamsOptions, 'providers'>;
-  /** Cloud sandbox connections (Daytona, Cloudflare, AWS). */
+  /** Cloud deploy connections (Cloudflare, AWS, Vercel, Railway, Google Cloud). */
   cloud?: CloudSettingsHost;
   /** Skills library and rules registry. */
   skills?: SkillsLibraryHost;
@@ -61,7 +61,7 @@ export const SECTIONS: { id: SettingsSection; label: string; icon: string; descr
   { id: 'teams', label: 'Agent teams', icon: 'grid', description: 'Named teams of models, and the classic team setup.' },
   { id: 'tools', label: 'Tools & add-ons', icon: 'widget', description: 'App tools, MCP servers, skills and Jev.' },
   { id: 'skills', label: 'Skills & rules', icon: 'widget', description: 'Import skills and rules once, turn them on where you need them, and check for drift.' },
-  { id: 'cloud', label: 'Cloud sandboxes', icon: 'globe', description: 'Daytona, Cloudflare and AWS machines for your agents.' },
+  { id: 'cloud', label: 'Cloud', icon: 'globe', description: 'Deploy connections: Vercel, Cloudflare, Railway, AWS and Google Cloud.' },
   { id: 'remote', label: 'Remote access', icon: 'server', description: 'Reach your other computers with Pantheon Connect, end-to-end encrypted.' },
   { id: 'github', label: 'GitHub', icon: 'github', description: 'Issues, pull requests and repositories through the GitHub CLI.' },
   { id: 'about', label: 'About & updates', icon: 'info', description: 'Version, updates, resource usage, license and support.' },

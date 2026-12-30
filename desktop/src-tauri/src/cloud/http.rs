@@ -1,4 +1,4 @@
-//! JSON over HTTPS for cloud sandbox APIs, with bounded responses and readable errors.
+//! JSON over HTTPS for cloud provider APIs, with bounded responses and readable errors.
 //! Credentials go in headers only and never appear in errors.
 use serde_json::Value;
 use std::time::Duration;
@@ -99,7 +99,6 @@ pub mod mock {
         pub method: String,
         pub path: String,
         pub authorization: Option<String>,
-        pub headers: Vec<(String, String)>,
         pub body: String,
     }
     pub type Seen = Arc<Mutex<Vec<Request>>>;
@@ -154,7 +153,6 @@ pub mod mock {
                         .map(|(_, v)| v.clone()),
                     method,
                     path,
-                    headers,
                     body: String::from_utf8_lossy(&body).into_owned(),
                 };
                 let (status, reply) = route(&request, &own);
@@ -175,8 +173,8 @@ mod tests {
     #[test]
     fn errors_name_the_service_and_never_echo_html() {
         assert_eq!(
-            error_message("Daytona", 400, r#"{"message":"Snapshot not found"}"#),
-            "Daytona: Snapshot not found"
+            error_message("Example", 400, r#"{"message":"Snapshot not found"}"#),
+            "Example: Snapshot not found"
         );
         assert!(error_message("AWS", 403, "denied").contains("refused the credentials"));
         assert_eq!(

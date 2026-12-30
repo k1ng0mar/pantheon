@@ -19,7 +19,7 @@ async function open(page: Page): Promise<void> {
     const marker = /async function invoke\(command, args\) \{/;
     expect(source).toMatch(marker);
     await route.fulfill({ response, body: source.replace(marker, `async function invoke(command, args) {
-      if (command.startsWith('vm_') || command.startsWith('cloud_')) (window.__vmCalls ??= []).push({ command, args: structuredClone(args) });
+      if (command.startsWith('vm_')) (window.__vmCalls ??= []).push({ command, args: structuredClone(args) });
       return invokePreview(command, args);
     }
     async function invokePreview(command, args) {`) });
@@ -53,7 +53,7 @@ async function createAndStart(page: Page): Promise<void> {
 
 test('sets up Tart, creates a VM and shows its live screen', async ({ page }) => {
   await open(page);
-  await expect(panel(page).getByText('Run Linux, macOS and Windows machines')).toBeVisible();
+  await expect(panel(page).getByText('Run Linux and macOS machines')).toBeVisible();
   await createAndStart(page);
   await expect(control(page, 'Stop VM')).toBeVisible();
   // Linux gets its desktop on its own; the panel says so until it is done. Only macOS suspends.
@@ -112,66 +112,4 @@ test('shares the project read-only when asked, and a VM can be deleted', async (
   await panel(page).getByRole('button', { name: 'Choose VM' }).click();
   await page.getByRole('menuitemradio', { name: 'Delete pantheon-debian' }).click();
   await expect(panel(page).getByText('Create a machine', { exact: true })).toBeVisible();
-});
-
-async function connect(page: Page, provider: string, fields: Record<string, string>, sandboxes = false): Promise<void> {
-  await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  const settings = page.getByRole('region', { name: 'Settings', exact: true });
-  await settings.getByRole('tab', { name: 'Cloud sandboxes', exact: true }).click();
-  await settings.getByRole('button', { name: `Connect ${provider}`, exact: true }).click();
-  const form = settings.getByRole('form', { name: `Connect ${provider}` });
-  for (const [label, value] of Object.entries(fields)) await form.getByRole('textbox', { name: `${provider} ${label}` }).or(form.getByLabel(`${provider} ${label}`)).fill(value);
-  await form.locator('[type="submit"]').click();
-  await expect(settings.getByRole('button', { name: `Disconnect ${provider}`, exact: true })).toBeVisible();
-  if (sandboxes) {
-    await settings.getByRole('button', { name: 'Set up sandboxes', exact: true }).click();
-    await expect(settings.getByText(/sandboxes ready/)).toBeVisible();
-  }
-  await settings.getByRole('button', { name: 'Back to the workspace', exact: true }).click();
-  await expect(settings).toBeHidden();
-}
-
-test('connecting a cloud provider checks the key and offers its machines', async ({ page }) => {
-  await open(page);
-  await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  const settings = page.getByRole('region', { name: 'Settings', exact: true });
-  await settings.getByRole('tab', { name: 'Cloud sandboxes', exact: true }).click();
-  await settings.getByRole('button', { name: 'Connect Daytona', exact: true }).click();
-  const form = settings.getByRole('form', { name: 'Connect Daytona' });
-  await form.locator('[type="submit"]').click();
-  await expect(form.getByRole('alert')).toHaveText('Enter the api key.');
-  await form.getByLabel('Daytona API key').fill('bad');
-  await form.locator('[type="submit"]').click();
-  await expect(form.getByRole('alert')).toContainText('refused the credentials');
-  await form.getByLabel('Daytona API key').fill('dtn_good');
-  await form.getByLabel('Daytona Organization ID').fill('org-1');
-  await form.locator('[type="submit"]').click();
-  await expect(settings.getByRole('button', { name: 'Disconnect Daytona', exact: true })).toBeVisible();
-  const connect = (await calls(page, 'cloud_connect')).at(-1);
-  expect(connect).toEqual({ provider: 'daytona', key: 'dtn_good', options: { organization: 'org-1', apiUrl: '' } });
-  await settings.getByRole('button', { name: 'Back to the workspace', exact: true }).click();
-  await expect(settings).toBeHidden();
-  // The panel now offers a Daytona desktop even before Tart is set up.
-  await expect(panel(page).getByRole('button', { name: /^Daytona desktop/ })).toBeVisible();
-});
-
-test('a cloud desktop streams its screen and takes input; a commands-only sandbox explains itself', async ({ page }) => {
-  await open(page);
-  await connect(page, 'Daytona', { 'API key': 'dtn_good' });
-  await connect(page, 'Cloudflare', { 'API token': 'cf_token', 'Account ID': '0123456789abcdef0123456789abcdef' }, true);
-  await panel(page).getByRole('button', { name: /^Daytona desktop/ }).click();
-  const screen = panel(page).getByRole('img', { name: 'VM screen' });
-  await expect(screen).toBeVisible();
-  expect((await calls(page, 'cloud_create'))[0]).toMatchObject({ provider: 'daytona' });
-  const box = (await screen.boundingBox())!;
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  const slack = Math.ceil(1280 / box.width) + 1;
-  await expect.poll(async () => { const input = (await calls(page, 'cloud_input')).at(-1)?.input; return input?.action === 'click' && Math.abs(input.x - 640) <= slack && Math.abs(input.y - 400) <= slack; }).toBe(true);
-  await control(page, 'Stop VM').click();
-  await expect.poll(async () => (await calls(page, 'cloud_power')).at(-1)).toMatchObject({ action: 'stop' });
-  await expect(panel(page).getByText(/is stopped/)).toBeVisible();
-  await control(page, 'New VM').click();
-  await page.getByRole('menuitemradio', { name: 'Cloudflare container' }).click();
-  await expect(panel(page).getByText(/has no screen/)).toBeVisible();
-  await expect(control(page, 'Share project read-only at start')).toBeHidden();
 });

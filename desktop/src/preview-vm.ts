@@ -78,70 +78,21 @@ export function createPreviewVm() {
   };
 }
 
-/* Cloud sandboxes in the preview: connections that accept any key (except "bad"),
- * machines per provider, a drawn desktop for providers with screens, and recorded input. */
-const BASE = ['daytona', 'cloudflare', 'aws', 'vercel', 'railway', 'gcloud'];
-const KEYED = ['e2b', 'modal', 'codesandbox', 'runloop', 'blaxel', 'tensorlake', 'freestyle', 'boat', 'instabox'];
-const AGENT_TARGETS = [['e2b', 'E2B'], ['daytona', 'Daytona'], ['modal', 'Modal'], ['vercel', 'Vercel Sandbox'], ['codesandbox', 'CodeSandbox'], ['runloop', 'Runloop'], ['blaxel', 'Blaxel'], ['tensorlake', 'Tensorlake'], ['freestyle', 'Freestyle'], ['boat', 'boat'], ['instabox', 'InstaBox'], ['cloudflare', 'Cloudflare'], ['aws', 'AWS EC2'], ['gcloud', 'Google Cloud']] as const;
-type PreviewCloudMachine = { id: string; provider: string; name: string; state: string; os: string; desktop: boolean; detail: string };
+/* Cloud deploy connections in the preview: the five deploy providers, accepting any key
+ * (except "bad"), so Settings → Cloud and the Deploy menu work without the backend. */
+const BASE = ['cloudflare', 'aws', 'vercel', 'railway', 'gcloud'] as const;
 export function createPreviewCloud() {
   const connected = new Map<string, string | null>();
-  const machines: PreviewCloudMachine[] = [];
-  const inputs: { id: string; input: Record<string, unknown> }[] = [];
-  const kinds: Record<string, { provider: string; os: string; desktop: boolean; detail: string; needs: string }> = {
-    daytona: { provider: 'daytona', os: 'linux', desktop: true, detail: 'Daytona · 1 CPU · 1 GB', needs: 'daytona' },
-    cloudflare: { provider: 'cloudflare', os: 'linux', desktop: false, detail: 'Cloudflare container · commands only', needs: 'cloudflare' },
-    'aws-linux': { provider: 'aws', os: 'linux', desktop: true, detail: 'AWS EC2 · Ubuntu · t4g.medium', needs: 'aws' },
-    'aws-windows': { provider: 'aws', os: 'windows', desktop: true, detail: 'AWS EC2 · Windows Server · t3.large', needs: 'aws' },
-    agentcore: { provider: 'agentcore', os: 'linux', desktop: false, detail: 'AWS AgentCore code interpreter · commands only · ends after an hour', needs: 'aws' },
-  };
-  let sandboxes = false;
-  const connections = () => [...BASE, ...KEYED].map(provider => ({ provider, connected: connected.has(provider), detail: connected.get(provider) ?? null, ...(provider === 'cloudflare' ? { sandboxes: connected.has(provider) && sandboxes } : {}) }));
-  const find = (id: unknown) => { const machine = machines.find(m => m.id === id); if (!machine) throw new Error('Unknown cloud machine.'); return machine; };
+  const connections = () => BASE.map(provider => ({ provider, connected: connected.has(provider), detail: connected.get(provider) ?? null }));
   return {
-    inputs,
     connections,
     connect(provider: unknown, key: unknown, options: Record<string, unknown>) {
-      if (typeof provider !== 'string' || ![...BASE, ...KEYED].includes(provider)) throw new Error('Unknown cloud provider.');
-      if (provider === 'modal' && !options.tokenId) throw new Error('Enter the Modal token ID.');
-      if (provider === 'blaxel' && !options.workspace) throw new Error('Enter the Blaxel workspace.');
+      if (typeof provider !== 'string' || !BASE.includes(provider as (typeof BASE)[number])) throw new Error('Unknown cloud provider.');
       if (provider !== 'aws' && provider !== 'gcloud' && (typeof key !== 'string' || !key.trim())) throw new Error('Enter the key.');
-      if (key === 'bad') throw new Error(`${provider === 'daytona' ? 'Daytona' : 'Cloudflare'} refused the credentials (HTTP 401). Check them in Settings → Cloud.`);
-      connected.set(provider, provider === 'aws' ? `${options.profile || 'default profile'} · ${options.region}` : provider === 'cloudflare' ? String(options.account) : provider === 'vercel' ? (String(options.team ?? '') || null) : provider === 'railway' ? (String(options.workspace ?? '') || null) : provider === 'gcloud' ? [options.project, options.region, options.zone].filter(Boolean).join(' · ') : KEYED.includes(provider) ? (String(options.workspace ?? options.environment ?? options.apiUrl ?? '') || null) : null);
+      if (key === 'bad') throw new Error('Cloudflare refused the credentials (HTTP 401). Check them in Settings → Cloud.');
+      connected.set(provider, provider === 'aws' ? `${options.profile || 'default profile'} · ${options.region}` : provider === 'cloudflare' ? String(options.account) : provider === 'vercel' ? (String(options.team ?? '') || null) : provider === 'railway' ? (String(options.workspace ?? '') || null) : [options.project, options.region].filter(Boolean).join(' · '));
       return connections();
     },
-    /** Providers that can run cloud agents, ready once connected. */
-    agentTargets() { return AGENT_TARGETS.map(([provider, label]) => ({ provider, label, ready: connected.has(provider) })); },
-    disconnect(provider: unknown) { connected.delete(String(provider)); if (provider === 'cloudflare') sandboxes = false; return connections(); },
-    setupSandboxes() { if (!connected.has('cloudflare')) throw new Error('Connect Cloudflare first.'); sandboxes = true; return connections(); },
-    list() { return { machines: structuredClone(machines.filter(m => connected.has(kinds[Object.keys(kinds).find(k => kinds[k].provider === m.provider)!].needs))), errors: [] }; },
-    create(kind: unknown, name: unknown) {
-      const spec = kinds[String(kind)];
-      if (!spec || !connected.has(spec.needs)) throw new Error('Connect this provider in Settings → Cloud first.');
-      const machine = { id: `${spec.provider}:${String(name)}`, provider: spec.provider, name: String(name), state: 'running', os: spec.os, desktop: spec.desktop, detail: spec.detail };
-      machines.push(machine); return structuredClone(machine);
-    },
-    power(id: unknown, action: unknown) {
-      const machine = find(id);
-      if (action === 'delete') machines.splice(machines.indexOf(machine), 1);
-      else if (action === 'start' || action === 'stop') machine.state = action === 'start' ? 'running' : 'stopped';
-      else throw new Error('Unknown action.');
-      return null;
-    },
-    async frame(id: unknown) {
-      const machine = find(id);
-      if (!machine.desktop) throw new Error('This machine has no screen.');
-      if (machine.state !== 'running') throw new Error('This sandbox is stopped. Start it first.');
-      const canvas = new OffscreenCanvas(1280, 800), g = canvas.getContext('2d')!;
-      g.fillStyle = machine.os === 'windows' ? '#0b5cad' : '#2b2f3a'; g.fillRect(0, 0, 1280, 800);
-      g.fillStyle = '#fff'; g.font = '20px sans-serif'; g.fillText(`${machine.name} · ${machine.provider}`, 40, 60);
-      return (await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 })).arrayBuffer();
-    },
-    input(id: unknown, input: Record<string, unknown>) {
-      const machine = find(id);
-      if (!machine.desktop) throw new Error('This machine has no screen.');
-      inputs.push({ id: machine.id, input: structuredClone(input) });
-      return `${input.action} done`;
-    },
+    disconnect(provider: unknown) { connected.delete(String(provider)); return connections(); },
   };
 }

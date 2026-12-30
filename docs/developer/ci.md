@@ -109,11 +109,11 @@ so a green build must not ship an installer that cannot install.
 
 ## Playwright UI coverage
 
-`desktop/playwright.config.ts` is the full local suite: 69 spec files.
+`desktop/playwright.config.ts` is the full local suite: 68 spec files.
 `desktop/playwright.ci.config.ts` imports it and subtracts the specs in
 its `testIgnore`. CI runs 42 files, 330 tests.
 
-The 27 excluded specs are not deleted. They stay in the local suite so the work
+The 26 excluded specs are not deleted. They stay in the local suite so the work
 to repair them stays visible, and each one is listed in `testIgnore` with the
 cause. Three causes:
 
@@ -126,7 +126,7 @@ cause. Three causes:
   `skills-library`, `slash-commands`, `steering`, `wallpaper-settings`.
 - **hangs** — the spec waits on a control that never becomes actionable, so it
   burns the per-test timeout. Raising the timeout does not help. `agent-teams`,
-  `browser`, `cloud-agents`, `external-links`, `layout-preferences`, `sketch`,
+  `browser`, `external-links`, `layout-preferences`, `sketch`,
   `streaming`, `vm`.
 - **flaky** — the spec depends on wall-clock timing or a module URL that moves
   between runs. Two runs of the same file gave different failures. `overlay`.

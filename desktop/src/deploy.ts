@@ -30,6 +30,6 @@ export function deployBrief(target: DeployTarget): string {
 export function deployItems(connections: CloudConnection[]) {
   return TARGETS.map(target => {
     const connected = connections.some(c => c.provider === target.id && c.connected);
-    return { id: target.id, label: target.label, description: connected ? target.description : 'Connect it in Settings → Agents → Cloud sandboxes', icon: 'upload', disabled: !connected };
+    return { id: target.id, label: target.label, description: connected ? target.description : 'Connect it in Settings → Cloud', icon: 'upload', disabled: !connected };
   });
 }

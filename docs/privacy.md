@@ -83,16 +83,6 @@ what passes through them. The gateway only answers people on your
 allowlist, and approval prompts are never posted in group chats. If you
 never start the gateway, none of this happens.
 
-## Cloud machines
-
-The desktop app can run a task on a cloud machine from a provider you
-connected in Settings, such as Daytona, Cloudflare, or AWS. Picking one is
-a deliberate choice per task. Your checkout is uploaded to that machine as
-a git bundle so the agent can work on it, with secret-like paths such as
-`.env` files and private keys left behind on your computer. Your GitHub
-login is never copied there. The provider running the machine can see what
-is on it, under their terms. Tasks you run locally upload nothing.
-
 ## Update checks
 
 Pantheon checks GitHub Releases for a newer version. The terminal app

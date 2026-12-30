@@ -78,7 +78,7 @@ fn verify(app: &Path) -> Result<(), String> {
 
 fn install() -> Result<PathBuf, String> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err("Local VMs need a Mac with Apple silicon. Use a cloud sandbox instead.".into());
+        return Err("Local VMs need a Mac with Apple silicon.".into());
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
