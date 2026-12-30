@@ -22,6 +22,26 @@ work it was adapted from.
 | anatomy | examples gallery: https://github.com/octo-cat/anatomy-community | as stated in the skill |
 | app-design-skill | Appllama (https://appllama.io) | as stated in the skill |
 | repo-authentic-policy | Pantheon's own text, no upstream | Pantheon contributors |
+| shipwright | https://github.com/ultra0xcom/production-readiness-audit | Copyright (c) 2026 ultra0xcom and contributors |
+| shipwright | https://github.com/Meghshyams/Production-Readiness | Copyright (c) 2026 Meghshyam Sonar |
+| shipwright | https://github.com/Shawnchee/preflight-skill | Copyright (c) 2026 Shawn Chee |
+| shipwright | https://github.com/P1tak4s/production-readiness-audit | Copyright (c) 2026 P1tak4s |
+| shipwright | https://github.com/alphasafal/production-agent-skills | Copyright (c) 2026 alphasafal |
+| shipwright | https://github.com/emilkowalski/skills | Copyright (c) 2026 Emil Kowalski |
+| copywriter | https://github.com/coreyhaines31/marketingskills | Copyright (c) 2025 Corey Haines |
+| copywriter | https://github.com/judicael-s/copywriting-skill | Copyright (c) 2026 Jules Sauvajol |
+
+## 0BSD licensed skills
+
+| Skill | Upstream source | Copyright |
+| --- | --- | --- |
+| copywriter | https://github.com/rileycx/better-microcopy | Copyright (c) 2026 Riley Hennigh |
+
+0BSD: permission to use, copy, modify, and distribute this
+software for any purpose with or without fee is hereby granted,
+provided that the above copyright notice and this permission
+notice appear in all copies. The software is provided "as is"
+without warranty of any kind.
 
 ## Apache-2.0 licensed skills
 
