@@ -1,0 +1,41 @@
+{
+  "findings": [
+    {
+      "admission": {
+        "necessity": {
+          "actor": "any signed-in account",
+          "harm": "reads names, addresses, and totals of other customers",
+          "reachable_path": "GET /orders/<id> with another customer's id"
+        }
+      },
+      "confidence": "CONFIRMED",
+      "discipline": "engineering",
+      "evidence": [
+        "EV-1"
+      ],
+      "id": "F-1",
+      "location": "api/orders.rs:41",
+      "priority": "now",
+      "severity": "P1",
+      "state": "open",
+      "title": "Example: order detail readable by any signed-in account"
+    },
+    {
+      "admission": {
+        "target": "AC-1"
+      },
+      "confidence": "LIKELY",
+      "discipline": "copy",
+      "evidence": [
+        "EV-2"
+      ],
+      "id": "F-2",
+      "location": "settings page, delete workspace dialog",
+      "priority": "next",
+      "severity": "P2",
+      "state": "open",
+      "title": "Example: delete confirmation hides what gets deleted"
+    }
+  ],
+  "schema": "shipwright/1"
+}
