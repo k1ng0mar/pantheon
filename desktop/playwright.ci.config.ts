@@ -3,7 +3,7 @@ import base from './playwright.config';
 
 // CI runs the reliable subset of the desktop Playwright suite.
 //
-// `playwright.config.ts` is the full local suite: 69 spec files, one per
+// `playwright.config.ts` is the full local suite: 68 spec files, one per
 // feature area. This config imports it and subtracts the specs that cannot be
 // trusted on a CI runner. Everything not listed here runs.
 //
@@ -61,7 +61,6 @@ export default defineConfig({
     // wall-clock timeouts under runner load
     '**/agent-teams.spec.ts',
     '**/browser.spec.ts',
-    '**/cloud-agents.spec.ts',
     '**/external-links.spec.ts',
     '**/layout-preferences.spec.ts',
     '**/sketch.spec.ts',

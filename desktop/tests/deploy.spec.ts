@@ -1,7 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-// Deploy: connected platforms start an agent task that ships the project end to end;
-// Cloudflare's container sandboxes are a separate one-time setup.
+// Deploy: connected platforms start an agent task that ships the project end to end.
 const errors = new WeakMap<Page, string[]>();
 const calls = (page: Page, command: string): Promise<any[]> => page.evaluate(command => (window as any).__deployCalls.filter((entry: any) => entry.command === command).map((entry: any) => entry.args), command);
 const settings = (page: Page) => page.getByRole('region', { name: 'Settings', exact: true });
@@ -26,7 +25,7 @@ async function open(page: Page): Promise<void> {
 }
 async function connect(page: Page, provider: string, fields: Record<string, string>): Promise<void> {
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await settings(page).getByRole('tab', { name: 'Cloud sandboxes', exact: true }).click();
+  await settings(page).getByRole('tab', { name: 'Cloud', exact: true }).click();
   await settings(page).getByRole('button', { name: `Connect ${provider}`, exact: true }).click();
   const form = settings(page).getByRole('form', { name: `Connect ${provider}` });
   for (const [label, value] of Object.entries(fields)) await form.getByLabel(`${provider} ${label}`).fill(value);
@@ -87,13 +86,9 @@ test('Google Cloud connects with the gcloud login, a project and a region', asyn
   expect(sent.text).toContain('pantheon=deploy');
 });
 
-test('Cloudflare connects for deploys first and sets up container sandboxes separately', async ({ page }) => {
+test('Cloudflare connects for deploys', async ({ page }) => {
   await open(page);
   await connect(page, 'Cloudflare', { 'API token': 'cf_token', 'Account ID': '0123456789abcdef0123456789abcdef' });
   const row = settings(page).locator('.cloud-provider[data-provider="cloudflare"]');
-  await expect(row).toContainText('sandboxes not set up');
-  await row.getByRole('button', { name: 'Set up sandboxes', exact: true }).click();
-  await expect(row).toContainText('sandboxes ready');
-  await expect(row.getByRole('button', { name: 'Set up sandboxes', exact: true })).toBeHidden();
-  expect(await calls(page, 'cloud_setup_sandboxes')).toHaveLength(1);
+  await expect(row).toContainText('Connected · 0123456789abcdef0123456789abcdef');
 });

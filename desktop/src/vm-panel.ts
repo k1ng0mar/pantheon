@@ -1,6 +1,6 @@
 import './vm-panel.css';
 import { escape, icon } from './dom';
-import { cloudName, createOptions, machines, type CloudConnection, type CloudMachine, type Machine } from './vm-machines';
+import { createOptions, machines, type Machine } from './vm-machines';
 
 /* The inspector's VM panel: one local macOS or Linux VM's live screen, which you can
  * click, scroll and type into. Agents reach the same machines through pantheon_vm_*. */
@@ -17,7 +17,7 @@ export type VmHost = {
   project(): string | null;
 };
 
-const FRAME_GAP = 220, CLOUD_FRAME_GAP = 1200, TYPE_DELAY = 120, NOTCH = 40, SHARE_KEY = 'pantheon.vmShareProject';
+const FRAME_GAP = 220, TYPE_DELAY = 120, NOTCH = 40, SHARE_KEY = 'pantheon.vmShareProject';
 const KEYS: Record<string, string> = { Enter: 'Return', Backspace: 'backspace', Tab: 'tab', Escape: 'escape', ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown', ' ': 'space' };
 const sleep = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms));
 
@@ -46,15 +46,13 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
   const dock = root.querySelector<HTMLElement>('.vm-dock')!;
   const button = (name: string) => dock.querySelector<HTMLButtonElement>(`[data-vm="${name}"]`)!;
   let status: VmStatus | undefined, visible = false, disposed = false, pump = 0, busy = '', painted = false, desktopNotice = false;
-  let cloud: CloudMachine[] = [], connections: CloudConnection[] = [];
   let queue: Promise<unknown> = Promise.resolve(), typed = '', typeTimer = 0, wheel = 0, wheelTimer = 0;
   let pressed: { x: number; y: number; moved: boolean } | null = null;
   let share = (() => { try { return localStorage.getItem(SHARE_KEY) === 'true'; } catch { return false; } })();
 
-  const all = () => machines(status, cloud);
+  const all = () => machines(status);
   const current = (): Machine | undefined => { const list = all(); return list.find(m => m.key === status?.shown) ?? (list.length === 1 ? list[0] : undefined); };
   const live = () => Boolean(current()?.live);
-  const anyCloud = () => connections.some(c => c.connected);
   function say(text: string): void { statusLine.textContent = text; statusLine.hidden = !text; }
   const failure = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -64,12 +62,12 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
     if (!vm) {
       if (all().length) return '<p>Choose a machine below.</p>';
       const setup = status.supported && !status.installed ? `<button type="button" class="primary-button" data-vm="setup">Set up VMs</button><small>Downloads Tart from Cirrus Labs and checks Apple's notarization. Free for personal and small-team use.</small>` : '';
-      const options = createOptions(status, connections);
+      const options = createOptions(status);
       const local = status.supported ? "Pantheon runs Linux and macOS VMs on Apple's Virtualization framework: headless, and only the memory you give it." : 'Local VMs need a Mac with Apple silicon.';
-      return `<strong>${options.length ? 'Create a machine' : 'Run Linux, macOS and Windows machines'}</strong><p>Agents can see, click, type and run commands in an isolated machine. ${local}${anyCloud() ? '' : ' Cloud sandboxes from Daytona, Cloudflare and AWS connect in Settings → Agents.'}</p>${setup}${options.length ? `<div class="vm-images">${options.map(option => `<button type="button" class="secondary-button" data-vm-create="${escape(option.id)}">${escape(option.label)}<small>${escape(option.description)}</small></button>`).join('')}</div>` : ''}`;
+      return `<strong>${options.length ? 'Create a machine' : 'Run Linux and macOS machines'}</strong><p>Agents can see, click, type and run commands in an isolated machine. ${local}</p>${setup}${options.length ? `<div class="vm-images">${options.map(option => `<button type="button" class="secondary-button" data-vm-create="${escape(option.id)}">${escape(option.label)}<small>${escape(option.description)}</small></button>`).join('')}</div>` : ''}`;
     }
     if (vm.elsewhere) return `<strong>${escape(vm.name)} is running outside Pantheon</strong><p>Stop it, then start it here to see its screen.</p><button type="button" class="secondary-button" data-vm="power">Stop</button>`;
-    if (!vm.running) return `<strong>${escape(vm.name)} is ${vm.os === 'darwin' && !vm.cloud ? 'stopped or suspended' : 'stopped'}</strong><p>${escape(vm.detail)}</p>${vm.canStart ? '<button type="button" class="primary-button" data-vm="power">Start</button>' : ''}`;
+    if (!vm.running) return `<strong>${escape(vm.name)} is ${vm.os === 'darwin' ? 'stopped or suspended' : 'stopped'}</strong><p>${escape(vm.detail)}</p>${vm.canStart ? '<button type="button" class="primary-button" data-vm="power">Start</button>' : ''}`;
     if (!vm.desktop) return `<strong>${escape(vm.name)} has no screen</strong><p>Agents use it with commands (vm_exec). ${escape(vm.detail)}</p>`;
     return '<p>Connecting to the screen…</p>';
   }
@@ -84,28 +82,26 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
     power.disabled = !vm || Boolean(busy) || (!vm.running && !vm.canStart);
     power.innerHTML = icon(vm?.running ? 'stop' : 'play');
     power.setAttribute('aria-label', vm?.running ? 'Stop VM' : 'Start VM'); power.title = vm?.running ? 'Stop' : 'Start';
-    button('suspend').hidden = !(vm && !vm.cloud && vm.os === 'darwin' && live());
+    button('suspend').hidden = !(vm && vm.os === 'darwin' && live());
     // Desktops install on their own; the button is only a retry after a failure.
-    button('desktop').hidden = !(vm && !vm.cloud && vm.os === 'linux' && live() && vm.local?.desktop === 'failed');
+    button('desktop').hidden = !(vm && vm.os === 'linux' && live() && vm.local?.desktop === 'failed');
     if (!busy && vm?.local?.desktop === 'installing' && live()) say('Installing a desktop for agents (a few minutes). The console shows until it is ready; commands already work.');
     else if (!busy && vm?.local?.desktop === 'failed' && live()) say(vm.local.desktopError ?? 'The desktop could not be installed.');
     else if (!busy && desktopNotice) say('');
     desktopNotice = Boolean(vm?.local?.desktop && live());
-    button('share').hidden = Boolean(vm?.cloud);
+    button('share').hidden = false;
     button('share').setAttribute('aria-pressed', String(share));
     button('share').disabled = !host.project();
-    button('new').disabled = !createOptions(status, connections).length || Boolean(busy);
+    button('new').disabled = !createOptions(status).length || Boolean(busy);
     button('select').disabled = !all().length;
     for (const name of ['suspend', 'desktop']) button(name).disabled = Boolean(busy);
     stage.classList.toggle('vm-live', live());
   }
 
   async function refresh(): Promise<void> {
-    const [local, remote, linked] = await Promise.allSettled([host.call<VmStatus>('vm_status'), host.call<{ machines: CloudMachine[]; errors: string[] }>('cloud_machines'), host.call<CloudConnection[]>('cloud_connections')]);
+    const local = await Promise.allSettled([host.call<VmStatus>('vm_status')]);
     if (disposed) return;
-    if (local.status === 'fulfilled') status = local.value; else say(failure(local.reason));
-    if (remote.status === 'fulfilled') { cloud = remote.value.machines; if (remote.value.errors.length && !busy) say(remote.value.errors.join(' ')); }
-    if (linked.status === 'fulfilled') connections = linked.value;
+    if (local[0].status === 'fulfilled') status = local[0].value; else say(failure(local[0].reason));
     render();
     void frames();
   }
@@ -124,7 +120,6 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
     const vm = current(); if (!vm) return;
     const action = vm.running ? 'stop' : 'start';
     const label = `${vm.running ? 'Stopping' : 'Starting'} ${vm.name}…`;
-    if (vm.cloud) return run(label, () => host.call('cloud_power', { id: vm.key, action }));
     return run(label, () => host.call<VmStatus>('vm_power', { name: vm.key, action, ...(action === 'start' ? { share: share ? host.project() : null } : {}) }));
   };
   function uniqueName(image: string): string {
@@ -134,27 +129,19 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
     return name;
   }
   function create(option: string): void {
-    if (option.startsWith('cloud:')) {
-      const provider = option.slice(6), label = createOptions(status, connections).find(o => o.id === option)?.label ?? 'cloud machine';
-      void run(`Creating a ${label}…`, async () => {
-        const machine = await host.call<CloudMachine>('cloud_create', { provider, name: cloudName() });
-        await host.call('vm_show', { name: machine.id });
-      }, `${label} created. Cloud machines can take a minute or more to be ready.`);
-      return;
-    }
     const id = option.replace(/^image:/, '');
     const image = status?.images.find(candidate => candidate.id === id); if (!image) return;
     void run(`Downloading ${image.name} (about ${image.downloadGb} GB). This can take a while…`, () => host.call<VmStatus>('vm_create', { image: id, name: uniqueName(id) }), image.os === 'linux' ? '' : `${image.name} is starting.`);
   }
   function chooseNew(anchor: HTMLElement): void {
-    host.choose(anchor, 'New machine', createOptions(status, connections).map(option => ({ id: option.id, label: option.label, description: option.description, icon: 'monitor' })), create);
+    host.choose(anchor, 'New machine', createOptions(status).map(option => ({ id: option.id, label: option.label, description: option.description, icon: 'monitor' })), create);
   }
   function chooseVm(anchor: HTMLElement): void {
     const vm = current();
     const items: ChoiceItem[] = all().map(machine => ({ id: `vm:${machine.key}`, label: machine.name, description: machine.detail, icon: 'monitor', selected: machine.key === vm?.key }));
-    if (vm) items.push({ id: 'delete', label: `Delete ${vm.name}`, description: vm.cloud ? 'Removes it from your cloud account' : `Frees about ${vm.local?.sizeGb ?? 0} GB`, icon: 'trash' });
+    if (vm) items.push({ id: 'delete', label: `Delete ${vm.name}`, description: `Frees about ${vm.local?.sizeGb ?? 0} GB`, icon: 'trash' });
     host.choose(anchor, 'Machines', items, id => {
-      if (id === 'delete' && vm) void run(`Deleting ${vm.name}…`, () => vm.cloud ? host.call('cloud_power', { id: vm.key, action: 'delete' }) : host.call<VmStatus>('vm_power', { name: vm.key, action: 'delete' }), `${vm.name} is deleted.`);
+      if (id === 'delete' && vm) void run(`Deleting ${vm.name}…`, () => host.call<VmStatus>('vm_power', { name: vm.key, action: 'delete' }), `${vm.name} is deleted.`);
       else if (id.startsWith('vm:')) void run('', () => host.call<VmStatus>('vm_show', { name: id.slice(3) }));
     });
   }
@@ -165,7 +152,7 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
     while (!disposed && visible && generation === pump && live()) {
       const vm = current()!;
       try {
-        const bytes = vm.cloud ? await host.call<ArrayBuffer>('cloud_frame', { id: vm.key }) : await host.call<ArrayBuffer>('vm_frame', { name: vm.key });
+        const bytes = await host.call<ArrayBuffer>('vm_frame', { name: vm.key });
         if (generation !== pump) break;
         const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
         if (generation !== pump) { bitmap.close(); break; }
@@ -175,12 +162,10 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
         if (!painted) { painted = true; render(); }
       } catch (error) {
         say(failure(error));
-        await sleep(vm.cloud ? 4000 : 0);
         await refresh();
         return;
       }
-      // Cloud screens cost a round trip each; refresh them less often.
-      await sleep(vm.cloud ? CLOUD_FRAME_GAP : FRAME_GAP);
+      await sleep(FRAME_GAP);
     }
   }
 
@@ -195,7 +180,7 @@ export function mountVmPanel(root: HTMLElement, host: VmHost) {
   }
   function send(input: Record<string, unknown>): void {
     const vm = current(); if (!vm || !live()) return;
-    queue = queue.then(() => vm.cloud ? host.call('cloud_input', { id: vm.key, input }) : host.call('vm_input', { name: vm.key, input })).catch(error => say(failure(error)));
+    queue = queue.then(() => host.call('vm_input', { name: vm.key, input })).catch(error => say(failure(error)));
   }
   function flushTyping(): void { window.clearTimeout(typeTimer); if (typed) { send({ action: 'type', text: typed }); typed = ''; } }
 

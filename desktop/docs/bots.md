@@ -2,7 +2,7 @@
 
 A **bot** is a named, persistent agent that lives in Pantheon and keeps working when you are away. You talk to it from the desktop app, a local web page, Telegram, Slack, Discord or WhatsApp. It remembers what matters, runs on schedules, acts through the same browser, terminal and tools Pantheon already has, and asks before anything risky.
 
-Bots run on your own computer, not on a vendor's cloud machine. Files, browser
+Bots run on your own computer. Files, browser
 sessions, credentials and memory stay local.
 
 ## Bot features
@@ -22,7 +22,7 @@ sessions, credentials and memory stay local.
 | A credential store the agent cannot see | Channel tokens live in Pantheon's secrets store and never enter prompts. |
 | Reset deletes conversations, memories and schedules together | **Reset bot**. |
 
-Out of scope: vendor cloud VMs, one-time card numbers and payment rails, health and smart-home connectors, voice calls.
+Out of scope: one-time card numbers and payment rails, health and smart-home connectors, voice calls.
 
 ## Architecture
 

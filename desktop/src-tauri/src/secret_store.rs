@@ -21,11 +21,6 @@ pub(crate) fn setup(dir: &Path) {
     let _ = DIR.set(dir.to_owned());
 }
 
-/// The dir given to `setup`, for child processes that read secrets.
-pub(crate) fn dir() -> Option<&'static Path> {
-    DIR.get().map(PathBuf::as_path)
-}
-
 fn key(service: &str, account: &str) -> String {
     format!("{service}/{account}")
 }

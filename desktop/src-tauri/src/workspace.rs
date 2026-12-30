@@ -200,6 +200,8 @@ pub(crate) fn run_process(
 
 /// Like `run_process`, but feeds `input` to stdin (from a thread, then closes it) and keeps
 /// up to `limit` bytes of stderr too, for tools that report their errors there.
+/// macOS's local signing uses it; other platforms have no caller.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn run_process_with_input(
     command: Command,
     tool: &str,
