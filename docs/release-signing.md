@@ -89,12 +89,17 @@ fetched by the updater from `{asset_url}.minisig`.
 
 Both installers embed the pinned public key and verify the minisign
 signature by default, on top of the same-origin `.sha256` corruption check.
-The checksum alone never authenticates a release. They need a `minisign`
-binary to check the signature and refuse to install without one, or without
-a published `.minisig`, unless the explicit opt-out is used
+The checksum alone never authenticates a release. They use a system
+`minisign` when one is on PATH and otherwise download a portable build
+whose version and SHA-256 are pinned in the installer itself, so the
+verification tool cannot be swapped by a malicious mirror and nothing
+extra needs installing. They refuse to install without a usable `minisign`
+or without a published `.minisig`, unless the explicit opt-out is used
 (`PANTHEON_ALLOW_UNVERIFIED=1` for `install.sh`, `-AllowUnverified` for
 `install.ps1`), so skipping authentication is visible in the command that
-did it.
+did it. The portable archive URL and hash can be overridden for rotation
+drills with `PANTHEON_MINISIGN_PORTABLE_URL` and
+`PANTHEON_MINISIGN_PORTABLE_SHA256`.
 
 `PANTHEON_MINISIGN_PUBKEY='RW...'` (or `PANTHEON_MINISIGN_PUBKEY_FILE` for
 `install.sh`) overrides the embedded key, for key rotation or testing

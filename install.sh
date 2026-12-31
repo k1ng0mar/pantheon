@@ -2,12 +2,15 @@
 # Pantheon installer - GitHub Releases, no toolchain required.
 #   curl -fsSL https://raw.githubusercontent.com/k1ng0mar/pantheon/v1.1.3/install.sh | bash
 #
-# Downloads a prebuilt Pantheon binary from GitHub Releases and installs it
-# into ~/.local/bin. Needs curl, tar and a SHA-256 tool (sha256sum or shasum);
-# release signature verification also needs minisign (fail-closed unless
-# PANTHEON_ALLOW_UNVERIFIED=1). No Node, npm, Git, Python, Rust, or Cargo
-# required; the optional doc-pack Python dependencies are installed only when
-# pip is available (skip with PANTHEON_NO_PYTHON_DEPS=1).
+# Downloads a prebuilt Pantheon binary from GitHub Releases, installs it
+# into ~/.local/bin, and verifies the minisign signature against the release
+# key pinned below. Needs curl, tar and a SHA-256 tool (sha256sum or shasum).
+# When minisign is not installed, a portable build pinned by version and
+# SHA-256 in this script is fetched and used instead, so verification stays
+# fail-closed with nothing extra to install (PANTHEON_ALLOW_UNVERIFIED=1
+# opts out). No Node, npm, Git, Python, Rust, or Cargo required; the optional
+# doc-pack Python dependencies are installed only when pip is available
+# (skip with PANTHEON_NO_PYTHON_DEPS=1).
 #
 # Env overrides:
 #   PANTHEON_VERSION    version to install (default: latest). e.g. v1.0.0
@@ -25,6 +28,9 @@
 #                              authenticate the archive instead of the
 #                              embedded release key
 #   PANTHEON_MINISIGN_PUBKEY_FILE  file containing that key (alternative)
+#   PANTHEON_MINISIGN_PORTABLE_URL  override the portable minisign archive
+#                              URL (rotation drills and tests)
+#   PANTHEON_MINISIGN_PORTABLE_SHA256  expected SHA-256 of that archive
 set -euo pipefail
 
 REPO="${PANTHEON_REPO:-k1ng0mar/pantheon}"
@@ -33,16 +39,92 @@ BIN_DIR="${PANTHEON_INSTALL_DIR:-$HOME/.local/bin}"
 DATA_DIR="${PANTHEON_DATA_DIR:-$HOME/.pantheon}"
 PROBE_TIMEOUT_SECS="${PANTHEON_PROBE_TIMEOUT_SECS:-10}"
 
-TICK="✓"
-DOT="·"
-WARN="⚠"
-FAIL="✗"
+TICK="[OK]"
+DOT="->"
+WARN="[!]"
+FAIL="[X]"
 
 step() { printf '\n[%s] %s\n\n' "$1" "$2"; }
 ok()   { printf '%s %s\n' "$TICK" "$*"; }
 run()  { printf '%s %s\n' "$DOT" "$*"; }
 warn() { printf '%s %s\n' "$WARN" "$*" >&2; }
 fail() { printf '%s %s\n' "$FAIL" "$*" >&2; exit 1; }
+
+# Fetch the pinned portable minisign into $TMPDIR and set MINISIGN to its
+# path. The archive's SHA-256 is pinned below, so the verification tool
+# itself cannot be swapped by a malicious mirror: a bad archive fails the
+# hash check before anything is executed. Bump the version, URLs and hashes
+# together (the same rotation drill as the release public key). Returns 1
+# with PORTABLE_ERROR set when the build cannot be fetched and verified.
+fetch_portable_minisign() {
+  PORTABLE_ERROR=""
+  local version="2.0.1"
+  local url="" member="" expected="" archive="" dest="" actual=""
+
+  case "$OS_ID/$ARCH_ID" in
+    linux/x86_64)
+      url="https://github.com/jedisct1/minisign/releases/download/$version/minisign-$version-linux.tar.gz"
+      member="minisign-linux/x86_64/minisign"
+      expected="a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d" ;;
+    linux/aarch64)
+      url="https://github.com/jedisct1/minisign/releases/download/$version/minisign-$version-linux.tar.gz"
+      member="minisign-linux/aarch64/minisign"
+      expected="a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d" ;;
+    darwin/*)
+      # Upstream ships one universal macOS binary.
+      url="https://github.com/jedisct1/minisign/releases/download/$version/minisign-$version-macos.zip"
+      member="minisign"
+      expected="ee31659a00637be255009ebfe056a3cd99d7fce08bc4e48dfdabf7e89c95aea6" ;;
+    *)
+      PORTABLE_ERROR="no portable minisign build is pinned for $OS_ID/$ARCH_ID"
+      return 1 ;;
+  esac
+  if [ -n "${PANTHEON_MINISIGN_PORTABLE_URL:-}" ]; then url="$PANTHEON_MINISIGN_PORTABLE_URL"; fi
+  if [ -n "${PANTHEON_MINISIGN_PORTABLE_SHA256:-}" ]; then expected="$PANTHEON_MINISIGN_PORTABLE_SHA256"; fi
+
+  archive="$TMPDIR/minisign-portable.archive"
+  dest="$TMPDIR/minisign-portable"
+  mkdir -p "$dest" 2>/dev/null || { PORTABLE_ERROR="could not create $dest"; return 1; }
+  if ! curl -fsSL "$url" -o "$archive" 2>/dev/null; then
+    PORTABLE_ERROR="could not download $url"
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$archive" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  else
+    PORTABLE_ERROR="no SHA-256 tool to verify the portable minisign archive"
+    return 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    PORTABLE_ERROR="portable minisign checksum mismatch (expected $expected, got $actual); refusing to run an unverified verification tool"
+    return 1
+  fi
+  case "$OS_ID" in
+    linux)
+      if ! tar -xzf "$archive" -C "$dest" "$member" 2>/dev/null; then
+        PORTABLE_ERROR="could not extract $member from the portable archive"
+        return 1
+      fi ;;
+    darwin)
+      if ! command -v unzip >/dev/null 2>&1; then
+        PORTABLE_ERROR="unzip is required to extract the portable macOS build"
+        return 1
+      fi
+      if ! unzip -o "$archive" "$member" -d "$dest" >/dev/null 2>&1; then
+        PORTABLE_ERROR="could not extract $member from the portable archive"
+        return 1
+      fi ;;
+  esac
+  if [ ! -f "$dest/$member" ]; then
+    PORTABLE_ERROR="portable archive did not contain $member"
+    return 1
+  fi
+  chmod +x "$dest/$member"
+  MINISIGN="$dest/$member"
+  return 0
+}
 
 printf 'Preparing Pantheon installer...\n\n'
 printf '  PANTHEON\n'
@@ -170,12 +252,21 @@ if [ "$ALREADY_CURRENT" = "0" ]; then
         fi
       fi
       if [ -n "$PUBKEY" ]; then
-        if ! command -v minisign >/dev/null 2>&1; then
-          if [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
-            warn "minisign is not installed; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
+        # Prefer a system minisign; otherwise fetch the pinned portable
+        # build, so a machine with nothing installed still gets signature
+        # verification instead of a demand to install tooling first.
+        MINISIGN=""
+        if command -v minisign >/dev/null 2>&1; then
+          MINISIGN="minisign"
+        else
+          run "minisign not found; fetching the pinned portable build"
+          if fetch_portable_minisign; then
+            ok "Portable minisign ready (pinned SHA-256 verified)"
+          elif [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+            warn "portable minisign unavailable: $PORTABLE_ERROR; continuing unauthenticated (PANTHEON_ALLOW_UNVERIFIED=1)"
             PUBKEY=""
           else
-            fail "minisign is not installed, so the release signature cannot be checked (apt/brew install minisign; PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+            fail "minisign is not installed and the pinned portable build failed: $PORTABLE_ERROR (PANTHEON_ALLOW_UNVERIFIED=1 to override)"
           fi
         fi
       fi
@@ -194,7 +285,7 @@ if [ "$ALREADY_CURRENT" = "0" ]; then
           [ -n "$PUBKEY_LINE" ] \
             || fail "PANTHEON_MINISIGN_PUBKEY holds no 'RW...' key line"
           printf 'untrusted comment: pantheon release key\n%s\n' "$PUBKEY_LINE" > "$TMPDIR/minisign.pub"
-          if (cd "$TMPDIR" && minisign -V -p minisign.pub -m "$ASSET" >/dev/null 2>&1); then
+          if (cd "$TMPDIR" && "$MINISIGN" -V -p minisign.pub -m "$ASSET" >/dev/null 2>&1); then
             ok "Signature verified against the pinned key"
           else
             fail "signature verification FAILED for $ASSET - the archive is not the one signed by the pinned key (do not install)"
@@ -326,7 +417,7 @@ else
   # config.toml is written here: the first launch opens the setup wizard,
   # where the user chooses from the built-in providers or a custom endpoint.
   # Documentation and automation can still write a config themselves.
-  ok "Run \`pantheon setup\` to choose a provider and model"
+  ok "Run \`pantheon\` to start; the first launch opens setup"
 
   run "Initializing local storage"
   # ledger.db / memory.db are created lazily on first open; touch the
@@ -385,7 +476,7 @@ else
   if [ -f "$DATA_DIR/config.toml" ]; then
     ok "Configuration check"
   else
-    warn "no config.toml at $DATA_DIR/config.toml; run \`pantheon setup\`"
+    warn "no config.toml yet; \`pantheon\` opens setup on first launch"
   fi
 
   # Storage check: the databases open (created lazily, so absence is fine
@@ -460,3 +551,18 @@ printf '  pantheon --help   Show available commands\n\n'
 printf '  Config:\n    %s/config.toml\n\n' "$DATA_DIR"
 printf '  Docs:\n    https://github.com/%s\n\n' "$REPO"
 printf '  Version:\n    %s\n' "$INSTALLED_VERSION"
+
+# Handoff: a fresh install opens the setup wizard on first launch, so
+# starting Pantheon here goes straight into setup without a second command.
+# Read from /dev/tty so this still works when the installer itself arrives
+# over a pipe (curl ... | bash); with no terminal at all, the banner above
+# is the whole handoff.
+if [ -t 1 ] && [ -r /dev/tty ]; then
+  printf '\nPress Enter to start Pantheon now (first launch opens setup), or type n to finish: '
+  if IFS= read -r ANSWER < /dev/tty; then
+    case "$ANSWER" in
+      n|N|no|No|NO) ;;
+      *) "$BIN_DIR/pantheon" ;;
+    esac
+  fi
+fi

@@ -1,9 +1,11 @@
 # Pantheon installer for Windows PowerShell
 #   iwr https://raw.githubusercontent.com/k1ng0mar/pantheon/v1.1.3/install.ps1 -useb | iex
 #
-# Downloads a prebuilt Pantheon binary from GitHub Releases. Needs what
-# Windows already has plus minisign to verify the release signature
-# (`winget install jedisct1.minisign`; pass -AllowUnverified to skip). No
+# Downloads a prebuilt Pantheon binary from GitHub Releases and verifies its
+# minisign signature against the release key pinned below. When minisign is
+# not installed, a portable build pinned by version and SHA-256 in this
+# script is downloaded and used instead, so verification stays fail-closed
+# with nothing extra to install (pass -AllowUnverified to opt out). No
 # Node, npm, Git, Python, Rust, or Cargo required.
 param(
     [string]$Version = "latest",
@@ -17,15 +19,44 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Step($n, $title) { Write-Host "`n[$n] $title`n" }
-function Ok($msg) { Write-Host "✓ $msg" }
-function Run($msg) { Write-Host "· $msg" }
-function Warn($msg) { Write-Host "⚠ $msg" -ForegroundColor Yellow }
+function Ok($msg) { Write-Host "[OK] $msg" }
+function Run($msg) { Write-Host "-> $msg" }
+function Warn($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
 function Fail($msg) {
-    Write-Host "✗ $msg" -ForegroundColor Red
+    Write-Host "[X] $msg" -ForegroundColor Red
     if ($script:tmp -and (Test-Path $script:tmp)) {
         Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue
     }
     exit 1
+}
+
+# Portable minisign, pinned by version and SHA-256 so the verification tool
+# itself cannot be swapped by a malicious mirror: a bad archive fails the
+# hash check before anything is executed. Bump the version, URL and hash
+# together (the same rotation drill as the release public key). The env
+# overrides exist for that rotation drill and for tests.
+function Install-PortableMinisign {
+    $version = "2.0.1"
+    $url = "https://github.com/jedisct1/minisign/releases/download/$version/minisign-$version-win64.zip"
+    $expected = "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9"
+    if ($env:PANTHEON_MINISIGN_PORTABLE_URL) { $url = $env:PANTHEON_MINISIGN_PORTABLE_URL }
+    if ($env:PANTHEON_MINISIGN_PORTABLE_SHA256) { $expected = $env:PANTHEON_MINISIGN_PORTABLE_SHA256 }
+
+    $archive = Join-Path $script:tmp "minisign-portable.zip"
+    Invoke-WebRequest $url -OutFile $archive -UseBasicParsing
+    $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected.ToLowerInvariant()) {
+        throw "portable minisign checksum mismatch (expected $expected, got $actual); refusing to run an unverified verification tool"
+    }
+    $dest = Join-Path $script:tmp "minisign-portable"
+    Expand-Archive -Path $archive -DestinationPath $dest -Force
+    # This installer refuses ARM64 above, so x86_64 is the only Windows
+    # architecture that can reach this point.
+    $exe = Get-ChildItem -Path $dest -Recurse -Filter "minisign.exe" |
+        Where-Object { $_.FullName -match "x86_64" } |
+        Select-Object -First 1
+    if (-not $exe) { throw "portable minisign archive held no x86_64 minisign.exe" }
+    return $exe.FullName
 }
 
 Write-Host "Preparing Pantheon installer...`n"
@@ -141,12 +172,24 @@ $publicKey = $env:PANTHEON_MINISIGN_PUBKEY
 if ([string]::IsNullOrWhiteSpace($publicKey)) {
     $publicKey = "RWQfdih4Dd0BpT+16PEvcBm9h0F1LOmTY/mHksosHvt/sl0JUbIlXlpO"
 }
-if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) {
-    if ($AllowUnverified) {
-        Warn "minisign is not installed; continuing unauthenticated (-AllowUnverified)"
-        $publicKey = $null
-    } else {
-        Fail "minisign is not installed, so the release signature cannot be checked (winget install jedisct1.minisign; pass -AllowUnverified to override)"
+# Prefer a system minisign; otherwise fetch the pinned portable build, so a
+# machine with nothing installed still gets signature verification instead
+# of a demand to install tooling first.
+$minisignExe = $null
+$minisignCmd = Get-Command minisign -ErrorAction SilentlyContinue
+if ($minisignCmd) { $minisignExe = $minisignCmd.Source }
+if (-not $minisignExe -and -not [string]::IsNullOrWhiteSpace($publicKey)) {
+    Run "minisign not found; fetching the pinned portable build"
+    try {
+        $minisignExe = Install-PortableMinisign
+        Ok "Portable minisign ready (pinned SHA-256 verified)"
+    } catch {
+        if ($AllowUnverified) {
+            Warn "portable minisign unavailable: $($_.Exception.Message); continuing unauthenticated (-AllowUnverified)"
+            $publicKey = $null
+        } else {
+            Fail "minisign is not installed and the pinned portable build failed: $($_.Exception.Message) (pass -AllowUnverified to override)"
+        }
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
@@ -161,7 +204,7 @@ if (-not [string]::IsNullOrWhiteSpace($publicKey)) {
         else { Fail "no signature published for $asset (pass -AllowUnverified to override)" }
     }
     if (Test-Path (Join-Path $script:tmp "$asset.minisig")) {
-        & minisign -V -p $pubFile -m $assetPath | Out-Null
+        & $minisignExe -V -p $pubFile -m $assetPath | Out-Null
         if ($LASTEXITCODE -ne 0) { Fail "signature verification FAILED for $asset" }
         Ok "Signature verified against the pinned key"
     }
@@ -194,7 +237,7 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 Run "Deferring model setup to the user"
 # The shell installer does the same: no config.toml is written here. The
 # first launch opens the setup wizard, where the user chooses a provider.
-Ok "Run `pantheon setup` to choose a provider and model"
+Ok "Run ``pantheon`` to start; the first launch opens setup"
 
 
 Run "Initializing local storage"
@@ -208,7 +251,7 @@ $configFile = Join-Path $DataDir "config.toml"
 if ((Test-Path $configFile) -and (Select-String -Path $configFile -Pattern "api_key_env" -Quiet)) {
     Ok "Provider key configured (env var named in config.toml)"
 } else {
-    Warn "no provider key configured yet; run `pantheon setup` to add one"
+    Warn "no provider key configured yet; ``pantheon`` opens setup on first launch"
 }
 
 Ok "Pantheon initialized"
@@ -246,7 +289,7 @@ if ($done) {
 }
 
 if (Test-Path (Join-Path $DataDir "config.toml")) { Ok "Configuration check" }
-else { Warn "no config.toml at $DataDir/config.toml; run ``pantheon setup``" }
+else { Warn "no config.toml yet; ``pantheon`` opens setup on first launch" }
 
 try {
     $probe = Join-Path $DataDir ".pantheon-write-test"
@@ -270,3 +313,18 @@ Write-Host "  Docs:`n    https://github.com/$Repo`n"
 Write-Host "  Version:`n    $installed"
 
 Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue
+
+# Handoff: a fresh install opens the setup wizard on first launch, so
+# starting Pantheon here takes the operator straight into setup without a
+# second command. Interactive consoles only; a non-interactive install
+# keeps the banner above as its whole handoff.
+if ([Environment]::UserInteractive) {
+    try {
+        $answer = Read-Host "`nPress Enter to start Pantheon now (first launch opens setup), or type n to finish"
+        if ($answer -ne "n" -and $answer -ne "no") {
+            & "$InstallDir/pantheon.exe"
+        }
+    } catch {
+        # No console to read from: the banner above is enough.
+    }
+}
