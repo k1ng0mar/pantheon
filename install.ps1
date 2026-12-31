@@ -59,16 +59,48 @@ Step "2/4" "Installing Pantheon"
 Run "Resolving $Version release"
 $tag = $Version
 if ($Version -eq "latest") {
-    # Follow the /releases/latest redirect to learn the tag without the API.
-    $req = [System.Net.WebRequest]::Create("https://github.com/$Repo/releases/latest")
-    $req.AllowAutoRedirect = $false
+    # Learn the tag from the /releases/latest redirect, the same way
+    # install.sh does with curl's %{url_effective}: follow the redirect and
+    # read the final URL. The old code refused the redirect and looked for
+    # the Location header only inside a catch block, but GetResponse does
+    # not throw for a 302, so the header was always discarded and "latest"
+    # installs could never resolve.
+    $resolveError = $null
     try {
-        $req.GetResponse().Close()
-    } catch [System.Net.WebException] {
-        $loc = $_.Exception.Response.Headers["Location"]
-        if ($loc -match "/tag/(.+)$") { $tag = $Matches[1] }
+        $req = [System.Net.WebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $req.AllowAutoRedirect = $true
+        $req.UserAgent = "pantheon-installer"
+        $resp = $req.GetResponse()
+        try {
+            $finalUrl = $resp.ResponseUri.AbsoluteUri
+            $loc = $resp.Headers["Location"]
+        } finally {
+            $resp.Close()
+        }
+        foreach ($candidate in @($finalUrl, $loc)) {
+            if ($candidate -and $candidate -match "/tag/([^?#]+)") {
+                $tag = $Matches[1].TrimEnd("/")
+                break
+            }
+        }
+    } catch {
+        # Some .NET versions surface a redirect as a WebException rather than
+        # returning it; its response still carries the Location header.
+        # Method-call failures wrap that WebException one level deep, so
+        # unwrap to report the real reason and to find the response.
+        $ex = $_.Exception
+        if ($ex.InnerException) { $ex = $ex.InnerException }
+        $resolveError = $ex.Message
+        $response = $ex.Response
+        if ($response) {
+            $loc = $response.Headers["Location"]
+            if ($loc -and $loc -match "/tag/([^?#]+)") { $tag = $Matches[1].TrimEnd("/") }
+        }
     }
-    if ($tag -eq "latest") { Fail "could not resolve the latest release for $Repo" }
+    if ($tag -eq "latest") {
+        $reason = if ($resolveError) { ": $resolveError" } else { "" }
+        Fail "could not resolve the latest release for $Repo$reason`nCheck your network, or pass -Version <tag> to pick a release from https://github.com/$Repo/releases"
+    }
 }
 
 $asset = "pantheon-$tag-windows-$archId.zip"
