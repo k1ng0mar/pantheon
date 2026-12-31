@@ -556,8 +556,7 @@ pub mod repair_budget {
     impl RepairBudget {
         /// Open the budget file under `data_dir` (creating parent dirs on first persist).
         /// A missing file starts empty. A corrupt file is an error: reading it as empty
-        /// would let the next persist overwrite it and reset the daily cap (audit
-        /// COR-10).
+        /// would let the next persist overwrite it and reset the daily cap.
         pub fn open(data_dir: &Path) -> Result<Self, String> {
             let path = data_dir.join(FILE_NAME);
             let file = Self::read_file(&path)?;
@@ -596,7 +595,7 @@ pub mod repair_budget {
             // Read-modify-write under a cross-process lock, re-reading the
             // file first: the gateway daemon and the TUI each hold their
             // own instance, and writing back a copy loaded at `open` lost
-            // the other process's spends (audit COR-10). Any lock or read
+            // the other process's spends. Any lock or read
             // failure fails closed.
             let Some(dir) = self.path.parent() else {
                 return false;
@@ -760,7 +759,7 @@ pub mod repair_budget {
         #[test]
         fn corrupt_file_fails_closed() {
             // A corrupt file must not read as empty and be overwritten, which would
-            // reset the daily cap (audit COR-10).
+            // reset the daily cap.
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(FILE_NAME), b"not json{{{").unwrap();
             assert!(RepairBudget::open(dir.path()).is_err());
@@ -896,7 +895,7 @@ pub mod retention {
             // The FTS sidecar lives in the same database file, and pruned history must
             // not stay searchable. Open and prune it first: an index failure fails the
             // pass before any row is removed, and the next pass retries. Pruning the
-            // ledger first leaves deleted text searchable (audit COR-08).
+            // ledger first leaves deleted text searchable.
             let search = pantheon_storage::search::SessionSearch::open(&ledger_path)
                 .map_err(|e| format!("retention: cannot open search index: {e}"))?;
             report.search_chunks_pruned = search

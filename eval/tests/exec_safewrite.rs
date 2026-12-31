@@ -265,7 +265,7 @@ fn torn_apply_recovery_does_not_rerun_on_next_start() {
 /// A checkpoint pre-image that does not match its recorded hash is never
 /// written back: before the fix a pre-image captured as empty (the second
 /// read failed) silently replaced the user's file with nothing on
-/// rollback (audit COR-04).
+/// rollback.
 #[test]
 fn restore_refuses_a_pre_image_that_does_not_match_its_hash() {
     let dir = fresh_state("ckpt-integrity");

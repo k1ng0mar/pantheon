@@ -769,7 +769,7 @@ fn dashboard_encoded_api_prefix_requires_token() {
 /// Round-1 closed shapes still fail safe after the P0 fix: paths that do
 /// not decode to `["api", ...]` are never routed to a handler. Without a
 /// token every non-static path is a 401 (unknown paths default to the
-/// token-gated group, audit LOW-13); with one, the closed shapes 404.
+/// token-gated group); with one, the closed shapes 404.
 #[test]
 fn dashboard_closed_path_shapes_still_fail_safe() {
     let (port, token, _dir) = boot();

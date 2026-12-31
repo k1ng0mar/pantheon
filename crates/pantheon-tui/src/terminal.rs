@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
     // Owner-only before any store opens: the ledgers hold full transcripts
-    // (audit F2). Idempotent and cheap; see `pantheon_api::data_dir`.
+    //. Idempotent and cheap; see `pantheon_api::data_dir`.
     pantheon_api::data_dir::ensure_private()
 }
 /// Report a fatal error and exit. Every user-reachable failure path goes
@@ -313,7 +313,7 @@ fn cmd_dashboard(args: &[String]) {
     // and keeps the dashboard's historic default port.
     let dir = data_dir();
     let token = crate::agui::resolve_serve_token("pantheon dashboard");
-    // Exposed = anything but loopback (audit SEC-05): a LAN bind is as
+    // Exposed = anything but loopback: a LAN bind is as
     // reachable as a wildcard one.
     let bind_all = !pantheon_gateway::http::is_loopback_bind(&bind);
     let dash_mount = std::sync::Arc::new(pantheon_dashboard::DashboardMount::new(

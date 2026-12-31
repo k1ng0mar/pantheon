@@ -144,7 +144,7 @@ fn verify_default_timeout_is_thirty_seconds() {
 
 /// The verdict is a whole word before `reason=`; reason prose cannot flip
 /// an inconclusive reply to Holds, and two different verdict words are
-/// Inconclusive (audit COR-11: the parser promised fail-closed).
+/// Inconclusive: the parser promised fail-closed.
 #[test]
 fn verdict_parser_ignores_verdict_words_inside_the_reason() {
     use pantheon_providers::verify::{parse_verdict, VerifyVerdict};

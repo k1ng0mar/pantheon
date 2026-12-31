@@ -132,7 +132,7 @@ pub mod http {
         pub fn download(filename: &str, content_type: &'static str, body: Vec<u8>) -> Self {
             // Headers are written raw, so a filename built from request
             // data (`run-{run_id}.md`) could inject CR/LF or break out of
-            // the quoted string (audit LOW-12). Keep printable ASCII minus
+            // the quoted string. Keep printable ASCII minus
             // `"` and `\`.
             let safe: String = filename
                 .chars()
@@ -662,7 +662,7 @@ pub mod http {
 
     /// Constant-time token comparison: the time taken does not depend on
     /// how many leading bytes match, so response timing cannot be used to
-    /// guess the token byte by byte (audit LOW-01). Length is not secret.
+    /// guess the token byte by byte. Length is not secret.
     pub fn token_eq(provided: &str, expected: &str) -> bool {
         let (a, b) = (provided.as_bytes(), expected.as_bytes());
         if a.len() != b.len() {
@@ -677,7 +677,7 @@ pub mod http {
     /// reachable from the network, and the dashboard must treat it as
     /// exposed: redact config, refuse raw export, warn at startup. The old
     /// check keyed exposure to the wildcard binds only, so a LAN bind
-    /// (`192.168.1.10`) served raw config with no warning (audit SEC-05).
+    /// (`192.168.1.10`) served raw config with no warning.
     pub fn is_loopback_bind(bind: &str) -> bool {
         let b = bind.trim().trim_start_matches('[').trim_end_matches(']');
         b.eq_ignore_ascii_case("localhost")
@@ -848,7 +848,7 @@ pub mod http {
     /// timeout: before every read the socket timeout is shrunk to the time
     /// left. With only `READ_TIMEOUT` per read, a client trickling one
     /// byte every few seconds held a connection (one of `MAX_CONNS`)
-    /// indefinitely (audit SEC-14).
+    /// indefinitely.
     struct DeadlineReader<'a> {
         stream: &'a TcpStream,
         deadline: std::cell::Cell<std::time::Instant>,
@@ -870,7 +870,7 @@ pub mod http {
 
     /// Read one line, at most `cap` bytes. `None` on EOF, I/O error, or a
     /// line longer than the cap (`Some(Err(()))`): `read_line` alone
-    /// buffered an unterminated line without limit (audit SEC-14).
+    /// buffered an unterminated line without limit.
     fn read_line_capped<R: BufRead>(reader: &mut R, cap: usize) -> Option<Result<String, ()>> {
         let mut buf = Vec::new();
         match reader
@@ -1097,7 +1097,7 @@ pub mod http {
                 let _ = s.set_read_timeout(Some(READ_TIMEOUT));
                 // Record what was asked for so a rejection leaves a trace. Without it a
                 // client hammering the control plane (token probing, a misconfigured
-                // proxy, an origin-loop) is invisible (audit F13).
+                // proxy, an origin-loop) is invisible.
                 let seen: std::cell::RefCell<Option<(String, String)>> =
                     std::cell::RefCell::new(None);
                 // A panicking handler must not drop the connection silently: a
@@ -1254,7 +1254,7 @@ pub mod http {
         use super::*;
 
         /// A LAN or public bind is exposed; only loopback is private
-        /// (audit SEC-05). The dashboard redacts config, refuses raw
+        ///. The dashboard redacts config, refuses raw
         /// export and warns whenever this returns false.
         #[test]
         fn only_loopback_binds_count_as_private() {
@@ -1328,7 +1328,7 @@ pub mod http {
         }
 
         /// An endless request line is refused at the cap instead of being
-        /// buffered without limit (audit SEC-14).
+        /// buffered without limit.
         #[test]
         fn oversized_request_line_is_refused() {
             use std::io::Write as _;

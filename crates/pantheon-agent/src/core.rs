@@ -355,7 +355,7 @@ pub mod engine {
         /// Default 5. `0` disables the cap. The field was removed in
         /// `4d2083d` while its docs, the injected warning ("the run will
         /// terminate") and the config comments stayed, so runs never
-        /// stopped (audit COR-06); restored.
+        /// stopped; restored.
         pub max_consecutive_tool_failures: u32,
         /// Inject a one-time warning after this many consecutive failed tool
         /// calls, before the run terminates.
@@ -828,7 +828,7 @@ pub mod subagent {
                 // A panicking child must still settle its status and wake
                 // the waiter: before, a panic skipped the status write and
                 // `notify_all`, and `subagent_wait` blocked forever on a
-                // plain Condvar wait (audit COR-05).
+                // plain Condvar wait.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                     .unwrap_or_else(|panic| {
                         let msg = panic

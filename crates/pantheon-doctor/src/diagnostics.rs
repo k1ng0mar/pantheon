@@ -1438,7 +1438,7 @@ pub mod checks {
     ///
     /// Everything else in the data dir is derived from this mode: SQLite creates the
     /// databases with the process umask, so a `0755` dir means `0644` ledgers - full
-    /// transcripts and memory readable by every local user (audit F2). Startup tightens
+    /// transcripts and memory readable by every local user. Startup tightens
     /// both; this check catches an install that predates that, or a chmod that failed on
     /// an unusual mount.
     fn check_data_dir_permissions(ctx: &DoctorCtx) -> Vec<Finding> {

@@ -1,6 +1,5 @@
-//! A panicking sub-agent settles as Failed instead of hanging its waiter
-//! (audit COR-05), and output compaction never panics on multi-byte text
-//! at the byte cap (audit COR-03).
+//! A panicking sub-agent settles as Failed instead of hanging its waiter,
+//! and output compaction never panics on multi-byte text at the byte cap.
 
 #![allow(clippy::result_large_err)] // the workspace allows it; eval does not inherit lints
 

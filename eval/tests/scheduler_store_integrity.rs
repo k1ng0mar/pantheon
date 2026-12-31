@@ -1,5 +1,5 @@
 //! Scheduler state cannot be silently reset or lost between processes,
-//! and startup recovery settles every stuck run (audit COR-07, COR-10).
+//! and startup recovery settles every stuck run.
 
 use pantheon_scheduler::repair_budget::RepairBudget;
 

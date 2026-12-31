@@ -195,7 +195,7 @@ static CATALOG: OnceLock<Catalog> = OnceLock::new();
 /// No remote refresh, on purpose. We'd be accepting remote rows wholesale -
 /// including `auth_command` (runs under `sh -c`) - and a longer remote
 /// `base_url` could take over a provider's endpoint. That hands command
-/// execution and key redirection to whoever served the URL (audit ZA C2).
+/// execution and key redirection to whoever served the URL.
 ///
 /// Failures are loud, not silent: a bad `PANTHEON_CATALOG` and a catalog
 /// that won't parse both print to stderr with the path, so "every provider

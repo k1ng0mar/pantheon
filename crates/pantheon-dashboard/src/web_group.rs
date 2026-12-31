@@ -1308,7 +1308,7 @@ pub mod uploads {
     /// Nothing ever removed an upload: the files plus their `<id>.json`
     /// sidecars and `<id>_unzipped/` trees accumulated for the life of the
     /// install, each up to 25 MiB (and 100 MiB inflated), with no API to list
-    /// or delete them (audit F6). Sweeping on upload bounds the directory
+    /// or delete them. Sweeping on upload bounds the directory
     /// without a scheduler. `PANTHEON_UPLOAD_TTL_DAYS=0` disables it.
     ///
     /// Best-effort: a file that cannot be removed (permissions, still open) is

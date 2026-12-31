@@ -1229,7 +1229,7 @@ pub mod skills {
             }
             // The dashboard fetches this URL server-side, so it gets the
             // same SSRF guard as link previews: http(s) only and a host
-            // that resolves to public addresses (audit SEC-12).
+            // that resolves to public addresses.
             if let Err(e) = crate::link_preview::guard_url(url) {
                 return err_json(400, "SKILL_IMPORT_URL", &e.msg);
             }
@@ -1467,7 +1467,7 @@ pub mod skills {
     /// Guard a repo URL before `git clone`: https only, no credentials,
     /// host must resolve to public addresses. Used by both the npx spec
     /// and the raw `{repo}` import, so neither can reach an internal host
-    /// through the clone transport (audit SEC-12).
+    /// through the clone transport.
     fn guard_clone_url(raw: &str) -> Result<(), String> {
         let parsed =
             crate::link_preview::guard_url(raw).map_err(|e| format!("{}: {}", e.code, e.msg))?;

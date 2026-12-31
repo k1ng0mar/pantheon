@@ -504,7 +504,7 @@ pub mod client {
             // Bounded: a server that floods notifications faster than the
             // client drains them now blocks on its own stdout pipe instead
             // of growing this queue without limit (each message is capped
-            // at `max_message_bytes`, the queue was not; audit SEC-15).
+            // at `max_message_bytes`, the queue was not).
             let (tx, rx) = mpsc::sync_channel(MESSAGE_QUEUE_DEPTH);
             let max_bytes = config.max_message_bytes;
             std::thread::spawn(move || {

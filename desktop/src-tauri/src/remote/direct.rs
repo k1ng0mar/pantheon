@@ -220,7 +220,7 @@ fn connect_url(address: &str) -> Result<String> {
 /// Counted per peer address. One global counter meant a single stranger could
 /// spend five wrong codes to lock the listener for a minute, over and over, and
 /// the computer the operator was actually pairing could not connect at all
-/// (audit F11). A peer with a live lockout is refused; everyone else is
+///. A peer with a live lockout is refused; everyone else is
 /// unaffected.
 #[derive(Default)]
 struct Attempts {
@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     /// The lockout is per peer: one stranger spending their attempts must not
-    /// stop the computer the operator is pairing (audit F11).
+    /// stop the computer the operator is pairing.
     #[test]
     fn a_lockout_is_scoped_to_the_peer_that_earned_it() {
         let mut attempts = Attempts::default();

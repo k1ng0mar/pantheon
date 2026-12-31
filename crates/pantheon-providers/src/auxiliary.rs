@@ -1275,7 +1275,7 @@ pub mod verify {
         // The verdict is a whole word in the part of the line BEFORE
         // `reason=`. A substring search over the whole line read prose such
         // as `INCONCLUSIVE reason=unclear whether it holds` as Holds, which
-        // broke the fail-closed promise (audit COR-11). Exactly one verdict
+        // broke the fail-closed promise. Exactly one verdict
         // word must be present; two different ones are Inconclusive.
         let head = line
             .split("reason=")

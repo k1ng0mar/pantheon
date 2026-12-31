@@ -1914,7 +1914,7 @@ pub mod secure_forms {
         fn verify(&self, value: &SecretValue) -> VerifyOutcome {
             let url = format!("{}/models", self.base_url.trim_end_matches('/'));
             // No redirects: a redirect would carry the bearer token to a
-            // host the caller never validated (audit SEC-04).
+            // host the caller never validated.
             let agent = ureq::Agent::config_builder()
                 .timeout_global(Some(std::time::Duration::from_secs(15)))
                 .http_status_as_error(false)
@@ -2078,7 +2078,7 @@ pub mod secure_forms {
             ))
         })?;
         // Owner-only from creation. `fs::write` used the umask and dropped the
-        // chmod error, so the file could stay world-readable (audit REL-02).
+        // chmod error, so the file could stay world-readable.
         let tmp = path.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
         {

@@ -86,7 +86,7 @@ pub mod approval {
     /// content only: relative path + length + bytes. identity (dev+ino)
     /// is deliberately NOT bound, so copying an approved plugin,
     /// restoring it from backup, or reinstalling identical bytes keeps
-    /// the approval instead of lapsing it (audit B). what executes is
+    /// the approval instead of lapsing it. what executes is
     /// the bytes; identical bytes are the approved code, wherever they
     /// sit. a retarget to different bytes still changes the digest.
     ///
@@ -489,7 +489,7 @@ pub mod approval {
     /// tool name, the exact argument bytes, and the workspace it was
     /// approved in. Never a call id, and never a capability: a
     /// capability-wide grant would let an unrelated call ride it. The
-    /// workspace binding is the point (audit C8): `rm -rf build` approved
+    /// workspace binding is the point: `rm -rf build` approved
     /// in a scratch repo must re-ask in every other repo. Entries written
     /// before the binding existed read with an empty workspace and no
     /// timestamp, match nothing, and re-ask once.

@@ -26,8 +26,7 @@ pub mod confine {
     //! redirect a write. Full elimination needs `openat2(RESOLVE_IN_ROOT)`-style
     //! dirfd walks; that is future work, not today's gap.
     //!
-    //! Residual TOCTOU, plugin runners (documented here with the one above,
-    //! audit decision D3): a tool plugin's runner bytes are pinned by fd and
+    //! Residual TOCTOU, plugin runners (documented here with the one above): a tool plugin's runner bytes are pinned by fd and
     //! approval-checked, then staged to `<data_dir>/plugin-sealed/<sha256>`
     //! (mode 0555, `create_new`), read back and hash-compared, and exec'd by
     //! path. Between that read-back and `execve` a writer running as the
@@ -153,8 +152,7 @@ pub mod confine {
         // resolved the same way the rest of the app resolves it, so the
         // default `~/.pantheon` is covered even when PANTHEON_DATA_DIR is
         // unset; an env-only check leaves `<data_dir>/.env` writable by the file tools,
-        // and loading it on the next launch could flip security switches (audit
-        // SEC-02). Credential locations shared with the shell's deny list
+        // and loading it on the next launch could flip security switches. Credential locations shared with the shell's deny list
         // come from one list.
         let data_dir = pantheon_api::data_dir::resolve();
         let home_path = home.as_ref().map(std::path::PathBuf::from);
@@ -572,7 +570,7 @@ pub mod danger {
                     } else if c == '\n' || c == '\r' {
                         // An unquoted newline ends a command, like `;`.
                         // Folding it into a space hid `true\nrm -rf /`
-                        // behind the command word `true` (audit SEC-06).
+                        // behind the command word `true`.
                         spaces = 0;
                         out.push(';');
                     } else if c.is_whitespace() {
@@ -755,7 +753,7 @@ pub mod danger {
     /// `normalize`, hence `${ifs}`.
     fn expand_ifs(s: &str) -> String {
         // Every `${IFS...}` form (`${IFS}`, `${IFS%?}`, `${IFS:0:1}`), any
-        // case: the text inside quotes keeps its case (audit SEC-06).
+        // case: the text inside quotes keeps its case.
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
         loop {
@@ -938,7 +936,7 @@ pub mod danger {
     ),
     ("fork_bomb", "shell fork bomb", |c: &str| {
         // `NAME(){ NAME|NAME& };NAME` with any function name, not just
-        // the classic `:` (audit SEC-07).
+        // the classic `:`.
         let compact: String = c.chars().filter(|ch| !ch.is_whitespace()).collect();
         let mut rest = compact.as_str();
         while let Some(pos) = rest.find("(){") {
@@ -961,8 +959,7 @@ pub mod danger {
         |c: &str| {
             // Every common block-device family: virtio (`vd`, the default
             // disk on cloud VMs), Xen (`xvd`), SD/eMMC (`mmcblk`), RAID
-            // (`md`), device-mapper and loop devices were missing (audit
-            // SEC-07). Raw writes by redirection count too.
+            // (`md`), device-mapper and loop devices were missing. Raw writes by redirection count too.
             const DEVICES: &[&str] = &[
                 "sd", "nvme", "hd", "disk", "vd", "xvd", "mmcblk", "md", "dm-", "mapper/", "loop",
             ];
@@ -999,7 +996,7 @@ pub mod danger {
         "chmod_root_sweep",
         "recursive chmod, or chmod 000, of the filesystem root",
         |c: &str| {
-            // Token-based (audit SEC-07): the literal-string version missed
+            // Token-based: the literal-string version missed
             // `--recursive`, `0000`, `-Rf`, `a-rwx`, and switched itself
             // off whenever `/home` appeared anywhere in the command.
             segments(c).any(|seg| {
@@ -4155,7 +4152,7 @@ pub mod supervisor {
                 .ok_or_else(|| merr("PLUGIN_STDOUT", "child has no stdout".into()))?;
             // Drain stderr. It is piped but was never read, so a plugin
             // that logged more than a pipe buffer (64 KiB) blocked forever
-            // in write(2) and every call to it timed out (audit REL-01).
+            // in write(2) and every call to it timed out.
             // The bytes are discarded: printing them would land in the TUI
             // view and could echo secrets a plugin logs.
             if let Some(mut stderr) = child.stderr.take() {
@@ -4572,7 +4569,7 @@ pub mod supervisor {
 
     /// Wait for a killed child on a short-lived thread. Dropping a
     /// `std::process::Child` never reaps it, so every timeout, Drop and
-    /// bad-pid path left a zombie until Pantheon exited (audit REL-01).
+    /// bad-pid path left a zombie until Pantheon exited.
     /// The child was already signalled; `wait` returns as soon as it dies.
     fn reap_in_background(mut child: std::process::Child) {
         std::thread::spawn(move || {

@@ -1584,7 +1584,7 @@ pub mod service {
     /// writing an executable (an installer, a test fixture) holds that fd
     /// until its own exec. The condition clears in milliseconds; Go's
     /// os/exec retries the same way. Seen as flaky `stop_systemd` /
-    /// `cron_install_merges_idempotently` failures (audit COR-14).
+    /// `cron_install_merges_idempotently` failures.
     fn retry_text_busy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
         const ETXTBSY: i32 = 26;
         let mut attempt = 0;

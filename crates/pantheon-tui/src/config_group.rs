@@ -6295,7 +6295,7 @@ pub mod gateway {
         hooks: Option<Arc<ExtensionManager>>,
         /// Per-channel platform + narrowing allowlist, by channel name.
         /// An id allowlisted for one platform/bot is not allowlisted
-        /// for another (audit C5): namespaced entries match only their
+        /// for another: namespaced entries match only their
         /// platform/channel, and a channel's own list only narrows.
         channel_allow: HashMap<String, (String, Vec<String>)>,
     }
@@ -8189,7 +8189,7 @@ pub mod gateway {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// Group chats never decide approvals (audit C5).
+        /// Group chats never decide approvals.
         #[test]
         fn group_chat_cannot_decide_an_approval() {
             let (sink, queue, dir) = sink_with_allow(Some(HashSet::from(["123".to_string()])));

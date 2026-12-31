@@ -61,7 +61,7 @@ pub mod channel {
         /// True for a private (1:1) chat, false for a group/guild chat,
         /// `None` when the surface cannot say. Approval prompts carry
         /// tool arguments: they are never posted to, or decided from, a
-        /// chat other members can read (audit C5).
+        /// chat other members can read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub private: Option<bool>,
     }

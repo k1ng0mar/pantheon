@@ -440,7 +440,7 @@ fn job_store_lock_path(data_dir: &Path) -> PathBuf {
 /// directory, fsync, rename. Used by every scheduler store; the run
 /// history and templates were plain in-place `fs::write`s (a torn file
 /// then failed every later open) and the repair budget used one fixed temp
-/// name shared by concurrent writers (audit COR-10).
+/// name shared by concurrent writers.
 pub(crate) fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

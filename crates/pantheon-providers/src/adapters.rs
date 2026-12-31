@@ -1577,7 +1577,7 @@ pub mod openai {
                 for tc in frag {
                     // Gateways that omit `index` must not merge every call into slot 0,
                     // which concatenates distinct calls' arguments into one corrupt call
-                    // (audit COR-11). Without an index: a known id continues its call, a
+                    //. Without an index: a known id continues its call, a
                     // new id opens a slot, and an id-less fragment continues the latest
                     // call.
                     let idx = match tc.get("index").and_then(|i| i.as_u64()) {

@@ -1,5 +1,4 @@
-//! Remote imports cannot smuggle git options or local transports
-//! (audit SEC-12, SEC-13).
+//! Remote imports cannot smuggle git options or local transports.
 
 use pantheon_exec::plugins::is_full_commit_sha;
 

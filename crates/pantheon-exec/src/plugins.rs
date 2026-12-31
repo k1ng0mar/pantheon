@@ -1391,7 +1391,7 @@ pub fn forget_plugin_entry(data_dir: &Path, name: &str) -> Result<(), PantheonEr
 /// Look up a catalog entry and refuse anything the installer must not act on:
 /// a removed entry, an entry the catalog no longer has, a sha that is not a
 /// full commit id (a value like `--upload-pack=...` would be read as a git
-/// option), or a repo that is not an https URL (audit SEC-13).
+/// option), or a repo that is not an https URL.
 fn pinned_entry(name: &str) -> Result<CatalogEntry, PantheonError> {
     let catalog = fetch_catalog()?;
     if catalog.removed.iter().any(|r| r.name == name) {
@@ -1523,7 +1523,7 @@ fn clone_pinned(entry: &CatalogEntry, dest: &Path) -> Result<(), PantheonError> 
 /// Write the manifest the catalog entry pins, overwriting whatever manifest
 /// the repo shipped, so the pinned capabilities and sha stay authoritative.
 /// It lands disabled: the code just came from a third-party catalog and waits
-/// for the operator's review and approval (audit SEC-13).
+/// for the operator's review and approval.
 fn write_catalog_manifest(entry: &CatalogEntry, dest: &Path) -> Result<(), PantheonError> {
     let manifest = PluginManifest {
         name: entry.name.clone(),

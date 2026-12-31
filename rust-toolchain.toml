@@ -2,7 +2,7 @@
 # A true pin: CI (dtolnay/rust-toolchain@v1 with no toolchain input)
 # reads this file, so local and CI resolve the same rustfmt/clippy.
 # Without it, a new stable's rustfmt reformats silently and the fmt gate
-# goes red (audit F9).
+# goes red.
 #
 # To move the pin: `rustup install <new>` + `cargo fmt --all` + commit the
 # resulting diff with this file updated, as one reviewable change.

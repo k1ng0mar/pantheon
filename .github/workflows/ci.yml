@@ -142,7 +142,7 @@ jobs:
     # issue is in docs/developer/ci.md.
     # EXPIRES 2026-12-31: after that date this must be false, green or not.
     # The `cross-platform-expiry` job below enforces the date; a comment
-    # alone was the finding (audit F10).
+    # alone was the finding.
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -175,7 +175,7 @@ jobs:
     # The `cross-platform` job above is advisory (`continue-on-error`) until
     # 2026-12-31. A comment is not a deadline: this job fails the workflow
     # once the date passes, so the advisory state cannot outlive its stated
-    # window without someone deciding (audit F10).
+    # window without someone deciding.
     steps:
       - name: fail once the advisory window has expired
         run: |

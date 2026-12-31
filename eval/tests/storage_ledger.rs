@@ -506,7 +506,7 @@ fn append_returns_the_stored_global_seq_not_the_rowid() {
 }
 
 /// Deleting a run removes its pinned messages too: orphaned pins would
-/// resurface on a recreated run id (audit COR-09).
+/// resurface on a recreated run id.
 #[test]
 fn delete_run_removes_message_pins() {
     let ledger = Ledger::open_in_memory().unwrap();
@@ -529,8 +529,7 @@ fn delete_run_removes_message_pins() {
 
 /// Secrets never reach the ledger file: known key formats and values the
 /// installed redactor knows are scrubbed from every string at append
-/// time, while ordinary words that merely contain a key prefix survive
-/// (audit SEC-16, decision D2).
+/// time, while ordinary words that merely contain a key prefix survive.
 #[test]
 fn ledger_rows_are_redacted_at_append() {
     let dir = tempdir().unwrap();

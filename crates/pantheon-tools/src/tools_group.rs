@@ -7054,7 +7054,7 @@ pub mod skill_tools {
                     // `pantheon`/`bundled` skills ship with the binary or were
                     // imported through the SkillSpector gate; anything else was
                     // found in a checkout or a foreign agent's directory and
-                    // never scanned (audit F5). Say so rather than printing a
+                    // never scanned. Say so rather than printing a
                     // flat list the model cannot rank.
                     let origin = s.meta.origin.as_str();
                     let trusted = matches!(origin, "pantheon" | "bundled");

@@ -559,7 +559,7 @@ impl Supervisor {
 
     /// Scrub a secrets broker's handed-out values from everything this
     /// supervisor's ledger stores, on top of the known-format redactor
-    /// (audit SEC-16, decision D2).
+    ///
     pub fn install_ledger_redaction(
         &self,
         registry: std::sync::Arc<pantheon_secrets::RedactionRegistry>,
@@ -915,7 +915,7 @@ impl Supervisor {
             _ => return Ok(()),
         };
         // Same scrubbing as the ledger row: the search sidecar lives in the
-        // same database file (audit SEC-16).
+        // same database file.
         let text = self.ledger().scrub_text(&text);
         let chunk = pantheon_storage::search::SessionChunk {
             chunk_id: format!("{run_id}:{seq}:{kind}"),

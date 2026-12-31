@@ -1719,7 +1719,7 @@ pub mod skills {
         // https only, and the URL after `--`: a repo string starting with
         // `-` would otherwise be read as a git option (`--upload-pack=...`),
         // and `ext::`/`file://` transports run commands or read local repos
-        // (audit SEC-12). `protocol.allow=never` + `https.allow=always`
+        //. `protocol.allow=never` + `https.allow=always`
         // also stops submodule or redirect tricks from switching transport.
         if !repo_url.starts_with("https://") {
             return Err(serr(
@@ -4013,8 +4013,7 @@ pub mod skill_exec {
         // Name the origin: an approval prompt for `skill_exec` is the moment
         // the operator decides whether to trust the code, and a skill found in
         // a checkout (`.claude/skills`, `.agents/skills`) is never scanned by
-        // SkillSpector at discovery time - only imported skills are (audit
-        // F5). Without the origin the prompt looked identical for a bundled
+        // SkillSpector at discovery time - only imported skills are. Without the origin the prompt looked identical for a bundled
         // skill and for whatever a repository happened to ship.
         let who = format!(
             "skill '{}' (origin {}, unscanned), executable '{}'",

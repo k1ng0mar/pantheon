@@ -35,7 +35,7 @@ pub fn resolve() -> PathBuf {
 /// sqlite and every plain `File::create` use the process umask, so a default
 /// `022` gives us a `0755` data dir and `0644` ledgers: transcripts and memory
 /// readable by every local user, sitting next to a `0600` secret store
-/// (audit F2). startup calls this before anything opens a db. best effort on
+///. startup calls this before anything opens a db. best effort on
 /// non-unix and when the mode can't be changed; `pantheon doctor` flags a
 /// loose mode.
 ///

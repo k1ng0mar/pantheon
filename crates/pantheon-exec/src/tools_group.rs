@@ -1103,7 +1103,7 @@ pub mod http {
                 "-L",
                 // http(s) only, on the first request and every redirect:
                 // without this the fallback would follow a redirect to
-                // file:// or gopher:// (audit SEC-12).
+                // file:// or gopher://.
                 "--proto",
                 "=http,https",
                 "--proto-redir",

@@ -650,7 +650,7 @@ pub mod ledger {
         }
 
         /// The event as stored: every string scrubbed by the known-format redactor and
-        /// the installed registry (audit SEC-16, decision D2). A key pasted into a
+        /// the installed registry. A key pasted into a
         /// prompt (`UserMessage`) or echoed in tool output must not reach disk.
         fn redacted_json(&self, event: &Event) -> Result<String, PantheonError> {
             let mut value =
@@ -2884,8 +2884,7 @@ pub mod ledger {
             )
             .map_err(|e| err("LEDGER_DELETE", e.to_string()))?;
             // Pinned messages are run-keyed too; leaving them orphaned let
-            // a recreated run id resurrect another run's pins (audit
-            // COR-09). There are no foreign keys to cascade this.
+            // a recreated run id resurrect another run's pins. There are no foreign keys to cascade this.
             tx.execute(
                 "DELETE FROM message_pins WHERE run_id = ?1",
                 params![run_id],
@@ -3231,7 +3230,7 @@ pub mod ledger {
                 // A run whose holder renewed its lease between the scan and
                 // the park is alive, not stuck: skip it and keep going.
                 // Propagating that refusal aborted the whole startup sweep,
-                // leaving every later stuck run unsettled (audit COR-07).
+                // leaving every later stuck run unsettled.
                 match self.park_recovered_run(&run_id) {
                     Ok(_) => settled.push(run_id),
                     Err(e) if e.code == "REPAIR_LEASE_ACTIVE" || e.code == "REPAIR_NOT_STUCK" => {}

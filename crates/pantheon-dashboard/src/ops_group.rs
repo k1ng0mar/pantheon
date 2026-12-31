@@ -5,7 +5,7 @@ pub mod approvals {
     //! approval id exposed to clients is an opaque hash of run + scope,
     //! never the scope itself: the scope embeds the argument bytes
     //! verbatim, which would undo the redaction and leak them into URLs
-    //! and logs (audit C7). `decide` resolves the hash server-side
+    //! and logs. `decide` resolves the hash server-side
     //! against pending scopes (a legacy exact scope still resolves).
 
     use crate::{bad_json, conflict, err_json, json_ok, spawn_pantheon, App};
