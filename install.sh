@@ -168,7 +168,16 @@ ok "$OS_ID detected"
 ok "$ARCH_ID detected"
 ok "curl found"
 ok "tar found"
-ok "Required runtime dependencies found"
+# The header promises a SHA-256 tool as well, so check it here instead of
+# declaring every dependency present after checking only two. The opt-out
+# covers verification only; curl and tar are required either way.
+if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
+  ok "SHA-256 tool found"
+elif [ "${PANTHEON_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+  warn "no SHA-256 tool found; continuing unverified (PANTHEON_ALLOW_UNVERIFIED=1)"
+else
+  fail "no SHA-256 tool found (install coreutils on Linux; macOS ships shasum; PANTHEON_ALLOW_UNVERIFIED=1 to override)"
+fi
 
 step "2/4" "Installing Pantheon"
 

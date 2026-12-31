@@ -83,6 +83,14 @@ Write-Host "Binary: $InstallDir/pantheon.exe"
 Step "1/4" "Checking environment"
 Ok "windows detected"
 Ok "$archId detected"
+# Check the cmdlets the installer actually relies on before claiming the
+# environment is ready: old PowerShell versions lack some of these, and
+# failing here names the gap instead of surfacing it mid-download.
+$missingCmdlets = @("Invoke-WebRequest", "Expand-Archive", "Get-FileHash") |
+    Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+if ($missingCmdlets) {
+    Fail "this PowerShell is missing required cmdlets: $($missingCmdlets -join ', ') (use PowerShell 5.1 or newer)"
+}
 Ok "Required runtime dependencies found"
 
 Step "2/4" "Installing Pantheon"
