@@ -46,14 +46,18 @@ pub mod doctor {
     /// Print the doctor usage to stderr.
     pub fn doctor_help() {
         eprintln!(
-            "usage: pantheon doctor [--ping] [--verbose] [--json] [--check <subsystem>] [--workspace <dir>] [<plugin_dir>]"
+            "usage: pantheon doctor [--ping] [--verbose] [--json] [--fix] [--check <subsystem>] [--workspace <dir>] [--ack <id>] [<plugin_dir>]"
         );
         eprintln!("  no args:      system diagnostics (concise: failures and warnings only)");
         eprintln!("  --verbose:    show every check, with evidence and timings");
         eprintln!("  --json:       machine-readable JSON on stdout (progress goes to stderr)");
         eprintln!("  --check <s>:  run one subsystem only");
         eprintln!("                runtime | providers | memory | tools | security | config");
+        eprintln!("  --fix:        run `pantheon repair`'s safe fixers first, then diagnose;");
+        eprintln!("                the report carries what was fixed under \"repairs\"");
         eprintln!("  --ping:       also probe the configured model provider's endpoint");
+        eprintln!("  --ack <id>:   acknowledge a security advisory by id and exit;");
+        eprintln!("                acked advisories stop warning (ids appear in doctor output)");
         eprintln!("  --workspace:  also inspect this checkout (git, instructions, language servers, index)");
         eprintln!("  <plugin_dir>: verify one plugin directory (extension doctor)");
         eprintln!(
@@ -72,10 +76,13 @@ pub mod doctor {
         let mut ping = false;
         let mut json = false;
         let mut verbose = false;
+        let mut fix = false;
+        let mut ack: Option<String> = None;
         let mut check: Option<Subsystem> = None;
         let mut plugin_dir: Option<&str> = None;
         let mut check_arg_pending = false;
         let mut workspace_arg_pending = false;
+        let mut ack_arg_pending = false;
         let mut workspace: Option<std::path::PathBuf> = None;
 
         for a in args.iter().skip(2) {
@@ -94,6 +101,11 @@ pub mod doctor {
                 check_arg_pending = false;
                 continue;
             }
+            if ack_arg_pending {
+                ack = Some(a.clone());
+                ack_arg_pending = false;
+                continue;
+            }
             match a.as_str() {
                 "--help" | "-h" => {
                     doctor_help();
@@ -102,6 +114,8 @@ pub mod doctor {
                 "--ping" => ping = true,
                 "--json" => json = true,
                 "--verbose" => verbose = true,
+                "--fix" => fix = true,
+                "--ack" => ack_arg_pending = true,
                 // Back-compat alias: human-readable concise output is the default.
                 "--human" => {}
                 "--check" => check_arg_pending = true,
@@ -128,6 +142,9 @@ pub mod doctor {
         if workspace_arg_pending {
             fail_usage("--workspace needs a directory argument");
         }
+        if ack_arg_pending {
+            fail_usage("--ack needs an advisory id argument");
+        }
         if workspace.is_some() && plugin_dir.is_some() {
             fail_usage("--workspace does not apply to the plugin-directory form");
         }
@@ -136,6 +153,34 @@ pub mod doctor {
         }
         if json && verbose {
             fail_usage("--json and --verbose are mutually exclusive");
+        }
+        if fix && plugin_dir.is_some() {
+            fail_usage("--fix does not apply to the plugin-directory form; it repairs the install, not a plugin");
+        }
+        if let Some(id) = &ack {
+            // --ack records a decision and exits: it is not a diagnostic mode.
+            // Reject the combos that would silently do nothing.
+            if fix || ping || check.is_some() || workspace.is_some() || json || verbose {
+                fail_usage("--ack stands alone: it records the acknowledgement and exits");
+            }
+            match pantheon_doctor::advisories::ack(data_dir, id) {
+                Ok(()) => {
+                    let review_by = pantheon_doctor::advisories::ACTIVE
+                        .iter()
+                        .find(|a| a.id == id.as_str())
+                        .map(|a| a.review_by)
+                        .unwrap_or("the review date in .cargo/audit.toml");
+                    println!(
+                        "acknowledged {id}; it will no longer warn. \
+                         Re-review this decision by {review_by}."
+                    );
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("doctor: {e}");
+                    std::process::exit(2);
+                }
+            }
         }
 
         // Plugin-dir form: keep the original extension doctor.
@@ -162,8 +207,34 @@ pub mod doctor {
         // Progress goes to stderr so `--json` stdout stays machine-readable.
         ctx.progress = Some(Box::new(|s| eprintln!("doctor: {s}")));
 
+        // The repair pass runs first: the report then describes the install
+        // as it is after the fix, and `repairs` says what changed. The same
+        // registry `pantheon repair` runs - the two verbs cannot drift.
+        let repairs = if fix {
+            let outcomes = super::repair::run_fixers(data_dir, false);
+            let fixed = outcomes.iter().filter(|o| o.status == "fixed").count();
+            let manual = outcomes.iter().filter(|o| o.status == "manual").count();
+            let failed = outcomes.iter().filter(|o| o.status == "failed").count();
+            let outcomes_json: Vec<serde_json::Value> = outcomes
+                .iter()
+                .map(|o| serde_json::to_value(o).unwrap_or_default())
+                .collect();
+            if !json {
+                super::repair::render(&outcomes, false);
+            }
+            Some(serde_json::json!({
+                "fixed": fixed,
+                "manual": manual,
+                "failed": failed,
+                "outcomes": outcomes_json,
+            }))
+        } else {
+            None
+        };
+
         let registry = pantheon_doctor::Registry::core();
-        let report = registry.run(&ctx, check);
+        let mut report = registry.run(&ctx, check);
+        report.repairs = repairs;
 
         if json {
             match pantheon_doctor::render_json(&report) {
@@ -178,7 +249,22 @@ pub mod doctor {
         } else {
             print!("{}", pantheon_doctor::render_concise(&report));
         }
-        std::process::exit(pantheon_doctor::exit_code(&report));
+        let mut code = pantheon_doctor::exit_code(&report);
+        if fix {
+            // A fixer that genuinely failed must not hide behind a healthy
+            // report: `--fix` promised a repair, and one of them broke.
+            if report
+                .repairs
+                .as_ref()
+                .and_then(|r| r.get("failed"))
+                .and_then(|f| f.as_u64())
+                .unwrap_or(0)
+                > 0
+            {
+                code = code.max(1);
+            }
+        }
+        std::process::exit(code);
     }
 
     /// Human rendering for the per-plugin doctor form
@@ -247,7 +333,12 @@ pub mod doctor {
                 pantheon_doctor::CheckStatus::Failed => Some(ActionableFinding {
                     section: f.subsystem.id().to_string(),
                     status: match f.severity {
-                        pantheon_doctor::Severity::Warning => "warn",
+                        // Info is context a human can still act on (e.g.
+                        // acknowledging an advisory), but calling it a
+                        // failure would cry wolf.
+                        pantheon_doctor::Severity::Warning | pantheon_doctor::Severity::Info => {
+                            "warn"
+                        }
                         _ => "fail",
                     },
                     detail: f.summary.clone(),
@@ -1717,15 +1808,20 @@ pub mod repair {
 
     /// Registry order is report order.
     pub fn registry() -> Vec<Fixer> {
-        vec![
-            data_dir_layout(),
+        let mut fixers = vec![data_dir_layout()];
+        // Permission tightening is unix-only, matching the doctor checks
+        // that report the same modes (they answer not-applicable elsewhere).
+        #[cfg(unix)]
+        fixers.extend([env_permissions(), data_dir_permissions()]);
+        fixers.extend([
             config(),
             ledger_integrity(),
             stranded_runs(),
             search_index(),
             memory_index(),
             skills(),
-        ]
+        ]);
+        fixers
     }
 
     pub fn usage() -> &'static str {
@@ -1736,35 +1832,15 @@ pub mod repair {
          See what would change, changing nothing:  pantheon repair --dry-run"
     }
 
-    /// Run every fixer against `dd`. Exits 1 when something was found that repair
-    /// could not resolve, so it is usable as a gate in a script.
-    pub fn cmd_repair(args: &[String]) {
-        let dry_run = args.iter().any(|a| a == "--dry-run");
-        let as_json = args.iter().any(|a| a == "--json");
-        // A stray positional is almost always `check` or `runs` left over from the
-        // old subcommand surface. Say so, because silently ignoring it would look
-        // like the command worked.
-        if let Some(bad) = args.iter().skip(2).find(|a| !a.starts_with('-')) {
-            eprintln!(
-                "repair: '{bad}' is not a flag. `repair` takes no subcommands: it finds \
-                 and fixes everything it can. Diagnose without changing anything with \
-                 `pantheon doctor`."
-            );
-            std::process::exit(2);
-        }
-        if args.iter().any(|a| a == "--help" || a == "-h") {
-            println!("{}", usage());
-            return;
-        }
-
-        let dd = crate::terminal::data_dir();
-        // Load config so a broken config is surfaced here rather than as a
-        // confusing "no such table" from a ledger query.
-        let _ = crate::config::Config::load_or_report(&dd);
-
+    /// Run every fixer against `dd` and collect the outcomes. Shared by
+    /// `pantheon repair` and `pantheon doctor --fix`, so the two verbs can
+    /// never drift in what they call fixed, manual or failed. With
+    /// `dry_run`, a fixer that finds something reports `manual` without
+    /// being invoked - nothing is changed.
+    pub fn run_fixers(dd: &Path, dry_run: bool) -> Vec<RepairOutcome> {
         let mut outcomes = Vec::new();
         for fixer in registry() {
-            let finding = match (fixer.diagnose)(&dd) {
+            let finding = match (fixer.diagnose)(dd) {
                 Ok(None) => {
                     outcomes.push(RepairOutcome {
                         check: fixer.check.to_string(),
@@ -1801,7 +1877,7 @@ pub mod repair {
                 continue;
             }
 
-            match (fixer.repair)(&dd) {
+            match (fixer.repair)(dd) {
                 Ok(what) => outcomes.push(RepairOutcome {
                     check: fixer.check.to_string(),
                     status: "fixed".into(),
@@ -1835,6 +1911,36 @@ pub mod repair {
                 }
             }
         }
+        outcomes
+    }
+
+    /// Run every fixer against `dd`. Exits 1 when something was found that repair
+    /// could not resolve, so it is usable as a gate in a script.
+    pub fn cmd_repair(args: &[String]) {
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        let as_json = args.iter().any(|a| a == "--json");
+        // A stray positional is almost always `check` or `runs` left over from the
+        // old subcommand surface. Say so, because silently ignoring it would look
+        // like the command worked.
+        if let Some(bad) = args.iter().skip(2).find(|a| !a.starts_with('-')) {
+            eprintln!(
+                "repair: '{bad}' is not a flag. `repair` takes no subcommands: it finds \
+                 and fixes everything it can. Diagnose without changing anything with \
+                 `pantheon doctor`."
+            );
+            std::process::exit(2);
+        }
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            println!("{}", usage());
+            return;
+        }
+
+        let dd = crate::terminal::data_dir();
+        // Load config so a broken config is surfaced here rather than as a
+        // confusing "no such table" from a ledger query.
+        let _ = crate::config::Config::load_or_report(&dd);
+
+        let outcomes = run_fixers(&dd, dry_run);
 
         if as_json {
             // One document, one shape: a bare `true` followed by the array on a second
@@ -1873,7 +1979,7 @@ pub mod repair {
         }
     }
 
-    fn render(outcomes: &[RepairOutcome], dry_run: bool) {
+    pub fn render(outcomes: &[RepairOutcome], dry_run: bool) {
         if outcomes.iter().all(|o| o.status == "clean") {
             println!("ok - nothing to repair");
             return;
@@ -2137,6 +2243,93 @@ pub mod repair {
         }
     }
 
+    // ----------------------------------------------------------- permissions
+
+    /// `.env` holds API keys; group/other read bits mean another local user
+    /// can read them. The repair is one chmod - the same tightening startup
+    /// applies - so it belongs to the safe-fix registry, not to a human.
+    #[cfg(unix)]
+    fn env_permissions() -> Fixer {
+        Fixer {
+            check: "env-permissions",
+            diagnose: |dd| {
+                use std::os::unix::fs::PermissionsExt;
+                let path = dd.join(".env");
+                let Some(md) = std::fs::metadata(&path).ok() else {
+                    return Ok(None); // no dotenv yet: nothing to tighten
+                };
+                let mode = md.permissions().mode();
+                if mode & 0o077 != 0 {
+                    Ok(Some(format!(
+                        ".env is mode {:o}, readable beyond the owner",
+                        mode & 0o777
+                    )))
+                } else {
+                    Ok(None)
+                }
+            },
+            repair: |dd| {
+                use std::os::unix::fs::PermissionsExt;
+                let path = dd.join(".env");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("cannot chmod 600 {}: {e}", path.display()))?;
+                Ok(format!("chmod 600 {}", path.display()))
+            },
+        }
+    }
+
+    /// The data dir and the SQLite files inside it carry transcripts and
+    /// memory. SQLite creates them with the process umask, so a 0755 dir
+    /// means 0644 ledgers. Same tightening startup performs; safe to apply.
+    #[cfg(unix)]
+    fn data_dir_permissions() -> Fixer {
+        Fixer {
+            check: "data-dir-permissions",
+            diagnose: |dd| {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |p: &Path| -> Option<u32> {
+                    std::fs::metadata(p)
+                        .ok()
+                        .map(|m| m.permissions().mode() & 0o777)
+                };
+                let mut loose = Vec::new();
+                if let Some(m) = mode(dd) {
+                    if m & 0o077 != 0 {
+                        loose.push(format!("{} is {:o}", dd.display(), m));
+                    }
+                }
+                for name in ["ledger.db", "memory.db", "ideas.db"] {
+                    let p = dd.join(name);
+                    if let Some(m) = mode(&p) {
+                        if m & 0o077 != 0 {
+                            loose.push(format!("{} is {:o}", p.display(), m));
+                        }
+                    }
+                }
+                if loose.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(loose.join("; ")))
+                }
+            },
+            repair: |dd| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dd, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("cannot chmod 700 {}: {e}", dd.display()))?;
+                let mut fixed = vec![format!("{} → 700", dd.display())];
+                for name in ["ledger.db", "memory.db", "ideas.db"] {
+                    let p = dd.join(name);
+                    if p.exists() {
+                        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+                            .map_err(|e| format!("cannot chmod 600 {}: {e}", p.display()))?;
+                        fixed.push(format!("{} → 600", p.display()));
+                    }
+                }
+                Ok(fixed.join(", "))
+            },
+        }
+    }
+
     // ---------------------------------------------------------------- ledger
 
     fn ledger_integrity() -> Fixer {
@@ -2296,6 +2489,122 @@ pub mod repair {
         std::fs::copy(path, &dest)
             .map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
         Ok(dest)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_dir(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-repair-test-{}-{}",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            dir
+        }
+
+        /// The permission fixers diagnose a loose install and tighten it in
+        /// place; a second pass must read clean. This is the exact pair of
+        /// repairs `doctor --fix` runs, so the modes the doctor checks then
+        /// report as passed.
+        #[cfg(unix)]
+        #[test]
+        fn permission_fixers_tighten_a_loose_install_then_read_clean() {
+            use std::os::unix::fs::PermissionsExt;
+            let dd = temp_dir("perm-fixers");
+            std::fs::write(dd.join(".env"), b"KEY=x\n").expect("seed .env");
+            std::fs::write(dd.join("ledger.db"), b"x").expect("seed ledger");
+            std::fs::set_permissions(&dd, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(dd.join(".env"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            std::fs::set_permissions(dd.join("ledger.db"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+
+            let fixers: Vec<Fixer> = registry()
+                .into_iter()
+                .filter(|f| f.check == "env-permissions" || f.check == "data-dir-permissions")
+                .collect();
+            assert_eq!(fixers.len(), 2, "both permission fixers registered");
+
+            // Order: layout first, then permissions; both must find something.
+            let mut found = Vec::new();
+            for f in &fixers {
+                if let Ok(Some(what)) = (f.diagnose)(&dd) {
+                    found.push((f.check, what));
+                }
+            }
+            assert_eq!(found.len(), 2, "both diagnose the loose modes: {found:?}");
+
+            for f in &fixers {
+                (f.repair)(&dd).expect("repair applies");
+            }
+            let dd_mode = std::fs::metadata(&dd).unwrap().permissions().mode() & 0o777;
+            let env_mode = std::fs::metadata(dd.join(".env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let db_mode = std::fs::metadata(dd.join("ledger.db"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dd_mode, 0o700);
+            assert_eq!(env_mode, 0o600);
+            assert_eq!(db_mode, 0o600);
+
+            for f in &fixers {
+                assert_eq!(
+                    (f.diagnose)(&dd),
+                    Ok(None),
+                    "a repaired install reads clean: {}",
+                    f.check
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dd);
+        }
+
+        /// `run_fixers` is the shared engine behind `pantheon repair` and
+        /// `doctor --fix`. On a well-formed install the structural fixers
+        /// read clean and nothing fails. The `skills` fixer also scans the
+        /// global skill dirs (~/.claude and friends), so its verdict is
+        /// machine state rather than the install under test; `config`
+        /// owns its own semantics elsewhere. Neither is asserted here.
+        #[test]
+        fn run_fixers_reports_clean_for_a_wellformed_install() {
+            let dd = temp_dir("run-fixers-clean");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dd, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            std::fs::create_dir_all(dd.join("skills")).unwrap();
+            let outcomes = run_fixers(&dd, false);
+            assert!(
+                outcomes.iter().all(|o| o.status != "failed"),
+                "nothing may fail on a well-formed install: {outcomes:?}"
+            );
+            let structural = [
+                "data-dir-layout",
+                "env-permissions",
+                "data-dir-permissions",
+                "ledger-integrity",
+                "stranded-runs",
+                "search-index",
+                "memory-index",
+            ];
+            for name in structural {
+                let o = outcomes
+                    .iter()
+                    .find(|o| o.check == name)
+                    .unwrap_or_else(|| panic!("{name} missing from the registry: {outcomes:?}"));
+                assert_eq!(o.status, "clean", "{name}: {o:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dd);
+        }
     }
 }
 

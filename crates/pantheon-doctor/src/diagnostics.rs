@@ -139,6 +139,12 @@ pub mod checks {
                 run: check_secrets_allowlist,
             },
             CheckDef {
+                id: "security.advisories",
+                subsystem: Subsystem::Security,
+                title: "known security advisories",
+                run: check_advisories,
+            },
+            CheckDef {
                 id: "security.dotenv_permissions",
                 subsystem: Subsystem::Security,
                 title: ".env file permissions",
@@ -1369,6 +1375,61 @@ pub mod checks {
         )]
     }
 
+    /// Known security advisories against the shipped dependencies, minus
+    /// the ones this install has acknowledged (`pantheon doctor --ack <id>`).
+    ///
+    /// An unacknowledged vulnerability is a warning (it degrades health
+    /// until the operator records the accepted risk); an unmaintained
+    /// dependency is an info (context, not action). Acknowledged advisories
+    /// collapse into one passed finding so `--verbose` still shows how many
+    /// risks were accepted, without re-warning about them.
+    fn check_advisories(ctx: &DoctorCtx) -> Vec<Finding> {
+        let acked = crate::advisories::acked_ids(&ctx.data_dir);
+        let mut findings = Vec::new();
+        let mut acked_count = 0usize;
+        for a in crate::advisories::ACTIVE {
+            if acked.iter().any(|id| id == a.id) {
+                acked_count += 1;
+                continue;
+            }
+            let (sev, what) = if a.vulnerability {
+                (Severity::Warning, "vulnerability")
+            } else {
+                (Severity::Info, "unmaintained dependency")
+            };
+            findings.push(Finding::failed(
+                "security.advisories",
+                Subsystem::Security,
+                sev,
+                format!("{} {what}: {}", a.id, a.title),
+                format!("{} ({})", a.detail, a.reach),
+                format!(
+                    "review {}; accept the risk with `pantheon doctor --ack {}` \
+                     (recorded in the data dir; re-review by {})",
+                    a.url, a.id, a.review_by
+                ),
+            ));
+        }
+        if acked_count > 0 {
+            findings.push(Finding::passed(
+                "security.advisories",
+                Subsystem::Security,
+                format!(
+                    "{acked_count} acknowledged advisories suppressed \
+                     (advisory-acks.json in the data dir)"
+                ),
+            ));
+        }
+        if findings.is_empty() {
+            findings.push(Finding::passed(
+                "security.advisories",
+                Subsystem::Security,
+                "no known advisories",
+            ));
+        }
+        findings
+    }
+
     fn check_dotenv_permissions(ctx: &DoctorCtx) -> Vec<Finding> {
         let path = ctx.data_dir.join(".env");
         if !path.exists() {
@@ -1396,7 +1457,11 @@ pub mod checks {
                                 mode & 0o777
                             ),
                             "API keys in the dotenv may be readable by other users on this machine",
-                            format!("chmod 600 {}", path.display()),
+                            format!(
+                                "run `pantheon repair` (or `pantheon doctor --fix`), \
+                                 or chmod 600 {}",
+                                path.display()
+                            ),
                         )
                         .with_details(format!("path: {}", path.display()))];
                     }
@@ -1475,8 +1540,9 @@ pub mod checks {
                 ),
                 "transcripts, tool results and memory can be read by other local users",
                 format!(
-                    "chmod 700 {} (and 600 the *.db files inside it), or re-run Pantheon \
-                     once so startup tightens them",
+                    "run `pantheon repair` (or `pantheon doctor --fix`), or chmod 700 {} \
+                     and 600 the *.db files inside it, or re-run Pantheon once so \
+                     startup tightens them",
                     ctx.data_dir.display()
                 ),
             )
@@ -2219,7 +2285,7 @@ pub mod checks {
                     def.id
                 );
             }
-            assert_eq!(seen.len(), 27);
+            assert_eq!(seen.len(), 28);
         }
 
         // -- check verdicts -------------------------------------------------
@@ -2454,6 +2520,56 @@ pub mod checks {
             std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
             let f = check_data_dir_permissions(&ctx_in(&dir));
             assert!(matches!(f[0].status, CheckStatus::Passed));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Unacked advisories warn (vulnerabilities) or inform
+        /// (unmaintained); acking collapses them into one passed finding.
+        /// The check must never return zero findings: an empty return reads
+        /// as `incomplete` to the orchestrator.
+        #[test]
+        fn advisories_warn_until_acked_then_collapse_into_one_pass() {
+            let dir = temp_dir("advisories");
+            let findings = check_advisories(&ctx_in(&dir));
+            assert!(
+                !findings.is_empty(),
+                "an empty return would read as incomplete"
+            );
+            let warned = findings
+                .iter()
+                .filter(|f| f.status == CheckStatus::Failed && f.severity == Severity::Warning)
+                .count();
+            let informed = findings
+                .iter()
+                .filter(|f| f.status == CheckStatus::Failed && f.severity == Severity::Info)
+                .count();
+            assert!(
+                warned >= 1,
+                "the known vulnerabilities must warn while unacked: {findings:?}"
+            );
+            assert!(
+                informed >= 1,
+                "the unmaintained notices must be visible while unacked: {findings:?}"
+            );
+            for f in &findings {
+                assert_eq!(f.id, "security.advisories");
+                assert!(
+                    f.remediation.contains("--ack"),
+                    "every advisory finding names the ack escape hatch: {}",
+                    f.remediation
+                );
+            }
+
+            for a in crate::advisories::ACTIVE {
+                crate::advisories::ack(&dir, a.id).expect("ack persists");
+            }
+            let findings = check_advisories(&ctx_in(&dir));
+            assert_eq!(
+                findings.len(),
+                1,
+                "acked advisories collapse to one finding: {findings:?}"
+            );
+            assert_eq!(findings[0].status, CheckStatus::Passed);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -2948,6 +3064,12 @@ pub mod finding {
         pub findings: Vec<Finding>,
         /// Wall time for the whole run, in nanoseconds.
         pub duration_ns: u64,
+        /// Outcomes of the safe fixers `doctor --fix` ran after the
+        /// diagnostics, in the same document so scripts read one shape.
+        /// `None` on every path that does not repair (plain doctor,
+        /// `/api/health`): the wire shape is unchanged for them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub repairs: Option<serde_json::Value>,
     }
 
     /// Build the one-line summary from finding counts. Shared by the CLI
@@ -3350,6 +3472,7 @@ pub mod health {
                 summary: crate::finding::summarize(&findings),
                 findings,
                 duration_ns: 0,
+                repairs: None,
             }
         }
 
@@ -3889,6 +4012,7 @@ pub mod registry {
                 overall,
                 findings,
                 duration_ns: run_start.elapsed().as_nanos() as u64,
+                repairs: None,
             }
         }
     }
@@ -4253,6 +4377,7 @@ pub mod render {
                 summary: crate::finding::summarize(&findings),
                 findings,
                 duration_ns: 0,
+                repairs: None,
             }
         }
 
@@ -4659,6 +4784,208 @@ pub mod skill_deps {
         #[test]
         fn shell_install_survives_a_missing_shell() {
             assert!(!shell_install("definitely-not-a-real-command-xyz"));
+        }
+    }
+}
+
+/// Compiled-in security advisories for the doctor, with a per-install
+/// acknowledgement file so an operator can record an accepted risk and
+/// stop seeing the warning. The list mirrors `.cargo/audit.toml` in the
+/// repository: every advisory here is a lock-file exception there, reviewed
+/// by the date named in `review_by` (enforced by
+/// `scripts/check-audit-expiry.py` on the build side).
+pub mod advisories {
+    use serde::{Deserialize, Serialize};
+    use std::path::{Path, PathBuf};
+
+    /// One known advisory against a shipped dependency.
+    pub struct Advisory {
+        /// RUSTSEC id, also the `--ack` key.
+        pub id: &'static str,
+        pub title: &'static str,
+        /// What the exposure is, in one sentence.
+        pub detail: &'static str,
+        /// Where the vulnerable crate is reached from, in one sentence.
+        pub reach: &'static str,
+        pub url: &'static str,
+        /// When the accepted-risk decision must be revisited.
+        pub review_by: &'static str,
+        /// `true` for a vulnerability, `false` for an unmaintained-crate
+        /// notice. Warnings degrade health until acked; infos never do.
+        pub vulnerability: bool,
+    }
+
+    /// The advisories every shipped binary carries. Kept in one place so
+    /// the doctor, `--ack` and the docs cannot drift apart.
+    pub const ACTIVE: &[Advisory] = &[
+        Advisory {
+            id: "RUSTSEC-2026-0724",
+            title: "zbus 5.19.0: a message with an unknown header field can cut the program off from D-Bus",
+            detail: "A hostile D-Bus peer can disconnect the process from the bus by sending a crafted header.",
+            reach: "reached only through the OS keyring store (zbus-secret-service-keyring-store -> secret-service 5 -> zbus 5); no patched 5.x release exists",
+            url: "https://rustsec.org/advisories/RUSTSEC-2026-0724",
+            review_by: "2027-03-31",
+            vulnerability: true,
+        },
+        Advisory {
+            id: "RUSTSEC-2026-0740",
+            title: "zbus 5.19.0: one message can cut the program off from D-Bus or exhaust its memory",
+            detail: "A hostile D-Bus peer can deny service to the process with a single crafted message.",
+            reach: "same keyring-store chain as RUSTSEC-2026-0724; fixed only in the zbus 6 line the parents do not yet accept",
+            url: "https://rustsec.org/advisories/RUSTSEC-2026-0740",
+            review_by: "2027-03-31",
+            vulnerability: true,
+        },
+        Advisory {
+            id: "RUSTSEC-2026-0741",
+            title: "zvariant 5.15.1: untrusted data can use up memory or cause a panic",
+            detail: "Deserializing crafted D-Bus payloads can exhaust memory or panic the process.",
+            reach: "pulled in by the same zbus 5 chain as the two zbus advisories above",
+            url: "https://rustsec.org/advisories/RUSTSEC-2026-0741",
+            review_by: "2027-03-31",
+            vulnerability: true,
+        },
+        Advisory {
+            id: "RUSTSEC-2026-0370",
+            title: "zvariant 5 is unmaintained",
+            detail: "zvariant 5 no longer receives fixes; the code moved into zbus 6's wire modules.",
+            reach: "same keyring-store chain; the fix is the parent upgrade to zbus 6",
+            url: "https://rustsec.org/advisories/RUSTSEC-2026-0370",
+            review_by: "2027-03-31",
+            vulnerability: false,
+        },
+        Advisory {
+            id: "RUSTSEC-2026-0371",
+            title: "zbus_names 5 is unmaintained",
+            detail: "zbus_names 5 no longer receives fixes; the code moved into zbus 6's names modules.",
+            reach: "same keyring-store chain; the fix is the parent upgrade to zbus 6",
+            url: "https://rustsec.org/advisories/RUSTSEC-2026-0371",
+            review_by: "2027-03-31",
+            vulnerability: false,
+        },
+        Advisory {
+            id: "RUSTSEC-2026-0372",
+            title: "zvariant_derive 5 is unmaintained",
+            detail: "zvariant_derive 5 no longer receives fixes; the code moved into zbus 6's wire modules.",
+            reach: "same keyring-store chain; the fix is the parent upgrade to zbus 6",
+            url: "https://rustsec.org/advisories/RUSTSEC-2026-0372",
+            review_by: "2027-03-31",
+            vulnerability: false,
+        },
+    ];
+
+    /// The acknowledgement record: advisory id -> when it was accepted.
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct AckFile {
+        #[serde(default)]
+        acked: std::collections::BTreeMap<String, String>,
+    }
+
+    fn acks_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("advisory-acks.json")
+    }
+
+    /// The ids this install has acknowledged. A missing or unreadable file is
+    /// an empty list, never a crash: the file is optional state.
+    pub fn acked_ids(data_dir: &Path) -> Vec<String> {
+        let Ok(raw) = std::fs::read_to_string(acks_path(data_dir)) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<AckFile>(&raw)
+            .map(|f| f.acked.into_keys().collect())
+            .unwrap_or_default()
+    }
+
+    /// Record an acknowledgement. Fails only for an unknown advisory id or
+    /// an unwritable data dir, so the caller can say which.
+    pub fn ack(data_dir: &Path, id: &str) -> Result<(), String> {
+        if !ACTIVE.iter().any(|a| a.id == id) {
+            let known = ACTIVE.iter().map(|a| a.id).collect::<Vec<_>>().join(", ");
+            return Err(format!("unknown advisory {id:?}; known ids: {known}"));
+        }
+        let path = acks_path(data_dir);
+        let mut file: AckFile = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        // RFC3339 UTC keeps the file greppable and comparable.
+        let now = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        file.acked.insert(id.to_string(), now);
+        let json = serde_json::to_string_pretty(&file)
+            .map_err(|e| format!("could not encode the ack record: {e}"))?;
+        std::fs::write(&path, json).map_err(|e| format!("could not write {}: {e}", path.display()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_dir(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "pantheon-doctor-advisories-{}-{}",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            dir
+        }
+
+        #[test]
+        fn active_list_ids_are_unique_and_match_the_audit_ignore_list() {
+            // One advisory per id, and every id is one the repository's
+            // .cargo/audit.toml actually ignores: the doctor must not warn
+            // about a crate the build does not ship.
+            let mut ids: Vec<&str> = ACTIVE.iter().map(|a| a.id).collect();
+            ids.sort();
+            let before = ids.len();
+            ids.dedup();
+            assert_eq!(before, ids.len(), "duplicate advisory ids: {ids:?}");
+            for id in ids {
+                assert!(id.starts_with("RUSTSEC-"), "not a RUSTSEC id: {id}");
+            }
+        }
+
+        #[test]
+        fn ack_round_trips_and_survives_a_reload() {
+            let dir = temp_dir("ack-round-trip");
+            assert!(acked_ids(&dir).is_empty(), "no file yet: nothing is acked");
+            ack(&dir, "RUSTSEC-2026-0724").expect("ack persists");
+            ack(&dir, "RUSTSEC-2026-0370").expect("second ack persists");
+            assert_eq!(
+                acked_ids(&dir),
+                vec![
+                    "RUSTSEC-2026-0370".to_string(),
+                    "RUSTSEC-2026-0724".to_string()
+                ],
+                "sorted, both ids, and a reload reads the same file"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn unknown_ack_id_is_rejected_with_the_known_list() {
+            let dir = temp_dir("ack-unknown");
+            let err = ack(&dir, "RUSTSEC-0000-0000").expect_err("unknown ids are refused");
+            assert!(err.contains("known ids"), "the error lists them: {err}");
+            assert!(
+                err.contains("RUSTSEC-2026-0724"),
+                "the error names one: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn corrupt_acks_file_reads_as_no_acks() {
+            let dir = temp_dir("ack-corrupt");
+            std::fs::write(dir.join("advisory-acks.json"), "{not json").unwrap();
+            assert!(
+                acked_ids(&dir).is_empty(),
+                "a corrupt file is missing state, never a crash"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

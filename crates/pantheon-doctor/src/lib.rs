@@ -7,6 +7,9 @@
 
 pub mod diagnostics;
 
+pub mod advisories {
+    pub use crate::diagnostics::advisories::*;
+}
 pub mod checks {
     pub use crate::diagnostics::checks::*;
 }
