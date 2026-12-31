@@ -1,6 +1,6 @@
 //! The file tools cannot read or write Pantheon's secret stores, even
 //! when the workspace contains the data dir and PANTHEON_DATA_DIR is not
-//! exported (audit SEC-02). Before the fix only `$PANTHEON_DATA_DIR/
+//! exported. Before the fix only `$PANTHEON_DATA_DIR/
 //! secrets/**` was denied, and only when that variable was set, so a
 //! default install with workspace = $HOME left `~/.pantheon/.env`
 //! writable - and that file is loaded into the environment on the next

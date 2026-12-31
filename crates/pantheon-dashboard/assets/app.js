@@ -104,7 +104,7 @@ function esc(s) {
 }
 /* Head-and-tail truncation for approval arguments: the destructive part
    of a long command lives at the end, so middle-ellipsis by CSS alone
-   hides exactly what the operator must see (audit C6). */
+   hides exactly what the operator must see. */
 function headTail(s, max) {
   s = String(s == null ? "" : s);
   if (s.length <= max) return s;

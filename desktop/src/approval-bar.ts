@@ -5,7 +5,7 @@ import { escape, icon } from './dom';
  * line with Deny and Approve; several are grouped into one line that expands to a line each.
  * Approve-all exists only while expanded and every row's full text is readable (not
  * truncated, or its details open), matching the single-row Approve gate: approving bytes
- * nobody has seen is the fatigue attack this bar must not offer (audit C6). Deny-all stays
+ * nobody has seen is the fatigue attack this bar must not offer. Deny-all stays
  * collapsed; refusing unseen work is safe. */
 
 export type PendingApproval = { id: string; text: string };

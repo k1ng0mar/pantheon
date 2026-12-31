@@ -306,7 +306,7 @@ fn command_digest_is_deterministic_across_calls() {
 }
 
 /// Every bypass the 2026-11-12 audit verified against the pre-gate
-/// (SEC-06, SEC-07) is now blocked, and the ordinary commands next to
+/// is now blocked, and the ordinary commands next to
 /// them still pass.
 #[test]
 fn audit_2026_11_12_bypasses_are_blocked() {

@@ -8,7 +8,7 @@
 //! with the container sandbox model, so the sandboxed-credential probes
 //! that used to live here are deleted, not inverted. What remains real is
 //! the approval surface: a shell command only goes online when the
-//! operator's policy allows it (decision D1).
+//! operator's policy allows it.
 
 use pantheon_api::capability::{Capability, Decision, Policy};
 use pantheon_tools::builtins::{shell_network_requested, SHELL_NETWORK_CAP};

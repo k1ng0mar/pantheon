@@ -137,7 +137,6 @@ pub fn compact_output(raw: &str, policy: &CompactionPolicy) -> Compacted {
     if text.len() > policy.max_bytes {
         // truncate on a char boundary: `String::truncate` panics mid-char, so
         // multi-byte output (CJK, emoji) at the cap crashed the tool path
-        // (audit COR-03).
         let mut cut = policy.max_bytes;
         while cut > 0 && !text.is_char_boundary(cut) {
             cut -= 1;

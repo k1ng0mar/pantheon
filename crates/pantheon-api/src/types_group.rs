@@ -3367,7 +3367,7 @@ pub mod logging {
         out = redact_prefix(&out, "api-key=");
         out = redact_prefix(&out, "PANTHEON_SECRET_");
         // Further token formats with a length floor, so a short word that
-        // happens to share the prefix stays (audit LOW-08).
+        // happens to share the prefix stays.
         for (prefix, min) in [
             ("github_pat_", 20),
             ("sk_live_", 16),
@@ -3511,7 +3511,7 @@ pub mod logging {
     /// character that is not alphanumeric): matching anywhere turned
     /// ordinary words into leaks of nothing - `task-list` contains `sk-` and
     /// became `ta[REDACTED]` - which the ledger, replayed to rebuild
-    /// sessions, cannot afford (audit SEC-16). `min_value` skips matches
+    /// sessions, cannot afford. `min_value` skips matches
     /// whose value is shorter (token formats with a known length floor).
     fn redact_prefix_min(input: &str, prefix: &str, min_value: usize) -> String {
         if !input.contains(prefix) {

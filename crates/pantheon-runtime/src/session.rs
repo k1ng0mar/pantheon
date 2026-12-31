@@ -1711,7 +1711,7 @@ type DriveChild = dyn Fn(&Session, &str, &str) -> Result<LoopOutcome, PantheonEr
 /// one construction.
 /// A delegated child parked on approval/input, kept alive by the
 /// parent session so re-delegating the same task resumes the SAME
-/// child (audit C9) instead of orphaning it, burning a second
+/// child instead of orphaning it, burning a second
 /// delegation slot, and repeating its side effects.
 struct ParkedChild {
     session: Session,
@@ -2265,7 +2265,7 @@ struct SessionSpawner {
     /// Parked children shared with the parent session, same map the
     /// blocking driver uses: an async child that parks on approval is
     /// kept alive and resumed by re-delegating the same task, not
-    /// orphaned and re-run from scratch (audit C9).
+    /// orphaned and re-run from scratch.
     parked_children: ParkedChildren,
 }
 
@@ -2389,7 +2389,7 @@ impl pantheon_agent::SubagentSpawner for SessionSpawner {
             agent
         };
         // Resume the same parked child when the same task is delegated
-        // again after its approval was decided (audit C9): no second
+        // again after its approval was decided: no second
         // delegation slot, no repeated side effects. Empty task text is
         // the resume idiom, as on the blocking path.
         let park_key = park_key(None, agent_label, task);
@@ -2515,7 +2515,7 @@ impl pantheon_agent::SubagentSpawner for SessionSpawner {
                     },
                 });
                 if parks {
-                    // Keep the child alive for resume (audit C9).
+                    // Keep the child alive for resume.
                     if let Ok(mut map) = parked_children.lock() {
                         park_child(
                             &mut map,
@@ -2885,7 +2885,7 @@ fn run_delegate_child_routed(
     };
     let park_key = park_key(route, agent_label, &full_task);
     // Resume the same parked child when the same task is delegated
-    // again after its approval was decided (audit C9): no second
+    // again after its approval was decided: no second
     // delegation slot, no repeated side effects. An empty task text
     // is the resume idiom (`chat_turn(run, "", "")`): pending granted
     // calls settle first, then the child continues its own transcript.
@@ -3047,7 +3047,7 @@ fn run_delegate_child_routed(
         })?;
     }
     if parks {
-        // Keep the child alive for resume (audit C9).
+        // Keep the child alive for resume.
         if let Ok(mut map) = driver.parked_children.lock() {
             park_child(
                 &mut map,
@@ -3287,7 +3287,7 @@ fn map_child_outcome(
 /// Everything one agent run needs.
 /// Capability tokens an operator approval grants for the whole session
 /// rather than one call: shell network access, so package installs and
-/// fetches ask once (audit SEC-01, decision D1).
+/// fetches ask once.
 pub const SESSION_GRANTABLE_CAPS: &[&str] = &["other.shell.network"];
 
 pub struct Session {
@@ -3319,7 +3319,7 @@ pub struct Session {
     /// Only [`SESSION_GRANTABLE_CAPS`] are recorded: approving one call
     /// that needs them (the shell going online for `cargo`/`npm`) clears
     /// the same approval for later calls, so the operator is not asked on
-    /// every command (audit SEC-01, decision D1). A policy `Deny` still
+    /// every command. A policy `Deny` still
     /// wins, and delegated children start with an empty set.
     pub session_grants: Mutex<std::collections::BTreeSet<String>>,
     /// Run budget (turns, tool calls, token cap, delegate depth).
@@ -6485,7 +6485,7 @@ Extracted:
             return None;
         }
         let judge = self.build_judge(run_id)?;
-        // Origin/profile/workspace context (audit C11): the judge sees
+        // Origin/profile/workspace context: the judge sees
         // where the call comes from, not only model-authored args
         // arguing their own case. Argument text is data, not advocacy.
         let profile = self
@@ -12176,7 +12176,7 @@ mod session_grant_tests {
     }
 
     /// One approval of a networked shell call clears the shell network
-    /// capability for the rest of the session (decision D1), and only
+    /// capability for the rest of the session, and only
     /// that capability: GitPush still asks every time.
     ///
     /// The baseline now allows `shell.network` outright (complaint 50),
@@ -14628,7 +14628,7 @@ mod delegate_tool_tests {
         );
         // The UI path marks the field `[redacted]`; the ledger's
         // append-time scrub then also catches the `token` key and writes
-        // `[REDACTED]` (audit SEC-16). Either marker proves the value is gone.
+        // `[REDACTED]`. Either marker proves the value is gone.
         assert!(
             started.to_ascii_lowercase().contains("[redacted]"),
             "secret field is marked redacted: {started}"
@@ -16281,7 +16281,7 @@ mod consecutive_failure_warning_tests {
         }
     }
 
-    /// The cap terminates the run (audit COR-06); `0` disables it.
+    /// The cap terminates the run; `0` disables it.
     #[test]
     fn cap_terminates_the_streak() {
         assert!(!consecutive_failure_cap_hit(5, 4));

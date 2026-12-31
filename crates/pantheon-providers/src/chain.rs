@@ -338,7 +338,7 @@ fn resolve_named_key(name: &str, broker: Option<&pantheon_secrets::SecretsBroker
             Ok(None) => {}
             // Still non-fatal (the catalog credential may serve the turn),
             // but no longer silent: a vault that fails to decrypt looked
-            // exactly like "no key configured" (audit COR-11).
+            // exactly like "no key configured".
             Err(e) => eprintln!("pantheon: secret {name} could not be read from the vault: {e}"),
         }
     }
@@ -491,7 +491,7 @@ impl<T: ChatTransport> ProviderChain<T> {
         // endpoints are exempt: keyless local providers are legitimate
         // and an empty key is how they are called.
         // Parsed host, not a substring: `https://evil.example/?localhost`
-        // and `localhost.evil.example` are not loopback (audit COR-11).
+        // and `localhost.evil.example` are not loopback.
         let loopback = url::Url::parse(&base)
             .ok()
             .and_then(|u| {

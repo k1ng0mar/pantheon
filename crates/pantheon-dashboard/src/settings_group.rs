@@ -2607,7 +2607,7 @@ pub mod secrets {
     /// A `base_url` supplied in a request body decides where a stored
     /// provider key is sent as a bearer token. Unlike the operator's configured
     /// provider URL, this value is caller controlled, so it stays behind a
-    /// strict public HTTPS check (audit SEC-04). Without this a token holder
+    /// strict public HTTPS check. Without this a token holder
     /// could post `{"base_url":"https://127.0.0.1:9000"}` and receive the
     /// stored key. Configured provider URLs are trusted separately.
     fn provider_verify_url_allowed(base_url: &str) -> Result<(), String> {
@@ -2937,7 +2937,7 @@ pub mod secrets {
         }
 
         /// A request-supplied `base_url` must not receive a stored provider
-        /// key (audit SEC-04): a loopback listener that stands in for an
+        /// key: a loopback listener that stands in for an
         /// attacker host sees no request at all, and the verify result
         /// reports the refusal.
         #[test]

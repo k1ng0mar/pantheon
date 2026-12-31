@@ -517,7 +517,7 @@ fn send(
     validate_url(&req.url)?;
     let mut r = agent.post(&req.url);
     if req.use_sigv4 {
-        // Disabled until it is correct (audit COR-12). The hand-rolled
+        // Disabled until it is correct. The hand-rolled
         // signer computes the date with 365-day years and 30-day months,
         // signs the full URL as the canonical URI, signs `x-amz-date` and
         // the session token without sending them, and the request went out
@@ -861,7 +861,6 @@ impl ChatTransport for HttpTransport {
                 pending.push_str(payload);
                 // One event is bounded: a provider that never ends its
                 // `data:` event grew this buffer until memory ran out
-                // (audit COR-11).
                 if pending.len() > MAX_SSE_EVENT_BYTES {
                     return Err(perr(
                         "PROVIDER_STREAM_TOO_LARGE",

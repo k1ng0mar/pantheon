@@ -13,7 +13,7 @@ updates:
         patterns: ["*"]
     open-pull-requests-limit: 10
   # Desktop Tauri has its own Cargo.lock, excluded from the root workspace.
-  # Without this entry its Rust dependencies never get update PRs (audit F6).
+  # Without this entry its Rust dependencies never get update PRs.
   - package-ecosystem: cargo
     directory: /desktop/src-tauri
     schedule:
@@ -35,7 +35,7 @@ updates:
 
   # npm: the desktop app, the website, the mobile shell and the relay worker
   # each carry their own package-lock.json and were the only dependency
-  # surface with no update path at all (audit F9) - a vulnerable transitive
+  # surface with no update path at all - a vulnerable transitive
   # package in the Tauri build or the Cloudflare Worker would never surface
   # as a PR. Grouped per directory so a routine week stays reviewable.
   - package-ecosystem: npm

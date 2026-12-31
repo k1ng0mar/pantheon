@@ -807,7 +807,6 @@ impl HttpMount for DashboardMount {
         // dispatch) staying in sync forever: any new top-level route added to
         // `dispatch` and forgotten here would've been unauthenticated. Fail
         // closed instead: unknown path = 401 without the token, 404 with it
-        // (audit LOW-13).
         Some(AuthGroup::DashboardApi)
     }
 
@@ -842,7 +841,7 @@ pub struct DashboardConfig {
 /// warning, `--open` handling.
 pub fn run(cfg: DashboardConfig) -> ! {
     let token = pantheon_gateway::http::generate_token();
-    // exposed = anything but loopback (audit SEC-05): a LAN bind is as
+    // exposed = anything but loopback: a LAN bind is as
     // reachable as a wildcard one
     let bind_all = !pantheon_gateway::http::is_loopback_bind(&cfg.bind);
     let url = format!("http://{}:{}", cfg.bind, cfg.port);
@@ -1357,7 +1356,7 @@ mod route_tests {
         let (app, dir) = test_app();
         let mount = DashboardMount::new(app);
         let group = |method: &str, path: &str| mount.auth_group(&plain_req(method, path));
-        // unknown shapes need the token (fail closed, audit LOW-13):
+        // unknown shapes need the token (fail closed):
         // "API" isn't "api", "%2F" decodes after splitting, and a
         // double-encoded "%2561pi" stays "%61pi" - none is a real route, and
         // none may be reached without auth

@@ -327,7 +327,7 @@ jobs:
           } > "$RUNNER_TEMP/release-notes.md"
       # The CLI assets used to ship without an SBOM while the desktop build
       # published one, so a consumer had no dependency inventory for the
-      # binary the installer actually fetches (audit F8). Same pinned syft and
+      # binary the installer actually fetches. Same pinned syft and
       # checksum as the desktop lane below; the SBOM files land in `dist/` and are
       # attached by the glob below. The syft download is checksum-pinned and
       # SBOM generation is required: the release notes promise one per asset.
