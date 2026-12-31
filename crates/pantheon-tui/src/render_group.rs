@@ -8551,7 +8551,10 @@ pub mod app {
 
     use std::io;
 
-    use crossterm::event::{self, Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use crossterm::event::{
+        self, Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
+        MouseEventKind,
+    };
 
     use crate::widget::{Key, KeyResult, Selection};
 
@@ -8920,7 +8923,7 @@ pub mod app {
         /// degrading to a different interface: if the terminal cannot host the
         /// product, the honest answer is an error, not a second product.
         pub fn enter() -> io::Result<Self> {
-            use crossterm::event::EnableBracketedPaste;
+            use crossterm::event::{EnableBracketedPaste, EnableMouseCapture};
             use crossterm::execute;
             use crossterm::terminal::{
                 disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
@@ -8928,7 +8931,12 @@ pub mod app {
             };
             enable_raw_mode()?;
             let mut out = io::stdout();
-            if let Err(e) = execute!(out, EnterAlternateScreen, EnableBracketedPaste) {
+            if let Err(e) = execute!(
+                out,
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture
+            ) {
                 let _ = disable_raw_mode();
                 return Err(e);
             }
@@ -8963,10 +8971,10 @@ pub mod app {
 
     impl Drop for TerminalSession {
         fn drop(&mut self) {
-            use crossterm::event::DisableBracketedPaste;
+            use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
             use crossterm::execute;
             use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
             let _ = disable_raw_mode();
             let _ = execute!(io::stdout(), LeaveAlternateScreen);
         }
@@ -8988,7 +8996,50 @@ pub mod app {
         match event::read()? {
             CtEvent::Key(k) => Ok(Some(Input::Key(translate(k)))),
             CtEvent::Paste(text) => Ok(Some(Input::Paste(text))),
+            CtEvent::Mouse(me) => Ok(mouse_input(&me)),
             _ => Ok(None),
+        }
+    }
+
+    /// Map a mouse event to an input. Only the wheel scrolls: one notch
+    /// moves the selection one row, matching the arrow keys. Clicks and
+    /// motion are ignored - pickers are keyboard-driven, and capturing the
+    /// mouse (which this costs text selection while a prompt is open) is
+    /// only worth it for the wheel.
+    fn mouse_input(me: &MouseEvent) -> Option<Input> {
+        match me.kind {
+            MouseEventKind::ScrollUp => Some(Input::Key(Key::Up)),
+            MouseEventKind::ScrollDown => Some(Input::Key(Key::Down)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod mouse_tests {
+        use super::*;
+        use crossterm::event::MouseButton;
+
+        fn event(kind: MouseEventKind) -> MouseEvent {
+            MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }
+        }
+
+        #[test]
+        fn wheel_maps_to_arrows_and_clicks_are_ignored() {
+            assert!(matches!(
+                mouse_input(&event(MouseEventKind::ScrollUp)),
+                Some(Input::Key(Key::Up))
+            ));
+            assert!(matches!(
+                mouse_input(&event(MouseEventKind::ScrollDown)),
+                Some(Input::Key(Key::Down))
+            ));
+            assert!(mouse_input(&event(MouseEventKind::Down(MouseButton::Left))).is_none());
+            assert!(mouse_input(&event(MouseEventKind::Moved)).is_none());
         }
     }
 }

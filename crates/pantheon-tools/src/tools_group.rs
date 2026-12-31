@@ -1374,6 +1374,29 @@ pub mod builtins {
         ExecutionProfile::standard()
     }
 
+    /// The shell interpreter for this host: POSIX `sh -c` everywhere a shell
+    /// is on PATH (Linux, macOS, and Windows boxes with Git Bash or WSL),
+    /// `cmd /C` on Windows without one. Windows has no POSIX shell by
+    /// default, and hardcoding `sh` made every shell call fail at spawn.
+    fn shell_interpreter() -> (&'static str, &'static str) {
+        if cfg!(windows) && !sh_on_path() {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        }
+    }
+
+    fn sh_on_path() -> bool {
+        std::env::var_os("PATH")
+            .map(|path| sh_in_path(&path))
+            .unwrap_or(false)
+    }
+
+    fn sh_in_path(path: &std::ffi::OsStr) -> bool {
+        std::env::split_paths(path)
+            .any(|dir| dir.join("sh.exe").is_file() || dir.join("sh").is_file())
+    }
+
     fn run_shell_with_env(
         args: &str,
         child_hook: Option<&ShellChildHook>,
@@ -1402,13 +1425,14 @@ pub mod builtins {
                 hook(ShellChildEvent::Spawned, pid);
             }
         });
+        let (program, shell_flag) = shell_interpreter();
         let result = match data_dir {
             Some(dir) => {
                 let section = pantheon_exec::execution::terminal_section_for_data_dir(dir)?;
                 pantheon_exec::execution::run_terminal_with_section_and_spawn_hook_and_env(
                     &profile,
-                    "sh",
-                    &["-c", &command],
+                    program,
+                    &[shell_flag, command.as_str()],
                     &cwd,
                     spawn_hook.as_ref().map(|f| f as &dyn Fn(u32)),
                     extra_env,
@@ -1417,8 +1441,8 @@ pub mod builtins {
             }
             None => pantheon_exec::execution::run_terminal_with_spawn_hook_and_env(
                 &profile,
-                "sh",
-                &["-c", &command],
+                program,
+                &[shell_flag, command.as_str()],
                 &cwd,
                 spawn_hook.as_ref().map(|f| f as &dyn Fn(u32)),
                 extra_env,
@@ -1473,6 +1497,26 @@ pub mod builtins {
         use crate::tools::ToolRegistry;
         use pantheon_api::workspace::WorkspaceRoot;
         use std::sync::Arc;
+
+        #[test]
+        fn shell_interpreter_prefers_sh_where_a_shell_exists() {
+            // Off Windows the interpreter is always POSIX sh; on Windows the
+            // choice depends on PATH, which CI does not control, so only the
+            // non-Windows half is pinned here.
+            #[cfg(not(windows))]
+            assert_eq!(super::shell_interpreter(), ("sh", "-c"));
+        }
+
+        #[test]
+        fn sh_in_path_detects_a_shell_binary() {
+            let dir = std::env::temp_dir().join(format!("pantheon-sh-path-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(!super::sh_in_path(dir.as_os_str()), "empty dir has no sh");
+            std::fs::write(dir.join("sh.exe"), b"").unwrap();
+            assert!(super::sh_in_path(dir.as_os_str()), "sh.exe on PATH counts");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         fn enable_mcp_registry(data_dir: &std::path::Path) -> ToolRegistry {
             let mut reg = ToolRegistry::new();
