@@ -30,6 +30,17 @@ function Fail($msg) {
     exit 1
 }
 
+# Is $dir already in a semicolon-separated PATH list? Comparison ignores
+# case, slash direction and trailing slashes, because Windows paths arrive
+# in all three forms and a duplicate PATH entry is the bug this avoids.
+function Test-PathListContains([string]$list, [string]$dir) {
+    if ([string]::IsNullOrEmpty($list)) { return $false }
+    foreach ($entry in $list -split ';') {
+        if ($entry.TrimEnd('/','\').Replace('/','\') -eq $dir) { return $true }
+    }
+    return $false
+}
+
 # Portable minisign, pinned by version and SHA-256 so the verification tool
 # itself cannot be swapped by a malicious mirror: a bad archive fails the
 # hash check before anything is executed. Bump the version, URL and hash
@@ -233,8 +244,43 @@ Ok "Pantheon installed"
 Ok "Binary installed at $InstallDir/pantheon.exe"
 if ($helper) { Ok "Update helper installed at $InstallDir/pantheon-helper.exe" }
 else { Warn "archive did not contain pantheon-helper.exe; self-update will bootstrap it on first use" }
-if (-not ($env:PATH -split ';' | Where-Object { $_ -eq $InstallDir })) {
-    Write-Host "`nAdd to your PATH:`n  $InstallDir"
+# PATH: the shell installer appends to the user's rc file; the Windows
+# equivalent is the persistent per-user PATH, which needs no admin rights.
+# Add the install directory once, and to this process too so the current
+# terminal benefits immediately. This is a convenience, not a requirement
+# for the install, so a failure warns instead of aborting.
+$pathDir = $InstallDir.TrimEnd('/','\').Replace('/','\')
+$userPathRaw = [Environment]::GetEnvironmentVariable("Path", "User")
+$procHas = Test-PathListContains $env:PATH $pathDir
+$userHas = Test-PathListContains $userPathRaw $pathDir
+if (-not $procHas) {
+    # Current process first: true even when the persistent PATH already had
+    # the entry but this terminal was opened before it was written.
+    $env:PATH = if ([string]::IsNullOrEmpty($env:PATH)) { $pathDir } else { "$env:PATH;$pathDir" }
+}
+if ($userHas) {
+    Ok "PATH already includes $pathDir"
+} else {
+    try {
+        $newUserPath = if ([string]::IsNullOrEmpty($userPathRaw)) { $pathDir } else { "$userPathRaw;$pathDir" }
+        [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+        # Best-effort: tell running applications the environment changed so
+        # new terminals inherit the new PATH without a sign-out. The
+        # persistent value is already written, so failure here is harmless.
+        try {
+            Add-Type -Namespace PantheonInstaller -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+'@
+            $broadcastResult = [IntPtr]::Zero
+            [PantheonInstaller.NativeMethods]::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [IntPtr]0, "Environment", 2, 5000, [ref]$broadcastResult) | Out-Null
+        } catch {
+            # New terminals may need a sign-out to see the new PATH.
+        }
+        Ok "Added $pathDir to your user PATH - new terminals can run ``pantheon``"
+    } catch {
+        Warn "could not update PATH automatically: $($_.Exception.Message); add it manually: $pathDir"
+    }
 }
 
 Step "3/4" "Initializing"
