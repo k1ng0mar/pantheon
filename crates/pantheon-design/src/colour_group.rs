@@ -17,6 +17,9 @@ pub struct Rgb {
 /// `#rgb` or `#rrggbb`, with or without the hash.
 pub fn parse_hex(text: &str) -> Option<Rgb> {
     let t = text.trim().trim_start_matches('#');
+    if !t.is_ascii() {
+        return None;
+    }
     let hex = |s: &str| u8::from_str_radix(s, 16).ok();
     match t.len() {
         3 => {
@@ -189,7 +192,16 @@ mod tests {
             }),
             "#c2410c"
         );
-        for bad in ["", "#12", "#12345", "#gggggg", "red"] {
+        for bad in ["", "#12", "#12345", "#gggggg", "red", "€", "日本", "#ééé"] {
+            assert!(parse_hex(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_input_never_panics_and_is_not_a_colour() {
+        // 3-byte and 6-byte non-ASCII strings have the same byte length as a
+        // 3- or 6-digit hex colour; slicing them used to panic mid-character.
+        for bad in ["€", "€€", "日本", "ééé", "éééé"] {
             assert!(parse_hex(bad).is_none(), "{bad}");
         }
     }

@@ -1,4 +1,5 @@
 import './design-canvas.css';
+import { artboardDocument } from './design-frame';
 import { escape, icon } from './dom';
 
 /* The inspector's Design view: a pan/zoom canvas of the task's artboards
@@ -132,7 +133,7 @@ export function mountDesignCanvas(root: HTMLElement, host: DesignHost) {
         Object.assign(target, { modified: artboard.modified, size: artboard.size });
         if (html === target.html) return;
         target.html = html; target.width = artboardWidth(html);
-        target.frame.srcdoc = html;
+        target.frame.srcdoc = artboardDocument(html);
       }));
       if (key !== contextKey) return;
       comments = saved;

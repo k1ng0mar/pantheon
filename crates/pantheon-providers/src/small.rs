@@ -94,7 +94,7 @@ pub mod embeddings {
                     "EMBED_SHAPE",
                     format!(
                         "no data array in response: {}",
-                        &resp[..resp.len().min(200)]
+                        resp.chars().take(200).collect::<String>()
                     ),
                 )
             })?;
@@ -596,7 +596,23 @@ pub mod sigv4 {
         }
     }
 
+    /// Civil date from days since the Unix epoch (Howard Hinnant's algorithm).
+    fn civil_from_days(z: i64) -> (i64, u32, u32) {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
     /// Sign a request with SigV4. Returns the `Authorization` header value.
+    /// Kept public for API stability; `http.rs` refuses `use_sigv4` requests
+    /// with `PROVIDER_SIGV4_UNSUPPORTED` until the wire path is enabled.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_request(
         method: &str,
@@ -611,19 +627,24 @@ pub mod sigv4 {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
+        let (year, month, day) = civil_from_days((now.as_secs() / 86_400) as i64);
         let amz_date = format!(
             "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-            now.as_secs() / 86400 / 365 + 1970,
-            (now.as_secs() / 86400 / 30 % 12) + 1,
-            (now.as_secs() / 86400 % 30) + 1,
+            year,
+            month,
+            day,
             (now.as_secs() / 3600) % 24,
             (now.as_secs() / 60) % 60,
             now.as_secs() % 60,
         );
         let date_stamp = &amz_date[..8];
 
-        // Canonical URI
-        let canonical_uri = if uri.is_empty() { "/" } else { uri };
+        // Canonical URI: each path segment is percent-encoded, `/` kept.
+        let canonical_uri = if uri.is_empty() {
+            "/".to_string()
+        } else {
+            uri.split('/').map(uri_encode).collect::<Vec<_>>().join("/")
+        };
 
         // Canonical query string
         let canonical_query = if query.is_empty() {
@@ -745,6 +766,13 @@ pub mod sigv4 {
             assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"));
             assert!(auth.contains("SignedHeaders=host;x-amz-date"));
             assert!(auth.contains("Signature="));
+        }
+
+        #[test]
+        fn civil_date_is_correct_for_known_days() {
+            assert_eq!(super::civil_from_days(0), (1970, 1, 1));
+            assert_eq!(super::civil_from_days(19_723), (2024, 1, 1));
+            assert_eq!(super::civil_from_days(20_454), (2026, 1, 1));
         }
 
         #[test]

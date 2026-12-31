@@ -30,7 +30,7 @@ search tools.
 ## Approvals and browser access
 
 Host callbacks run outside the agent's process, so the desktop applies its own
-approval boundary. Mutations and browser actions ask in Standard mode and are
+approval boundary. Mutations and browser actions ask in Ask first mode and are
 unavailable in Plan mode. Full access answers every `session/request_permission`
 with allow. The agent's own policy can still refuse an action. Browser access
 requires the calling task to be visible, so a background task cannot take

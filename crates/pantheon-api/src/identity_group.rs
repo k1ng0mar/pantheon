@@ -283,16 +283,22 @@ pub mod agent_profile {
                     why: "must be a slug (letters, digits, - _)".to_string(),
                 });
             }
-            self.profiles.insert(name.to_string(), profile);
+            let has_parent = profile.inherits.is_some();
+            let previous = self.profiles.insert(name.to_string(), profile);
             // cheap to catch here, and only when this insert actually adds an
             // edge. otherwise every insert walks the whole graph for nothing.
-            if self
-                .profiles
-                .get(name)
-                .and_then(|p| p.inherits.as_ref())
-                .is_some()
-            {
+            if has_parent {
                 if let Some(chain) = self.find_cycle(name) {
+                    // A rejected insert must not leave the broken profile
+                    // registered: restore the previous entry (or remove it).
+                    match previous {
+                        Some(p) => {
+                            self.profiles.insert(name.to_string(), p);
+                        }
+                        None => {
+                            self.profiles.remove(name);
+                        }
+                    }
                     return Err(ProfileError::Cycle { chain });
                 }
             }
@@ -462,9 +468,14 @@ pub mod agent_profile {
                 }
             }
 
-            // naming an ancestor's namespace is a config error
+            // naming an ancestor's namespace is a config error: check every
+            // ancestor in the chain, not just the immediate parent (a child
+            // can inherit from a profile that itself inherits the namespace).
             if let Some(ns) = &own_namespace {
-                if let Some(ancestor) = &parent {
+                for ancestor in &chain {
+                    if ancestor == name {
+                        continue;
+                    }
                     if let Some(decl) = self.profiles.get(ancestor) {
                         if decl.namespace(ancestor) == *ns && decl.memory_namespace.is_some() {
                             return Err(ProfileError::InheritedNamespace {
@@ -596,6 +607,13 @@ pub mod mode {
     /// exact match only. we had a prefix rule before and it let `read_write`
     /// through as read-only because it starts with "read". anything not on this
     /// list counts as mutating.
+    ///
+    /// `todo` is intentionally here: it replaces only the session-local
+    /// planning list (persisted to the run ledger for UI replay), not the
+    /// workspace or any external system. `render_ui` is host-mediated before
+    /// gating and never executes tools; bound mutating UI actions are checked
+    /// separately in `Session::submit_ui_action`. Desktop `pantheon_*` tools
+    /// stay fail-closed as mutating unless explicitly listed.
     const READ_ONLY_TOOLS: &[&str] = &[
         "read_file",
         "preview_file",
@@ -621,6 +639,22 @@ pub mod mode {
         "find_refs",
         "think",
         "reflect_step",
+        // Registered read-only tools whose names differ from the legacy
+        // provider aliases above.
+        "grep",
+        "glob",
+        "subagent_list",
+        "subagent_read",
+        "subagent_wait",
+        "terminal_list",
+        "terminal_read",
+        "load_tools",
+        "device_data",
+        "harness_list",
+        "design_list",
+        "design_read",
+        "design_comments",
+        "design_types",
     ];
 
     /// by name only. even `ls` is blocked in plan mode: deciding which shell
@@ -629,6 +663,62 @@ pub mod mode {
     pub fn is_mutating_tool(name: &str) -> bool {
         let n = name.trim().to_lowercase();
         !READ_ONLY_TOOLS.iter().any(|t| *t == n)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::is_mutating_tool;
+
+        #[test]
+        fn registered_read_only_tools_are_not_mutating() {
+            for name in [
+                "read_file",
+                "grep",
+                "glob",
+                "subagent_list",
+                "subagent_read",
+                "subagent_wait",
+                "terminal_list",
+                "terminal_read",
+                "load_tools",
+                "device_data",
+                "harness_list",
+                "design_list",
+                "design_read",
+                "design_comments",
+                "design_types",
+                "todo",
+            ] {
+                assert!(
+                    !is_mutating_tool(name),
+                    "{name} must be classified read-only"
+                );
+            }
+        }
+
+        #[test]
+        fn mutating_and_unknown_tools_stay_mutating() {
+            for name in [
+                "shell",
+                "terminal_open",
+                "terminal_write",
+                "terminal_resize",
+                "terminal_close",
+                "write_file",
+                "edit_file",
+                "apply_files",
+                "delete",
+                "move",
+                "rename",
+                "mcp_server_tool",
+                "pantheon_list_tasks",
+                "pantheon_vm_exec",
+                "skill_exec",
+                "render_ui",
+            ] {
+                assert!(is_mutating_tool(name), "{name} must be classified mutating");
+            }
+        }
     }
 }
 

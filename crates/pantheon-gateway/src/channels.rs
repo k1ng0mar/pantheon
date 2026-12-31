@@ -66,6 +66,41 @@ pub mod channel {
         pub private: Option<bool>,
     }
 
+    /// Bounded in-memory map from short button ids to approval scopes.
+    /// Telegram caps callback_data at 64 bytes and Discord custom_id at 100
+    /// characters; the full scope (`call_id:tool:args`) routinely exceeds
+    /// both. Buttons carry `verb:<id>` and the scope is looked up here.
+    static APPROVAL_SCOPES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+
+    fn approval_scopes() -> &'static std::sync::Mutex<HashMap<String, String>> {
+        APPROVAL_SCOPES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+
+    /// Register `scope` under a short random id and return `verb:<id>` for a
+    /// button payload. Reuses an existing id for the same scope. Scopes that
+    /// already fit Telegram's 64-byte callback_data limit keep the legacy
+    /// `verb:<scope>` form; longer ones are shortened to `verb:<id>`.
+    pub fn approval_callback_id(verb: &str, scope: &str) -> String {
+        let legacy = format!("{verb}:{scope}");
+        if legacy.len() <= 64 {
+            return legacy;
+        }
+        use rand::Rng;
+        let mut map = lock(approval_scopes());
+        if let Some((id, _)) = map.iter().find(|(_, s)| s.as_str() == scope) {
+            return format!("{verb}:{id}");
+        }
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        let mut bytes = [0u8; 8];
+        rand::rng().fill_bytes(&mut bytes);
+        let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        map.insert(id.clone(), scope.to_string());
+        format!("{verb}:{id}")
+    }
+
     /// Parse an approval button callback (`callback_data` / `custom_id`) into
     /// `(answer, run_id, scope)`.
     ///
@@ -89,6 +124,10 @@ pub mod channel {
         };
         if rest.is_empty() {
             return None;
+        }
+        // Short id minted by `approval_callback_id`: resolve the stored scope.
+        if let Some(scope) = lock(approval_scopes()).get(rest) {
+            return Some((answer, None, scope.clone()));
         }
         match rest.split_once(':') {
             // `grant:{run_id}:{scope}`: the run id lets the daemon resolve the
@@ -269,23 +308,14 @@ pub mod channel {
         if max_chars == 0 {
             return vec![text.to_string()];
         }
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start < text.len() {
-            let mut end = (start + max_chars).min(text.len());
-            while end > start && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == start {
-                end = (start + 1).min(text.len());
-            }
-            out.push(text[start..end].to_string());
-            start = end;
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            return vec![String::new()];
         }
-        if out.is_empty() {
-            out.push(String::new());
-        }
-        out
+        chars
+            .chunks(max_chars)
+            .map(|chunk| chunk.iter().collect())
+            .collect()
     }
 
     /// Buttons carried by approval frames. The custom IDs are stable protocol
@@ -419,6 +449,13 @@ pub mod channel {
         }
 
         #[test]
+        fn chunk_text_counts_chars_and_handles_multibyte() {
+            assert_eq!(chunk_text("ééééé", 2), vec!["éé", "éé", "é"]);
+            assert_eq!(chunk_text("é", 1), vec!["é"]);
+            assert_eq!(chunk_text("", 4), vec![String::new()]);
+        }
+
+        #[test]
         fn rate_limited_predicate() {
             let e = ChannelError::rate_limited("TELEGRAM_HTTP", "slow", Some(5));
             assert!(e.is_rate_limited());
@@ -480,6 +517,36 @@ pub mod telegram {
     use std::sync::{Arc, Mutex};
 
     pub const TELEGRAM_MESSAGE_LIMIT: usize = 4_096;
+
+    /// Map a send failure response (4xx/5xx arrive as responses; transport
+    /// Remove the bot token from a transport error message before it can
+    /// reach a log line or UI surface.
+    fn scrub_telegram_token(text: &str, token: &str) -> String {
+        let mut scrubbed = text.to_string();
+        if !token.is_empty() {
+            scrubbed = scrubbed.replace(token, "<redacted>");
+        }
+        // Also scrub any `bot<id>:<secret>` path segment even if the token
+        // string itself is not known verbatim.
+        let mut out = String::with_capacity(scrubbed.len());
+        let mut rest = scrubbed.as_str();
+        while let Some(pos) = rest.find("/bot") {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 4..];
+            let end = after
+                .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '?')
+                .unwrap_or(after.len());
+            if end == 0 {
+                out.push_str("/bot");
+                rest = after;
+                continue;
+            }
+            out.push_str("/bot<redacted>");
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    }
 
     /// Map a send failure response (4xx/5xx arrive as responses; transport
     /// failures are mapped at the call site). Telegram puts the 429 wait in
@@ -595,11 +662,12 @@ pub mod telegram {
             if let Some(object) = body.as_object_mut() {
                 object.insert("chat_id".into(), json!(chat_id));
             }
-            let mut resp = self
-                .agent
-                .post(&url)
-                .send_json(body)
-                .map_err(|e| ChannelError::new("TELEGRAM_HTTP", e.to_string()))?;
+            let mut resp = self.agent.post(&url).send_json(body).map_err(|e| {
+                ChannelError::new(
+                    "TELEGRAM_HTTP",
+                    scrub_telegram_token(&e.to_string(), &self.bot_token),
+                )
+            })?;
             if resp.status().as_u16() >= 400 {
                 return Err(send_err(&mut resp));
             }
@@ -623,14 +691,21 @@ pub mod telegram {
                     "timeout": timeout_secs,
                     "allowed_updates": ["message", "callback_query"],
                 }))
-                .map_err(|e| ChannelError::new("TELEGRAM_HTTP", e.to_string()))?;
+                .map_err(|e| {
+                    ChannelError::new(
+                        "TELEGRAM_HTTP",
+                        scrub_telegram_token(&e.to_string(), &self.bot_token),
+                    )
+                })?;
             if resp.status().as_u16() >= 400 {
                 return Err(telegram_http_err(&resp));
             }
-            let body: Value = resp
-                .into_body()
-                .read_json()
-                .map_err(|e| ChannelError::new("TELEGRAM_HTTP", e.to_string()))?;
+            let body: Value = resp.into_body().read_json().map_err(|e| {
+                ChannelError::new(
+                    "TELEGRAM_HTTP",
+                    scrub_telegram_token(&e.to_string(), &self.bot_token),
+                )
+            })?;
             if body.get("ok").and_then(Value::as_bool) != Some(true) {
                 return Err(ChannelError::new(
                     "TELEGRAM_HTTP",
@@ -1005,9 +1080,9 @@ pub mod telegram {
                 json!({
                     "text": text,
                     "reply_markup": {"inline_keyboard": [[
-                        {"text": "Grant", "callback_data": format!("grant:{}", frame.text)},
-                        {"text": "Deny", "callback_data": format!("deny:{}", frame.text)},
-                        {"text": "Always", "callback_data": format!("always:{}", frame.text)}
+                        {"text": "Grant", "callback_data": crate::channels::channel::approval_callback_id("grant", &frame.text)},
+                        {"text": "Deny", "callback_data": crate::channels::channel::approval_callback_id("deny", &frame.text)},
+                        {"text": "Always", "callback_data": crate::channels::channel::approval_callback_id("always", &frame.text)}
                     ]]}
                 })
             } else {
@@ -1209,7 +1284,7 @@ pub mod discord {
                 .post(&url)
                 .header("Authorization", auth.as_str())
                 .send_json(body)
-                .map_err(|e| ChannelError::new("DISCORD_HTTP", e.to_string()))?;
+                .map_err(|e| ChannelError::new("DISCORD_HTTP", ureq_kind(&e)))?;
             if resp.status().as_u16() >= 400 {
                 return Err(ChannelError::from_ureq("DISCORD_HTTP", &resp));
             }
@@ -1666,9 +1741,9 @@ pub mod discord {
                     "components": [{
                         "type": 1,
                         "components": [
-                            {"type": 2, "style": 1, "label": "Grant", "custom_id": format!("grant:{}", frame.text)},
-                            {"type": 2, "style": 4, "label": "Deny", "custom_id": format!("deny:{}", frame.text)},
-                            {"type": 2, "style": 2, "label": "Always", "custom_id": format!("always:{}", frame.text)}
+                            {"type": 2, "style": 1, "label": "Grant", "custom_id": crate::channels::channel::approval_callback_id("grant", &frame.text)},
+                            {"type": 2, "style": 4, "label": "Deny", "custom_id": crate::channels::channel::approval_callback_id("deny", &frame.text)},
+                            {"type": 2, "style": 2, "label": "Always", "custom_id": crate::channels::channel::approval_callback_id("always", &frame.text)}
                         ]
                     }]
                 })
@@ -1956,7 +2031,7 @@ pub mod discord_gateway {
     /// events land in the inbox as `ChannelEvent`s.
     pub struct DiscordGateway {
         pub token: String,
-        /// Intents to request: GUIL_MESSAGES (1<<9) | GUIL_MESSAGES (1<<15)
+        /// Intents to request: GUILD_MESSAGES (1<<9) | MESSAGE_CONTENT (1<<15)
         /// | DIRECT_MESSAGES (1<<12). Minimal set for a chat/app surface.
         pub intents: u64,
     }
@@ -2215,12 +2290,12 @@ pub mod discord_gateway {
             while !stop() {
                 match self.run_once(&state, inbox, stop) {
                     LoopExit::Stopped => return,
-                    LoopExit::Reconnect | LoopExit::Reseed => {
-                        if self.run_once_reseed(&state, &LoopExit::Reconnect) {
-                            failures = 0;
-                        } else {
-                            failures = failures.saturating_add(1);
-                        }
+                    exit @ (LoopExit::Reconnect | LoopExit::Reseed) => {
+                        // The loop is still reconnecting: never reset the
+                        // failure count here, or a persistent error spins
+                        // with a 0ms backoff.
+                        let _ = self.run_once_reseed(&state, &exit);
+                        failures = failures.saturating_add(1);
                         // 1s, 2s, 4s ... capped 60s (Discord asks for jitter; a
                         // small deterministic cap is acceptable for v1).
                         let wait = crate::channels::delivery::backoff_ms(failures.min(6));
@@ -2237,8 +2312,9 @@ pub mod discord_gateway {
             if matches!(exit, LoopExit::Reseed) {
                 *state.session_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 state.seq.store(-1, Ordering::Release);
+                return false;
             }
-            true
+            false
         }
     }
 }
@@ -2372,7 +2448,7 @@ pub mod schedule_delivery {
         Telegram,
         /// Discord DM via the gateway's REST transport.
         Discord,
-        /// Email via SMTP (PANTHEON_SMTP_HOST, PANTHEON_SMTP_USER, PANTHEON_SMTP_PASS, PANTHEON_DELIVER_EMAIL_TO).
+        /// Email via the local `sendmail` binary (PANTHEON_DELIVER_EMAIL_TO, optional PANTHEON_SMTP_FROM).
         Email,
         /// Desktop notification (cross-platform: notify-send / osascript /
         /// PowerShell toast).
@@ -2540,10 +2616,15 @@ pub mod schedule_delivery {
                     transport = transport.with_api_base(base.trim());
                 }
             }
-            let payload = serde_json::json!({ "content": text });
-            transport
-                .send_message(&channel, &payload)
-                .map_err(|e| format!("discord send: {e}"))?;
+            for part in crate::channels::channel::chunk_text(
+                text,
+                crate::channels::discord::DISCORD_CONTENT_LIMIT,
+            ) {
+                let payload = serde_json::json!({ "content": part });
+                transport
+                    .send_message(&channel, &payload)
+                    .map_err(|e| format!("discord send: {e}"))?;
+            }
             Ok(())
         }
 
@@ -2553,6 +2634,16 @@ pub mod schedule_delivery {
             let to = env_first(&["PANTHEON_DELIVER_EMAIL_TO"])
                 .map_err(|_| "PANTHEON_DELIVER_EMAIL_TO is not set".to_string())?;
             let from = env_first(&["PANTHEON_SMTP_FROM"]).unwrap_or_else(|_| to.clone());
+            for (name, value) in [
+                ("PANTHEON_DELIVER_EMAIL_TO", &to),
+                ("PANTHEON_SMTP_FROM", &from),
+            ] {
+                if value.contains(['\r', '\n']) || value.chars().any(|c| c.is_control()) {
+                    return Err(format!(
+                        "{name} must not contain CR/LF or control characters"
+                    ));
+                }
+            }
             let subject = "pantheon";
             let body = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{text}");
             // Try sendmail -t

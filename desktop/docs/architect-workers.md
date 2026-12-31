@@ -169,8 +169,8 @@ silently starting more inference. Team profiles and limits can be changed during
 work or while paused using the same setup picker.
 
 Switching between a team and a single agent preserves the native
-conversation; the agent reloads the MCP tools when resuming. Dynamic tools
-at thread creation, so changing its catalog starts a new native context with a
+conversation; the agent reloads the MCP tools when resuming. Dynamic tools are resolved
+at thread creation, so changing the catalog starts a new native context with a
 one-time transfer of the saved conversation. Saving an unchanged setup never
 resets context. The transfer is bounded to the latest 200 user/assistant messages
 and 64 KiB of encoded history, with an explicit notice if any history is shortened.

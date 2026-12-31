@@ -139,9 +139,19 @@ pub fn acquire(wait: Duration) -> Result<CapacityGuard, PantheonError> {
                     "let the running turns finish, or raise [runtime] max_concurrent_turns",
                 ));
             }
-            let (next, _timeout) =
-                g.cv.wait_timeout(st, left)
-                    .map_err(|_| cap_err("capacity wait lock is poisoned", "restart pantheon"))?;
+            let (next, _timeout) = match g.cv.wait_timeout(st, left) {
+                Ok(v) => v,
+                Err(e) => {
+                    // Poisoned lock: recover the guard and decrement the
+                    // waiter count on this exit path too.
+                    let (mut guard, _) = e.into_inner();
+                    guard.waiting = guard.waiting.saturating_sub(1);
+                    return Err(cap_err(
+                        "capacity wait lock is poisoned",
+                        "restart pantheon",
+                    ));
+                }
+            };
             st = next;
             let limit = g.limit.load(Ordering::Relaxed).max(1);
             if st.active < limit {

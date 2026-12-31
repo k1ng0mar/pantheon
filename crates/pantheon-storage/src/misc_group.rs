@@ -150,8 +150,15 @@ pub mod audit {
                 ));
             }
         }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
         let mut out = std::io::BufWriter::new(
-            std::fs::File::create(path)
+            opts.open(path)
                 .map_err(|e| aerr("AUDIT_WRITE", format!("create {}: {e}", path.display())))?,
         );
         let mut n = 0usize;
@@ -164,6 +171,9 @@ pub mod audit {
         }
         out.flush()
             .map_err(|e| aerr("AUDIT_WRITE", format!("flush: {e}")))?;
+        out.get_ref()
+            .sync_all()
+            .map_err(|e| aerr("AUDIT_WRITE", format!("fsync: {e}")))?;
         Ok(n)
     }
 }
@@ -250,8 +260,17 @@ pub mod backup {
 
     /// Copy a backup file back over the live database path. Refuses when the
     /// destination's parent is missing so a typo cannot scatter files.
+    ///
+    /// The copy is staged to a unique temp file + fsync first; stale
+    /// `<dest>-wal` / `<dest>-shm` sidecars are removed only after staging
+    /// succeeds and immediately before the rename, so a missing source or a
+    /// copy/fsync failure leaves the live database and its sidecars untouched.
+    /// A WAL left by the previous live database would otherwise be replayed
+    /// over the restored file on the next open; a crash mid-restore leaves the
+    /// previous database intact instead of a truncated one.
     pub fn restore_db(src: &Path, dest: &Path) -> Result<(), String> {
-        if let Some(parent) = dest.parent() {
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
             if !parent.is_dir() {
                 return Err(format!(
                     "restore: parent of {} does not exist",
@@ -259,8 +278,50 @@ pub mod backup {
                 ));
             }
         }
-        std::fs::copy(src, dest).map_err(|e| format!("restore {}: {e}", dest.display()))?;
-        Ok(())
+        let dir = parent.unwrap_or_else(|| Path::new("."));
+        let mut name = dest
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        // Unique per call (pid + counter): two concurrent restores in one
+        // process must not share one temp file.
+        static RESTORE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        name.push(format!(
+            ".restore.{}.{}.tmp",
+            std::process::id(),
+            RESTORE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let tmp = dir.join(name);
+        let result = (|| -> Result<(), String> {
+            let mut input =
+                std::fs::File::open(src).map_err(|e| format!("restore {}: {e}", src.display()))?;
+            {
+                let mut out = std::fs::File::create(&tmp)
+                    .map_err(|e| format!("restore {}: {e}", tmp.display()))?;
+                std::io::copy(&mut input, &mut out)
+                    .map_err(|e| format!("restore {}: {e}", dest.display()))?;
+                out.sync_all()
+                    .map_err(|e| format!("restore {}: fsync: {e}", dest.display()))?;
+            }
+            drop(input);
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = dest.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar = PathBuf::from(sidecar);
+                match std::fs::remove_file(&sidecar) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("restore: remove {}: {e}", sidecar.display()));
+                    }
+                }
+            }
+            std::fs::rename(&tmp, dest).map_err(|e| format!("restore {}: {e}", dest.display()))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     #[cfg(test)]
@@ -311,6 +372,22 @@ pub mod backup {
             snapshot_db(&src, &dest).unwrap();
             let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "snapshot must be owner-only");
+        }
+
+        #[test]
+        fn restore_missing_source_keeps_live_db_and_sidecars() {
+            let d = tmp("restore-missing");
+            let dest = d.join("live.db");
+            std::fs::write(&dest, b"live").unwrap();
+            let wal = d.join("live.db-wal");
+            let shm = d.join("live.db-shm");
+            std::fs::write(&wal, b"wal").unwrap();
+            std::fs::write(&shm, b"shm").unwrap();
+            let err = restore_db(&d.join("missing.db"), &dest).unwrap_err();
+            assert!(err.contains("missing.db"), "unexpected: {err}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"live");
+            assert!(wal.exists(), "WAL must survive a failed restore staging");
+            assert!(shm.exists(), "SHM must survive a failed restore staging");
         }
 
         #[test]
@@ -1412,18 +1489,30 @@ pub mod collaboration {
         }
 
         /// An agent's unread mailbox, oldest first.
-        pub fn inbox(&self, recipient: &str) -> Result<Vec<AgentMessage>, PantheonError> {
+        ///
+        /// `task_id` scopes the drain: with `Some`, only mail tagged for that
+        /// task comes back, plus untagged chatter (which is addressed to
+        /// everyone rather than to one task). `None` drains everything. This is
+        /// task scoping, not run scoping: the recipient is still a profile, so
+        /// any run of that profile reads the same mailbox.
+        pub fn inbox(
+            &self,
+            recipient: &str,
+            task_id: Option<&str>,
+        ) -> Result<Vec<AgentMessage>, PantheonError> {
             let conn = self.lock()?;
             let mut stmt = conn
                 .prepare(
                     "SELECT message_id, collaboration_id, task_id, sender, recipient, kind, content,
                             created_ms, settled_ms, correlation_id
-                     FROM agent_messages WHERE recipient=?1 AND settled_ms IS NULL
+                     FROM agent_messages
+                     WHERE recipient=?1 AND settled_ms IS NULL
+                       AND (?2 IS NULL OR task_id IS NULL OR task_id=?2)
                      ORDER BY created_ms, message_id",
                 )
                 .map_err(|e| cerr("MESSAGE_QUERY", e.to_string()))?;
             let rows = stmt
-                .query_map(params![recipient], message_from_row)
+                .query_map(params![recipient, task_id], message_from_row)
                 .map_err(|e| cerr("MESSAGE_QUERY", e.to_string()))?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| cerr("MESSAGE_QUERY", e.to_string()))
@@ -1545,6 +1634,89 @@ pub mod collaboration {
         match rows.next() {
             Some(r) => r.map(Some).map_err(|e| cerr("TASK_QUERY", e.to_string())),
             None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn store() -> (CollaborationStore, tempfile::TempDir) {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let store =
+                CollaborationStore::open(&dir.path().join("collab.db")).expect("collab store");
+            (store, dir)
+        }
+
+        fn send(store: &CollaborationStore, id: &str, task_id: Option<&str>, to: &str) {
+            store
+                .record_message(
+                    id,
+                    None,
+                    task_id,
+                    None,
+                    "atlas",
+                    to,
+                    MessageKind::Note,
+                    "hello",
+                )
+                .expect("record message");
+        }
+
+        fn ids(messages: &[AgentMessage]) -> Vec<&str> {
+            messages.iter().map(|m| m.message_id.as_str()).collect()
+        }
+
+        #[test]
+        fn inbox_scopes_to_one_task_and_still_carries_untagged_chatter() {
+            let (store, _dir) = store();
+            send(&store, "m1", Some("task-a"), "triage");
+            send(&store, "m2", Some("task-b"), "triage");
+            send(&store, "m3", None, "triage");
+
+            // Scoped: this task's mail plus chatter addressed to everyone.
+            let scoped = store.inbox("triage", Some("task-a")).expect("scoped");
+            assert_eq!(ids(&scoped), vec!["m1", "m3"]);
+            // Unscoped reads the whole mailbox.
+            let all = store.inbox("triage", None).expect("all");
+            assert_eq!(ids(&all), vec!["m1", "m2", "m3"]);
+            // The other task sees its own, never task-a's.
+            let other = store.inbox("triage", Some("task-b")).expect("task-b");
+            assert_eq!(ids(&other), vec!["m2", "m3"]);
+        }
+
+        #[test]
+        fn inbox_is_per_recipient_and_drops_mail_once_settled() {
+            let (store, _dir) = store();
+            send(&store, "m1", None, "triage");
+            send(&store, "m2", None, "docs");
+
+            assert_eq!(ids(&store.inbox("triage", None).expect("triage")), ["m1"]);
+            assert!(store.settle_message("m1").expect("settle"));
+            assert!(store.inbox("triage", None).expect("triage").is_empty());
+            // Settling one profile's mail never touches another's.
+            assert_eq!(ids(&store.inbox("docs", None).expect("docs")), ["m2"]);
+        }
+
+        #[test]
+        fn a_scoped_read_does_not_swallow_other_tasks_mail() {
+            let (store, _dir) = store();
+            send(&store, "m1", Some("task-a"), "triage");
+            send(&store, "m2", Some("task-b"), "triage");
+
+            assert_eq!(
+                ids(&store.inbox("triage", Some("task-a")).expect("scoped")),
+                ["m1"]
+            );
+            // Settling what the scoped read returned must leave task-b's mail
+            // waiting for whoever reads it: a scope narrows the view, it never
+            // settles anything the reader did not see.
+            assert!(store.settle_message("m1").expect("settle"));
+            assert_eq!(
+                ids(&store.inbox("triage", Some("task-b")).expect("task-b")),
+                ["m2"]
+            );
+            assert_eq!(ids(&store.inbox("triage", None).expect("all")), ["m2"]);
         }
     }
 }
@@ -1817,6 +1989,110 @@ pub mod ideas {
             Ok(n == 1)
         }
 
+        /// The nightly daily phase in ONE IMMEDIATE transaction: expire
+        /// pending ideas older than `cutoff_day`, then, when no idea exists for
+        /// `today`, mint up to `max` candidates as `idea_<day_tag>_<i>`
+        /// (skipping topics `skip_topic` rejects and topics that already have
+        /// a pending idea). Returns how many were minted. Holding the write
+        /// transaction across the day check and every mint means two
+        /// concurrent passes cannot both mint the same day's batch.
+        pub fn mint_daily_batch(
+            &self,
+            today: &str,
+            cutoff_day: &str,
+            day_tag: &str,
+            candidates: &[NewIdea],
+            max: usize,
+            skip_topic: impl Fn(&TopicSignals) -> bool,
+        ) -> Result<usize, PantheonError> {
+            let mut guard = self.lock()?;
+            let tx = guard
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| err("IDEA_TX", e.to_string()))?;
+            tx.execute(
+                "DELETE FROM ideas WHERE status = 'pending' AND created_day < ?1",
+                [cutoff_day],
+            )
+            .map_err(|e| err("IDEA_EXPIRE", e.to_string()))?;
+            let has_day: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM ideas WHERE created_day = ?1",
+                    [today],
+                    |r| r.get(0),
+                )
+                .map_err(|e| err("IDEA_QUERY", e.to_string()))?;
+            if has_day > 0 {
+                tx.commit().map_err(|e| err("IDEA_TX", e.to_string()))?;
+                return Ok(0);
+            }
+            let mut minted = 0usize;
+            for (i, idea) in candidates.iter().enumerate() {
+                if minted >= max {
+                    break;
+                }
+                let signals: TopicSignals = tx
+                    .query_row(
+                        "SELECT accepted, dismissed, more, less FROM idea_topic_signals WHERE topic = ?1",
+                        [&idea.topic],
+                        |r| {
+                            Ok(TopicSignals {
+                                accepted: r.get(0)?,
+                                dismissed: r.get(1)?,
+                                more: r.get(2)?,
+                                less: r.get(3)?,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| err("IDEA_TOPIC_SIG", e.to_string()))?
+                    .unwrap_or_default();
+                if skip_topic(&signals) {
+                    continue;
+                }
+                let pending: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM ideas WHERE status = 'pending' AND topic = ?1",
+                        [&idea.topic],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| err("IDEA_QUERY", e.to_string()))?;
+                if pending > 0 {
+                    continue;
+                }
+                let includes = serde_json::to_string(&idea.includes)
+                    .map_err(|e| err("IDEA_JSON", e.to_string()))?;
+                let schedule = idea
+                    .schedule
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| err("IDEA_JSON", e.to_string()))?;
+                let id = format!("idea_{day_tag}_{i}");
+                let n = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO ideas
+                         (id, title, description, includes_json, kind, topic, status, created_day, schedule_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
+                        params![
+                            id,
+                            idea.title,
+                            idea.description,
+                            includes,
+                            idea.kind.as_str(),
+                            idea.topic,
+                            idea.created_day,
+                            schedule,
+                        ],
+                    )
+                    .map_err(|e| err("IDEA_MINT", e.to_string()))?;
+                if n == 1 {
+                    minted += 1;
+                }
+            }
+            tx.commit().map_err(|e| err("IDEA_TX", e.to_string()))?;
+            Ok(minted)
+        }
+
         pub fn get(&self, id: &str) -> Result<Option<Idea>, PantheonError> {
             let conn = self.lock()?;
             conn.query_row(
@@ -1897,8 +2173,11 @@ pub mod ideas {
             status: IdeaStatus,
             decided_ms: Option<i64>,
         ) -> Result<bool, PantheonError> {
-            let conn = self.lock()?;
-            let current: Option<String> = conn
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| err("IDEA_STATUS_SET", e.to_string()))?;
+            let current: Option<String> = tx
                 .query_row("SELECT status FROM ideas WHERE id = ?1", [id], |r| r.get(0))
                 .optional()
                 .map_err(|e| err("IDEA_STATUS_SET", e.to_string()))?;
@@ -1924,11 +2203,13 @@ pub mod ideas {
                     ),
                 ));
             }
-            let n = conn
+            let n = tx
                 .execute(
                     "UPDATE ideas SET status = ?1, decided_ms = ?2 WHERE id = ?3",
                     params![status.as_str(), decided_ms, id],
                 )
+                .map_err(|e| err("IDEA_STATUS_SET", e.to_string()))?;
+            tx.commit()
                 .map_err(|e| err("IDEA_STATUS_SET", e.to_string()))?;
             Ok(n == 1)
         }
@@ -2731,6 +3012,7 @@ pub mod search {
     /// working query is the only way to tell those apart.
     pub fn search_index_health(db: &std::path::Path) -> Result<bool, PantheonError> {
         let conn = rusqlite::Connection::open(db).map_err(|e| err("SEARCH_OPEN", e.to_string()))?;
+        crate::configure_durability(&conn, "SEARCH")?;
         // Match on tokens that appear in ordinary prose, so a populated index
         // actually returns something to prove the query path works.
         let probe: Result<i64, _> = conn.query_row(
@@ -2755,6 +3037,7 @@ pub mod search {
     /// without replaying the ledger. Returns the number of chunks restored.
     pub fn recreate_search_index(db: &std::path::Path) -> Result<usize, PantheonError> {
         let conn = rusqlite::Connection::open(db).map_err(|e| err("SEARCH_OPEN", e.to_string()))?;
+        crate::configure_durability(&conn, "SEARCH")?;
         conn.execute_batch("DROP TABLE IF EXISTS session_fts;")
             .map_err(|e| err("SEARCH_FTS_DROP", e.to_string()))?;
         conn.execute_batch(

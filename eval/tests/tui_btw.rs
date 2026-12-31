@@ -12,13 +12,15 @@ fn running_task(id: u64) -> BgTask {
 
 #[test]
 fn label_redacts_secrets() {
+    let sk = format!("sk-{}", "abcdef1234567890");
+    let sk_or = format!("sk-{}{}", "or-v1-", "zzzz9999");
     for prompt in [
-        "deploy with sk-abcdef1234567890 tonight",
-        "use Bearer hunter2 for the call",
-        "key is sk-or-v1-zzzz9999 ok?",
-        "PANTHEON_SECRET_DB=topsecretpassword here",
+        format!("deploy with {sk} tonight"),
+        "use Bearer hunter2 for the call".to_string(),
+        format!("key is {sk_or} ok?"),
+        "PANTHEON_SECRET_DB=topsecretpassword here".to_string(),
     ] {
-        let label = bg::task_label(prompt);
+        let label = bg::task_label(&prompt);
         assert!(
             !label.contains("abcdef1234567890")
                 && !label.contains("hunter2")

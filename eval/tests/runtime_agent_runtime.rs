@@ -352,7 +352,7 @@ fn an_agent_message_is_data_and_never_instruction() {
     )
     .unwrap();
 
-    let inbox = nyx.inbox().unwrap();
+    let inbox = nyx.inbox(None).unwrap();
     assert_eq!(inbox.len(), 1);
     let m = &inbox[0];
     // The kind is a closed set with no "instruction" variant, so nothing
@@ -452,7 +452,7 @@ fn a_collaboration_survives_a_restart_with_its_state() {
     assert_eq!(t.status, pantheon_storage::TaskStatus::Completed);
     assert_eq!(t.result.as_deref(), Some("result text"));
     assert_eq!(t.origin_agent, "nyx", "provenance survived the restart");
-    assert_eq!(nyx2.collaboration().inbox("nyx").unwrap().len(), 1);
+    assert_eq!(nyx2.collaboration().inbox("nyx", None).unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

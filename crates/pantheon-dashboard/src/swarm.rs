@@ -75,6 +75,29 @@ impl SubprocessWorker {
         Ledger::open(&self.data_dir.join("ledger.db"))
             .map_err(|e| SwarmError::worker(format!("open ledger: {e}")))
     }
+
+    /// Where a spawned child's PID is kept so a restarted dashboard can still
+    /// tell a dead child from a live one.
+    fn pid_file(&self, run_id: &str) -> PathBuf {
+        self.data_dir.join(".swarm-pids").join(run_id)
+    }
+
+    fn record_pid(&self, run_id: &str, pid: u32) {
+        let path = self.pid_file(run_id);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, pid.to_string());
+    }
+
+    fn recorded_pid(&self, run_id: &str) -> Option<u32> {
+        let text = std::fs::read_to_string(self.pid_file(run_id)).ok()?;
+        text.trim().parse::<u32>().ok()
+    }
+
+    fn clear_recorded_pid(&self, run_id: &str) {
+        let _ = std::fs::remove_file(self.pid_file(run_id));
+    }
 }
 
 /// whether a swarm worker child should carry `--agent <profile>`.
@@ -167,6 +190,7 @@ impl SubprocessWorker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(run_id.clone(), pid);
+        self.record_pid(&run_id, pid);
         Ok(run_id)
     }
 }
@@ -201,21 +225,33 @@ impl SwarmWorker for SubprocessWorker {
             .status(run_id)
             .map_err(|e| SwarmError::worker(format!("run status: {e}")))?;
         match status.as_deref() {
-            Some("completed") => Ok(SwarmAgentStatus::Done),
-            Some("failed") | Some("canceled") => Ok(SwarmAgentStatus::Failed),
+            Some("completed") => {
+                self.clear_recorded_pid(run_id);
+                Ok(SwarmAgentStatus::Done)
+            }
+            Some("failed") | Some("canceled") => {
+                self.clear_recorded_pid(run_id);
+                Ok(SwarmAgentStatus::Failed)
+            }
             _ => {
                 // non-terminal (or unknown) status: the child may have died
                 // without settling. a dead recorded PID means the turn is
                 // gone for good - fail it so the swarm can judge on what's
-                // there instead of polling forever.
+                // there instead of polling forever. The PID is also persisted
+                // at spawn so a dashboard restart can still tell a dead child
+                // from a live one.
                 let pid = self
                     .pids
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(run_id)
-                    .copied();
+                    .copied()
+                    .or_else(|| self.recorded_pid(run_id));
                 match pid {
-                    Some(pid) if pid != 0 && !pid_alive(pid) => Ok(SwarmAgentStatus::Failed),
+                    Some(pid) if pid != 0 && !pid_alive(pid) => {
+                        self.clear_recorded_pid(run_id);
+                        Ok(SwarmAgentStatus::Failed)
+                    }
                     _ => Ok(SwarmAgentStatus::Working),
                 }
             }
@@ -781,5 +817,19 @@ mod tests {
                 "session"
             ]
         );
+    }
+
+    #[test]
+    fn recorded_pid_survives_a_new_worker_instance() {
+        let dir = std::env::temp_dir().join(format!("pantheon-swarm-pids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let first = SubprocessWorker::new(dir.clone());
+        first.record_pid("run-1", 4242);
+        let second = SubprocessWorker::new(dir.clone());
+        assert_eq!(second.recorded_pid("run-1"), Some(4242));
+        second.clear_recorded_pid("run-1");
+        assert_eq!(second.recorded_pid("run-1"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -449,10 +449,8 @@ fn staged_review_pass_advances_to_final_stage_and_completes() {
 
     worker.complete("r_2", "data");
     o.status(&created.id).unwrap();
-    worker.complete(
-        "r_3",
-        "```verdict\n{\"pass\": true, \"failed_items\": []}\n```",
-    );
+    worker.tool_call("r_3", "verdict", "{\"pass\": true, \"failed_items\": []}");
+    worker.complete("r_3", "looks good");
     let view = o.status(&created.id).unwrap();
     let staged = view.staged.as_ref().unwrap();
     assert_eq!(staged.stage_index, 2, "passing review advances to publish");
@@ -463,10 +461,10 @@ fn staged_review_pass_advances_to_final_stage_and_completes() {
     assert_eq!(view.status, SwarmStatus::Complete);
 }
 
-/// Keyword-scan fallback: no tool call, no fenced block, but verdict
-/// pass/fail language in the transcript.
+/// Transcript prose is not a verdict source: no tool call means no verdict,
+/// which counts as failed verification and loops back.
 #[test]
-fn staged_review_keyword_scan_last_resort() {
+fn staged_review_without_tool_verdict_loops_back() {
     let worker = Arc::new(ScriptedWorker::new());
     let o = SwarmOrchestrator::new(worker.clone(), None);
     let created = o
@@ -481,7 +479,7 @@ fn staged_review_keyword_scan_last_resort() {
     assert_eq!(
         view.staged.as_ref().unwrap().review_iterations,
         1,
-        "keyword verdict drives the loop-back"
+        "missing structured verdict counts as failed verification"
     );
 }
 

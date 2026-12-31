@@ -192,9 +192,14 @@ export function parseSpec(source: string): View {
   return normalize(value);
 }
 
+/** A CSS escape (`\75`, `\u`, `\ `) is another spelling of the character it names, so decode
+ * them before matching: otherwise `u\72l(…)` reads as `url(…)` to the browser but not here. */
+const unescapeCss = (css: string): string => css.replace(/\\(?:([0-9a-fA-F]{1,6}) ?|(.))/g, (_match, hex?: string, literal?: string) =>
+  hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff)) : (literal ?? ''));
+
 /** CSS for a custom view: nothing that loads a resource (remote or local) or escapes the style element. */
 export function scrubCss(css: string): string {
-  return css.slice(0, LIMITS.css)
+  return unescapeCss(css.slice(0, LIMITS.css))
     .replace(/<\/?style/gi, '')
     .replace(/@import[^;]*;?/gi, '')
     .replace(/@font-face\s*\{[^}]*\}/gi, '')

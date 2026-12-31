@@ -691,9 +691,10 @@ fn content_findings(html: &str) -> Vec<Finding> {
         ));
     }
     let mut at = 0;
-    while let Some(pos) = lower.find('%') {
-        let before = &lower[at..at + pos];
-        at += pos + 1;
+    while let Some(rel) = lower[at..].find('%') {
+        let pos = at + rel;
+        let before = &lower[at..pos];
+        at = pos + 1;
         let digits: String = before
             .chars()
             .rev()
@@ -1341,5 +1342,26 @@ p {{ font-size: 18px; line-height: 1.6; }}
             );
         }
         assert!(RULES.contains(&"contrast-pairs"));
+    }
+
+    #[test]
+    fn percent_signs_in_body_copy_do_not_hang_or_panic() {
+        for body in [
+            "<h1>Save 20% today</h1><p>Book a nurse visit.</p>",
+            "<p>日本語 50% and 60% more</p>",
+        ] {
+            let report = audit_html(&page(body), None);
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "stat-unlabelled"),
+                "{body}: {:?}",
+                report.findings
+            );
+        }
+        let report = audit_html(&page("<p>Trusted by 500 teams. 99% uptime.</p>"), None);
+        assert!(
+            report.findings.iter().any(|f| f.rule == "stat-unlabelled"),
+            "{:?}",
+            report.findings
+        );
     }
 }

@@ -10,7 +10,8 @@ runner itself never decides what is safe.
 ## What it does
 
 - `cf_read`: read-only operations (list, get, describe, search, whoami).
-  Runs without approval under the default coder policy.
+  Runs without approval when the shell tool group is enabled, because it
+  carries the `shell.execute` capability.
 - `cf_write`: create/modify operations. Approval.
 - `cf_destroy`: deletes and production-sensitive operations (DNS on
   proxied zones, nameservers, WAF/firewall, Access policy, tokens,

@@ -959,9 +959,10 @@ fn mobile_backend_failure_is_a_502() {
     assert_eq!(r.status, 502, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(mobile_err_code(&r.body), "voice_transcribe_failed");
     let msg = mobile_err_message(&r.body);
+    assert!(msg.contains("mobile-fake-stt"), "{msg}");
     assert!(
-        msg.contains("mobile-fake-stt") && msg.contains("STT_EXIT"),
-        "{msg}"
+        !msg.contains("STT_EXIT"),
+        "provider error details stay server-side: {msg}"
     );
 }
 

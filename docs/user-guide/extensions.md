@@ -48,9 +48,9 @@ Plugins shipped with Pantheon (under `bundled/`) are first-party and don't need 
 
 Pantheon ships a set of first-party plugins through the embedded registry (cf-ops, noisegate, hookify, doc-pack, and friends - tool and hook kinds). Like bundled MCP servers, they follow one lifecycle: **disabled by default unless the plugin ships on**, toggleable in the config file, the dashboard, and the mobile app, which all share a single enablement state.
 
-Four hook plugins ship on, because each one only helps if it runs before you think about it, and all four are fail-open: `noisegate` (compacts tool output), `hookify` (blocks a dangerous `rm`, warns on a curl-pipe-shell and on writes to sensitive files), `security-guidance` (prepends a short advisory when a tool call carries a known vulnerability pattern) and `self-improving-agent` (injects the logging protocol plus the pending-triage note at session start, and books the session end). Each one is a Python process per fire, so `pantheon plugins disable <name>` is one command if you would rather pay neither.
+Two hook plugins ship on, because each one only helps if it runs before you think about it, and both are fail-open: `noisegate` (compacts tool output) and `security-guidance` (prepends a short advisory when a tool call carries a known vulnerability pattern). Each one is a Python process per fire, so `pantheon plugins disable <name>` is one command if you would rather pay neither. `hookify` (blocks a dangerous `rm`, warns on a curl-pipe-shell and on writes to sensitive files) and `self-improving-agent` (injects the logging protocol plus the pending-triage note at session start, and books the session end) are opt-in: they ship disabled, so enable one with `pantheon plugins enable <name>`.
 
-Two tool plugins ship on for the same reason: `doc-pack` (create and read Word, Excel and PowerPoint files) and `skill-vetter` (static vetting of a community plugin before you install it) are useless unless the model can reach them when the task arrives, so their schemas are always there. A tool whose Python library is missing fails that one call with the pip package named, so a partial install costs nothing. Everything else is opt-in: another tool plugin adds its schemas to every turn and a workflow plugin claims part of the session, so those arrive only when you ask.
+One tool plugin ships on: `harness` (drives outside apps through their own binaries and returns JSON, implemented natively in Pantheon). `doc-pack` (create and read Word, Excel and PowerPoint files) and `skill-vetter` (static vetting of a community plugin before you install it) are opt-in: enable one with `pantheon plugins enable <name>` and its schemas join every turn. When enabled, a tool whose Python library is missing fails that one call with the pip package named, so a partial install costs nothing. Everything else is opt-in: another tool plugin adds its schemas to every turn and a workflow plugin claims part of the session, so those arrive only when you ask.
 
 (The separate vendored-extension catalog that once carried the `time-gap` hook is empty - time-gap went native via `[temporal]`, which is on by default with nothing to enable.)
 
@@ -60,7 +60,7 @@ enabled = true
 ```
 
 - The config file is the source of truth. The dashboard's plugin list and the mobile app read and write the same `[plugins.<name>]` entries, so the three surfaces can never disagree.
-- A catalog plugin's files are materialized automatically: on startup the runtime copies the shipped source into `<data_dir>/extensions/bundled/<name>/` (without touching anything already there). Seeding never enables - files sit inert until you flip the flag.
+- A catalog plugin's files are materialized automatically: on startup the runtime copies the shipped source into `<data_dir>/plugins/bundled/<name>/` for tool plugins and `<data_dir>/extensions/bundled/<name>/` for hook plugins (without touching anything already there). Seeding never enables - files sit inert until you flip the flag.
 - For a bundled plugin, the config entry wins over the plugin manifest's own `enabled` flag. For a third-party plugin, the approval store (above) remains the gate - unapproved third-party code never loads no matter what any flag says.
 - The agent can propose enabling a bundled plugin (embedded registry or vendored catalog), but never silently: the proposal goes through the normal approval flow (the run parks, the request is audit-logged, and the plugin switches on only if you grant). Only bundled names can be proposed - there is no agent path to install arbitrary plugins.
 
@@ -71,7 +71,7 @@ Four bundled skills are worth knowing by name:
 - `harness-setup` - a read-only pass over a repository that recommends at most a couple of automations per category, each naming the Pantheon verb that installs it.
 - `laziest-senior-dev` - the ladder (does this need to exist, is it already here, standard library, platform, an installed dependency, one line, the minimum), applied after reading the code the change touches, and never at the cost of validation, error handling, secrets, the capability gate or `--json`.
 
-The first two adapt Google's Elephant-Goldfish Model, the last adapts Ponytail; the text here is Pantheon's own.
+`spec-draft` and `spec-review` adapt Google's Elephant-Goldfish Model (Apache-2.0); `harness-setup` adapts Anthropic's `claude-code-setup` plugin (Apache-2.0); `laziest-senior-dev` adapts Ponytail (MIT). The text here is Pantheon's own.
 
 ## Plugins vs MCPs: the trust distinction
 

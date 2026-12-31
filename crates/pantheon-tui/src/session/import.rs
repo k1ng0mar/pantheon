@@ -413,9 +413,11 @@ fn redact_private_keys(text: &str) -> String {
         match rest[start..].find("-----END ") {
             Some(end) => {
                 let after = &rest[start + end..];
-                match after.find("-----") {
-                    Some(_) => {
-                        let stop = start + end + after.find("-----").unwrap_or(0) + 5;
+                // `after` starts with "-----END "; find the closing dashes
+                // after the opening five, so the whole END marker is consumed.
+                match after[5..].find("-----") {
+                    Some(close) => {
+                        let stop = start + end + 5 + close + 5;
                         out.push_str("[REDACTED:private_key]");
                         rest = &rest[stop..];
                     }
@@ -588,7 +590,7 @@ pub fn build_extract(p: &Parsed) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     if header.chars().count() + body.chars().count() <= INPUT_CAP_CHARS {
-        return header + &body;
+        return fence_safe(header + &body);
     }
     let marker = "[earlier part of the session omitted]\n";
     let room = INPUT_CAP_CHARS.saturating_sub(header.chars().count() + marker.chars().count());
@@ -602,7 +604,15 @@ pub fn build_extract(p: &Parsed) -> String {
         .collect();
     // Start the tail on a whole line so no event is half-quoted.
     let tail = tail.split_once('\n').map(|(_, b)| b).unwrap_or(&tail);
-    format!("{header}{marker}{tail}")
+    fence_safe(format!("{header}{marker}{tail}"))
+}
+
+/// Keep imported transcript text from closing the `<transcript>` data fence
+/// early: a literal closing tag in the session becomes an escaped one.
+fn fence_safe(extract: String) -> String {
+    extract
+        .replace("</transcript>", "<\\/transcript>")
+        .replace("</TRANSCRIPT>", "<\\/TRANSCRIPT>")
 }
 
 /// what the model receives. The extract is explicitly data, and the reply

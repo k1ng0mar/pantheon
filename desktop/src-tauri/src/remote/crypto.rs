@@ -1,7 +1,7 @@
 //! End-to-end encryption between two devices of one account (docs/remote-access.md).
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    aead::{Aead, Generate, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
 use sha2::{Digest, Sha256};
@@ -72,7 +72,7 @@ fn aad(from: &str, to: &str) -> Vec<u8> {
 
 /// `base64(nonce24 || ciphertext)` with `from|to` as associated data.
 pub(crate) fn seal(key: &Key, from: &str, to: &str, plaintext: &[u8]) -> crate::Result<String> {
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let nonce = XNonce::generate();
     let sealed = XChaCha20Poly1305::new(key.into())
         .encrypt(
             &nonce,
@@ -93,9 +93,10 @@ pub(crate) fn open(key: &Key, from: &str, to: &str, body: &str) -> crate::Result
         return Err("Unreadable frame.".into());
     }
     let (nonce, sealed) = bytes.split_at(NONCE);
+    let nonce = XNonce::try_from(nonce).map_err(|_| "Unreadable frame.")?;
     XChaCha20Poly1305::new(key.into())
         .decrypt(
-            XNonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: sealed,
                 aad: &aad(from, to),

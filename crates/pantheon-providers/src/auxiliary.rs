@@ -205,19 +205,51 @@ pub mod judge {
                 return Some(c.clone());
             }
         }
+        // Whole-word match on the answer line only: a substring match let
+        // prose like "not done yet, continue" answer "done" for a goal judge.
+        let first_word = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '=' && c != '_' && c != '-')
+            .find(|t| !t.is_empty())
+            .unwrap_or("");
         for c in choices {
-            if lower.contains(&c.to_ascii_lowercase()) {
+            if first_word == c.to_ascii_lowercase() {
+                return Some(c.clone());
+            }
+        }
+        let mut sorted: Vec<&String> = choices.iter().collect();
+        sorted.sort_by_key(|c| std::cmp::Reverse(c.len()));
+        for c in sorted {
+            let cl = c.to_ascii_lowercase();
+            if !cl.contains('=') && has_choice_word(&line, &cl) {
                 return Some(c.clone());
             }
         }
         for c in choices {
             if let Some((_, value)) = c.split_once('=') {
-                if has_word(&lower, value) {
+                if has_choice_word(&lower, value) {
                     return Some(c.clone());
                 }
             }
         }
         None
+    }
+
+    /// Whole-token match where `_`/`-` stay inside tokens (choice names).
+    /// A token immediately preceded by a negation word (`not done`) does not
+    /// select that choice.
+    fn has_choice_word(text: &str, word: &str) -> bool {
+        let tokens: Vec<&str> = text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| !t.is_empty())
+            .collect();
+        tokens.iter().enumerate().any(|(i, t)| {
+            t.eq_ignore_ascii_case(word)
+                && !(i > 0
+                    && matches!(
+                        tokens[i - 1].to_ascii_lowercase().as_str(),
+                        "not" | "no" | "never" | "don" | "cannot"
+                    ))
+        })
     }
 
     /// Gate verdict from the answer line. Fail closed: anything unrecognized
@@ -457,6 +489,17 @@ pub mod judge {
                 DecisionAnswer::Gate { verdict, .. } => verdict,
                 other => panic!("expected gate answer, got {other:?}"),
             }
+        }
+
+        #[test]
+        fn match_choice_uses_whole_tokens_not_substrings() {
+            let choices = vec!["done".to_string(), "continue".to_string()];
+            assert_eq!(match_choice("done", &choices).as_deref(), Some("done"));
+            assert_eq!(
+                match_choice("not done yet, continue", &choices).as_deref(),
+                Some("continue")
+            );
+            assert_eq!(match_choice("not done yet", &choices), None);
         }
 
         #[test]

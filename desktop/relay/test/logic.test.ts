@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readJsonBounded } from "../src/body.ts";
 import { fullBucket, take } from "../src/bucket.ts";
 import { byteLength, parseClientFrame, undeliverableFrame } from "../src/frames.ts";
 import { githubUser } from "../src/github.ts";
@@ -61,6 +62,35 @@ test("device validation", () => {
   bad({ publicKey: 5 });
   assert.equal(typeof parseDevice(null), "string");
   assert.equal(typeof parseDevice({ ...device, name: "x".repeat(64) }), "object");
+  // Bidi overrides and zero-width characters would let a device spoof its display name.
+  bad({ name: "Mac\u202Eevil" });
+  bad({ name: "Mac\u200B" });
+  bad({ platform: "macos\u2066" });
+  bad({ platform: "macos\u0007" });
+});
+
+test("bounded JSON body ignores a missing Content-Length", async () => {
+  const ok = await readJsonBounded(
+    new Request("https://relay.test/", { method: "POST", body: JSON.stringify({ a: 1 }) }),
+    64,
+  );
+  assert.deepEqual(ok, { ok: true, value: { a: 1 } });
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"a":"'));
+      controller.enqueue(new TextEncoder().encode("x".repeat(80)));
+      controller.enqueue(new TextEncoder().encode('"}'));
+      controller.close();
+    },
+  });
+  const init = { method: "POST", body: stream, duplex: "half" } as unknown as RequestInit;
+  const tooLarge = await readJsonBounded(new Request("https://relay.test/", init), 64);
+  assert.deepEqual(tooLarge, { ok: false, tooLarge: true });
+  const invalid = await readJsonBounded(
+    new Request("https://relay.test/", { method: "POST", body: "not json" }),
+    64,
+  );
+  assert.deepEqual(invalid, { ok: false, tooLarge: false });
 });
 
 test("frame parsing and limits", () => {

@@ -6,6 +6,10 @@ use pantheon_extensions::manager::{ExtensionManager, GateDecision};
 use pantheon_extensions::python_runner::RunnerConfig;
 use std::io::Write;
 
+fn scratch(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("pantheon-eval-{name}-{}", std::process::id()))
+}
+
 fn plug(dir: &std::path::Path, name: &str, once: bool, ctx_text: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let man = format!(
@@ -127,7 +131,7 @@ fn mgr_with(base: &std::path::Path) -> ExtensionManager {
 fn unapproved_plugin_stays_pending_and_never_fires() {
     // The privilege gate itself: a third-party plugin with no recorded
     // approval is never loaded and never fires.
-    let base = std::env::temp_dir().join("pantheon-gate-pending");
+    let base = scratch("pantheon-gate-pending");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(
         &base.join("shady"),
@@ -146,13 +150,14 @@ fn unapproved_plugin_stays_pending_and_never_fires() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn per_plugin_gate_failure_quarantines_only_that_plugin() {
     // A plugin whose content hash cannot be computed (here: a dangling
     // symlink inside its dir, which the hash walk cannot open) is
     // quarantined alone - not loaded, not pending - while an approved
     // sibling keeps loading. Never fail-open.
-    let base = std::env::temp_dir().join("pantheon-gate-quarantine-one");
+    let base = scratch("pantheon-gate-quarantine-one");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(
         &base.join("good"),
@@ -179,7 +184,7 @@ fn systemic_gate_failure_quarantines_everything_fail_closed() {
     // A corrupt approval store is a systemic gate failure: every plugin
     // it gates is quarantined (fail-closed in effect), none loads, and
     // none is left pending as if an approval could fix it.
-    let base = std::env::temp_dir().join("pantheon-gate-quarantine-all");
+    let base = scratch("pantheon-gate-quarantine-all");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(&base.join("one"), "one", "pre_llm_call", "{'context': '1'}");
     plug_hook(&base.join("two"), "two", "pre_llm_call", "{'context': '2'}");
@@ -199,7 +204,7 @@ fn hook_manifest_with_key_is_rejected_fail_closed() {
     // Same rule on the hook side: a `key` in plugin.yaml is rejected
     // at load, so the plugin never loads (it lands in load_errors,
     // not pending, not loaded).
-    let base = std::env::temp_dir().join("pantheon-manifest-key");
+    let base = scratch("pantheon-manifest-key");
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("keyed");
     std::fs::create_dir_all(&dir).unwrap();
@@ -223,7 +228,7 @@ fn hook_manifest_with_key_is_rejected_fail_closed() {
 
 #[test]
 fn gate_allows_when_no_plugin_binds_it() {
-    let base = std::env::temp_dir().join("pantheon-gate-empty");
+    let base = scratch("pantheon-gate-empty");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let m = mgr_with(&base);
@@ -235,7 +240,7 @@ fn gate_allows_when_no_plugin_binds_it() {
 
 #[test]
 fn gate_allows_when_plugin_says_nothing() {
-    let base = std::env::temp_dir().join("pantheon-gate-allow");
+    let base = scratch("pantheon-gate-allow");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(&base.join("g"), "g", "pre_tool_call", "{}");
     let m = mgr_with(&base);
@@ -247,7 +252,7 @@ fn gate_allows_when_plugin_says_nothing() {
 
 #[test]
 fn gate_denies_with_the_plugins_reason() {
-    let base = std::env::temp_dir().join("pantheon-gate-deny");
+    let base = scratch("pantheon-gate-deny");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(
         &base.join("sec"),
@@ -267,7 +272,7 @@ fn gate_denies_with_the_plugins_reason() {
 
 #[test]
 fn gate_fails_closed_when_the_plugin_raises() {
-    let base = std::env::temp_dir().join("pantheon-gate-crash");
+    let base = scratch("pantheon-gate-crash");
     let _ = std::fs::remove_dir_all(&base);
     // A plugin that raises on import never answers; a security gate must not
     // read that as consent.
@@ -286,7 +291,7 @@ fn gate_fails_closed_when_the_plugin_raises() {
 
 #[test]
 fn transform_replaces_output() {
-    let base = std::env::temp_dir().join("pantheon-xform");
+    let base = scratch("pantheon-xform");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(
         &base.join("redact"),
@@ -309,7 +314,7 @@ fn transform_replaces_output() {
 
 #[test]
 fn transform_fails_open_and_passes_the_payload() {
-    let base = std::env::temp_dir().join("pantheon-xform-open");
+    let base = scratch("pantheon-xform-open");
     let _ = std::fs::remove_dir_all(&base);
     plug_hook(
         &base.join("noop"),
@@ -331,7 +336,7 @@ fn transform_fails_open_and_passes_the_payload() {
 
 #[test]
 fn transform_sees_the_original_result() {
-    let base = std::env::temp_dir().join("pantheon-xform-sees");
+    let base = scratch("pantheon-xform-sees");
     let _ = std::fs::remove_dir_all(&base);
     // Echo back what the plugin received, proving `result` arrives as a flat
     // kwarg (Hermes plugins read flat kwargs, not a nested `extra`).
@@ -354,7 +359,7 @@ fn transform_sees_the_original_result() {
 
 #[test]
 fn notify_refuses_a_gate_hook() {
-    let base = std::env::temp_dir().join("pantheon-notify-gate");
+    let base = scratch("pantheon-notify-gate");
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let m = mgr_with(&base);

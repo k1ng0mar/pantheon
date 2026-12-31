@@ -10,7 +10,6 @@ use api::{Evaluation, Question, QuestionKind};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -650,7 +649,7 @@ fn preparation(
         questions.len()
     };
     preview.input_bytes = state.len();
-    preview.fingerprint = format!("{:x}", Sha256::digest(state.as_bytes()));
+    preview.fingerprint = crate::skills::sha256_hex(state.as_bytes());
     Ok(Prepared {
         preview,
         state,

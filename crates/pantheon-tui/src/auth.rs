@@ -11,7 +11,10 @@ pub fn data_dir() -> std::path::PathBuf {
 }
 
 fn env_key_name(provider: &str) -> String {
-    format!("PANTHEON_KEY_{}", provider.to_ascii_uppercase())
+    format!(
+        "PANTHEON_KEY_{}",
+        provider.to_ascii_uppercase().replace('-', "_")
+    )
 }
 
 fn mask(key: &str) -> String {
@@ -53,7 +56,6 @@ pub fn cmd_auth(args: &[String]) {
         "list" => cmd_list(args),
         "remove" | "rm" => cmd_remove(args),
         "priority" => cmd_priority(args),
-        "reset" => cmd_reset(args),
         "status" => cmd_status(args),
         "policy" => cmd_policy(args),
         "help" | "--help" | "-h" => print_help(),
@@ -71,12 +73,27 @@ fn print_help() {
     println!("  list [provider]             show pools with masked previews");
     println!("  remove <provider> [index]   remove one stacked key (default last)");
     println!("  priority <provider> <i> <j> move key at index i to index j");
-    println!("  reset <provider>            clear exhaustion markers");
     println!("  status [provider]           presence, count, env name per provider");
     println!("  policy [fill_first|round_robin|random]  get or set rotation");
     println!();
     println!("Keys live once per provider as PANTHEON_KEY_<PROVIDER>.");
     println!("Aux slots and fallbacks just pick providers/models; they share these keys.");
+}
+
+/// Provider ids become the env key suffix `PANTHEON_KEY_<PROVIDER>`, so
+/// they must be a plain token.
+fn valid_provider(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn require_provider(provider: &str) {
+    if !valid_provider(provider) {
+        eprintln!("auth: provider must be letters, digits, '_' or '-'");
+        std::process::exit(2);
+    }
 }
 
 fn cmd_add(args: &[String]) {
@@ -87,6 +104,7 @@ fn cmd_add(args: &[String]) {
             std::process::exit(2);
         }
     };
+    require_provider(&provider);
     let key = match args.get(4) {
         Some(k) => k.trim().to_string(),
         None => {
@@ -143,6 +161,7 @@ fn cmd_remove(args: &[String]) {
             std::process::exit(2);
         }
     };
+    require_provider(&provider);
     let dir = data_dir();
     let mut keys = read_keys(&dir, &provider);
     if keys.is_empty() {
@@ -175,6 +194,7 @@ fn cmd_priority(args: &[String]) {
             std::process::exit(2);
         }
     };
+    require_provider(&provider);
     let from: usize = args
         .get(4)
         .and_then(|s| s.parse().ok())
@@ -196,26 +216,6 @@ fn cmd_priority(args: &[String]) {
     for (i, k) in keys.iter().enumerate() {
         println!("  [{i}] {}", mask(k));
     }
-}
-
-fn cmd_reset(args: &[String]) {
-    let provider = match args.get(3) {
-        Some(p) => p.clone(),
-        None => {
-            eprintln!("usage: pantheon auth reset <provider>");
-            std::process::exit(2);
-        }
-    };
-    let dir = data_dir();
-    let keys = read_keys(&dir, &provider);
-    if keys.is_empty() {
-        println!("auth: {provider} has no keys to reset");
-        return;
-    }
-    println!(
-        "auth: {provider} has no exhaustion markers to clear ({} keys)",
-        keys.len()
-    );
 }
 
 fn cmd_status(args: &[String]) {
@@ -280,7 +280,35 @@ fn list_providers(dir: &Path, filter: Option<&str>) -> Vec<String> {
     out.sort();
     out.dedup();
     if let Some(f) = filter {
-        out.retain(|p| p == f);
+        let wanted = env_key_name(f);
+        out.retain(|p| p == f || env_key_name(p) == wanted);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenated_provider_maps_to_a_valid_env_key() {
+        assert!(valid_provider("nvidia-nim"));
+        assert_eq!(env_key_name("nvidia-nim"), "PANTHEON_KEY_NVIDIA_NIM");
+        assert_eq!(env_key_name("nvidia_nim"), "PANTHEON_KEY_NVIDIA_NIM");
+        assert!(pantheon_api::dotenv::valid_key(&env_key_name("nvidia-nim")));
+    }
+
+    #[test]
+    fn list_filter_matches_hyphenated_provider_ids() {
+        let dir = std::env::temp_dir().join(format!("pantheon-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        pantheon_api::dotenv::upsert_dotenv(&dir, "PANTHEON_KEY_NVIDIA_NIM", "secret")
+            .expect("seed dotenv");
+        assert_eq!(
+            list_providers(&dir, Some("nvidia-nim")),
+            vec!["nvidia_nim".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

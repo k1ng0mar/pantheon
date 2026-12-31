@@ -64,6 +64,36 @@ pub fn ensure_private_at(dir: &Path) {
     }
 }
 
+/// Atomic text write: a unique sibling temp file (pid + process-wide
+/// sequence) created with create-new, fsynced, then renamed over `path`.
+/// Concurrent writers never share one fixed `*.tmp` name, and a crash
+/// leaves the previous file intact.
+pub fn atomic_write_text(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{}.{}.tmp", std::process::id(), n));
+    let tmp = path.with_file_name(name);
+    let result = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

@@ -271,7 +271,7 @@ pub mod broker {
         /// Redacted one-line description for logs/events: presence, never value.
         pub fn describe(&self, name: &str) -> String {
             match self.resolve(name) {
-                Ok(Some(v)) => format!("secret:{name} present ({} bytes)", v.len()),
+                Ok(Some(_)) => format!("secret:{name} present"),
                 Ok(None) => format!("secret:{name} absent"),
                 Err(e) => format!("secret:{name} error={e}"),
             }
@@ -567,7 +567,7 @@ pub mod vault {
         }
 
         fn state(&self) -> MutexGuard<'_, HashMap<String, SecretValue>> {
-            self.secrets.lock().expect("MemoryVault mutex poisoned")
+            self.secrets.lock().unwrap_or_else(|e| e.into_inner())
         }
     }
 
@@ -829,6 +829,9 @@ pub mod filevault {
         key: Zeroizing<[u8; 32]>,
         /// In-memory cache mirroring the decrypted file; persisted on mutation.
         cache: Mutex<HashMap<String, SecretValue>>,
+        /// Serializes read-modify-persist-swap within the process; a sidecar
+        /// `<data>.lock` file extends the exclusion across processes.
+        write_lock: Mutex<()>,
     }
 
     const ENVELOPE_VERSION: u32 = 1;
@@ -847,13 +850,12 @@ pub mod filevault {
                 data_path,
                 key,
                 cache,
+                write_lock: Mutex::new(()),
             })
         }
 
         fn state(&self) -> MutexGuard<'_, HashMap<String, SecretValue>> {
-            self.cache
-                .lock()
-                .expect("EncryptedFileVault mutex poisoned")
+            self.cache.lock().unwrap_or_else(|e| e.into_inner())
         }
 
         fn persist(&self, map: &HashMap<String, SecretValue>) -> Result<(), SecretsError> {
@@ -867,6 +869,44 @@ pub mod filevault {
                 .map_err(|e| SecretsError::Crypto(format!("serialize: {e}")))?;
             encrypt_and_write(&self.data_path, &self.key, &plaintext)
         }
+
+        /// Apply one mutation under the process write mutex and a cross-process
+        /// sidecar lock. The vault file is re-read while the locks are held, so
+        /// a concurrent writer's change (in this process or another) is merged
+        /// instead of overwritten from a stale cache. Persist happens before
+        /// the cache swap: a persist failure leaves `get` serving the previous
+        /// value.
+        fn mutate(
+            &self,
+            apply: impl FnOnce(&mut HashMap<String, SecretValue>),
+        ) -> Result<(), SecretsError> {
+            let _proc = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let lock_path = {
+                let mut p = self.data_path.as_os_str().to_owned();
+                p.push(".lock");
+                PathBuf::from(p)
+            };
+            if let Some(parent) = lock_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let lock_file = opts.open(&lock_path)?;
+            fs2::FileExt::lock_exclusive(&lock_file)?;
+            let mut new_map = decrypt_file(&self.data_path, &self.key)?;
+            apply(&mut new_map);
+            self.persist(&new_map)?;
+            let mut map = self.state();
+            *map = new_map;
+            Ok(())
+        }
     }
 
     impl SecretVault for EncryptedFileVault {
@@ -877,34 +917,16 @@ pub mod filevault {
 
         fn set(&self, name: &str, value: SecretValue) -> Result<(), SecretsError> {
             crate::error::validate_name(name)?;
-            // Persist, then swap the cache, so a persist failure leaves `get`
-            // serving the previous value. The mutex isn't held across the write.
-            let new_map = {
-                let map = self.state();
-                let mut new_map = map.clone();
-                new_map.insert(name.to_string(), value);
-                new_map
-            };
-            self.persist(&new_map)?;
-            let mut map = self.state();
-            *map = new_map;
-            Ok(())
+            self.mutate(|map| {
+                map.insert(name.to_string(), value);
+            })
         }
 
         fn delete(&self, name: &str) -> Result<(), SecretsError> {
             crate::error::validate_name(name)?;
-            // Same persist-first rule as `set`: a failed delete must leave
-            // the cached secret readable, not silently gone.
-            let new_map = {
-                let map = self.state();
-                let mut new_map = map.clone();
-                new_map.remove(name);
-                new_map
-            };
-            self.persist(&new_map)?;
-            let mut map = self.state();
-            *map = new_map;
-            Ok(())
+            self.mutate(|map| {
+                map.remove(name);
+            })
         }
 
         fn names(&self) -> Result<Vec<String>, SecretsError> {
@@ -1047,15 +1069,26 @@ pub mod filevault {
     }
 
     fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SecretsError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let tmp = path.with_extension("tmp");
-        {
+        let mut name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = path.with_file_name(name);
+        let result: Result<(), SecretsError> = (|| {
             let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -1065,9 +1098,14 @@ pub mod filevault {
             set_private_perms(&file)?;
             file.write_all(bytes)?;
             file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, path)?;
-        Ok(())
+        result
     }
 
     fn hex_encode(bytes: &[u8]) -> String {
@@ -1075,6 +1113,9 @@ pub mod filevault {
     }
 
     fn hex_decode(s: &str) -> Result<Vec<u8>, SecretsError> {
+        if !s.is_ascii() {
+            return Err(SecretsError::Crypto("non-ASCII hex".into()));
+        }
         if !s.len().is_multiple_of(2) {
             return Err(SecretsError::Crypto("odd-length hex".into()));
         }
@@ -1113,9 +1154,13 @@ pub mod filevault {
             let dir = scratch("atomic");
             let vault = open_vault(&dir);
             vault.set("KEEP", SecretValue::new("keep-value")).unwrap();
-            // Block the atomic write: the tmp file path is a directory, so
-            // the persist fails while the cache must stay untouched.
-            std::fs::create_dir_all(dir.join("secrets.tmp")).unwrap();
+            // Block the vault read/write: move the vault file aside and put a
+            // directory at its path, so the locked re-read fails before any
+            // persist and the cache must stay untouched.
+            let data = dir.join("secrets.json");
+            let aside = dir.join("secrets.json.aside");
+            std::fs::rename(&data, &aside).unwrap();
+            std::fs::create_dir(&data).unwrap();
             assert!(vault.set("NEW", SecretValue::new("new-value")).is_err());
             assert!(
                 vault.get("NEW").unwrap().is_none(),
@@ -1131,10 +1176,22 @@ pub mod filevault {
                 "failed delete must not drop the cached secret"
             );
             // Unblock: the vault is usable again, nothing stuck half-applied.
-            std::fs::remove_dir_all(dir.join("secrets.tmp")).unwrap();
+            std::fs::remove_dir(&data).unwrap();
+            std::fs::rename(&aside, &data).unwrap();
             vault.set("NEW", SecretValue::new("new-value")).unwrap();
             assert!(vault.get("NEW").unwrap().is_some());
+            assert!(
+                vault.get("KEEP").unwrap().is_some(),
+                "the existing secret survives the retry"
+            );
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn hex_decode_rejects_non_ascii_without_panicking() {
+            assert!(hex_decode("aéa").is_err());
+            assert!(hex_decode("zz").is_err());
+            assert_eq!(hex_decode("0a0b").unwrap(), vec![0x0a, 0x0b]);
         }
 
         /// An existing key file left group/world-readable is tightened to

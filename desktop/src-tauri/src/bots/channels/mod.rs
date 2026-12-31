@@ -720,6 +720,7 @@ pub(crate) fn configure(store: &Store, channel_id: &str, patch: &Value) -> Resul
                         || !parsed.username().is_empty()
                         || parsed.password().is_some()
                         || parsed.query().is_some()
+                        || parsed.path() != "/"
                     {
                         return Err("Use the https:// address your tunnel or Tailscale shows, without a path or query.".into());
                     }

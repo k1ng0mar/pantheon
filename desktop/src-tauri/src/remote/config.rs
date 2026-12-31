@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// Refresh once fewer than 7 days are left of the token's 30.
 pub(crate) fn needs_refresh(token: &str, now: i64) -> bool {
-    parse_token(token).is_some_and(|claims| claims.exp - now < 7 * 24 * 3600)
+    parse_token(token).is_some_and(|claims| claims.exp.saturating_sub(now) < 7 * 24 * 3600)
 }
 const FILE: &str = "remote.json";
 
@@ -246,6 +246,12 @@ mod tests {
         assert!(!needs_refresh(&t, 23 * day));
         assert!(needs_refresh(&t, 23 * day + 1));
         assert!(!needs_refresh("garbage", 0));
+        // A malformed token whose exp is far in the past must not overflow the check.
+        let tiny = token(
+            r#"{"acct":"gh:1","dev":"d1","iat":-9223372036854775808,"exp":-9223372036854775807}"#,
+        );
+        assert!(needs_refresh(&tiny, day));
+        assert!(!token_valid(&tiny, day));
     }
 
     #[test]

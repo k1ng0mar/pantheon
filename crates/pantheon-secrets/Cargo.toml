@@ -7,6 +7,7 @@ authors.workspace = true
 
 [dependencies]
 pantheon-api = { path = "../pantheon-api" }
+fs2.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml = { workspace = true }

@@ -18,6 +18,7 @@ LOCKFILE_DIRS = [
     "desktop/mobile",
     "desktop/relay",
     "desktop/website",
+    "crates/pantheon-exec/bundled-skills/app-designer",
     "crates/pantheon-exec/bundled-skills/web-designer",
 ]
 
@@ -65,6 +66,20 @@ EXCEPTIONS = {
         "2027-02-28",
         "css-what 7.0.0; fix is 8.1.0, svgo/css-select pin ^7",
     ),
+    ("desktop/website", "GHSA-42h4-gpjh-8xhf"): (
+        "2027-02-28",
+        "domutils 3.2.2 via astro 7.5.0 -> svgo 4.1.0 -> css-select 6.0.0 "
+        "(pins ^3.2.2); no fix for domutils 3.x; fix is css-select 7 "
+        "(domutils ^4.0.2 -> 4.1.0), svgo pins ^6; website build-time SVG "
+        "optimization only, not runtime untrusted input",
+    ),
+    ("desktop/website", "GHSA-67qx-9g9r-35qr"): (
+        "2027-02-28",
+        "domutils 3.2.2 via astro 7.5.0 -> svgo 4.1.0 -> css-select 6.0.0 "
+        "(pins ^3.2.2); no fix for domutils 3.x; fix is css-select 7 "
+        "(domutils ^4.0.2 -> 4.1.0), svgo pins ^6; website build-time SVG "
+        "optimization only, no feed parsing",
+    ),
 }
 
 
@@ -79,6 +94,11 @@ def advisories(directory):
     except json.JSONDecodeError:
         print(f"::error::npm audit produced no JSON for {directory}")
         print(proc.stdout[-2000:])
+        print(proc.stderr[-2000:], file=sys.stderr)
+        return None
+    if not isinstance(report, dict) or report.get("error") or proc.returncode not in (0, 1):
+        print(f"::error::npm audit failed for {directory} (exit {proc.returncode})")
+        print(json.dumps(report.get("error", report) if isinstance(report, dict) else report)[:2000])
         print(proc.stderr[-2000:], file=sys.stderr)
         return None
     found = []

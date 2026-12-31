@@ -287,9 +287,14 @@ pub mod agent_runtime {
             Ok(settled)
         }
 
-        /// This agent's unread mail, oldest first.
-        pub fn inbox(&self) -> Result<Vec<AgentMessage>, PantheonError> {
-            self.inner.collaboration.inbox(&self.inner.effective.name)
+        /// This agent's unread mail, oldest first. `task_id` scopes the drain
+        /// to mail tagged for one task plus untagged chatter; `None` reads
+        /// everything. See [`CollaborationStore::inbox`]: this is task scoping,
+        /// not run scoping, so every run of this profile shares the mailbox.
+        pub fn inbox(&self, task_id: Option<&str>) -> Result<Vec<AgentMessage>, PantheonError> {
+            self.inner
+                .collaboration
+                .inbox(&self.inner.effective.name, task_id)
         }
 
         /// Send a message to another agent profile. The message is data, never
@@ -808,7 +813,7 @@ pub mod rpc {
         pub fn register<H: MethodHandler + 'static>(&self, name: impl Into<String>, handler: H) {
             self.methods
                 .write()
-                .expect("dispatcher lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(name.into(), Arc::new(handler));
         }
 
@@ -817,7 +822,7 @@ pub mod rpc {
             let mut names: Vec<String> = self
                 .methods
                 .read()
-                .expect("dispatcher lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .keys()
                 .cloned()
                 .collect();
@@ -839,7 +844,7 @@ pub mod rpc {
             let Some(handler) = self
                 .methods
                 .read()
-                .expect("dispatcher lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&req.method)
                 .cloned()
             else {
@@ -914,7 +919,7 @@ pub mod rpc {
             let mut names: Vec<String> = self
                 .methods
                 .read()
-                .expect("dispatcher lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .keys()
                 .cloned()
                 .collect();
@@ -2081,6 +2086,23 @@ pub mod project_instructions {
         text
     }
 
+    /// Escape any closing `</project_instructions>` tag in instruction
+    /// content so a workspace file cannot break out of the untrusted
+    /// envelope. Case-insensitive; ASCII lowercasing preserves offsets.
+    fn neutralize_project_instructions_close(content: &str) -> String {
+        const NEEDLE: &str = "</project_instructions>";
+        let lower = content.to_ascii_lowercase();
+        let mut out = String::with_capacity(content.len());
+        let mut i = 0;
+        while let Some(pos) = lower[i..].find(NEEDLE) {
+            out.push_str(&content[i..i + pos]);
+            out.push_str("&lt;/project_instructions&gt;");
+            i += pos + NEEDLE.len();
+        }
+        out.push_str(&content[i..]);
+        out
+    }
+
     /// The system-prompt block for `workspace`. Empty when nothing is found.
     pub fn block(workspace: &Path) -> String {
         let files = discover(workspace);
@@ -2100,11 +2122,20 @@ pub mod project_instructions {
                 out.push_str("\n[... further project instruction files omitted: 32 KiB cap ...]\n");
                 break;
             }
+            let path_attr = file
+                .path
+                .display()
+                .to_string()
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let content = neutralize_project_instructions_close(file.content.trim_end());
             out.push_str(&format!(
                 "\n### {}\n\n<project_instructions path=\"{}\" trust=untrusted>\n{}\n</project_instructions>\n",
                 file.path.display(),
-                file.path.display(),
-                file.content.trim_end()
+                path_attr,
+                content
             ));
         }
         out

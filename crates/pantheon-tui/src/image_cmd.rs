@@ -264,7 +264,11 @@ fn test(args: &[String]) {
             }
         }
         Err(e) => {
-            println!("failed [{}] {}", e.code, e.cause);
+            println!(
+                "failed [{}] {}",
+                crate::sanitize::strip_control(&e.code),
+                crate::sanitize::strip_control(&e.cause)
+            );
             if !e.remediation.is_empty() {
                 println!("fix: {}", e.remediation);
             }
@@ -461,7 +465,11 @@ fn upscale(args: &[String]) {
             }
         }
         Err(e) => {
-            println!("failed [{}] {}", e.code, e.cause);
+            println!(
+                "failed [{}] {}",
+                crate::sanitize::strip_control(&e.code),
+                crate::sanitize::strip_control(&e.cause)
+            );
             if !e.remediation.is_empty() {
                 println!("fix: {}", e.remediation);
             }

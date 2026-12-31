@@ -61,8 +61,12 @@ function classify(args) {
   }
   if (path.length === 0) return 0;
   const lower = path.map((w) => w.toLowerCase());
-  if (lower[0] === "help" || lower[0] === "complete" ||
-      (lower[0] === "cli" && lower[1] === "search")) return 0;
+  // Meta commands are checked on the RAW tokens directly after `cf`: an
+  // unknown value-taking global flag (e.g. `--config help`) consumes the meta
+  // word, so `cf --config help dns records delete` must not read as Read.
+  const raw = args.map((w) => w.toLowerCase());
+  if (raw[0] === "help" || raw[0] === "complete" ||
+      (raw[0] === "cli" && raw[1] === "search")) return 0;
   let op = null;
   for (const w of lower) {
     if (/[/.=:]/ .test(w)) continue;

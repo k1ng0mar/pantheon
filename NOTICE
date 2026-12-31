@@ -33,14 +33,18 @@ Fonts
   bundled as self-hosted woff2 subsets, both SIL Open Font License 1.1.
   Cascadia Code is vendored as a variable font covering weights 200 to 700.
   The license text ships beside each copy as fonts/OFL.txt under
-  crates/pantheon-dashboard/assets, desktop/public and
-  desktop/mobile/assets.
+  crates/pantheon-dashboard/assets, desktop/public, desktop/mobile/assets
+  and web/fonts.
 
 Bundled skills and plugins under crates/pantheon-exec/ that were written
-elsewhere name their origin in their SKILL.md frontmatter (`origin:`) and
-their upstream license near the top of the file. These state one, read from
-the upstream LICENSE. The full licence texts for the bundled skills live in
-crates/pantheon-exec/bundled-skills/NOTICE.md.
+elsewhere carry `origin: bundled` in their SKILL.md frontmatter and name
+their upstream and license in the body of the file. Where a skill states a
+license, it is read from the upstream LICENSE. The full licence texts for
+the bundled skills live in crates/pantheon-exec/bundled-skills/NOTICE.md.
+
+crates/pantheon-exec/bundled-plugins/doc-pack
+  Table-geometry guidance adapted from the MIT-0 `word-docx` skill by
+  ivangdavila.
 
 crates/pantheon-exec/bundled-skills/agent-reach
   Panniantong/agent-reach, MIT (Copyright 2025 Agent Eyes).
@@ -51,8 +55,35 @@ crates/pantheon-exec/bundled-skills/graphify
 crates/pantheon-exec/bundled-skills/design-taste
   Leonxlnx/taste-skill, MIT (Copyright 2026 Leonxlnx).
 
+crates/pantheon-exec/bundled-skills/laziest-senior-dev
+  DietrichGebert/ponytail, MIT (Copyright (c) 2026 DietrichGebert).
+
+crates/pantheon-exec/bundled-skills/reverse-engineer-anything
+  npm package `rea-agents`, MIT.
+
+crates/pantheon-exec/bundled-skills/anatomy
+  octo-cat/anatomy-community examples gallery, MIT.
+
+crates/pantheon-exec/bundled-skills/app-design-skill
+  Appllama (https://appllama.io), MIT.
+
+crates/pantheon-exec/bundled-skills/repo-authentic-policy
+  Pantheon's own text, no upstream, MIT (Pantheon contributors).
+
 crates/pantheon-exec/bundled-skills/strix-pentest
   usestrix/strix, Apache-2.0 (Copyright 2025 OmniSecure Inc).
+
+crates/pantheon-exec/bundled-skills/open-code-review
+  alibaba/open-code-review, Apache-2.0 (Copyright 2026 Alibaba).
+
+crates/pantheon-exec/bundled-skills/spec-draft
+crates/pantheon-exec/bundled-skills/spec-review
+  Google's Elephant-Goldfish Model (https://arxiv.org/abs/2611.32668),
+  Apache-2.0.
+
+crates/pantheon-exec/bundled-skills/harness-setup
+  Anthropic's `claude-code-setup` plugin
+  (https://github.com/anthropics/claude-plugins-official), Apache-2.0.
 
 crates/pantheon-exec/bundled-skills/brainstorming
 crates/pantheon-exec/bundled-skills/test-driven-development

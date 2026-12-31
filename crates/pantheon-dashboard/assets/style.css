@@ -724,6 +724,9 @@ textarea.input { font-family: var(--mono); font-size: 12px; resize: vertical; li
 }
 .msg { padding: 7px 14px; margin: 10px 0; background: var(--bg-soft); border-radius: var(--radius-sm); }
 .msg[data-role="user"] { background: var(--accent-soft); }
+/* Agent-authored, not a chat role: framed apart from both `user` and the
+   default so an agent's words can never be read as the operator's. */
+.msg[data-role="agent"] { background: var(--bg-soft); border-left: 3px solid var(--accent-border); }
 .msg .m-role { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-faint); margin-bottom: 4px; font-weight: 600; }
 .msg .m-body { white-space: pre-wrap; word-break: break-word; font-size: 13px; }
 /* Inspector markdown (D-11): minimal safe subset. */
