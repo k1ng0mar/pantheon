@@ -387,7 +387,10 @@ mod markdown_backend_tests {
         mem.write(&policy(), p, 1024).expect("write");
 
         let profile_memory = dir.join("profiles").join("atlas").join("MEMORY.md");
-        assert!(profile_memory.exists(), "memory lives in the profile folder");
+        assert!(
+            profile_memory.exists(),
+            "memory lives in the profile folder"
+        );
         assert!(
             !dir.join("memory").join("agent_atlas.md").exists(),
             "no flat memory/ file for a profile namespace"
@@ -398,7 +401,8 @@ mod markdown_backend_tests {
         let reopened = MarkdownMemory::new(dir.clone());
         let rows = reopened.list_agent("agent:atlas").expect("list");
         assert!(
-            rows.iter().any(|(k, v)| k == "build" && v.contains("npm run")),
+            rows.iter()
+                .any(|(k, v)| k == "build" && v.contains("npm run")),
             "{rows:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -418,7 +422,10 @@ mod markdown_backend_tests {
         p.namespace = "agent:zeus".into();
         outside.write(&policy(), p, 1024).expect("write");
 
-        assert!(home.join("MEMORY.md").exists(), "memory lands in the profile home");
+        assert!(
+            home.join("MEMORY.md").exists(),
+            "memory lands in the profile home"
+        );
         assert!(
             !home.join("profiles").exists(),
             "no second profiles/ dir inside the profile home"

@@ -226,10 +226,7 @@ impl Layout {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &self.root,
-                std::fs::Permissions::from_mode(0o700),
-            );
+            let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
         }
         Ok(())
     }
@@ -295,10 +292,8 @@ mod tests {
 
     #[test]
     fn ensure_creates_the_whole_home() {
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-profile-home-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-profile-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let l = Layout::for_profile(&dir, "medusa");
         l.ensure().expect("ensure layout");

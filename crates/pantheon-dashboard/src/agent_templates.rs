@@ -164,7 +164,8 @@ mod tests {
             assert!(!t.persona.is_empty(), "{} has a persona", t.id);
             assert!(!t.instructions.is_empty(), "{} has instructions", t.id);
             assert!(
-                t.id.chars().all(|c| c.is_ascii_lowercase() || c == '-' || c == '_'),
+                t.id.chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '-' || c == '_'),
                 "{} is a slug",
                 t.id
             );

@@ -889,9 +889,7 @@ pub mod config {
                 continue;
             }
             if let Err(e) = pantheon_api::profile_home::Layout::for_profile(&base, name).ensure() {
-                eprintln!(
-                    "pantheon: warning: could not create the profile home for '{name}': {e}"
-                );
+                eprintln!("pantheon: warning: could not create the profile home for '{name}': {e}");
             }
         }
     }
@@ -1220,10 +1218,7 @@ pub mod config {
                 let home = dir.join("profiles").join(name);
                 assert!(home.is_dir(), "{name} home must exist");
                 for sub in ["skills", "plugins", "platforms", "sessions", "workspace"] {
-                    assert!(
-                        home.join(sub).is_dir(),
-                        "{name} home must carry {sub}/"
-                    );
+                    assert!(home.join(sub).is_dir(), "{name} home must carry {sub}/");
                 }
             }
             let _ = std::fs::remove_dir_all(&dir);

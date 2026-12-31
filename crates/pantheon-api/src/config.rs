@@ -4450,10 +4450,8 @@ mod gateway_multi_agent_tests {
     fn a_profile_home_layers_its_own_config_over_the_shared_one() {
         // `<base>/profiles/<name>/config.toml` wins key by key; anything
         // it does not mention comes from the shared `<base>/config.toml`.
-        let dir = std::env::temp_dir().join(format!(
-            "pantheon-profile-home-cfg-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-profile-home-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("profiles/medusa")).unwrap();
         std::fs::write(
@@ -4469,7 +4467,10 @@ mod gateway_multi_agent_tests {
 
         let cfg = Config::load(&dir.join("profiles/medusa")).expect("load profile home");
         let model = cfg.model.expect("model section");
-        assert_eq!(model.provider, "shared", "an untouched key still comes from the shared config");
+        assert_eq!(
+            model.provider, "shared",
+            "an untouched key still comes from the shared config"
+        );
         assert_eq!(model.model, "profile-model", "the profile's own value wins");
         assert!(
             cfg.agents.contains_key("medusa"),
@@ -4507,7 +4508,11 @@ mod gateway_multi_agent_tests {
 
         let cfg = Config::load(&dir).expect("load");
         let atlas = cfg.agents.get("atlas").expect("profile");
-        assert_eq!(atlas.display_name.as_deref(), Some("Atlas"), "main config wins");
+        assert_eq!(
+            atlas.display_name.as_deref(),
+            Some("Atlas"),
+            "main config wins"
+        );
         assert_eq!(
             atlas.model.as_deref(),
             Some("from-main"),
