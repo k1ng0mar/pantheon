@@ -360,7 +360,10 @@ def compute_verdict(state, findings_doc, claims_doc, head):
             return True
         for ref in entry.get("evidence", []):
             ev_head = (evidence_by_id.get(ref) or {}).get("head")
-            if ev_head and ev_head != head:
+            if not ev_head:
+                blocked.append(f"{label}: evidence {ref} records no commit; cannot prove it is current")
+                return True
+            if ev_head != head:
                 blocked.append(f"{label}: evidence {ref} recorded against {ev_head[:12]}, judging {head[:12]}")
                 return True
         return False
@@ -510,6 +513,8 @@ def cmd_selftest(_args):
          "BLOCKED")
     case("stale evidence is BLOCKED",
          lambda s, f, c: s["evidence"][0].update(head="b" * 40), "BLOCKED")
+    case("evidence with no recorded commit is BLOCKED",
+         lambda s, f, c: s["evidence"][0].pop("head"), "BLOCKED")
     case("skipped discipline without waiver is BLOCKED",
          lambda s, f, c: s["disciplines"][2].update(status="skipped"), "BLOCKED")
     case("waived discipline with approver can still GO",

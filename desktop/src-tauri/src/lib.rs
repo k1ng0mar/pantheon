@@ -1553,6 +1553,10 @@ fn prepare_task_run_in_project(
         store.begin_task_turn_with_kind(&session_id, &text, kind)?
     };
     let prompt = architect::prompt(&store, &session_id, &prompt, admission.team.as_ref())?;
+    let worker_scope = admission
+        .team
+        .as_ref()
+        .and_then(|admission| architect::worker_scope_in(&store, &session_id, admission));
     let config = RunConfig {
         session_id: session_id.clone(),
         provider: session.provider,
@@ -1565,7 +1569,7 @@ fn prepare_task_run_in_project(
         instructions: String::new(),
         images,
         skill,
-        worker_scope: None,
+        worker_scope,
     };
     architect::mark_started(&store, &session_id, admission.team.as_ref())?;
     let agent = RunningAgent::new(tx, stopped.clone());
@@ -1954,6 +1958,8 @@ async fn launch_operation_admitted(
             host,
             stopped.clone(),
         ));
+        let host =
+            architect::with_worker_scope(host, app.clone(), session_id.clone(), team.as_ref());
         // What the next turn's warm agent needs: this launch and the tools it listed.
         // Team workers rarely get a follow-up, and their warm agents would push out the
         // architect's, whose review turn starts as soon as they settle.
@@ -3895,7 +3901,7 @@ pub fn run() {
             jev::shutdown();
             app.state::<file_preview::FilePreviews>().shutdown();
             if let Ok(agents) = state.agents.lock() {
-                for (_, tx) in agents.iter() {
+                for tx in agents.values() {
                     let _ = tx.send(RunInput::Stop);
                 }
             }
