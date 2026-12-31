@@ -362,7 +362,7 @@
     },
     {
       "id": "plugins-list-reports-empty",
-      "title": "plugins list on a fresh sandbox lists only the bundled set, without error",
+      "title": "plugins list in a fresh environment lists only the bundled set, without error",
       "origin": "phase: plugin discovery",
       "skip": "needs binary",
       "commands": [
@@ -389,7 +389,9 @@
           "--provider",
           "local",
           "--model",
-          "llama3.2"
+          "llama3.2",
+          "--terminal-backend",
+          "direct"
         ]
       ],
       "expect": {
@@ -429,7 +431,9 @@
           "--provider",
           "local",
           "--model",
-          "llama3.2"
+          "llama3.2",
+          "--terminal-backend",
+          "direct"
         ],
         [
           "run",
@@ -474,7 +478,9 @@
           "--provider",
           "local",
           "--model",
-          "llama3.2"
+          "llama3.2",
+          "--terminal-backend",
+          "direct"
         ],
         [
           "_break_config",

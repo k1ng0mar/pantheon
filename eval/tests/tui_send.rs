@@ -4,7 +4,7 @@
 //!
 //! Network sends (telegram/discord) are exercised through the missing-token
 //! path only - the real HTTP calls are covered by the `run.py` eval cases,
-//! which run the built binary in a clean sandbox.
+//! which run the built binary in a clean environment.
 
 use pantheon_api::events::Event;
 use pantheon_gateway::schedule_delivery::Deliver;

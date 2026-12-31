@@ -4,7 +4,7 @@ Regression suite derived from real Pantheon features and from behaviors
 in the history of the Hermes agent that Pantheon migrates from.
 
 Stdlib-only (`python3 eval/run.py`); drives the real `pantheon` CLI built
-from this workspace. Every case runs in a fresh sandbox
+from this workspace. Every case runs in a fresh environment
 (`PANTHEON_DATA_DIR`/`PANTHEON_EXT_DIR` under a temp dir), so re-running
 never inherits state from a previous run.
 
@@ -67,11 +67,11 @@ Append to `eval/cases.json`:
 - `expect` assertions: `contains:X` (or bare string), `equals:X`,
   `ANY`, and `not:` prefix to invert.
 - `post`: extra CLI checks after the main commands; last element is an
-  assertion, or `exists:<path>` to check the sandbox filesystem.
+  assertion, or `exists:<path>` to check the case's filesystem.
 - `expect_fail`: command indices expected to exit non-zero.
-- `setup`: `dirs` + `files` materialized in the case sandbox;
+- `setup`: `dirs` + `files` materialized in the case environment;
   `#GENERATE_LINES:N` content expands to `line 0..N-1`.
-- Placeholders: `<TMP>` = case sandbox dir, `<VENDOR>` = `vendor/`.
+- Placeholders: `<TMP>` = case environment dir, `<VENDOR>` = `vendor/`.
 - `skip`: reason string (`needs binary`, `python3`) to skip when the
   prerequisite is missing - deliberate, so the harness degrades cleanly
   on a machine without a built binary.
