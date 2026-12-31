@@ -369,8 +369,8 @@ fn run_with_timeout(program: &str, args: &[&str], seconds: u64) -> Option<(bool,
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take().map(|pipe| spawn_reader(pipe));
-    let stderr = child.stderr.take().map(|pipe| spawn_reader(pipe));
+    let stdout = child.stdout.take().map(spawn_reader);
+    let stderr = child.stderr.take().map(spawn_reader);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let status = loop {
         match child.try_wait() {

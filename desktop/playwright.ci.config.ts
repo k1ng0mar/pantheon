@@ -44,35 +44,31 @@ export default defineConfig({
   // Deleted with the panels they covered. Kept out of CI so an old name in
   // the local suite cannot silently re-enable a stale spec.
   testIgnore: [
-    // stale provider and settings expectations
-    '**/provider-settings.spec.ts',
-    '**/settings.spec.ts',
-    '**/remote.spec.ts',
-    '**/team-profiles.spec.ts',
-    '**/simulator.spec.ts',
-    // stale UI text, count, and attribute assertions
-    '**/architect.spec.ts',
-    '**/attachments.spec.ts',
-    '**/bots.spec.ts',
-    '**/colors.spec.ts',
-    '**/compact-menus.spec.ts',
-    '**/design-canvas.spec.ts',
-    '**/generative-ui.spec.ts',
-    '**/message-actions.spec.ts',
-    '**/skills-library.spec.ts',
-    '**/slash-commands.spec.ts',
-    '**/steering.spec.ts',
-    '**/ui.spec.ts',
-    '**/wallpaper-settings.spec.ts',
-    // wall-clock timeouts under runner load
-    '**/agent-teams.spec.ts',
-    '**/browser.spec.ts',
-    '**/external-links.spec.ts',
-    '**/layout-preferences.spec.ts',
-    '**/sketch.spec.ts',
-    '**/streaming.spec.ts',
-    '**/vm.spec.ts',
-    // flaky: two runs of the same file give different failures
-    '**/overlay.spec.ts',
+    '**/provider-settings.spec.ts', // stale expectations
+    '**/settings.spec.ts', // stale expectations
+    '**/remote.spec.ts', // stale expectations
+    '**/team-profiles.spec.ts', // stale expectations
+    '**/simulator.spec.ts', // stale expectations
+    '**/architect.spec.ts', // stale UI assertions
+    '**/attachments.spec.ts', // stale UI assertions
+    '**/bots.spec.ts', // stale UI assertions
+    '**/colors.spec.ts', // stale UI assertions
+    '**/compact-menus.spec.ts', // stale UI assertions
+    '**/design-canvas.spec.ts', // stale UI assertions
+    '**/generative-ui.spec.ts', // stale UI assertions
+    '**/message-actions.spec.ts', // stale UI assertions
+    '**/skills-library.spec.ts', // stale UI assertions
+    '**/slash-commands.spec.ts', // stale UI assertions
+    '**/steering.spec.ts', // stale UI assertions
+    '**/ui.spec.ts', // stale UI assertions
+    '**/wallpaper-settings.spec.ts', // stale UI assertions
+    '**/agent-teams.spec.ts', // timeout under load
+    '**/browser.spec.ts', // timeout under load
+    '**/external-links.spec.ts', // timeout under load
+    '**/layout-preferences.spec.ts', // timeout under load
+    '**/sketch.spec.ts', // timeout under load
+    '**/streaming.spec.ts', // timeout under load
+    '**/vm.spec.ts', // timeout under load
+    '**/overlay.spec.ts', // flaky
   ],
 });

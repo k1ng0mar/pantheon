@@ -193,6 +193,39 @@ pantheon --profile zeus   # -p zeus and --agent zeus work too
 </code></pre>
 <p class="my-3 leading-relaxed">An unknown name fails before the terminal opens, with the fix spelled out - it never silently falls back to another agent.</p>
 <p class="my-3 leading-relaxed">All the fields are explained in <a href="configuration.html#agents">Configuration</a>.</p>
+<h2 id="each-agents-own-folder" class="text-xl font-bold tracking-tight mt-10 mb-3">Each agent&#x27;s own folder</h2>
+<p class="my-3 leading-relaxed">The default profile is the Pantheon data dir itself (<code>~/.pantheon</code>). Every named profile gets a full home beside it, at <code>&lt;data_dir&gt;/profiles/&lt;name&gt;/</code>, so one agent&#x27;s work never bleeds into another&#x27;s:</p>
+<pre><code>
+~/.pantheon/                     default profile (the data dir itself)
+  config.toml  SOUL.md  MEMORY.md  .env
+  skills/  plugins/  extensions/  platforms/  sessions/  workspace/  cron/  logs/
+  ledger.db                      sessions database
+  profiles/
+    medusa/
+      profile.toml               identity: display name, model, provider, ...
+      config.toml                this profile&#x27;s config (wins over the shared one)
+      SOUL.md  AGENTS.md  USER.md  MEMORY.md  .env
+      skills/  plugins/  extensions/  platforms/  sessions/  workspace/  cron/  logs/
+      ledger.db                  its own sessions database
+</code></pre>
+<p class="my-3 leading-relaxed">What is per profile:</p>
+<table class="my-6"><thead><tr><th>Area</th><th>Where it lives</th></tr></thead><tbody>
+<tr><td>Identity</td><td><code>profile.toml</code> beside the persona files</td></tr>
+<tr><td>Config</td><td><code>config.toml</code>, layered over the shared one key by key</td></tr>
+<tr><td>Credentials</td><td><code>.env</code></td></tr>
+<tr><td>Skills</td><td><code>skills/</code></td></tr>
+<tr><td>Plugins</td><td><code>plugins/</code> and <code>extensions/</code></td></tr>
+<tr><td>Channels</td><td>the profile&#x27;s own <code>[gateway.channels.&lt;name&gt;]</code> in its <code>config.toml</code>, with pairing state under <code>platforms/</code></td></tr>
+<tr><td>Sessions</td><td>its own <code>ledger.db</code> and <code>sessions/</code></td></tr>
+<tr><td>Memory</td><td><code>MEMORY.md</code></td></tr>
+<tr><td>Workspace, cron, logs</td><td><code>workspace/</code>, <code>cron/</code>, <code>logs/</code></td></tr>
+</tbody></table>
+<p class="my-3 leading-relaxed">Bundled skills and bundled plugins are compiled into the binary and seeded into whichever home is active, so every profile has them without sharing mutable files. Anything you install yourself, plus credentials and history, belongs to that profile alone.</p>
+<p class="my-3 leading-relaxed">The home is created as soon as the profile is declared in the config (the dashboard&#x27;s config editor does this on save). To run a process inside a profile&#x27;s home - its own config, <code>.env</code>, skills, plugins, platform state and sessions database:</p>
+<pre><code>
+PANTHEON_PROFILE=medusa pantheon      # this process runs in the medusa home
+</code></pre>
+<p class="my-3 leading-relaxed">A <code>--profile</code> flag on a session picks who the session speaks <em>as</em>; <code>PANTHEON_PROFILE</code> picks which home the process runs <em>in</em> (and so which config, credentials, skills, plugins and sessions database it sees). With the variable unset (or <code>default</code>), resolution stays where it always was: the data dir itself, so existing installs are unchanged.</p>
 <h2 id="working-together" class="text-xl font-bold tracking-tight mt-10 mb-3">Working together</h2>
 <p class="my-3 leading-relaxed">One agent can hand a subtask to another in the middle of a conversation, just by naming it in plain language:</p>
 <blockquote>&quot;Ask Zeus to research the error handling, then combine it with what you found.&quot;</blockquote>

@@ -39,13 +39,6 @@ advisories except named GHSA exceptions with their own review dates
 in `package.json`, because npm audit and OSV cannot see a dependency pinned to
 a CDN tarball.
 
-**`sandbox-root`** — push only (`if: github.event_name == 'push'`); fork pull
-requests get the unprivileged `check` job instead. It installs bubblewrap,
-builds the `pantheon-eval` `sandbox_runner` and `sandbox_secrets` test binaries
-as the runner user, then runs those binaries as root. Root reaches paths the
-unprivileged runner cannot: NPROC enforcement, capability dropping, the
-VeryHigh seccomp/Landlock tier, and the credential masks.
-
 **`format.yml`** — the formatter for contributors without a local Rust
 toolchain or shell. It runs `cargo fmt --all` over the workspace,
 `cargo fmt --all --manifest-path desktop/src-tauri/Cargo.toml` over the desktop
@@ -76,7 +69,7 @@ steps: `cargo check --locked --bin pantheon --bin pantheon-helper` and
 set `RUSTFLAGS: ""` so the workflow-level `-D warnings` does not fail platform
 builds on warnings the release build tolerates. Those crates carry the bulk of
 the platform branching (`tasklist`/`sc` service enumeration in the helper,
-sandbox path confinement, dotenv permissions, oauth flows, self-update), and
+exec path confinement, dotenv permissions, oauth flows, self-update), and
 the type-checks catch platform-only compile errors in the rest of the release
 binary and the eval crate. The job was advisory (`continue-on-error: true`) for
 its first week; that window closed on 2026-12-22, the job is a merge blocker
