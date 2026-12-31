@@ -501,7 +501,6 @@ providers:
     base_env: PANTHEON_BASE_NOUS
     key_env: NOUS_API_KEY
     prominent: true
-    recommended: true
     tag: Nous Portal API key (NOUS_API_KEY); evaluation tier available
     models:
       # Official Hermes 4 ids from Nous's own Portal docs

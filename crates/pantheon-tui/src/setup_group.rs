@@ -2352,8 +2352,8 @@ pub mod setup_wizard {
 
     /// The provider picker. `router` is filtered out of the selectable
     /// list in the catalog, because "development endpoints are not
-    /// offered" is a product decision. Nous is the recommended provider
-    /// by the catalog marker; the shortlist pins it first by id.
+    /// offered" is a product decision. No provider carries the catalog's
+    /// recommended marker; the shortlist order is curation, not a default.
     /// A post-selection note for a provider, if one applies. Kept separate
     /// from the picker so the wording is unit-testable without the TUI.
     fn provider_note(provider: &str) -> Option<&'static str> {
@@ -2366,10 +2366,11 @@ pub mod setup_wizard {
 
     /// The first-run shortlist: a handful of providers a newcomer can pick
     /// between without knowing the field, then "Show all" for the rest.
-    /// Nous leads because it is the recommended default. Ids not in the
-    /// catalog are skipped, so the list never shows a dead row.
+    /// No provider carries the catalog's recommended marker, so this order
+    /// is curation, not a default: nous sits last rather than leading.
+    /// Ids not in the catalog are skipped, so the list never shows a dead row.
     fn provider_shortlist() -> Vec<String> {
-        ["nous", "openrouter", "anthropic", "openai", "local"]
+        ["openrouter", "anthropic", "openai", "local", "nous"]
             .iter()
             .map(|s| s.to_string())
             .collect()
