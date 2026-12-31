@@ -2139,10 +2139,8 @@ pub mod setup_wizard {
     /// and the entry point reports that setup did not finish.
     fn pick_setup_now() -> Option<bool> {
         let items = vec![
-            Item::new("Set up now", "now")
-                .desc("pick a provider, model, Direct/SSH terminal, and the tool groups you want"),
-            Item::new("Set up later", "later")
-                .desc("open the app now; nothing is configured, and every tool asks first"),
+            Item::new("Set up now", "now"),
+            Item::new("Set up later", "later"),
         ];
         let chrome = Chrome::part("Setup")
             .question("Set up Pantheon now?")
@@ -2396,7 +2394,7 @@ pub mod setup_wizard {
     /// [free] tags are gone, the description says what the provider is.
     fn provider_blurb(id: &str) -> &'static str {
         match id {
-            "nous" => "Hosted models and agent-ready inference",
+            "nous" => "Many models through one account",
             "openrouter" => "Access hundreds of models through one account",
             "anthropic" => "Claude models with API access",
             "openai" => "GPT models and Codex integration",
@@ -2492,14 +2490,14 @@ pub mod setup_wizard {
         }
     }
 
-    /// Short auth kind for the row's tag. The exact env var rides in
-    /// the row's meta column, so the key requirement stays visible
-    /// without the old price tags.
+    /// Auth kind for the row's tag. Only the exception is marked: keyed
+    /// rows already name their env var in the meta column, so an [API key]
+    /// tag on every row is noise. Keyless rows carry [no key].
     fn provider_auth_tag(m: &pantheon_providers::catalog::ProviderMeta) -> &'static str {
         if m.id == "local" || m.id == "lmstudio" || m.key_env.is_empty() {
             "no key"
         } else {
-            "API key"
+            ""
         }
     }
 
@@ -2546,7 +2544,7 @@ pub mod setup_wizard {
         }
         items.push(
             Item::new("Custom endpoint", "custom")
-                .desc("An OpenAI-shaped endpoint you provide")
+                .desc("An OpenAI-compatible endpoint you provide")
                 .tag("API key"),
         );
         items
@@ -2577,18 +2575,17 @@ pub mod setup_wizard {
                 .filter_map(|id| pantheon_providers::catalog::provider(id))
                 .map(|m| provider_item(&m))
                 .collect();
-            items.push(
-                Item::new("Show all providers…", "__show_all__")
-                    .desc("every provider Pantheon supports"),
-            );
+            items.push(Item::new("Show all providers…", "__show_all__"));
             items.push(
                 Item::new("Custom endpoint", "custom")
-                    .desc("an OpenAI-shaped endpoint you provide"),
+                    .desc("an OpenAI-compatible endpoint you provide"),
             );
-            let chrome = Chrome::part("Agent")
-                .answer("part", "provider")
-                .status("esc leaves setup · enter on a provider keeps its catalog URL");
-            let chosen = crate::prompt::pick_with(chrome, items)?;
+            let chrome = Chrome::part("Agent").answer("part", "provider");
+            let chosen = crate::prompt::pick_with_hint(
+                chrome,
+                items,
+                "↑↓ move · type to filter · enter select · esc leaves setup",
+            )?;
             if chosen == "__show_all__" {
                 match pick_provider_full() {
                     Some(pair) => return Some(pair),
@@ -2757,7 +2754,7 @@ pub mod setup_wizard {
             Chrome::part("Agent")
                 .answer("part", "custom endpoint")
                 .status(
-                    "an OpenAI-shaped endpoint you provide  ·  esc goes back to the provider list",
+                    "an OpenAI-compatible endpoint you provide  ·  esc goes back to the provider list",
                 ),
             "https://api.example.com/v1",
         )?;
@@ -4027,7 +4024,7 @@ pub mod setup_wizard {
         fn blurbs_use_the_curated_words_for_the_top_five() {
             assert_eq!(
                 provider_blurb("nous"),
-                "Hosted models and agent-ready inference"
+                "Many models through one account"
             );
             assert_eq!(
                 provider_blurb("openrouter"),
@@ -4104,7 +4101,7 @@ pub mod setup_wizard {
                 .find(|i| i.value == "openai")
                 .expect("openai row");
             assert_eq!(openai.desc, "GPT models and Codex integration");
-            assert_eq!(openai.tag, "API key");
+            assert_eq!(openai.tag, "", "keyed rows carry no tag; the meta column names the env var");
             assert_eq!(openai.meta, "OPENAI_API_KEY");
             assert!(!openai.desc.contains("paid") && !openai.desc.contains("cheap"));
             let local = items
