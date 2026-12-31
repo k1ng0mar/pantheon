@@ -1,6 +1,6 @@
 //! Bounded local execution: direct output capture, wall-clock timeouts,
 //! generic Unix resource limits, output caps, and secret-safe timeout
-//! errors. Run with `cargo test -p pantheon-eval --test sandbox_runner`.
+//! errors. Run with `cargo test -p pantheon-eval --test execution_runner`.
 //!
 //! These tests drive `pantheon_exec::execution::run_local`, the runner
 //! behind local children (skills, LSP servers, MCP, plugins). It is not an

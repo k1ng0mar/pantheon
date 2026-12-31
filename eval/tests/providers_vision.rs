@@ -314,7 +314,7 @@ fn upload_attach_serialize_end_to_end() {
 /// returns a canned chat-completion. This exercises the full chain path
 /// (vision gate -> adapter serialization -> response parsing), which the
 /// unit-level `body_value` tests above do not. A live variant (real pixels
-/// to a real vision model) still wants a key in hand; the sandbox has no
+/// to a real vision model) still wants a key in hand; the test environment has no
 /// `NVIDIA_API_KEY` and no direct egress, so that stays a manual step.
 struct CaptureTransport {
     body: Arc<Mutex<Option<String>>>,
