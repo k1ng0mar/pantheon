@@ -28,6 +28,48 @@ An unknown name fails before the terminal opens, with the fix spelled out - it n
 
 All the fields are explained in [Configuration](../reference/configuration.md#agents).
 
+## Each agent's own folder
+
+The default profile is the Pantheon data dir itself (`~/.pantheon`). Every named profile gets a full home beside it, at `<data_dir>/profiles/<name>/`, so one agent's work never bleeds into another's:
+
+```text
+~/.pantheon/                     default profile (the data dir itself)
+  config.toml  SOUL.md  MEMORY.md  .env
+  skills/  plugins/  extensions/  platforms/  sessions/  workspace/  cron/  logs/
+  ledger.db                      sessions database
+  profiles/
+    medusa/
+      profile.toml               identity: display name, model, provider, ...
+      config.toml                this profile's config (wins over the shared one)
+      SOUL.md  AGENTS.md  USER.md  MEMORY.md  .env
+      skills/  plugins/  extensions/  platforms/  sessions/  workspace/  cron/  logs/
+      ledger.db                  its own sessions database
+```
+
+What is per profile:
+
+| Area | Where it lives |
+| --- | --- |
+| Identity | `profile.toml` beside the persona files |
+| Config | `config.toml`, layered over the shared one key by key |
+| Credentials | `.env` |
+| Skills | `skills/` |
+| Plugins | `plugins/` and `extensions/` |
+| Channels | the profile's own `[gateway.channels.<name>]` in its `config.toml`, with pairing state under `platforms/` |
+| Sessions | its own `ledger.db` and `sessions/` |
+| Memory | `MEMORY.md` |
+| Workspace, cron, logs | `workspace/`, `cron/`, `logs/` |
+
+Bundled skills and bundled plugins are compiled into the binary and seeded into whichever home is active, so every profile has them without sharing mutable files. Anything you install yourself, plus credentials and history, belongs to that profile alone.
+
+The home is created as soon as the profile is declared in the config (the dashboard's config editor does this on save). To run a process inside a profile's home - its own config, `.env`, skills, plugins, platform state and sessions database:
+
+```sh
+PANTHEON_PROFILE=medusa pantheon      # this process runs in the medusa home
+```
+
+A `--profile` flag on a session picks who the session speaks *as*; `PANTHEON_PROFILE` picks which home the process runs *in* (and so which config, credentials, skills, plugins and sessions database it sees). With the variable unset (or `default`), resolution stays where it always was: the data dir itself, so existing installs are unchanged.
+
 ## Working together
 
 One agent can hand a subtask to another in the middle of a conversation, just by naming it in plain language:
