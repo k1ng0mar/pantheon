@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "pantheon-agent",
  "pantheon-api",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-agent"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "pantheon-api",
  "serde_json",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-api"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "image",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-dashboard"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "flate2",
  "libc",
@@ -2520,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-design"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "pantheon-api",
  "rusqlite",
@@ -2532,7 +2532,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-doctor"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "jiff",
  "pantheon-api",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-eval"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "jiff",
  "pantheon",
@@ -2584,7 +2584,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-exec"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "libc",
  "pantheon-api",
@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-extensions"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "libc",
@@ -2619,7 +2619,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-gateway"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "pantheon-api",
@@ -2639,7 +2639,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-helper"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "pantheon-release-verify",
  "serde_json",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-mcp"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "pantheon-api",
  "pantheon-exec",
@@ -2663,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-memory"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "libc",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-migration"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "pantheon-api",
  "pantheon-exec",
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-nightly"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "libc",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-providers"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "hex",
  "hmac",
@@ -2727,14 +2727,14 @@ dependencies = [
 
 [[package]]
 name = "pantheon-release-verify"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "minisign-verify",
 ]
 
 [[package]]
 name = "pantheon-runtime"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "libc",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-scheduler"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "pantheon-api",
@@ -2774,7 +2774,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-secrets"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "aes-gcm",
  "fs2",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-storage"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "fs2",
  "pantheon-api",
@@ -2805,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-tools"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "pantheon-api",
  "pantheon-design",
@@ -2827,7 +2827,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-tui"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "crossterm",
  "ctrlc",
@@ -2863,7 +2863,7 @@ dependencies = [
 
 [[package]]
 name = "pantheon-web"
-version = "1.1.3"
+version = "1.2.0-rc1"
 dependencies = [
  "chromiumoxide",
  "futures",

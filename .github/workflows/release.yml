@@ -41,6 +41,7 @@ jobs:
       track: ${{ steps.lane.outputs.track }}
       version: ${{ steps.lane.outputs.version }}
       publish: ${{ steps.lane.outputs.publish }}
+      prerelease: ${{ steps.lane.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Resolve the lane and version
@@ -97,6 +98,14 @@ jobs:
               exit 1
             fi
           fi
+          # Semver pre-release versions carry a hyphen suffix (1.2.0-rc1).
+          # Marking those releases as pre-release keeps /releases/latest and
+          # `pantheon update` on the newest stable build; stable tags keep
+          # the exact behavior they had before this flag existed.
+          case "$version" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "track=$track version=$version"
 
@@ -361,6 +370,7 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body_path: ${{ runner.temp }}/release-notes.md
+          prerelease: ${{ needs.route.outputs.prerelease }}
 
   desktop-build:
     needs: route
