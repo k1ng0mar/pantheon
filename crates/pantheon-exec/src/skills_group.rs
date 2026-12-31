@@ -3881,6 +3881,24 @@ pub mod bundled_skills {
         }
 
         #[test]
+        fn every_bundled_skill_validates_and_carries_its_anatomy() {
+            // Seeding logs and continues on a bad skill, so without this
+            // test a malformed bundled skill ships silently and simply
+            // never appears in discovery.
+            let all = bundled_skills();
+            assert!(!all.is_empty());
+            for bundled in &all {
+                validate(bundled)
+                    .unwrap_or_else(|e| panic!("bundled skill '{}': {e}", bundled.dir_name));
+                let skill = parse_skill(bundled.content, Path::new("SKILL.md")).unwrap();
+                assert_eq!(skill.meta.name, bundled.dir_name);
+                assert_eq!(skill.meta.origin, "bundled", "{}", bundled.dir_name);
+                let issues = crate::skills_group::skills::check_anatomy(bundled.content);
+                assert!(issues.is_empty(), "{}: {issues:?}", bundled.dir_name);
+            }
+        }
+
+        #[test]
         fn stale_pristine_copy_refreshes_and_edited_copy_is_kept() {
             let dir = tmp();
             assert_eq!(

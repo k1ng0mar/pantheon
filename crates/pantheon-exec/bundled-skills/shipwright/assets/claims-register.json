@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "attribution_confidence": "high",
+      "causal": "n/a",
+      "claim": "Example: exports reports to CSV",
+      "evidence_ref": "src/export.rs, exercised in CHK-3",
+      "id": "CLM-1",
+      "source": "codebase at judged HEAD",
+      "status": "traced",
+      "surface": "homepage, features section",
+      "type": "feature",
+      "window": null
+    },
+    {
+      "attribution_confidence": "low",
+      "causal": "correlated",
+      "claim": "Example: saves teams 4 hours a week",
+      "evidence_ref": "",
+      "id": "CLM-2",
+      "source": "",
+      "status": "untraced",
+      "surface": "pricing page, hero",
+      "type": "statistic",
+      "window": null
+    }
+  ],
+  "schema": "shipwright/1"
+}
