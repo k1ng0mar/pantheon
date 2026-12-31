@@ -199,10 +199,19 @@ impl MarkdownMemory {
         }
         // A profile namespace lives in that profile's own folder,
         // the way every other per-agent file does: a profile is its own
-        // directory (<data_dir>/profiles/<name>/), memory included.
+        // directory (<base>/profiles/<name>/), memory included.
         if let Some(name) = namespace.strip_prefix("agent:") {
             let safe = safe_name(name);
-            return self.data_dir.join("profiles").join(safe).join("MEMORY.md");
+            // A process already running inside that profile's home keeps
+            // its memory at the home root (`<home>/MEMORY.md`), not one
+            // level deeper under a second `profiles/`.
+            if pantheon_api::profile_home::profile_of(&self.data_dir).as_deref()
+                == Some(safe.as_str())
+            {
+                return self.data_dir.join("MEMORY.md");
+            }
+            let base = pantheon_api::profile_home::base_of(&self.data_dir);
+            return base.join("profiles").join(safe).join("MEMORY.md");
         }
         let safe = safe_name(namespace);
         self.data_dir.join("memory").join(format!("{safe}.md"))
@@ -393,6 +402,33 @@ mod markdown_backend_tests {
             "{rows:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_inside_a_profile_home_keeps_its_memory_at_the_home_root() {
+        // The same profile read from outside (data_dir = base) and from
+        // inside (data_dir = <base>/profiles/zeus) must hit one file.
+        let base = scratch("home-memory");
+        let home = base.join("profiles").join("zeus");
+        std::fs::create_dir_all(&home).expect("home");
+
+        let outside = MarkdownMemory::new(base.clone());
+        let inside = MarkdownMemory::new(home.clone());
+        let mut p = proposal(LayerKind::Agent, "ship", "deploy fridays");
+        p.namespace = "agent:zeus".into();
+        outside.write(&policy(), p, 1024).expect("write");
+
+        assert!(home.join("MEMORY.md").exists(), "memory lands in the profile home");
+        assert!(
+            !home.join("profiles").exists(),
+            "no second profiles/ dir inside the profile home"
+        );
+        let rows = inside.list_agent("agent:zeus").expect("list from inside");
+        assert!(
+            rows.iter().any(|(k, _)| k == "ship"),
+            "a process running as zeus sees the same file: {rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -874,6 +874,28 @@ pub mod config {
         out
     }
 
+    /// Create the home directory of every `[agents.<name>]` table the saved
+    /// document declares, so a new agent starts with its own folder (config,
+    /// `.env`, skills, plugins, platforms, sessions, workspace) instead of
+    /// borrowing the shared one on first run. Best effort: a filesystem
+    /// failure is reported and never fails the config write that succeeded.
+    fn ensure_profile_homes(data_dir: &Path, doc: &Value) {
+        let base = pantheon_api::profile_home::base_of(data_dir);
+        let Some(agents) = doc.get("agents").and_then(|v| v.as_table()) else {
+            return;
+        };
+        for name in agents.keys() {
+            if !pantheon_api::profile_home::valid_name(name) {
+                continue;
+            }
+            if let Err(e) = pantheon_api::profile_home::Layout::for_profile(&base, name).ensure() {
+                eprintln!(
+                    "pantheon: warning: could not create the profile home for '{name}': {e}"
+                );
+            }
+        }
+    }
+
     pub(crate) fn apply_changes(
         app: &App,
         changes: &BTreeMap<String, Value>,
@@ -953,6 +975,7 @@ pub mod config {
         if let Err(e) = atomic_write(&config_path(&app.data_dir), &text) {
             return err_json(500, "CONFIG", &format!("write: {e}"));
         }
+        ensure_profile_homes(&app.data_dir, &doc);
         let mut body = serde_json::json!({"ok": true, "changed": names, "restart_required": restart_required, "comments_preserved": comments_preserved});
         if !comments_preserved {
             body["note"] = serde_json::json!("config.toml was rewritten from its parsed form: comments are not preserved for this document (use `pantheon config set` for format-preserving edits)");
@@ -1182,6 +1205,29 @@ pub mod config {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        /// Saving a config that declares `[agents.<name>]` creates that
+        /// profile's home, so a new agent does not start on the shared dir.
+        #[test]
+        fn a_new_profile_gets_its_home_created_on_save() {
+            let (app, dir) = test_app();
+            let doc: Value = toml::from_str(
+                "[agents.medusa]\ndisplay_name = \"Medusa\"\n\n[agents.atlas]\ndisplay_name = \"Atlas\"\n",
+            )
+            .expect("doc");
+            ensure_profile_homes(&app.data_dir, &doc);
+            for name in ["medusa", "atlas"] {
+                let home = dir.join("profiles").join(name);
+                assert!(home.is_dir(), "{name} home must exist");
+                for sub in ["skills", "plugins", "platforms", "sessions", "workspace"] {
+                    assert!(
+                        home.join(sub).is_dir(),
+                        "{name} home must carry {sub}/"
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         fn test_app() -> (crate::App, std::path::PathBuf) {
             let n = DIR_SEQ.fetch_add(1, Ordering::SeqCst);

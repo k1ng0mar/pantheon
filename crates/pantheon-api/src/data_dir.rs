@@ -10,7 +10,20 @@ use std::path::{Path, PathBuf};
 /// `PANTHEON_DATA_DIR` if set + non-empty, else `$HOME/.pantheon`
 /// (`%USERPROFILE%` on windows), else `$XDG_DATA_HOME/pantheon`, else a
 /// per-user dir under temp.
+///
+/// `PANTHEON_PROFILE` then selects a profile home under that dir (see
+/// [`crate::profile_home`]): unset or `default` is the dir itself, any
+/// other name is `<dir>/profiles/<name>`. Everything that keys off the
+/// data dir - config, `.env`, skills, plugins, platform state, the
+/// sessions database, the workspace - follows the profile with no
+/// further call-site change.
 pub fn resolve() -> PathBuf {
+    crate::profile_home::resolve_home(resolve_base())
+}
+
+/// [`resolve`] without the profile step: the shared data dir, wherever a
+/// profile home hangs off it.
+pub fn resolve_base() -> PathBuf {
     if let Some(d) = std::env::var_os("PANTHEON_DATA_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
