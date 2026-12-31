@@ -5,6 +5,7 @@
 //! non-loopback binds warn that a reverse proxy with authentication is needed.
 //! `DashboardMount` adds routes to the gateway; it does not run a second server.
 
+mod agent_templates;
 mod design_group;
 mod mobile_group;
 mod ops_group;
@@ -532,6 +533,10 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         // Ideas: nightly-gated proactive suggestions (see ideas.rs). Additive
         // section: no existing arm moved or reordered.
         ("GET", "ideas", "", "", "") => ideas::list(app),
+        // Agent templates: the bundled starting points for a new profile
+        // (see agent_templates.rs). Read-only; creating a profile still goes
+        // through the normal config path.
+        ("GET", "agent-templates", "", "", "") => agent_templates::list(),
         ("POST", "ideas", id, "accept", "") => ideas::accept(app, id),
         ("POST", "ideas", id, "dismiss", "") => ideas::dismiss(app, id),
         ("POST", "ideas", id, "feedback", "") => ideas::feedback(app, id, req),
@@ -677,6 +682,7 @@ fn route(app: &App, req: &Request, rest: &[String]) -> Response {
         // File uploads backing chat attachments (mobile app): store first,
         // reference by id from `POST /api/runs/:id/message`.
         ("POST", "uploads", "", "", "") => uploads::create(app, req),
+        ("GET", "uploads", "", "", "") => uploads::list(app),
         ("GET", "uploads", id, "", "") => uploads::download(app, id),
         // Channel health, written by the gateway daemon(s) as
         // `<data_dir>/gateway/channel-health-*.json` (F-7). Unknown /api/*

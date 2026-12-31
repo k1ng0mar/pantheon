@@ -2802,6 +2802,86 @@ pub struct Config {
     pub agents: std::collections::HashMap<String, AgentIdentity>,
 }
 
+/// Layer a profile's config text over the shared config text: tables
+/// merge per key, every other value is replaced by the profile's.
+///
+/// Both sides must parse; a broken file is a hard error here so the
+/// caller's parse reports the real message instead of silently dropping
+/// half the document.
+/// Read a config document that may legitimately be absent: a profile home
+/// layers the shared base and its own file, so either can be missing. Any
+/// other error stays an error, so a save cannot replace unreadable user
+/// configuration with defaults.
+fn read_optional_config(path: impl AsRef<Path>) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn layer_toml(shared: &str, own: &str, path: &Path) -> std::io::Result<String> {
+    fn merge(base: &mut toml::Value, over: &toml::Value) {
+        match (base, over) {
+            (toml::Value::Table(b), toml::Value::Table(o)) => {
+                for (k, v) in o {
+                    match b.get_mut(k) {
+                        Some(existing) => merge(existing, v),
+                        None => {
+                            b.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            (b, o) => *b = o.clone(),
+        }
+    }
+    let parse = |text: &str, whose: &str| -> std::io::Result<toml::Value> {
+        if text.trim().is_empty() {
+            return Ok(toml::Value::Table(Default::default()));
+        }
+        toml::from_str(text).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("parse {whose} for {}: {e}", path.display()),
+            )
+        })
+    };
+    let mut base = parse(shared, "the shared config")?;
+    let over = parse(own, "the profile config")?;
+    merge(&mut base, &over);
+    // `Value::to_string` prints an inline table; the Config parser wants a
+    // document, so serialize the table itself.
+    let table = base.as_table().cloned().unwrap_or_default();
+    toml::to_string(&table).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("serialize layered config for {}: {e}", path.display()),
+        )
+    })
+}
+
+/// Fill a declared profile's unset fields from its folder's
+/// `profile.toml`. A field the main config already set is kept, so the
+/// config file still overrides the folder, never the other way round.
+fn merge_agent_identity(entry: &mut AgentIdentity, folder: AgentIdentity) {
+    fn fill<T>(left: &mut Option<T>, right: Option<T>) {
+        if left.is_none() {
+            *left = right;
+        }
+    }
+    fill(&mut entry.display_name, folder.display_name);
+    fill(&mut entry.soul_file, folder.soul_file);
+    fill(&mut entry.agents_file, folder.agents_file);
+    fill(&mut entry.user_file, folder.user_file);
+    fill(&mut entry.inherits, folder.inherits);
+    fill(&mut entry.memory_namespace, folder.memory_namespace);
+    fill(&mut entry.model, folder.model);
+    fill(&mut entry.provider, folder.provider);
+    fill(&mut entry.avatar, folder.avatar);
+    fill(&mut entry.swarm_max_subagents, folder.swarm_max_subagents);
+}
+
 /// process-lifetime agent-profile override, set once from CLI flags
 /// (`pantheon --profile <name>` / `-p` / `--agent`) before any session exists.
 /// slots into [`Config::resolve_profile`] between an explicit call-site
@@ -3117,7 +3197,7 @@ impl Config {
 
     pub fn load(data_dir: &Path) -> Result<Self, PantheonError> {
         let path = Self::path(data_dir);
-        let text = std::fs::read_to_string(&path).map_err(|e| {
+        let text = Self::document_text(data_dir).map_err(|e| {
             // Only a genuinely absent file may take callers' CONFIG_OPEN
             // default paths. Permission and other I/O failures on an existing
             // file must remain errors so a save cannot replace unreadable
@@ -3136,7 +3216,7 @@ impl Config {
                 "",
             )
         })?;
-        Self::parse_at(&text, &path)
+        let mut cfg: Self = Self::parse_at(&text, &path)
             // unknown keys warn on stderr, non-fatal (see
             // KNOWN_CONFIG_KEYS): a typo'd section must be visible, never
             // silently dropped, and never a reason to refuse a load.
@@ -3149,7 +3229,65 @@ impl Config {
                         unknown.join(", "),
                     );
                 }
-            })
+            })?;
+        // A profile's own folder may carry its `profile.toml` (the
+        // agent's config beside its persona files and memory). Anything
+        // the main config also sets wins there, so the one file stays
+        // the source of truth for anything deliberate.
+        cfg.merge_profile_folders(data_dir);
+        Ok(cfg)
+    }
+
+    /// The config document for `data_dir`.
+    ///
+    /// The default profile reads one file, exactly as before. A profile
+    /// home (`<base>/profiles/<name>`) layers two: the shared
+    /// `<base>/config.toml` (the agent registry, providers, channels) and
+    /// the profile's own `config.toml`, which wins wherever it sets a key.
+    fn document_text(data_dir: &Path) -> std::io::Result<String> {
+        let own = Self::path(data_dir);
+        if crate::profile_home::profile_of(data_dir).is_none() {
+            return std::fs::read_to_string(&own);
+        }
+        let base = crate::profile_home::base_of(data_dir);
+        let shared = read_optional_config(Self::path(&base))?;
+        let own_text = read_optional_config(&own)?;
+        if shared.trim().is_empty() && own_text.trim().is_empty() {
+            // Nothing to layer: reading `own` reports the same missing-file
+            // error the default profile gets.
+            return std::fs::read_to_string(&own);
+        }
+        layer_toml(&shared, &own_text, &own)
+    }
+
+    /// Read `<data_dir>/profiles/<name>/profile.toml` for every declared
+    /// profile and fill in only the fields the main config left unset.
+    /// A profile folder that has no file is fine; a file that does not
+    /// parse is reported and skipped rather than failing the whole load.
+    fn merge_profile_folders(&mut self, data_dir: &Path) {
+        let base = crate::profile_home::base_of(data_dir).join(crate::profile_home::PROFILES_DIR);
+        let names: Vec<String> = self.agents.keys().cloned().collect();
+        for name in names {
+            let file = base.join(&name).join("profile.toml");
+            let text = match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let folder: AgentIdentity = match toml::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "pantheon: warning: {} does not parse: {e} - ignored",
+                        file.display()
+                    );
+                    continue;
+                }
+            };
+            let Some(entry) = self.agents.get_mut(&name) else {
+                continue;
+            };
+            merge_agent_identity(entry, folder);
+        }
     }
     /// load for a read-modify-write save: a missing file reads as a default
     /// document (the save creates it), but a file that exists and doesn't
@@ -4318,6 +4456,86 @@ mod gateway_multi_agent_tests {
         );
         assert_eq!(ch.resolved_platform("discord").as_deref(), Some("discord"));
         assert_eq!(ch.resolved_platform("bot-a"), None);
+    }
+
+    #[test]
+    fn a_profile_home_layers_its_own_config_over_the_shared_one() {
+        // `<base>/profiles/<name>/config.toml` wins key by key; anything
+        // it does not mention comes from the shared `<base>/config.toml`.
+        let dir =
+            std::env::temp_dir().join(format!("pantheon-profile-home-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("profiles/medusa")).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[model]\nprovider = \"shared\"\nmodel = \"shared-model\"\n\n[agents.medusa]\ndisplay_name = \"Medusa\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("profiles/medusa/config.toml"),
+            "[model]\nmodel = \"profile-model\"\n",
+        )
+        .unwrap();
+
+        let cfg = Config::load(&dir.join("profiles/medusa")).expect("load profile home");
+        let model = cfg.model.expect("model section");
+        assert_eq!(
+            model.provider, "shared",
+            "an untouched key still comes from the shared config"
+        );
+        assert_eq!(model.model, "profile-model", "the profile's own value wins");
+        assert!(
+            cfg.agents.contains_key("medusa"),
+            "the agent registry stays visible from inside the profile home"
+        );
+        // A profile home with no config.toml of its own reads the shared one.
+        std::fs::remove_file(dir.join("profiles/medusa/config.toml")).unwrap();
+        let bare = Config::load(&dir.join("profiles/medusa")).expect("load bare home");
+        let bare_model = bare.model.expect("model section");
+        assert_eq!(bare_model.model, "shared-model");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_profile_folder_config_fills_only_what_the_main_config_left_unset() {
+        // A profile's details can live in `<data_dir>/profiles/<name>/profile.toml`,
+        // beside its persona files and memory. The main config still wins
+        // wherever it sets a field.
+        let dir = std::env::temp_dir().join(format!(
+            "pantheon-profile-folder-cfg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("profiles/atlas")).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[agents.atlas]\ndisplay_name = \"Atlas\"\nmodel = \"from-main\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("profiles/atlas/profile.toml"),
+            "display_name = \"Folder Name\"\nprovider = \"from-folder\"\nmodel = \"from-folder-must-lose\"\n",
+        )
+        .unwrap();
+
+        let cfg = Config::load(&dir).expect("load");
+        let atlas = cfg.agents.get("atlas").expect("profile");
+        assert_eq!(
+            atlas.display_name.as_deref(),
+            Some("Atlas"),
+            "main config wins"
+        );
+        assert_eq!(
+            atlas.model.as_deref(),
+            Some("from-main"),
+            "a field the main config sets is not overwritten by the folder"
+        );
+        assert_eq!(
+            atlas.provider.as_deref(),
+            Some("from-folder"),
+            "an unset field is filled from the profile folder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

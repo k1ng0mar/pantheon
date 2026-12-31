@@ -36,5 +36,6 @@ pub mod data_dir;
 pub mod defaults;
 pub mod desktop_tool_contract;
 pub mod ids;
+pub mod profile_home;
 pub mod ui;
 pub mod ui_copy;
