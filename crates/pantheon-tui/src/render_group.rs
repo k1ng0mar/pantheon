@@ -655,11 +655,63 @@ pub mod render {
                 Style::default().add_modifier(Modifier::BOLD),
             )));
         }
-        let hint = t.hint.clone();
+        let hint = t.drawn_hint();
         match t.chrome.as_ref() {
             Some(c) => {
-                let (_, body, status, foot) = draw_wizard_frame(f, area, c);
-                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+                // Single-field screens shrink-wrap like compact selects: a
+                // full-frame panel strands the note and keybinds rows away
+                // from the prompt. Clear the full frame first so no previous
+                // screen shows through around the modal.
+                let width = if area.width <= 24 {
+                    area.width
+                } else {
+                    (area.width - 2).min(68)
+                };
+                let inner_width = width.saturating_sub(4);
+                let label_rows = if t.label.trim().is_empty() { 0 } else { 1 };
+                let content_height = 2 // panel borders
+                    + 1 // answers row
+                    + question_block_height(c, inner_width)
+                    + label_rows
+                    + 3 // bordered input box
+                    + status_lines(&c.status, inner_width)
+                    + 1; // footer hint
+                let target = compact_modal_rect(area, content_height);
+                f.render_widget(Clear, area);
+                let (_, body, status, foot) = draw_wizard_frame(f, target, c);
+                if body.height >= 3 {
+                    // Label above a bordered input box: the field reads as a
+                    // field, not as bare text floating on the panel.
+                    let [label_area, box_area] =
+                        Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(body);
+                    if !t.label.trim().is_empty() {
+                        f.render_widget(
+                            Paragraph::new(Line::from(Span::styled(
+                                t.label.clone(),
+                                Style::default().add_modifier(Modifier::BOLD),
+                            ))),
+                            label_area,
+                        );
+                    }
+                    let block = Block::bordered().border_style(Style::default().fg(ACCENT));
+                    let inner = block.inner(box_area);
+                    f.render_widget(block, box_area);
+                    let input = if t.is_empty() && !t.placeholder.is_empty() {
+                        Line::from(Span::styled(
+                            t.placeholder.clone(),
+                            Style::default().fg(Color::DarkGray),
+                        ))
+                    } else {
+                        Line::from(Span::styled(
+                            t.display(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ))
+                    };
+                    f.render_widget(Paragraph::new(input), inner);
+                } else {
+                    // Tiny terminal: no room for the box, draw the plain lines.
+                    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+                }
                 if status.height > 0 {
                     f.render_widget(
                         Paragraph::new(Span::styled(
@@ -803,6 +855,57 @@ pub mod render {
                 .collect();
             assert!(text.contains("Kokoro command binary"), "{text}");
             assert!(text.contains("enter confirm"), "{text}");
+        }
+
+        #[test]
+        fn sanitize_paste_strips_quotes_whitespace_and_newlines() {
+            use crate::widget::sanitize_paste;
+            assert_eq!(sanitize_paste("  \"sk-abc123\"\n"), "sk-abc123");
+            assert_eq!(sanitize_paste("'sk-abc123'\r\n"), "sk-abc123");
+            assert_eq!(sanitize_paste("sk-abc\n123"), "sk-abc123");
+            assert_eq!(sanitize_paste("   "), "");
+            assert_eq!(sanitize_paste("plain"), "plain");
+        }
+
+        #[test]
+        fn masked_display_shows_tail_once_long_enough_and_reveal_shows_all() {
+            use crate::widget::Key;
+            let mut input = TextInput::new("key").secret();
+            input.set_value("sk-short");
+            assert_eq!(input.display(), "••••••••", "short values fully mask");
+            let value = "sk-abcdefghijklmnop";
+            input.set_value(value);
+            let n = value.chars().count();
+            let expected = format!("{}{}", "•".repeat(n - 4), &value[n - 4..]);
+            assert_eq!(
+                input.display(),
+                expected,
+                "long values keep only the last four real characters"
+            );
+            input.handle_key(Key::CtrlR);
+            assert_eq!(input.display(), value, "Ctrl+R reveals");
+            input.handle_key(Key::CtrlR);
+            assert_eq!(input.display(), expected, "Ctrl+R re-masks");
+        }
+
+        #[test]
+        fn drawn_hint_tracks_emptiness_for_secret_fields() {
+            let mut input = TextInput::new("key").secret().esc_hint("esc back");
+            assert_eq!(input.drawn_hint(), "enter skip · esc back");
+            input.set_value("sk-abc");
+            assert_eq!(input.drawn_hint(), "enter save · esc back");
+            let plain = TextInput::new("path").hint("enter confirm · esc back");
+            assert_eq!(plain.drawn_hint(), "enter confirm · esc back");
+        }
+
+        #[test]
+        fn handle_paste_inserts_sanitized_text_at_cursor() {
+            let mut input = TextInput::new("key").secret();
+            input.handle_paste("  \"sk-abc123\"\n");
+            assert_eq!(input.value(), "sk-abc123");
+            assert_eq!(input.cursor(), 9);
+            input.handle_paste("\n\n");
+            assert_eq!(input.value(), "sk-abc123", "a blank paste is a no-op");
         }
 
         /// The wizard's row budget must come from the border-inset rectangle,
@@ -1894,6 +1997,17 @@ pub mod widget {
     // TextInput
     // ---------------------------------------------------------------------------
 
+    /// Clean a bracketed paste before it enters a field: trim, strip one
+    /// layer of surrounding quotes, and drop CR/LF so a key copied from a
+    /// browser or a .env file cannot inject a newline mid-paste.
+    pub fn sanitize_paste(raw: &str) -> String {
+        raw.trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .replace(['\r', '\n'], "")
+            .trim()
+            .to_string()
+    }
+
     /// Single-line text entry. Profile name, API key, directory path, run id.
     ///
     /// A masked input is how the spec's `sk-••••••••` works: the value is real,
@@ -1914,6 +2028,13 @@ pub mod widget {
         cursor: usize,
         /// When set, render this character instead of the real value.
         pub mask: Option<char>,
+        /// Secret fields compose their hint from state: `Some(esc clause)`
+        /// makes the drawn hint "enter skip|save · <esc clause>" so the
+        /// enter verb tells the truth about what submitting does.
+        pub esc_hint: Option<String>,
+        /// Ctrl+R toggles this on masked fields; the real value shows while
+        /// revealed. Private: toggled only through handle_key.
+        revealed: bool,
         /// The wizard's panel, answers row and note. `None` everywhere else.
         pub chrome: Option<Chrome>,
     }
@@ -1973,13 +2094,45 @@ pub mod widget {
             }
         }
 
-        /// What to draw: the real text, or a mask of the same length. A masked
-        /// field never reveals its length differently from a real one, and
-        /// never reveals a character.
+        /// What to draw: the real text, or a mask. A masked field shows
+        /// bullets except the last four characters once the value is long
+        /// enough - just enough to confirm a paste landed without exposing
+        /// the secret - and Ctrl+R reveals the real value while toggled on.
         pub fn display(&self) -> String {
             match self.mask {
                 None => self.value.clone(),
-                Some(m) => m.to_string().repeat(self.value.chars().count()),
+                Some(_) if self.revealed => self.value.clone(),
+                Some(m) => {
+                    let n = self.value.chars().count();
+                    if n <= 8 {
+                        m.to_string().repeat(n)
+                    } else {
+                        let tail: String = self.value.chars().skip(n - 4).collect();
+                        format!("{}{}", m.to_string().repeat(n - 4), tail)
+                    }
+                }
+            }
+        }
+
+        /// Builder: compose this field's hint from state (secret fields).
+        pub fn esc_hint(mut self, h: impl Into<String>) -> Self {
+            self.esc_hint = Some(h.into());
+            self
+        }
+
+        /// The hint as drawn. Secret fields compose it from state so the
+        /// enter verb tells the truth: skip while empty, save once filled.
+        pub fn drawn_hint(&self) -> String {
+            match &self.esc_hint {
+                Some(esc) => {
+                    let verb = if self.value.is_empty() {
+                        "skip"
+                    } else {
+                        "save"
+                    };
+                    format!("enter {verb} · {esc}")
+                }
+                None => self.hint.clone(),
             }
         }
 
@@ -2038,6 +2191,10 @@ pub mod widget {
                 }
                 Key::Enter => KeyResult::Submit(Selection::Text(self.value.clone())),
                 Key::Esc => KeyResult::Cancel,
+                Key::CtrlR if self.mask.is_some() => {
+                    self.revealed = !self.revealed;
+                    KeyResult::Redraw
+                }
                 _ => KeyResult::Ignored,
             }
         }
@@ -2046,6 +2203,21 @@ pub mod widget {
             let at = self.byte_index(self.cursor);
             self.value.insert(at, c);
             self.cursor += 1;
+        }
+
+        fn insert_str(&mut self, s: &str) {
+            let at = self.byte_index(self.cursor);
+            self.value.insert_str(at, s);
+            self.cursor += s.chars().count();
+        }
+
+        /// A bracketed paste: sanitize, then insert at the cursor. Empty
+        /// after cleaning (a copied blank line) is a no-op, not a submit.
+        pub fn handle_paste(&mut self, raw: &str) {
+            let cleaned = sanitize_paste(raw);
+            if !cleaned.is_empty() {
+                self.insert_str(&cleaned);
+            }
         }
 
         fn delete_before(&mut self) {
@@ -8595,6 +8767,17 @@ pub mod app {
             true
         }
 
+        /// Offer a bracketed paste to the top screen. Only text inputs take
+        /// paste; every other widget ignores it, so pasting on a picker is a
+        /// no-op rather than a stream of stray characters.
+        fn on_paste(&mut self, text: &str) {
+            if let Some(screen) = self.stack.last_mut() {
+                if let ScreenWidget::TextInput(w) = &mut screen.widget {
+                    w.handle_paste(text);
+                }
+            }
+        }
+
         fn global_key(&mut self, key: Key) -> bool {
             match key {
                 // Ctrl+C always quits, on every screen, with no confirmation: a
@@ -8677,10 +8860,11 @@ pub mod app {
             let mut term = TerminalSession::enter()?;
             loop {
                 term.terminal().draw(|f| self.draw(f))?;
-                match next_key(std::time::Duration::from_millis(50))? {
-                    Some(k) => {
+                match next_event(std::time::Duration::from_millis(50))? {
+                    Some(Input::Key(k)) => {
                         self.on_key(k);
                     }
+                    Some(Input::Paste(text)) => self.on_paste(&text),
                     None => {
                         // A tick with no key. Redraw anyway so a resize that
                         // produced a non-key event is repainted, and so a screen
@@ -8736,6 +8920,7 @@ pub mod app {
         /// degrading to a different interface: if the terminal cannot host the
         /// product, the honest answer is an error, not a second product.
         pub fn enter() -> io::Result<Self> {
+            use crossterm::event::EnableBracketedPaste;
             use crossterm::execute;
             use crossterm::terminal::{
                 disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
@@ -8743,7 +8928,7 @@ pub mod app {
             };
             enable_raw_mode()?;
             let mut out = io::stdout();
-            if let Err(e) = execute!(out, EnterAlternateScreen) {
+            if let Err(e) = execute!(out, EnterAlternateScreen, EnableBracketedPaste) {
                 let _ = disable_raw_mode();
                 return Err(e);
             }
@@ -8778,8 +8963,10 @@ pub mod app {
 
     impl Drop for TerminalSession {
         fn drop(&mut self) {
+            use crossterm::event::DisableBracketedPaste;
             use crossterm::execute;
             use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
             let _ = disable_raw_mode();
             let _ = execute!(io::stdout(), LeaveAlternateScreen);
         }
@@ -8788,12 +8975,19 @@ pub mod app {
     /// Poll for one event, translating it. Returns `None` on a non-key event
     /// (resize, mouse) rather than ignoring it silently: the caller redraws on
     /// any event, which is what makes a resize repaint correctly.
-    pub fn next_key(timeout: std::time::Duration) -> io::Result<Option<Key>> {
+    /// One input event: a translated key, or a bracketed paste's raw text.
+    pub enum Input {
+        Key(Key),
+        Paste(String),
+    }
+
+    pub fn next_event(timeout: std::time::Duration) -> io::Result<Option<Input>> {
         if !event::poll(timeout)? {
             return Ok(None);
         }
         match event::read()? {
-            CtEvent::Key(k) => Ok(Some(translate(k))),
+            CtEvent::Key(k) => Ok(Some(Input::Key(translate(k)))),
+            CtEvent::Paste(text) => Ok(Some(Input::Paste(text))),
             _ => Ok(None),
         }
     }

@@ -1371,8 +1371,10 @@ pub mod setup_wizard {
         let Some((provider, _custom, _note)) = pick_provider() else {
             return false;
         };
-        let Some(env) = pick_model_key_env(data_dir, &provider, None) else {
-            return false;
+        let env = match pick_model_key_env(data_dir, &provider, None) {
+            Some(Some(env)) => env,
+            // Keyless provider, or Esc on the key screen: no key on file.
+            Some(None) | None => return false,
         };
         std::env::var(&env)
             .map(|v| !v.trim().is_empty())
@@ -1464,8 +1466,10 @@ pub mod setup_wizard {
         let Some((provider, custom, note)) = pick_provider() else {
             return;
         };
-        let Some(key_env) = pick_model_key_env(data_dir, &provider, custom.as_ref()) else {
-            return;
+        let key_env = match pick_model_key_env(data_dir, &provider, custom.as_ref()) {
+            Some(Some(env)) => env,
+            // Keyless provider, or Esc on the key screen: no model change.
+            Some(None) | None => return,
         };
         let Some(model) = pick_model(&provider, custom.as_ref(), Some(key_env.as_str()), &note)
         else {
@@ -1728,7 +1732,18 @@ pub mod setup_wizard {
                 },
                 SetupStep::Model => {
                     let api_key_env =
-                        pick_model_key_env(data_dir, provider.as_str(), custom.as_ref());
+                        match pick_model_key_env(data_dir, provider.as_str(), custom.as_ref()) {
+                            Some(env) => env,
+                            // Esc on the key screen goes back one step, the same
+                            // way the model screen's own Esc does.
+                            None => match esc_step(step) {
+                                Some(prev) => {
+                                    step = prev;
+                                    continue;
+                                }
+                                None => return,
+                            },
+                        };
                     match pick_model(
                         provider.as_str(),
                         custom.as_ref(),
@@ -1773,34 +1788,47 @@ pub mod setup_wizard {
     /// model fetch right after can use it. A declined or empty paste leaves
     /// the var unset on purpose; the model screen then names the var so the
     /// fix is obvious. Shared by the catalog and custom-endpoint paths.
-    fn ensure_key_value(data_dir: &Path, name: &str, label: &str) {
+    /// What the key screen did with the paste.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum KeyEntry {
+        /// A key was written to .env and exported in-process.
+        Saved,
+        /// Empty submit, an already-set var, or a write error: no key on file.
+        Skipped,
+        /// Esc. The caller decides what that means: back (model key) or
+        /// skip-forward (tool-group keys, whose pick flow treats Esc as
+        /// cancel-to-default by design).
+        Back,
+    }
+
+    fn ensure_key_value(data_dir: &Path, name: &str, label: &str, esc_hint: &str) -> KeyEntry {
         let already_set = std::env::var(name)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
         if already_set {
-            return;
+            return KeyEntry::Skipped;
         }
         let chrome = Chrome::part("Agent")
+            .question(format!("{label} API key"))
             .answer("part", "key")
             .answer("env", name)
-            .status(format!(
-                "the {label} key goes to .env (owner-only), never to config.toml  ·  empty skips it"
-            ));
-        let Some(value) = crate::prompt::secret_with(
-            chrome,
-            "paste the key, or leave empty to set it yourself later",
-        ) else {
-            return;
+            .status("saved to .env (owner-only), never to config.toml");
+        let Some(value) = crate::prompt::secret_with(chrome, "paste the key", esc_hint) else {
+            return KeyEntry::Back;
         };
         let value = value.trim();
         if value.is_empty() {
-            return;
+            return KeyEntry::Skipped;
         }
         match crate::dotenv::upsert_dotenv(data_dir, name, value) {
-            Ok(()) => std::env::set_var(name, value),
+            Ok(()) => {
+                std::env::set_var(name, value);
+                KeyEntry::Saved
+            }
             Err(e) => {
                 eprintln!("setup: could not save the key to .env: {e}");
                 eprintln!("setup: export {name}=... yourself before the fetch can use it");
+                KeyEntry::Skipped
             }
         }
     }
@@ -1812,7 +1840,10 @@ pub mod setup_wizard {
     /// Keyless/local answers carry no `key_env` and pass through untouched.
     fn ensure_answer_key(data_dir: &Path, answer: &setup_providers::ProviderAnswer, label: &str) {
         if let Some(env) = answer.key_env.as_deref() {
-            ensure_key_value(data_dir, env, label);
+            // Tool-group keys keep their flow's Esc semantics (cancel-to-
+            // default), so Esc here skips the key and the flow moves on.
+            // The hint says that instead of promising a back that never comes.
+            let _ = ensure_key_value(data_dir, env, label, "esc skips the key");
         }
     }
 
@@ -1828,8 +1859,9 @@ pub mod setup_wizard {
 
     /// Configure the model provider's API key: the env var name the config
     /// stores under `[model].api_key_env`, plus the value when the var is
-    /// not already set. Esc (or an empty name) means none. `None` here is
-    /// "no key needed", never "ask again later".
+    /// not already set. Returns `Some(env)` to proceed (env may be None for
+    /// keyless providers) or `None` when Esc on the key screen sends the
+    /// flow back to the provider step.
     ///
     /// Naming a var the user never exported is the trap that made the model
     /// fetch come back empty (groq's `/models` is 401 without a key, so the
@@ -1843,9 +1875,11 @@ pub mod setup_wizard {
         data_dir: &Path,
         provider: &str,
         custom: Option<&CustomProviderSpec>,
-    ) -> Option<String> {
+    ) -> Option<Option<String>> {
+        // Outer None is Esc on the key screen: back to the provider step.
+        // Inner None is "no key needed" (local, or a keyless endpoint).
         if provider == "local" {
-            return None;
+            return Some(None);
         }
         // The env var name: a custom endpoint already named its key env on
         // its own screen; a catalog provider is asked here.
@@ -1873,13 +1907,15 @@ pub mod setup_wizard {
                 // still configurable through the custom-endpoint path.
                 let name = meta.map(|m| m.key_env.clone()).unwrap_or_default();
                 if name.trim().is_empty() {
-                    return None;
+                    return Some(None);
                 }
                 (name, label)
             }
         };
-        ensure_key_value(data_dir, &name, &label);
-        Some(name)
+        match ensure_key_value(data_dir, &name, &label, "esc back") {
+            KeyEntry::Back => None,
+            _ => Some(Some(name)),
+        }
     }
 
     /// Full Setup: everything, skipping anything that does not apply. The
@@ -2388,10 +2424,10 @@ pub mod setup_wizard {
         }
     }
 
-    /// The provider's one-line description, in the provider's own words
-    /// where supplied. The rest are short and factual, from the catalog tag
-    /// where one exists, never a price claim: the old [paid] / [cheap] /
-    /// [free] tags are gone, the description says what the provider is.
+    /// The provider's one-line description: a curated, hardcoded blurb per
+    /// id. Empty means the row shows no description - an honest omission
+    /// beats a generic placeholder that distinguishes nothing. Never a
+    /// price claim: the old [paid] / [cheap] / [free] tags are gone.
     fn provider_blurb(id: &str) -> &'static str {
         match id {
             "nous" => "Many models through one account",
@@ -2411,28 +2447,18 @@ pub mod setup_wizard {
             "upstage" => "Solar language models",
             "huggingface" => "Inference across supported model providers",
             "fireworks" => "High-performance hosted model inference",
-            "together" => "Hosted open-source models",
-            "novita" => "Model APIs and cloud inference",
             "nvidia-nim" => "NVIDIA-optimized model inference",
-            "deepinfra" => "Hosted open-source model APIs",
-            "nebius" => "Hosted foundation models",
-            "gmi" => "Multi-model cloud inference",
             "bedrock" => "Models through Amazon Web Services",
             "azure" => "Models through Microsoft Azure",
             "lmstudio" => "Local inference through a desktop interface",
             "groq" => "Fast hosted inference",
             "mistral" => "Mistral models through direct API access",
             "cerebras" => "Fast hosted inference",
-            "sambanova" => "Hosted model inference",
             "cohere" => "Command models through direct API access",
             "perplexity" => "Search-grounded models",
             "cloudflare" => "Hosted model inference on Workers AI",
             "tokenrouter" => "Multi-provider model routing",
-            "bai" => "Hosted model inference",
-            "experiential" => "Hosted model inference",
-            "agnes" => "Hosted model inference",
-            "xkiro" => "Hosted model inference",
-            _ => "Hosted model inference",
+            _ => "",
         }
     }
 
@@ -2449,7 +2475,7 @@ pub mod setup_wizard {
             | "zhipu" | "mimo" | "upstage" | "groq" | "mistral" | "cohere" | "perplexity" => {
                 "Direct API providers"
             }
-            "openrouter" | "huggingface" | "tokenrouter" => "Aggregators and gateways",
+            "openrouter" | "huggingface" | "tokenrouter" | "nous" => "Aggregators and gateways",
             "fireworks" | "together" | "novita" | "nvidia-nim" | "deepinfra" | "nebius" | "gmi"
             | "bedrock" | "azure" | "cloudflare" | "cerebras" | "sambanova" | "bai"
             | "experiential" | "agnes" | "xkiro" => "Cloud and inference infrastructure",
@@ -2754,8 +2780,8 @@ pub mod setup_wizard {
             Chrome::part("Agent")
                 .answer("part", "custom endpoint")
                 .status(
-                    "an OpenAI-compatible endpoint you provide  ·  esc goes back to the provider list",
-                ),
+                "an OpenAI-compatible endpoint you provide  ·  esc goes back to the provider list",
+            ),
             "https://api.example.com/v1",
         )?;
         if raw.trim().is_empty() {
@@ -4022,10 +4048,7 @@ pub mod setup_wizard {
 
         #[test]
         fn blurbs_use_the_curated_words_for_the_top_five() {
-            assert_eq!(
-                provider_blurb("nous"),
-                "Many models through one account"
-            );
+            assert_eq!(provider_blurb("nous"), "Many models through one account");
             assert_eq!(
                 provider_blurb("openrouter"),
                 "Access hundreds of models through one account"
@@ -4101,7 +4124,10 @@ pub mod setup_wizard {
                 .find(|i| i.value == "openai")
                 .expect("openai row");
             assert_eq!(openai.desc, "GPT models and Codex integration");
-            assert_eq!(openai.tag, "", "keyed rows carry no tag; the meta column names the env var");
+            assert_eq!(
+                openai.tag, "",
+                "keyed rows carry no tag; the meta column names the env var"
+            );
             assert_eq!(openai.meta, "OPENAI_API_KEY");
             assert!(!openai.desc.contains("paid") && !openai.desc.contains("cheap"));
             let local = items

@@ -2415,11 +2415,11 @@ pub mod prompt {
 
     /// One field of the wizard's form that holds a secret: the display is dots,
     /// the value is real.
-    pub fn secret_with(chrome: Chrome, placeholder: &str) -> Option<String> {
+    pub fn secret_with(chrome: Chrome, placeholder: &str, esc_hint: &str) -> Option<String> {
         let chrome = stepped_chrome(chrome);
         let widget = TextInput::new(chrome.part.clone())
-            .hint("enter confirm · esc back one field".to_string())
             .placeholder(placeholder.to_string())
+            .esc_hint(esc_hint)
             .secret()
             .chrome(chrome);
         let mut app = TuiApp::new();
@@ -2440,7 +2440,7 @@ pub mod prompt {
         chrome: Chrome,
         rx: std::sync::mpsc::Receiver<T>,
     ) -> Option<T> {
-        use crate::app::{next_key, TerminalSession};
+        use crate::app::{next_event, Input, TerminalSession};
         use crate::widget::Key;
         let mut term = TerminalSession::enter().ok()?;
         loop {
@@ -2456,8 +2456,8 @@ pub mod prompt {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            match next_key(std::time::Duration::from_millis(50)) {
-                Ok(Some(Key::Esc)) => return None,
+            match next_event(std::time::Duration::from_millis(50)) {
+                Ok(Some(Input::Key(Key::Esc))) => return None,
                 Ok(_) => {}
                 Err(_) => return None,
             }
