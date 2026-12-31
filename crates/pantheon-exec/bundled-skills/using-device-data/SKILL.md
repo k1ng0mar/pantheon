@@ -92,3 +92,15 @@ When the operator teaches you a standing use - "check before each
 appointment that I'm on my way", "tell me when something changes in my
 calendar" - save it as an instruction so it holds in later chats, and set
 up a scheduled job if it needs to run on a schedule.
+
+## Ideal State
+
+- Every answer built on device data quotes the snapshot age, so nobody reads a last-sync calendar or location as live.
+- Refusals are reported as what they are (sharing off, not synced yet, expired), never as empty data.
+- A queued phone write is described as queued until the phone reports it applied, and failures surface with their reason.
+
+## Anti-criteria
+
+- Never sharpen location past the precision the operator chose, including by inference from multiple fixes.
+- Never write contacts' names or numbers into memory or send them anywhere unless the operator asks.
+- Never claim a queued calendar event was added before the phone confirms it.
