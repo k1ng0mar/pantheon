@@ -18,6 +18,13 @@
 # merged into zbus 6.0.0 with no patched 5.x release. proc-macro-error and
 # glib are reached only through the desktop's Tauri stack.
 #
+# 2026-12-31: three vulnerabilities landed against that same pinned 5.x
+# line (RUSTSEC-2026-0724 and -0740 for zbus, -0741 for zvariant). No
+# patched 5.x release exists and the parents above still pin ^5, so they
+# join the exception list under the same review deadline. The exposure is
+# a hostile D-Bus peer; both locks reach it only through the OS keyring
+# and Tauri portal layers. Review with the rest before 2027-03-31.
+#
 # The root lock also carries chrono (RUSTSEC-2026-0543) and unsafe-libyaml
 # via deprecated serde_yaml (RUSTSEC-2024-0449). Those are unmaintained
 # warnings, not vulnerabilities, and are deliberately not suppressed here.
@@ -36,4 +43,15 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # zbus 5.19.0: a message with an unknown header field can cut a
+    # program off from D-Bus. No patched 5.x release; the parents still
+    # pin zbus ^5 (see reachability above). Reviewed 2026-12-31.
+    "RUSTSEC-2026-0724",
+    # zbus 5.19.0: one message can cut a program off from D-Bus or use up
+    # its memory. Same line, same pins. Reviewed 2026-12-31.
+    "RUSTSEC-2026-0740",
+    # zvariant 5.15.1: untrusted data can use up memory or cause a panic.
+    # Reached through the same zbus 5 chain; fixed only in zbus 6's
+    # merged wire modules. Reviewed 2026-12-31.
+    "RUSTSEC-2026-0741",
 ]
