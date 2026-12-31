@@ -34,7 +34,7 @@ The goal is not to "look less like AI."
 
 The goal is to write like the project itself.
 
-⸻
+---
 
 1. Core Principle
 
@@ -58,7 +58,7 @@ The repository is the primary source of truth.
 
 Existing code, existing abstractions, existing conventions, existing tests, dependency versions, and project history should determine implementation decisions whenever they are compatible with the actual requirement.
 
-⸻
+---
 
 2. Repository First
 
@@ -99,7 +99,7 @@ Before implementing a feature or fix, determine:
 
 If an existing mechanism can reasonably be extended, prefer extending it over creating a parallel mechanism.
 
-⸻
+---
 
 3. Existing Code Is Stronger Than Generic Best Practices
 
@@ -119,7 +119,7 @@ If the repository consistently uses one configuration structure, Pantheon should
 
 Local consistency takes priority unless there is a concrete reason to change the convention.
 
-⸻
+---
 
 4. The Smallest Correct Change
 
@@ -150,7 +150,7 @@ A feature request should not become an excuse to modernize the entire subsystem.
 
 A bug fix should not become an architectural rewrite unless the architecture itself prevents the correct fix.
 
-⸻
+---
 
 5. Scope Discipline
 
@@ -183,7 +183,7 @@ Pantheon may expand scope when:
 
 When scope expands, the reason must be understood before proceeding.
 
-⸻
+---
 
 6. Do Not Manufacture Human Imperfections
 
@@ -208,7 +208,7 @@ They are artificial artifacts.
 
 Authentic code comes from following the project's real conventions.
 
-⸻
+---
 
 7. Repository Style Analysis
 
@@ -277,7 +277,7 @@ Tests
 
 The closest surrounding code should generally be weighted more heavily than distant examples.
 
-⸻
+---
 
 8. Style Continuity
 
@@ -295,7 +295,7 @@ Pantheon should avoid abrupt transitions such as:
 
 The implementation should maintain stylistic continuity unless the task intentionally introduces a new convention.
 
-⸻
+---
 
 9. Do Not Write "Generic AI Code"
 
@@ -323,7 +323,7 @@ They are prohibited when they exist without a concrete architectural reason.
 
 A type called ToolExecutionManager should exist because the project genuinely has a concept of managing tool executions, not because "Manager" sounds architectural.
 
-⸻
+---
 
 10. Domain Vocabulary
 
@@ -355,7 +355,7 @@ unless the distinction is intentional.
 
 Domain-specific terminology makes code easier to understand and reduces generic abstraction.
 
-⸻
+---
 
 11. Reuse Before Creating
 
@@ -388,7 +388,7 @@ Then ask:
 
 Do not create duplicate concepts merely because the existing implementation is located in another module.
 
-⸻
+---
 
 12. Duplication
 
@@ -411,7 +411,7 @@ The goal is not "zero duplication."
 
 The goal is appropriate ownership.
 
-⸻
+---
 
 13. Abstraction Threshold
 
@@ -433,7 +433,7 @@ Do not create an abstraction solely because:
 
 Future usefulness is not enough.
 
-⸻
+---
 
 14. Avoid Premature Generalization
 
@@ -454,7 +454,7 @@ Implement the actual requirement first.
 
 Generalize only when there is evidence that generalization is needed.
 
-⸻
+---
 
 15. Comments
 
@@ -490,7 +490,7 @@ if (user) {
 
 These comments add no information.
 
-⸻
+---
 
 16. Avoid Pedagogical Comments
 
@@ -509,7 +509,7 @@ unless the operation has unusual semantics that are not obvious from the code.
 
 Production comments should preserve information, not narrate syntax.
 
-⸻
+---
 
 17. Match Existing Comment Density
 
@@ -521,7 +521,7 @@ If the project uses extensive documentation comments for public APIs, follow tha
 
 The repository determines the appropriate density.
 
-⸻
+---
 
 18. Documentation
 
@@ -539,7 +539,7 @@ Do not create huge README sections for a small internal implementation.
 
 Do not write documentation that merely restates the function name and parameters.
 
-⸻
+---
 
 19. Error Handling
 
@@ -561,7 +561,7 @@ unless that behavior is explicitly appropriate.
 
 Every fallback should have a reason.
 
-⸻
+---
 
 20. Do Not Swallow Errors
 
@@ -586,7 +586,7 @@ What information does this fallback destroy?
 
 If the caller needs to know that the operation failed, propagate the failure.
 
-⸻
+---
 
 21. Do Not Over-Wrap Errors
 
@@ -606,7 +606,7 @@ do not wrap every call unnecessarily.
 
 Error messages should follow local conventions.
 
-⸻
+---
 
 22. Logging
 
@@ -643,7 +643,7 @@ Never log:
 
 unless explicitly permitted and appropriately redacted.
 
-⸻
+---
 
 23. API Verification
 
@@ -671,7 +671,7 @@ Sources of truth should include:
 
 Do not rely solely on model memory.
 
-⸻
+---
 
 24. Dependency Discipline
 
@@ -691,7 +691,7 @@ Never invent package names.
 
 Never add a package because its name sounds plausible.
 
-⸻
+---
 
 25. Version Awareness
 
@@ -715,7 +715,7 @@ Do not assume current documentation applies to an older dependency.
 
 Do not assume an API from memory exists in the project's version.
 
-⸻
+---
 
 26. Async and Concurrency
 
@@ -747,7 +747,7 @@ Concurrency changes should consider:
 * resource cleanup
 * backpressure
 
-⸻
+---
 
 27. State Management
 
@@ -766,7 +766,7 @@ Before adding state, determine:
 
 Avoid duplicate sources of truth.
 
-⸻
+---
 
 28. Configuration
 
@@ -783,7 +783,7 @@ Do not turn constants into configuration merely to make the implementation appea
 
 Avoid configuration fields that have no meaningful consumer.
 
-⸻
+---
 
 29. Tests
 
@@ -806,7 +806,7 @@ may be perfectly appropriate for a simple public function.
 
 But for a complex authorization system, testing only the happy path is insufficient.
 
-⸻
+---
 
 30. Test the Contract
 
@@ -823,7 +823,7 @@ not solely from the implementation.
 
 Do not allow the implementation to define the entire test suite.
 
-⸻
+---
 
 31. Edge Cases
 
@@ -878,7 +878,7 @@ Only test cases relevant to the actual behavior.
 
 Do not generate massive collections of meaningless edge-case tests.
 
-⸻
+---
 
 32. Never Hide Test Failures
 
@@ -898,7 +898,7 @@ A failing test is information.
 
 Determine why it fails.
 
-⸻
+---
 
 33. Test Quality
 
@@ -915,7 +915,7 @@ when the subsystem actually requires integration testing.
 
 Do not inflate test counts.
 
-⸻
+---
 
 34. Security
 
@@ -941,7 +941,7 @@ Pay particular attention to:
 
 Never assume generated code is secure because it looks professional.
 
-⸻
+---
 
 35. Input Validation
 
@@ -959,7 +959,7 @@ Determine:
 * what validation is required
 * what the downstream API expects
 
-⸻
+---
 
 36. Security Through Generic Defensive Code Is Not Acceptable
 
@@ -975,7 +975,7 @@ just to appear defensive.
 
 Security controls must correspond to actual threats and trust boundaries.
 
-⸻
+---
 
 37. Requirements Traceability
 
@@ -997,7 +997,7 @@ Every important behavior should have a validation path.
 
 If a requirement is not implemented, do not assume it is "probably covered."
 
-⸻
+---
 
 38. Do Not Implement Only the Obvious Happy Path
 
@@ -1036,7 +1036,7 @@ Words such as:
 
 often carry critical requirements.
 
-⸻
+---
 
 39. Avoid Speculative Features
 
@@ -1055,7 +1055,7 @@ Examples:
 
 "Could be useful later" is not sufficient justification.
 
-⸻
+---
 
 40. Avoid Unnecessary Backwards Compatibility
 
@@ -1073,7 +1073,7 @@ when the old API is internal and can simply be changed.
 
 Compatibility has a maintenance cost.
 
-⸻
+---
 
 41. Preserve Existing Public Behavior
 
@@ -1091,7 +1091,7 @@ Unless explicitly requested, do not casually change:
 
 A "cleaner" implementation is not automatically a compatible implementation.
 
-⸻
+---
 
 42. Generated Documentation Must Reflect Reality
 
@@ -1113,7 +1113,7 @@ if the implementation only retries certain jobs.
 
 Avoid aspirational documentation presented as implemented functionality.
 
-⸻
+---
 
 43. Do Not Overstate Completion
 
@@ -1133,7 +1133,7 @@ Tests passing does not prove every requirement.
 
 A successful patch does not prove production readiness.
 
-⸻
+---
 
 44. Avoid Artificial Verbosity
 
@@ -1149,7 +1149,7 @@ But do not compress code unnaturally merely to make it shorter.
 
 The standard is clarity.
 
-⸻
+---
 
 45. Avoid Artificial Brevity
 
@@ -1163,7 +1163,7 @@ merely because concise code appears more "human."
 
 Use the repository's normal level of explicitness.
 
-⸻
+---
 
 46. Avoid Artificial Inconsistency
 
@@ -1180,7 +1180,7 @@ for the purpose of appearing human.
 
 Consistency is preferable.
 
-⸻
+---
 
 47. Local Examples Are More Valuable Than Model Memory
 
@@ -1197,7 +1197,7 @@ When deciding how to implement something, use this priority:
 
 Model memory should never override concrete repository evidence.
 
-⸻
+---
 
 48. Do Not Assume the Repository Is Wrong
 
@@ -1217,7 +1217,7 @@ Before changing an unusual pattern, determine whether it exists because of:
 
 If the reason is unknown and the task does not require changing it, leave it alone.
 
-⸻
+---
 
 49. Historical Awareness
 
@@ -1239,7 +1239,7 @@ Use history to answer:
 
 Do not remove a strange-looking workaround without understanding it.
 
-⸻
+---
 
 50. Change Shape
 
@@ -1269,7 +1269,7 @@ The second may occasionally be necessary.
 
 It requires justification.
 
-⸻
+---
 
 51. One Problem at a Time
 
@@ -1283,7 +1283,7 @@ If unrelated problems are discovered:
 
 This makes the resulting code easier to review and reason about.
 
-⸻
+---
 
 52. Refactoring
 
@@ -1301,7 +1301,7 @@ If refactoring is necessary:
 * test before and after where practical
 * avoid mixing large architectural changes with unrelated feature work
 
-⸻
+---
 
 53. Code Review Before Completion
 
@@ -1351,7 +1351,7 @@ Tests
 * Are important failure cases covered?
 * Did I accidentally weaken any test?
 
-⸻
+---
 
 54. Diff-First Review
 
@@ -1369,7 +1369,7 @@ A diff shows:
 
 Unexpected changes should be investigated.
 
-⸻
+---
 
 55. No "AI Cleanup Pass"
 
@@ -1388,7 +1388,7 @@ Avoid automatically:
 
 The final code should be the result of solving the task, not an arbitrary second generation pass.
 
-⸻
+---
 
 56. No Generic "Best Practices" Dump
 
@@ -1414,7 +1414,7 @@ Best practices are contextual.
 
 Repository conventions and actual requirements determine what is appropriate.
 
-⸻
+---
 
 57. Avoid Hallucinated Completeness
 
@@ -1433,7 +1433,7 @@ A large implementation can still be incomplete.
 
 A small implementation can be complete.
 
-⸻
+---
 
 58. Human Maintainer Test
 
@@ -1447,7 +1447,7 @@ Then ask:
 
 If yes, remove unnecessary complexity or document the actual reason.
 
-⸻
+---
 
 59. Maintenance Test
 
@@ -1459,7 +1459,7 @@ Avoid cleverness that depends on the current implementation details.
 
 Prefer obvious ownership and straightforward control flow.
 
-⸻
+---
 
 60. Debugging Test
 
@@ -1478,7 +1478,7 @@ Avoid:
 
 Code should remain diagnosable.
 
-⸻
+---
 
 61. Failure Test
 
@@ -1497,7 +1497,7 @@ recovery
 
 Only consider categories relevant to the subsystem.
 
-⸻
+---
 
 62. Agent-Specific Rule: Do Not Trust Your Own Previous Output
 
@@ -1518,7 +1518,7 @@ If existing generated code is wrong, fix it.
 
 Do not preserve a mistake merely for consistency.
 
-⸻
+---
 
 63. Agent-Specific Rule: Avoid Confirmation Loops
 
@@ -1549,7 +1549,7 @@ Independent evidence should come from:
 * repository history
 * human review where appropriate
 
-⸻
+---
 
 64. Agent-Specific Rule: Do Not Invent Intent
 
@@ -1563,7 +1563,7 @@ unless there is evidence that extensibility is actually intended.
 
 Prefer understanding the code and its history.
 
-⸻
+---
 
 65. Agent-Specific Rule: Prefer Evidence Over Confidence
 
@@ -1580,7 +1580,7 @@ Do not compensate for uncertainty with verbose explanation.
 
 Confidence should come from evidence.
 
-⸻
+---
 
 66. Agent-Specific Rule: Don't Overfit to the Request Wording
 
@@ -1597,7 +1597,7 @@ Determine:
 
 Follow the intended behavior while respecting the actual architecture.
 
-⸻
+---
 
 67. Agent-Specific Rule: Don't Under-Implement
 
@@ -1613,7 +1613,7 @@ not:
 
 minimum number of changed lines.
 
-⸻
+---
 
 68. Natural Code Over Performative Code
 
@@ -1635,7 +1635,7 @@ Prefer straightforward implementation.
 
 The code should communicate what it does without performing competence.
 
-⸻
+---
 
 69. Language Idioms
 
@@ -1673,7 +1673,7 @@ For Python:
 
 Do not force textbook idioms where the repository uses a different established style.
 
-⸻
+---
 
 70. Don't Translate Between Styles Unnecessarily
 
@@ -1685,7 +1685,7 @@ If a Python codebase uses dataclasses, don't introduce custom descriptor systems
 
 Match the project.
 
-⸻
+---
 
 71. Generated Names
 
@@ -1707,7 +1707,7 @@ ExecutionContext
 
 if that is actually the project's concept.
 
-⸻
+---
 
 72. Temporary Code
 
@@ -1724,7 +1724,7 @@ as production-ready functionality.
 
 Remove temporary code before completion when possible.
 
-⸻
+---
 
 73. TODOs
 
@@ -1745,7 +1745,7 @@ Do not fill code with:
 
 without a concrete reason.
 
-⸻
+---
 
 74. Placeholder Implementations
 
@@ -1761,7 +1761,7 @@ for real behavior unless the task explicitly requests a placeholder.
 
 If a real implementation cannot be completed, state the limitation.
 
-⸻
+---
 
 75. Performance
 
@@ -1786,7 +1786,7 @@ without justification.
 
 At the same time, do not knowingly introduce obviously pathological behavior.
 
-⸻
+---
 
 76. Resource Management
 
@@ -1804,7 +1804,7 @@ release
 
 Generated code often handles the successful lifecycle better than abnormal termination.
 
-⸻
+---
 
 77. External Processes
 
@@ -1825,7 +1825,7 @@ Verify:
 
 Never interpolate untrusted input into shell commands casually.
 
-⸻
+---
 
 78. Serialization
 
@@ -1841,7 +1841,7 @@ When modifying serialized structures, verify:
 
 Do not assume serialization changes are harmless.
 
-⸻
+---
 
 79. Database Changes
 
@@ -1858,7 +1858,7 @@ Database modifications must consider:
 
 Do not add a schema change simply because a new struct field seems convenient.
 
-⸻
+---
 
 80. API Changes
 
@@ -1874,7 +1874,7 @@ Update all necessary consumers.
 
 Do not leave stale interfaces behind merely to avoid touching callers.
 
-⸻
+---
 
 81. Repository Cleanliness
 
@@ -1891,7 +1891,7 @@ At completion:
 * no disabled tests
 * no accidental configuration changes
 
-⸻
+---
 
 82. Verification Hierarchy
 
@@ -1910,7 +1910,7 @@ The exact commands depend on the repository.
 
 Do not claim checks were run when they were not.
 
-⸻
+---
 
 83. Final Review Questions
 
@@ -1973,7 +1973,7 @@ Maintenance
 * Will another contributor understand this?
 * Is the implementation more complicated than necessary?
 
-⸻
+---
 
 84. Anti-Patterns
 
@@ -1997,7 +1997,7 @@ without a concrete need.
 
 Stop and simplify.
 
-⸻
+---
 
 The Comment Explosion
 
@@ -2005,7 +2005,7 @@ Every line gets a comment.
 
 Stop and remove comments that merely explain syntax.
 
-⸻
+---
 
 The Defensive Explosion
 
@@ -2013,7 +2013,7 @@ Every value receives multiple null checks and fallbacks.
 
 Stop and determine the actual contract.
 
-⸻
+---
 
 The Refactor Explosion
 
@@ -2021,7 +2021,7 @@ A bug fix touches half the repository.
 
 Stop and determine which changes are actually necessary.
 
-⸻
+---
 
 The Dependency Explosion
 
@@ -2029,7 +2029,7 @@ A small feature introduces several packages.
 
 Stop and check whether existing dependencies already provide the functionality.
 
-⸻
+---
 
 The Test Explosion
 
@@ -2037,7 +2037,7 @@ A simple function gets dozens of shallow tests while meaningful integration beha
 
 Stop and prioritize behavioral coverage.
 
-⸻
+---
 
 The Documentation Explosion
 
@@ -2045,7 +2045,7 @@ A small internal change produces pages of documentation.
 
 Stop and match repository conventions.
 
-⸻
+---
 
 The Generic Naming Explosion
 
@@ -2061,7 +2061,7 @@ Helper
 
 Stop and use the actual domain terminology.
 
-⸻
+---
 
 The Compatibility Explosion
 
@@ -2069,7 +2069,7 @@ Every change gets a wrapper for hypothetical old callers.
 
 Stop unless compatibility is actually required.
 
-⸻
+---
 
 The Cleanup Explosion
 
@@ -2077,7 +2077,7 @@ An implementation task becomes a repository-wide cleanup.
 
 Stop and separate unrelated work.
 
-⸻
+---
 
 85. What Authenticity Means
 
@@ -2099,7 +2099,7 @@ The implementation is a natural continuation of the repository's existing engine
 
 A high-quality AI-generated implementation should be capable of looking completely ordinary because it follows the same constraints a human contributor would follow.
 
-⸻
+---
 
 86. What Not To Optimize For
 
@@ -2127,7 +2127,7 @@ Optimize for:
 * scope discipline
 * verifiable behavior
 
-⸻
+---
 
 87. Provenance Is Separate From Code Quality
 
@@ -2153,7 +2153,7 @@ Code should be evaluated on its actual properties.
 
 Where the system has provenance information, it should preserve that information accurately rather than modifying code to conceal it.
 
-⸻
+---
 
 88. Provenance Metadata
 
@@ -2172,7 +2172,7 @@ This metadata should be treated separately from the source code.
 
 Do not insert provenance into source comments unless the repository explicitly requires it.
 
-⸻
+---
 
 89. Human Edits
 
@@ -2186,7 +2186,7 @@ When modifying human-written code:
 
 The goal is to contribute to the codebase, not overwrite its personality.
 
-⸻
+---
 
 90. Existing AI-Generated Code
 
@@ -2203,7 +2203,7 @@ First determine:
 
 Only change it when there is a concrete reason.
 
-⸻
+---
 
 91. Code Review Language
 
@@ -2235,7 +2235,7 @@ over:
 
 The review should identify engineering facts, not speculate about authorship.
 
-⸻
+---
 
 92. Decision Rule
 
@@ -2252,7 +2252,7 @@ When two implementations are both correct, prefer the one that:
 9. preserves existing behavior
 10. introduces the least unnecessary complexity
 
-⸻
+---
 
 93. Default Behavior
 
@@ -2284,7 +2284,7 @@ Do not skip repository inspection for non-trivial changes.
 
 Do not skip the final diff review.
 
-⸻
+---
 
 94. Compact Operational Rules
 
@@ -2311,7 +2311,7 @@ The following rules are the short version of this policy:
 19. Verify behavior, not just compilation.
 20. Review the final diff like a human maintainer.
 
-⸻
+---
 
 95. Final Principle
 
@@ -2345,7 +2345,7 @@ Does this belong here?
 Would another maintainer understand why I did this?
 Does the final diff look like a natural continuation of the project?
 
-That is the standard that be should followed.
+That is the standard that should be followed.
 
 Do not write code that tries to look human.
 

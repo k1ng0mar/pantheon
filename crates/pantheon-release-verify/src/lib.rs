@@ -39,8 +39,8 @@ pub fn verify_signature(bytes: &[u8], signature_text: &str) -> Result<(), String
 }
 
 /// Verify `bytes` against an explicit base64 minisign public key.
-/// The test seam: unit tests use the published `minisign-verify` doc
-/// vector through this function, since the pinned slot is empty.
+/// The test seam: unit tests exercise the published `minisign-verify` doc
+/// vector through this function.
 pub fn verify_with_key(
     public_key_base64: &str,
     bytes: &[u8],
@@ -90,8 +90,8 @@ mod tests {
         assert!(verify_with_key(DOC_KEY, b"test", "").is_err());
     }
 
-    /// Made at provisioning time with the real release key, kept in scratch as
-    /// the fixture. Proves the pinned key and the `minisign -S` format agree.
+    /// Release-key fixture generated at provisioning time and checked in.
+    /// Proves the pinned key and the `minisign -S` format agree.
     const RELEASE_SIG: &str = "untrusted comment: signature from minisign secret key\nRUQfdih4Dd0Bpcd6T/WvTNanxXSsxtEpLVfKN+rI9U2uPrJgYpPofVBlHe6KIxwp7uZU7b/uvnQT86mMAVpacNGRcJw3jwLfyAs=\ntrusted comment: timestamp:1795638358\tfile:fixture.txt\thashed\nSLkJcU6mAwiROzLGTwsJ4fWcPfaGoz0XGwr9Q9YZiT5WdbbhyMJFwJzFX+yABRx129DUGg1uA0hnNtyC2y7yDg==";
 
     #[test]

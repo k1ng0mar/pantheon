@@ -73,6 +73,58 @@ pub mod context {
     pub use crate::tools_group::context::*;
 }
 
+// spawn retry: a binary swapped underneath us while it is being exec'd
+// (plugin staging, a browser CLI updating itself) fails once with ETXTBSY.
+// retry the transient spawn errors instead of surfacing them; carried over
+// from the removed sandbox terminal backend when exec went Direct/SSH only.
+pub(crate) fn spawn_with_retry(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    const ATTEMPTS: u32 = 50;
+    let mut attempt = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if attempt < ATTEMPTS && transient_spawn_error(&e) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn transient_spawn_error(e: &std::io::Error) -> bool {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if matches!(
+            e.raw_os_error(),
+            Some(libc::EAGAIN | libc::EINTR | libc::EMFILE | libc::ENFILE | libc::ETXTBSY)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod spawn_retry_tests {
+    use super::transient_spawn_error;
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_spawn_error_includes_text_file_busy() {
+        let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        assert!(transient_spawn_error(&busy));
+    }
+}
+
 use serde::{Deserialize, Serialize};
 
 /// compaction policy for one tool's output

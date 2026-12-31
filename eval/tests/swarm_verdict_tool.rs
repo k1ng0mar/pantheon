@@ -206,7 +206,7 @@ fn no_verdict_from_any_source_fails_verification() {
 }
 
 #[test]
-fn fenced_block_fallback_when_no_tool_call() {
+fn fenced_block_without_tool_call_counts_as_no_verdict() {
     let worker = Arc::new(ScriptedWorker::new());
     let o = SwarmOrchestrator::new(worker.clone(), None);
     let created = o
@@ -214,7 +214,8 @@ fn fenced_block_fallback_when_no_tool_call() {
         .unwrap();
     reach_review(&worker, &o, &created.id);
 
-    // No tool call: the fenced ```verdict block still drives the loop.
+    // Transcript text is never a verdict source, even a fenced verdict block:
+    // the reviewer's prompt embeds builder output, so it could be forged.
     worker.complete(
         "r_3",
         "checked\n```verdict\n{\"pass\": false, \"failed_items\": [\"stale numbers\"]}\n```",
@@ -224,7 +225,7 @@ fn fenced_block_fallback_when_no_tool_call() {
     let staged = view.staged.as_ref().unwrap();
     assert_eq!(staged.stage_index, 0);
     assert_eq!(staged.review_iterations, 1);
-    assert!(worker.spawns()[3].3.contains("stale numbers"));
+    assert!(worker.spawns()[3].3.contains("reviewer emitted no verdict"));
 }
 
 #[test]
@@ -254,7 +255,7 @@ fn tool_call_wins_over_contradictory_fenced_block() {
 }
 
 #[test]
-fn malformed_tool_call_args_fall_back_to_transcript() {
+fn malformed_tool_call_args_count_as_no_verdict() {
     let worker = Arc::new(ScriptedWorker::new());
     let o = SwarmOrchestrator::new(worker.clone(), None);
     let created = o
@@ -262,8 +263,8 @@ fn malformed_tool_call_args_fall_back_to_transcript() {
         .unwrap();
     reach_review(&worker, &o, &created.id);
 
-    // Garbage args on the tool call: extraction skips it and falls back
-    // to the fenced block in the transcript.
+    // Garbage args on the verdict tool call are not rescued by transcript
+    // text: no valid structured verdict means failed verification.
     worker.tool_call("r_3", "verdict", "not json at all");
     worker.complete(
         "r_3",
@@ -272,10 +273,9 @@ fn malformed_tool_call_args_fall_back_to_transcript() {
     let view = o.status(&created.id).unwrap();
 
     let staged = view.staged.as_ref().unwrap();
-    assert_eq!(
-        staged.stage_index, 2,
-        "fenced fallback rescues malformed tool args"
-    );
+    assert_eq!(staged.stage_index, 0);
+    assert_eq!(staged.review_iterations, 1);
+    assert!(worker.spawns()[3].3.contains("reviewer emitted no verdict"));
 }
 
 /// Worker that records which spawn path each agent took: reviewers must go

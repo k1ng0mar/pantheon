@@ -4,6 +4,7 @@
 
 use pantheon_tui::yank::{clipboard_command_for, extract_code_blocks, find_clipboard};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use tempfile::tempdir;
 
@@ -31,6 +32,7 @@ fn extract_code_blocks_ignores_inline_backticks() {
     assert!(extract_code_blocks("no fences").is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn find_clipboard_prefers_wl_copy_first() {
     let dir = tempdir().unwrap();
@@ -43,6 +45,7 @@ fn find_clipboard_prefers_wl_copy_first() {
     assert_eq!(name, "wl-copy");
 }
 
+#[cfg(unix)]
 #[test]
 fn find_clipboard_falls_through_missing_backends() {
     let dir = tempdir().unwrap();

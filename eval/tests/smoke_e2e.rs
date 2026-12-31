@@ -9,19 +9,7 @@
 //! endpoints are trusted config, so a local HTTP server is enough. A
 //! green fake-provider test proves the wiring, the ledger, the approval
 //! gates and the resume machinery - it is NEVER a live-provider proof.
-//! Live-provider proof is blocked-by-credential until a key is supplied;
-//! see the credential list at the end of the sweep report.
-//!
-//! Browser/search corrections baked into the suite (2026-10-28):
-//! - Camofox needs NO API key (local build; only a proxy password when a
-//!   proxy is used). Steel is the hosted/keyed one and is NOT recommended.
-//! - Recommended browser backend is GSD (default): it needs `gsd-browser`
-//!   on PATH + Chrome/Chromium on the host + the local
-//!   `GSD_BROWSER_VAULT_KEY` vault value - not a provider API key.
-//! - Recommended search provider is TinyFish: `TINYFISH_API_KEY` from the
-//!   free dashboard, sent as `X-API-Key`. Exa/Tavily are not primary.
-//! - NVIDIA is an OpenAI-compatible custom provider; its rate limits are
-//!   deliberate and covered by explicit 429 smoke cases below.
+//! Live-provider proof is blocked-by-credential until a key is supplied.
 
 #[path = "support.rs"]
 mod support;

@@ -2686,31 +2686,187 @@ fn lead_guidance_is_bounded_to_two_kilobytes() {
 }
 
 #[test]
-fn worker_scope_blocks_shell_redirection_outside_assigned_files() {
+fn worker_scope_blocks_shell_writes_outside_assigned_files() {
     let files = vec!["src/lib.rs".to_string()];
+    let dir = vec!["src".to_string()];
+    let bash = |command: &str| serde_json::json!({ "command": command });
     assert!(scope_allows_shell_writes(
         &files,
         false,
         "Bash",
-        &serde_json::json!({ "command": "echo x > src/lib.rs" })
+        &bash("echo x > src/lib.rs")
     ));
     assert!(!scope_allows_shell_writes(
         &files,
         false,
         "Bash",
-        &serde_json::json!({ "command": "echo x > /etc/secret" })
+        &bash("echo x > /etc/secret")
     ));
     assert!(!scope_allows_shell_writes(
         &files,
         false,
         "Bash",
-        &serde_json::json!({ "command": "echo x | tee ../secret" })
+        &bash("echo x | tee ../secret")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("echo x > /dev/null")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("echo x 2>&1")
+    ));
+    // sed -i, cp, mv, dd, curl -o, and git checkout name their write targets.
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed -i 's/a/b/' src/lib.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed -i 's/a/b/' src/main.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed -i -e 's/a/b/' src/lib.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("sed 's/a/b/' src/main.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("cp src/a.rs src/b.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("cp src/a.rs /tmp/b")
+    ));
+    assert!(scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("mv src/a.rs src/b.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &dir,
+        false,
+        "Bash",
+        &bash("mv src/a.rs /tmp/b")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("dd if=/dev/zero of=src/lib.rs bs=1 count=1")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("dd if=/dev/zero of=/tmp/out bs=1 count=1")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("curl -o src/lib.rs https://example.com")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("curl -o /tmp/out https://example.com")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout -- src/lib.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout -- src/main.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout main")
+    ));
+    // Arbitrary code and unenumerable writes are refused for a scoped worker.
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("python3 -c 'open(\"/tmp/x\", \"w\")'")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("curl -O https://example.com/x")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("ls -la src")
+    ));
+    // Read-only workers cannot run shell commands at all: any command could write.
+    assert!(!scope_allows_shell_writes(
+        &files,
+        true,
+        "Bash",
+        &bash("echo x > src/lib.rs")
     ));
     assert!(!scope_allows_shell_writes(
         &files,
         true,
         "Bash",
-        &serde_json::json!({ "command": "echo x > src/lib.rs" })
+        &bash("ls -la")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        true,
+        "Bash",
+        &bash("sed -i 's/a/b/' src/lib.rs")
+    ));
+    // A whole-checkout writer may write anywhere inside the checkout, but not outside it.
+    assert!(scope_allows_shell_writes(
+        &[],
+        false,
+        "Bash",
+        &bash("echo x > src/lib.rs")
+    ));
+    assert!(scope_allows_shell_writes(
+        &[],
+        false,
+        "Bash",
+        &bash("python3 script.py")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &[],
+        false,
+        "Bash",
+        &bash("echo x > /etc/secret")
     ));
 }
 
@@ -2743,4 +2899,426 @@ fn worker_write_scope_gates_explicit_file_tools() {
         true,
         Some(vec!["src/lib.rs".into()])
     ));
+    // An empty scope reserves the whole checkout for a writer, but still refuses
+    // paths outside it.
+    assert!(scope_allows_write(
+        &[],
+        false,
+        Some(vec!["src/main.rs".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["../secret".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["/etc/passwd".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        true,
+        Some(vec!["src/main.rs".into()])
+    ));
+    // Read-only workers may still use non-writing tools.
+    assert!(scope_allows_write(&files, true, None));
+    // Dynamic or home-relative shell targets cannot be verified as inside the checkout.
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["~/secret".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["$HOME/secret".into()])
+    ));
+    assert!(!scope_allows_write(
+        &[],
+        false,
+        Some(vec!["`pwd`/secret".into()])
+    ));
+}
+
+#[test]
+fn worker_scope_closes_shell_wrapper_and_substitution_bypasses() {
+    let files = vec!["src/lib.rs".to_string()];
+    let bash = |command: &str| serde_json::json!({ "command": command });
+    for command in [
+        "env -i rm /etc/secret",
+        "sudo -i rm /etc/secret",
+        "timeout 5 rm /etc/secret",
+        "echo $(rm /etc/secret)",
+        "echo `rm /etc/secret`",
+        "eval 'rm /etc/secret'",
+        "awk 'BEGIN { system(\"rm /etc/secret\") }'",
+        "find . -exec rm /etc/secret \\;",
+        "tar -xf archive.tar -C /tmp",
+        "unzip archive.zip -d /tmp",
+        "rsync -a src/lib.rs /tmp/out",
+        "make",
+        "source ./script.sh",
+        "env -S 'rm /etc/secret'",
+        "env -Srm /etc/secret",
+        "env -iS 'rm /etc/secret'",
+        "env -vS 'rm /etc/secret'",
+        r#"env -iS 'sh -c "rm /etc/secret"'"#,
+        "env -S 'rm /etc/secret' -S foo",
+        "env --split-string 'rm /etc/secret'",
+        "env -S'-i rm /etc/secret'",
+        "sudo -e /etc/secret",
+        "sudoedit /etc/secret",
+        "sudo -i",
+        "sudo -Eu root rm /etc/secret",
+        "sudo -Eu root -e /etc/secret",
+        "sudo -nu root rm /etc/secret",
+        "sudo --user root rm /etc/secret",
+        "sudo --user=root rm /etc/secret",
+        "doas -Eu root rm /etc/secret",
+        "sudo -Eu root -i",
+    ] {
+        assert!(
+            !scope_allows_shell_writes(&files, false, "Bash", &bash(command)),
+            "expected denial for {command}"
+        );
+    }
+    // Pantheon's own shell tool name is gated the same way.
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "shell",
+        &bash("rm /etc/secret")
+    ));
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "shell",
+        &bash("echo x > src/lib.rs")
+    ));
+    // git checkout with an explicit tree-ish and pathspec is a scoped write.
+    assert!(scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout HEAD -- src/lib.rs")
+    ));
+    assert!(!scope_allows_shell_writes(
+        &files,
+        false,
+        "Bash",
+        &bash("git checkout HEAD -- src/main.rs")
+    ));
+    // Explicit Pantheon file tools use `path`.
+    assert_eq!(
+        crate::providers::tool_write_paths_value(
+            "write_file",
+            &serde_json::json!({"path": "src/lib.rs"})
+        ),
+        Some(vec!["src/lib.rs".to_string()])
+    );
+    assert!(!scope_allows_write(
+        &files,
+        false,
+        crate::providers::tool_write_paths_value(
+            "write_file",
+            &serde_json::json!({"path": "src/main.rs"})
+        )
+    ));
+}
+
+#[test]
+fn worker_shell_sensitive_detection_uses_scanner_parsing() {
+    for command in [
+        "/usr/bin/git push",
+        "/usr/local/bin/wrangler deploy",
+        "/usr/bin/cf pages deploy",
+        "/usr/bin/aws s3 rm",
+        "/usr/bin/gcloud app deploy",
+        "npx @railway/cli up",
+        "npx wrangler@latest deploy",
+        "git \"push\"",
+        "git 'push'",
+        "g\"it\" push",
+        r"git pu\sh",
+        "env -S 'git push'",
+        "command /usr/bin/git push",
+        "sudo /usr/bin/git push",
+        "timeout 5 /usr/bin/git push",
+        "timeout /usr/bin/git push",
+        "rm -R -F src/lib.rs",
+        "rm -R src/lib.rs",
+        "rm \"-r\" src/lib.rs",
+        "rm --recursive src/lib.rs",
+        "rm --force src/lib.rs",
+        "bash -c 'git push'",
+        "sh -c 'rm -rf /tmp/x'",
+        "bash -c 'wrangler deploy'",
+        "pnpm exec wrangler deploy",
+        "pnpm exec cf pages deploy",
+        "pnpm exec git push",
+        "yarn wrangler deploy",
+        "yarn run wrangler",
+        "yarn git push",
+        "npm run wrangler",
+        "pnpm run wrangler",
+        "npm run --silent wrangler",
+        "pnpm run --silent wrangler",
+        "yarn run --silent wrangler",
+        "npm --silent run wrangler",
+        "pnpm --dir foo exec wrangler deploy",
+        "yarn --cwd foo run wrangler",
+        "npm exec --package wrangler -- wrangler deploy",
+        "pnpm exec -- wrangler deploy",
+        "yarn exec wrangler deploy",
+        "ssh host git push",
+        "ssh host wrangler deploy",
+        "ssh host pnpm exec wrangler deploy",
+        "ssh host 'git push'",
+        "ssh host 'rm -rf /tmp/x'",
+        "docker run --rm wrangler deploy",
+        "docker exec c git push",
+        "docker run --rm pnpm exec wrangler deploy",
+        "docker run --rm env -S 'git push'",
+        "docker run --rm sh -c 'git push'",
+        "kubectl exec pod -- wrangler deploy",
+        "kubectl exec pod -- sh -c 'git push'",
+        "npx -c 'pnpm exec wrangler deploy'",
+        "npx -c='wrangler deploy'",
+        "npx -c='git push'",
+        "npx -c=\"git push\"",
+        "npx -y -c='wrangler deploy'",
+        "npx -c='pnpm exec wrangler deploy'",
+        "npx -c='cf pages deploy'",
+        "npx -c='rm -rf /tmp/x'",
+        "npm exec -c='wrangler deploy'",
+        "npm exec -c='git push'",
+        "npx -p=wrangler deploy",
+        "npx -p=@railway/cli up",
+        "npm exec -p=wrangler -- wrangler deploy",
+        "npx --call='git push'",
+        "npx --call 'git push'",
+        "env -S 'pnpm exec wrangler deploy'",
+        "sudo pnpm exec wrangler deploy",
+        "timeout 5 pnpm exec wrangler deploy",
+        "command pnpm exec wrangler deploy",
+        "git \\\npush",
+        "git $'push'",
+        "git $'\\x70ush'",
+        "git $'pu\\163h'",
+        "git $'pu\\u0073h'",
+    ] {
+        assert!(
+            shell_command_requires_approval(command),
+            "expected sensitive command: {command}"
+        );
+    }
+    for command in [
+        "ls -la src",
+        "echo x > src/lib.rs",
+        "git status",
+        "rm src/lib.rs",
+        "rm -- -r",
+        "npm run deploy",
+        "npx prettier --write src/main.rs",
+        "npm install",
+        "pnpm install",
+        "curl -X POST",
+        "gh pr create",
+    ] {
+        assert!(
+            !shell_command_requires_approval(command),
+            "expected non-sensitive command: {command}"
+        );
+    }
+    let files = vec!["src/lib.rs".to_string()];
+    assert!(worker_shell_auto_allow_in(
+        None,
+        &files,
+        "echo x > src/lib.rs"
+    ));
+    assert!(!worker_shell_auto_allow_in(
+        None,
+        &files,
+        "echo x > src/main.rs"
+    ));
+    assert!(!worker_shell_auto_allow_in(None, &files, "git push"));
+    assert!(!worker_shell_auto_allow_in(None, &files, "bash -c 'ls'"));
+    assert!(!worker_shell_auto_allow_in(None, &[], "python3 script.py"));
+    assert!(!worker_shell_auto_allow_in(None, &[], "bash -c 'ls'"));
+    assert!(worker_shell_auto_allow_in(None, &[], "ls -la src"));
+    for command in [
+        "pnpm exec wrangler deploy",
+        "yarn wrangler deploy",
+        "npm run wrangler",
+        "ssh host git push",
+        "docker run --rm wrangler deploy",
+        "kubectl exec pod -- wrangler deploy",
+        "git \\\npush",
+        "git $'push'",
+        "npx -c='wrangler deploy'",
+        "npx -c='git push'",
+        "npm exec -c='git push'",
+        "npx -p=wrangler deploy",
+    ] {
+        assert!(
+            !worker_shell_auto_allow_in(None, &files, command),
+            "scoped writer auto-allowed {command}"
+        );
+        assert!(
+            !worker_shell_auto_allow_in(None, &[], command),
+            "whole-checkout writer auto-allowed {command}"
+        );
+    }
+    for command in [
+        "npm run deploy",
+        "npx prettier --write src/main.rs",
+        "npm install",
+        "pnpm install",
+        "curl -X POST",
+        "gh pr create",
+    ] {
+        assert!(
+            worker_shell_auto_allow_in(None, &[], command),
+            "expected pre-existing allow for {command}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_scope_rejects_symlink_escapes() {
+    let dir = std::env::temp_dir().join(format!("pantheon-scope-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "ok").unwrap();
+    std::fs::write(dir.join("outside.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(dir.join("outside.txt"), dir.join("src/link.rs")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", dir.join("src/escape.rs")).unwrap();
+    let files = vec![
+        "src/lib.rs".to_string(),
+        "src/link.rs".to_string(),
+        "src/escape.rs".to_string(),
+    ];
+    assert!(scope_allows_write_in(
+        Some(&dir),
+        &files,
+        false,
+        Some(vec!["src/lib.rs".into()])
+    ));
+    assert!(!scope_allows_write_in(
+        Some(&dir),
+        &files,
+        false,
+        Some(vec!["src/link.rs".into()])
+    ));
+    assert!(!scope_allows_write_in(
+        Some(&dir),
+        &files,
+        false,
+        Some(vec!["src/escape.rs".into()])
+    ));
+    assert!(!scope_allows_shell_writes_in(
+        Some(&dir),
+        &files,
+        false,
+        "shell",
+        &serde_json::json!({"command": "echo x > src/link.rs"})
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_host_tools_are_gated_for_read_only_and_scoped_writers() {
+    let files = vec!["src/lib.rs".to_string()];
+    let empty = serde_json::json!({});
+    for name in [
+        "pantheon_run_project",
+        "pantheon_design_write",
+        "pantheon_design_resolve",
+        "pantheon_vm_exec",
+        "pantheon_vm_control",
+        "pantheon_cloud_cli",
+        "pantheon_simulator_control",
+        "pantheon_bot_notify",
+        "pantheon_jev_test",
+        "pantheon_remove_queued",
+    ] {
+        assert!(
+            host_tool_scope_denial(None, &files, true, name, &empty).is_some(),
+            "read-only worker should not use {name}"
+        );
+    }
+    for name in [
+        "pantheon_design_list",
+        "pantheon_vm_list",
+        "pantheon_preview_file",
+        "pantheon_title",
+        "pantheon_track_files",
+    ] {
+        assert!(
+            host_tool_scope_denial(None, &files, true, name, &empty).is_none(),
+            "read-only worker should keep {name}"
+        );
+    }
+    assert!(host_tool_scope_denial(
+        None,
+        &files,
+        false,
+        "pantheon_design_write",
+        &serde_json::json!({"name": "board", "html": "<p>x</p>"})
+    )
+    .is_some());
+    assert!(host_tool_scope_denial(None, &files, false, "pantheon_cloud_cli", &empty).is_some());
+    for name in [
+        "pantheon_vm_exec",
+        "pantheon_simulator_control",
+        "pantheon_bot_notify",
+        "pantheon_jev_test",
+        "pantheon_create_task",
+        "pantheon_remove_queued",
+    ] {
+        assert!(
+            host_tool_scope_denial(None, &files, false, name, &empty).is_some(),
+            "scoped writer should not use {name}"
+        );
+    }
+    assert!(host_tool_scope_denial(None, &[], false, "pantheon_cloud_cli", &empty).is_none());
+    assert!(host_tool_scope_denial(None, &[], false, "pantheon_run_project", &empty).is_none());
+    assert!(host_tool_scope_denial(
+        None,
+        &[],
+        false,
+        "pantheon_design_write",
+        &serde_json::json!({"name": "board", "html": "<p>x</p>"})
+    )
+    .is_none());
+    assert!(host_tool_scope_denial(None, &[], false, "pantheon_vm_exec", &empty).is_some());
+    assert!(host_tool_scope_denial(
+        None,
+        &[".pantheon/design".to_string()],
+        false,
+        "pantheon_design_resolve",
+        &serde_json::json!({"id": "c1"})
+    )
+    .is_none());
+    assert!(host_tool_scope_denial(
+        None,
+        &files,
+        false,
+        "pantheon_design_resolve",
+        &serde_json::json!({"id": "c1"})
+    )
+    .is_some());
+    assert!(host_tool_scope_denial(
+        None,
+        &[],
+        false,
+        "pantheon_design_resolve",
+        &serde_json::json!({"id": "c1"})
+    )
+    .is_none());
+    assert!(host_tool_scope_denial(None, &files, false, "pantheon_design_list", &empty).is_none());
+    assert!(
+        host_tool_scope_denial(None, &files, false, "pantheon_dispatch_workers", &empty).is_some()
+    );
 }

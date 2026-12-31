@@ -217,7 +217,18 @@ fn trim(path: &Path) {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().rev().take(KEEP_LINES).collect();
     let kept = lines.into_iter().rev().collect::<Vec<_>>().join("\n");
-    let _ = std::fs::write(path, format!("{kept}\n"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("recurrence");
+    let tmp = path.with_file_name(format!(".{name}.{}-{nanos}.tmp", std::process::id()));
+    if std::fs::write(&tmp, format!("{kept}\n")).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Mark a class fixed. Returns false when the class has never been recorded,
@@ -227,8 +238,20 @@ pub fn mark_fixed(path: &Path, class: &str) -> bool {
 }
 
 /// `mark_fixed` with an explicit timestamp, for tests that pin ordering.
+fn class_recorded(path: &Path, class: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("class").and_then(|c| c.as_str()).map(|c| c == class))
+            .unwrap_or(false)
+    })
+}
+
 fn mark_fixed_at(path: &Path, class: &str, ts: i64) -> bool {
-    if !load(path).iter().any(|o| o.class == class) {
+    if !class_recorded(path, class) {
         return false;
     }
     let Ok(mut f) = std::fs::OpenOptions::new()

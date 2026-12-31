@@ -22,9 +22,14 @@ pub fn is_timeout(e: &ureq::Error) -> bool {
 }
 
 fn agent() -> ureq::Agent {
+    // No redirects: providers send API keys in custom headers
+    // (`X-API-Key`, `X-Subscription-Token`, ...), and ureq only strips
+    // `Authorization`/`Cookie` on a cross-host redirect - custom headers are
+    // forwarded. A redirecting endpoint must not be able to carry the key to
+    // another host, so a 3xx surfaces as a status error instead.
     ureq::Agent::config_builder()
         .timeout_global(Some(REQUEST_TIMEOUT))
-        .max_redirects(5)
+        .max_redirects(0)
         .http_status_as_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -50,13 +55,14 @@ fn credential_diagnosis(code: u16, body: &str) -> Option<&'static str> {
 }
 
 fn status_error(provider: &str, code: u16, r: ureq::http::Response<ureq::Body>) -> SearchError {
-    let detail: String = r
+    use std::io::Read as _;
+    let mut raw = String::new();
+    let _ = r
         .into_body()
-        .read_to_string()
-        .unwrap_or_default()
-        .chars()
-        .take(300)
-        .collect();
+        .into_reader()
+        .take(4096)
+        .read_to_string(&mut raw);
+    let detail: String = raw.chars().take(300).collect();
     let mut message = format!("{provider} HTTP {code}: {detail}");
     if let Some(d) = credential_diagnosis(code, &detail) {
         message.push_str(&format!(" [credential: {d}]"));

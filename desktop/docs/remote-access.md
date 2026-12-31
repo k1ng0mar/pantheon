@@ -364,5 +364,5 @@ mirrors that task.
 
 ## Privacy
 
-Listed in the README privacy table: remote access contacts GitHub (sign-in only) and the relay
+Listed in the privacy policy (website `/privacy/` and [docs/privacy.md](../../docs/privacy.md)): remote access contacts GitHub (sign-in only) and the relay
 (while signed in). Task content crosses the relay only encrypted end to end.

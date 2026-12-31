@@ -38,8 +38,14 @@ work it was adapted from.
 
 MIT License
 
-Copyright (c) <year> <copyright holders> (see the table above for the
-holder of each skill)
+Copyright notices, as stated by each upstream:
+  agent-reach: Copyright 2025 Agent Eyes
+  test-driven-development, brainstorming, writing-plans, finishing-a-development-branch: Copyright 2025 Jesse Vincent
+  design-taste: Copyright 2026 Leonxlnx
+  laziest-senior-dev: Copyright (c) 2026 DietrichGebert
+  app-design-skill: Appllama (appllama.io)
+  repo-authentic-policy: Pantheon contributors
+  anatomy, reverse-engineer-anything: no copyright line is stated in the skill; the skill declares MIT
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

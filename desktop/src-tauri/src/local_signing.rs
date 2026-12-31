@@ -85,6 +85,24 @@ pub fn ensure_signed(_bundle: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The keychain and password paths under `home`. A password left in the old
+/// `ai.pantheon.desktop` directory moves to the app's real identifier once.
+fn signing_paths(home: &Path) -> (PathBuf, PathBuf) {
+    let support = home.join("Library/Application Support");
+    let secret = support.join("app.pantheon.desktop/local-signing.password");
+    let legacy = support.join("ai.pantheon.desktop/local-signing.password");
+    if !secret.exists() && legacy.exists() {
+        if let Some(dir) = secret.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::rename(&legacy, &secret);
+    }
+    (
+        home.join("Library/Keychains/pantheon-signing.keychain-db"),
+        secret,
+    )
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::ensure_signed;
 
@@ -200,10 +218,7 @@ mod mac {
 
     fn paths() -> Result<(PathBuf, PathBuf), String> {
         let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-        Ok((
-            home.join("Library/Keychains/pantheon-signing.keychain-db"),
-            home.join("Library/Application Support/ai.pantheon.desktop/local-signing.password"),
-        ))
+        Ok(super::signing_paths(&home))
     }
 
     /// Unlocks the signing keychain and returns it with our identity's SHA-1, creating both
@@ -394,8 +409,25 @@ mod tests {
     }
 
     #[test]
+    fn moves_a_legacy_signing_password_to_the_app_identifier() {
+        let home = std::env::temp_dir().join(format!("pantheon-signing-{}", uuid::Uuid::new_v4()));
+        let legacy =
+            home.join("Library/Application Support/ai.pantheon.desktop/local-signing.password");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "secret").unwrap();
+        let (_, secret) = signing_paths(&home);
+        assert_eq!(
+            secret,
+            home.join("Library/Application Support/app.pantheon.desktop/local-signing.password")
+        );
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret");
+        assert!(!legacy.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn reads_the_signer() {
-        let adhoc = "Identifier=ai.pantheon.desktop\nCodeDirectory v=20500 flags=0x10002(adhoc,runtime)\nSignature=adhoc\nTeamIdentifier=not set\n";
+        let adhoc = "Identifier=app.pantheon.desktop\nCodeDirectory v=20500 flags=0x10002(adhoc,runtime)\nSignature=adhoc\nTeamIdentifier=not set\n";
         assert_eq!(signer(adhoc), Signer::AdHoc);
         assert_eq!(
             signer("X.app: code object is not signed at all\n"),

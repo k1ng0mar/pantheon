@@ -44,6 +44,8 @@ test('changelog lists every release, newest first, with dates and working anchor
   await expect(page.locator('.changelog-note')).toContainText('Alpha preview');
   // Bullets written without a blank line after their lead-in, and nested bullets, render as lists.
   await expect(page.locator('.release-body')).not.toContainText([/\. - [A-Z]/]);
+  const releaseBodies = await page.locator('.release-body').allTextContents();
+  expect(releaseBodies.join('\n')).not.toContain('## ');
   await expect(page.locator('#v0-2-44 .release-body li li').first()).toBeVisible();
 
   const rail = page.locator('.changelog-rail');
@@ -113,7 +115,7 @@ test('reading pages are complete without JavaScript', async ({ browser, baseURL 
     await expect(footer.getByRole('link', { name: 'License', exact: true })).toHaveAttribute('href', '/license/');
     await expect(footer.getByRole('link', { name: 'GitHub', exact: true })).toHaveAttribute('href', repo);
     await expect(footer.getByRole('link', { name: 'Support', exact: true })).toHaveAttribute('href', `${repo}/issues`);
-    await expect(page.locator('.navigation .button')).toHaveAttribute('href', `${repo}/releases/latest`);
+    await expect(page.locator('.navigation .button')).toHaveAttribute('href', `${repo}/releases/tag/desktop-latest`);
     await expectNoOverflow(page);
   }
   await context.close();

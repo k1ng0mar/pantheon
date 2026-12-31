@@ -33,7 +33,7 @@ Each asset has a `NAME.sha256` file beside it (`sha256sum` format). Asset names
 do not contain the version, so
 `https://github.com/k1ng0mar/pantheon/releases/download/desktop-vX.Y.Z/<asset>`
 serves one specific build. There is no `/releases/latest` shortcut for the app:
-that redirect belongs to the CLI. There is no Windows ARM release target. The Intel Mac build runs natively on
+that redirect belongs to the CLI. The Intel Mac build runs natively on
 `macos-15-intel` because `build.mjs` refuses to cross-build.
 
 ## Automatic updates
@@ -51,7 +51,10 @@ also carries:
 The app reads a fixed manifest URL,
 `releases/download/desktop-latest/latest.json`, from a Release that the publish job
 updates on every release, so publishing is what ships the update. It is deliberately
-not `/releases/latest`, which a later CLI release would take over. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
+not `/releases/latest`, which a later CLI release would take over. The same
+fixed `desktop-latest` Release also carries the current installers, so the
+website's direct downloads (`releases/download/desktop-latest/<asset>`) always
+serve the newest build. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
 and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; without them the installers still build but
 the release updates nobody. The matching public key is in `tauri.conf.json`.
 
@@ -101,7 +104,7 @@ and skips. If the update key is ever rotated, update `PUBKEY` in
 
 ## 1. Prepare the version
 
-Work on `main` (or land your branch there first) with a clean, reviewed tree.
+Work on `master` (or land your branch there first) with a clean, reviewed tree.
 
 ```sh
 release_version=X.Y.Z
@@ -137,7 +140,7 @@ git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Ca
   src-tauri/Cargo.lock website/src/data/release-dates.json "releases/$release_version.md"
 git commit -m "chore: release $release_version"
 git tag "desktop-v$release_version"
-git push origin main "desktop-v$release_version"
+git push origin master "desktop-v$release_version"
 ```
 
 The workflow refuses a tag that does not match the version in
@@ -163,7 +166,7 @@ only that it did not exit; it does not prove the window rendered. Before calling
 a release stable, try each installer on a real machine and note which platforms
 were not tested (see [platform support](platform-support.md)).
 
-If a build fails after the tag was pushed, fix it on `main`, bump to the next
+If a build fails after the tag was pushed, fix it on `master`, bump to the next
 patch version, and tag again. If only the publish job failed, re-run it from the
 Actions page; the build artifacts are reused.
 

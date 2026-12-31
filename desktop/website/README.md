@@ -1,10 +1,11 @@
 # Pantheon website
 
 The static Pantheon website: the landing page, the changelog,
-the privacy policy and the Pantheon License (MIT-based). Pantheon is free, open source and collects nothing,
+the privacy policy and the PandaCode License. Pantheon is free, open source and collects nothing,
 and the site follows suit: no cookies, no analytics, no remote fonts or scripts, and no
-third-party requests of any kind. Downloads link to
-[GitHub Releases](https://github.com/k1ng0mar/pantheon/releases/latest); the source is at
+third-party requests of any kind. Downloads link to the fixed
+[desktop-latest release](https://github.com/k1ng0mar/pantheon/releases/tag/desktop-latest) and its assets
+(`releases/download/desktop-latest/<asset>`); `/releases/latest` belongs to the CLI. The source is at
 [github.com/k1ng0mar/pantheon](https://github.com/k1ng0mar/pantheon).
 
 ## Development
@@ -41,9 +42,10 @@ and `src/scripts/pages.ts` (reveals and the contents rail); the footer is
 `src/lib/changelog.ts`, dated from `src/data/release-dates.json` (filled in by
 `npm run release:version`), so redeploy the site after each release.
 
-The privacy policy describes what the app actually sends (agent version checks, the
-public price list, the services you connect). Change it whenever the app's network
-behavior changes. The license page must match `LICENSE` in the repository root.
+The privacy policy describes what the app actually sends (its update check, the cloud
+machine lists it requests when you open the VM panel, GitHub link refreshes, the usage
+panel, and the services you connect). Change it whenever the app's network behavior
+changes. The license page must match `desktop/LICENSE`.
 
 ## Content Security Policy
 
@@ -88,4 +90,4 @@ page's controls and copy, download and source links, the What's New scenes, the 
 pages, pages without JavaScript, phone-width overflow, and that every request the site
 makes is same-origin. Set `PANTHEON_SITE_URL` to test another server (for example a
 production preview or a dev server on another port). Screenshots and traces go under
-`/private/tmp/pantheon-landing-checks`.
+`os.tmpdir()/pantheon-landing-checks`.

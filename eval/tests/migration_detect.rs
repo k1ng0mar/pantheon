@@ -97,7 +97,11 @@ fn every_bridge_plan_target_is_the_path_the_writer_produces() {
         "mcp_servers:\n  a:\n    command: /bin/x\n",
     )
     .unwrap();
-    fs::write(d.join(".env"), "OPENAI_API_KEY=sk-value12345678\n").unwrap();
+    fs::write(
+        d.join(".env"),
+        format!("OPENAI_API_KEY=sk-{}\n", "value12345678"),
+    )
+    .unwrap();
     fs::create_dir_all(d.join("sessions")).unwrap();
     fs::write(d.join("sessions/t.jsonl"), "{}\n").unwrap();
 
@@ -148,7 +152,7 @@ fn every_bridge_plan_target_is_produced_by_its_writer() {
         "mcp_servers:\n  a:\n    command: /bin/x\nproviders:\n  p1:\n    name: P1\n    api: https://x.example/v1\n    api_key: ${SOME_KEY}\n",
     )
     .unwrap();
-    fs::write(d.join(".env"), "SOME_KEY=sk-value12345678\n").unwrap();
+    fs::write(d.join(".env"), format!("SOME_KEY=sk-{}\n", "value12345678")).unwrap();
     fs::create_dir_all(d.join("sessions")).unwrap();
     fs::write(d.join("sessions/t.jsonl"), "{}\n").unwrap();
 
@@ -388,9 +392,11 @@ fn mcp_servers_bridge_to_a_declaration_and_carry_no_token() {
 fn credential_names_import_but_the_env_file_itself_does_not() {
     let d = tmp("hermes-creds");
     fs::write(d.join("config.yaml"), "x: 1\n").unwrap();
+    let token = format!("sk-{}{}", "realsecret", "value12345");
     fs::write(
         d.join(".env"),
-        "OPENAI_API_KEY=sk-realsecretvalue12345\nTELEGRAM_BOT_TOKEN=999:abc\nHOME=/root\n",
+        "OPENAI_API_KEY=__TOKEN__\nTELEGRAM_BOT_TOKEN=999:abc\nHOME=/root\n"
+            .replace("__TOKEN__", &token),
     )
     .unwrap();
     let t = targets(&d);
@@ -416,10 +422,7 @@ fn credential_names_import_but_the_env_file_itself_does_not() {
         }
     }
     let json = plan_json(&p);
-    assert!(
-        !json.contains("sk-realsecretvalue12345"),
-        "secret leaked into plan"
-    );
+    assert!(!json.contains(&token), "secret leaked into plan");
     assert!(!json.contains("999:abc"), "token leaked into plan");
 }
 

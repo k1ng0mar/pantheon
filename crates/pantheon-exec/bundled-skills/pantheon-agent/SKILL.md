@@ -38,8 +38,7 @@ Good verification targets, cheapest first:
 
 - Pantheon docs in the repo, `docs/`, and the README at the repo root.
 - CLI commands: `pantheon --help`, `pantheon <command> --help`.
-- Source tree: the repo at `~/workspace/pantheon`, or the checked out
-  copy the operator is working in.
+- Source tree: the checked out copy the operator is working in.
 
 Never answer "Pantheon can't do that" from memory. Pantheon ships
 far more than this skill body describes, and the index exists so a

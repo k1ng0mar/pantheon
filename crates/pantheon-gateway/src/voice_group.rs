@@ -10,7 +10,7 @@ pub mod voice {
     //!
     //! Wire shape (base64 JSON, matching the `/agui` surface's JSON bodies
     //! multipart would not fit the transport, which hands handlers a body
-    //! capped at 1 MiB except the voice transcribe path at 12 MiB):
+    //! capped at 1 MiB except the voice transcribe path at 32 MiB):
     //!
     //! - `POST /agui/voice/transcribe`
     //!   `{ "audio": "<base64>", "language": "en"?, "prompt": "..." ? }`
@@ -29,9 +29,10 @@ pub mod voice {
     //!   owns the guard and drops it when it finishes).
     //! - Decoded audio is capped at [`MAX_AUDIO_BYTES`]; each backend call is
     //!   bounded by the edge's request timeout ([`DEFAULT_REQUEST_TIMEOUT`]).
-    //! - Error bodies never carry key material: provider errors name env
-    //!   vars, never values, and option maps are never echoed. This module
-    //!   does no logging at all.
+    //! - Error bodies never carry provider details: clients get a generic
+    //!   failure message and the backend error is logged server-side only.
+    //!   Provider errors name env vars, never values, and option maps are
+    //!   never echoed.
 
     use pantheon_api::config::{ToolGroup, ToolsSection, VoiceSection};
     use pantheon_api::error::PantheonError;
@@ -50,15 +51,14 @@ pub mod voice {
     pub const TRANSCRIBE_PATH: &str = "/agui/voice/transcribe";
     pub const SPEAK_PATH: &str = "/agui/voice/speak";
 
-    /// Decoded-audio cap: 8 MiB ≈ several minutes of voice audio at phone
-    /// quality (the mobile app caps voice notes at 3 min ≈ 5.6 MB at
-    /// 32 KB/s). The HTTP transport allows larger wire bodies on the
+    /// Decoded-audio cap: 25 MiB ≈ several minutes of voice audio at phone
+    /// quality. The HTTP transport allows larger wire bodies on the
     /// transcribe path (see [`MAX_VOICE_BODY_BYTES`]); this caps what one
     /// request can make us buffer and hand to a backend.
     pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 
-    /// Wire-body cap for `POST /agui/voice/transcribe`: 12 MiB. The audio
-    /// rides as base64 inside JSON, so 8 MiB of audio is ~10.7 MiB on the
+    /// Wire-body cap for `POST /agui/voice/transcribe`: 32 MiB. The audio
+    /// rides as base64 inside JSON, so 25 MiB of audio is ~33 MiB on the
     /// wire; the extra headroom covers the JSON envelope. Every other
     /// route keeps the transport's 1 MiB [`crate::server::http::MAX_BODY`] guard.
     pub const MAX_VOICE_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -67,7 +67,7 @@ pub mod voice {
     /// (shorter) bounds; this is the edge's guarantee to the HTTP client.
     pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
-    /// Synthesis input cap: 32 KiB of text is ~30 minutes of spoken audio.
+    /// Synthesis input cap: 64 KiB of text is ~30 minutes of spoken audio.
     /// Anything bigger is abuse, not speech.
     pub const MAX_TEXT_CHARS: usize = 64 * 1024;
 
@@ -370,11 +370,17 @@ pub mod voice {
                     200,
                     serde_json::json!({"transcript": res.text, "backend": name}),
                 ),
-                Ok(Err(e)) => VoiceHttp::err(
-                    502,
-                    "voice_transcribe_failed",
-                    format!("stt backend {name} failed ({}): {}", e.code, e.cause),
-                ),
+                Ok(Err(e)) => {
+                    pantheon_api::logging::warn(
+                        "voice",
+                        format!("stt backend {name} failed ({}): {}", e.code, e.cause),
+                    );
+                    VoiceHttp::err(
+                        502,
+                        "voice_transcribe_failed",
+                        format!("stt backend {name} failed"),
+                    )
+                }
                 Err(()) => VoiceHttp::err(
                     504,
                     "voice_timeout",
@@ -452,11 +458,17 @@ pub mod voice {
                     content_type: content_type_for(res.format),
                     body: res.bytes,
                 },
-                Ok(Err(e)) => VoiceHttp::err(
-                    502,
-                    "voice_synthesize_failed",
-                    format!("tts backend {name} failed ({}): {}", e.code, e.cause),
-                ),
+                Ok(Err(e)) => {
+                    pantheon_api::logging::warn(
+                        "voice",
+                        format!("tts backend {name} failed ({}): {}", e.code, e.cause),
+                    );
+                    VoiceHttp::err(
+                        502,
+                        "voice_synthesize_failed",
+                        format!("tts backend {name} failed"),
+                    )
+                }
                 Err(()) => VoiceHttp::err(
                     504,
                     "voice_timeout",
@@ -469,18 +481,101 @@ pub mod voice {
         }
     }
 
-    /// Run `f` on a worker thread, giving up after `timeout`. The worker owns
-    /// its resources (the temp audio guard) and cleans them up when it
-    /// finishes, even after the waiter has moved on.
+    /// Maximum worker threads a transcribe/speak burst can keep alive.
+    const MAX_CONCURRENT_WORKERS: usize = 4;
+
+    static WORKERS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+
+    struct WorkerGuard;
+
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            if let Some((lock, cv)) = WORKERS.get() {
+                let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *active = active.saturating_sub(1);
+                cv.notify_one();
+            }
+        }
+    }
+
+    /// Run `f` on a bounded worker thread, giving up after `timeout`. The
+    /// worker owns its resources (the temp audio guard) and cleans them up
+    /// when it finishes, even after the waiter has moved on. At most
+    /// [`MAX_CONCURRENT_WORKERS`] workers run at once; a burst waits for a
+    /// slot within its timeout instead of spawning unbounded threads.
     fn bounded<T: Send + 'static>(
         timeout: Duration,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, ()> {
+        let deadline = std::time::Instant::now() + timeout;
+        let guard = {
+            let (lock, cv) =
+                WORKERS.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if *active < MAX_CONCURRENT_WORKERS {
+                    *active += 1;
+                    break WorkerGuard;
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(());
+                }
+                let (next, _) = cv
+                    .wait_timeout(active, left)
+                    .unwrap_or_else(|e| e.into_inner());
+                active = next;
+            }
+        };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let _guard = guard;
             let _ = tx.send(f());
         });
-        rx.recv_timeout(timeout).map_err(|_| ())
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        rx.recv_timeout(left).map_err(|_| ())
+    }
+
+    /// Reserve a fresh private temp file (0600, O_EXCL) inside a 0700
+    /// per-process temp directory, so a predictable name or planted symlink
+    /// can never redirect audio staging.
+    pub(crate) fn private_temp_file(
+        prefix: &str,
+        ext: Option<&str>,
+    ) -> std::io::Result<(PathBuf, std::fs::File)> {
+        let dir = std::env::temp_dir().join(format!("pantheon-voice-{}", std::process::id()));
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = match ext {
+            Some(e) => format!("{prefix}-{}-{stamp}-{n}.{e}", std::process::id()),
+            None => format!("{prefix}-{}-{stamp}-{n}", std::process::id()),
+        };
+        let path = dir.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        Ok((path, file))
     }
 
     /// A staged audio file that deletes itself on drop - every exit path
@@ -493,10 +588,9 @@ pub mod voice {
 
     impl TempAudio {
         fn write(bytes: &[u8]) -> std::io::Result<Self> {
-            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("pantheon-agui-voice-{}-{n}", std::process::id()));
-            std::fs::write(&path, bytes)?;
+            use std::io::Write as _;
+            let (path, mut file) = private_temp_file("agui-voice", None)?;
+            file.write_all(bytes)?;
             Ok(Self { path })
         }
 
@@ -968,13 +1062,10 @@ pub mod live_voice {
 
     impl TempWav {
         fn stage(pcm: &[i16]) -> std::io::Result<Self> {
-            let mut path = std::env::temp_dir();
-            path.push(format!(
-                "pantheon-live-{}-{}.wav",
-                std::process::id(),
-                nanos()
-            ));
-            std::fs::write(&path, wav_wrap(pcm))?;
+            use std::io::Write as _;
+            let (path, mut file) =
+                crate::voice_group::voice::private_temp_file("live", Some("wav"))?;
+            file.write_all(&wav_wrap(pcm))?;
             Ok(Self { path })
         }
     }
@@ -983,13 +1074,6 @@ pub mod live_voice {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
-    }
-
-    fn nanos() -> u128 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
     }
 
     /// Replays the already-consumed HTTP request head, then delegates to the
@@ -1796,7 +1880,7 @@ pub mod realtime_voice {
     use tungstenite::client::IntoClientRequest;
     use tungstenite::{Message, WebSocket};
 
-    const DEFAULT_MODEL: &str = "gpt-4o-realtime-preview";
+    const DEFAULT_MODEL: &str = "gpt-realtime";
     const DEFAULT_VOICE: &str = "alloy";
     /// Realtime input-transcription model. Same id as the HTTP STT default,
     /// taken from `pantheon_providers::voice` so the two can never drift
@@ -2694,14 +2778,10 @@ pub mod channel_voice {
 
     impl TempAudio {
         fn stage(bytes: &[u8], ext: &str) -> std::io::Result<Self> {
-            let mut path = std::env::temp_dir();
-            path.push(format!(
-                "pantheon-voice-{}-{}.{}",
-                std::process::id(),
-                nanos(),
-                sanitize_ext(ext)
-            ));
-            std::fs::write(&path, bytes)?;
+            use std::io::Write as _;
+            let (path, mut file) =
+                crate::voice_group::voice::private_temp_file("channel", Some(&sanitize_ext(ext)))?;
+            file.write_all(bytes)?;
             Ok(Self { path })
         }
     }

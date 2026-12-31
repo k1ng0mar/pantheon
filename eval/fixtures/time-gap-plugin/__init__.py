@@ -1,4 +1,4 @@
-"""Time-gap awareness for Hermes.
+"""Time-gap awareness plugin (Pantheon eval fixture).
 
 Appends an implicit "elapsed time" note to the current user turn *only* when the
 gap since the last exchange crosses a threshold - silence is the default, so a
@@ -6,12 +6,16 @@ continuous conversation is never interrupted.
 
 Via the ``pre_llm_call`` hook the note rides on the user message at API-call
 time only (never persisted, never touches the cached system prompt). The gap is
-read from ``state.db`` (read-only) using the last persisted *assistant* message
-- the moment the prior turn completed, which naturally excludes the current user
-row. No in-process state; fails open on any error.
+read from ``$PANTHEON_DATA_DIR/ledger.db`` (read-only) using the last persisted
+*assistant* message - the moment the prior turn completed, which naturally
+excludes the current user row. No in-process state; fails open on any error.
 
-Set ``plugins.entries.time-gap.debug: true`` in config.yaml to append decisions
-to ``debug.log`` next to this file.
+Configuration comes from ``PANTHEON_TIMEGAP_*`` environment variables (see
+``_plugin_config``). Set ``PANTHEON_TIMEGAP_DEBUG=1`` to append decisions to
+``debug.log`` next to this file.
+
+Adapted from a Hermes community plugin by Randool; kept as the eval fixture
+for plugin discovery and doctor.
 """
 
 import sqlite3
@@ -26,7 +30,7 @@ _DEFAULT_MIN_GAP_SECONDS = 120 * _MINUTE
 _DEFAULT_EXCLUDE_PLATFORMS = ("cron",)
 _LOG_PATH = Path(__file__).resolve().parent / "debug.log"
 
-# config.yaml doesn't change mid-run and load_config does file I/O - resolve once.
+# PANTHEON_TIMEGAP_* env vars don't change mid-run - resolve once.
 _config_cache: Optional[Dict[str, Any]] = None
 
 
@@ -125,8 +129,8 @@ def _last_exchange_ts(session_id: str) -> Optional[float]:
 def _local_date(epoch: float):
     """Calendar date at ``epoch`` in the user's configured timezone.
 
-    Reuses Hermes' own timezone resolution so "midnight" matches the user's wall
-    clock, not UTC. Falls back to server-local time if the helper is unavailable.
+    Uses ``PANTHEON_TZ`` when set so "midnight" matches the user's wall clock,
+    not UTC. Falls back to server-local time otherwise.
     """
     import os
     try:
@@ -136,12 +140,7 @@ def _local_date(epoch: float):
             return datetime.fromtimestamp(epoch, ZoneInfo(tzname)).date()
     except Exception:
         pass
-    try:
-        from hermes_time import get_timezone
-
-        return datetime.fromtimestamp(epoch, get_timezone()).date()
-    except Exception:
-        return datetime.fromtimestamp(epoch).astimezone().date()
+    return datetime.fromtimestamp(epoch).astimezone().date()
 
 
 def _days_crossed(prev: float, now: float) -> int:

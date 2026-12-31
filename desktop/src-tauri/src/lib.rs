@@ -1565,6 +1565,7 @@ fn prepare_task_run_in_project(
         instructions: String::new(),
         images,
         skill,
+        worker_scope: None,
     };
     architect::mark_started(&store, &session_id, admission.team.as_ref())?;
     let agent = RunningAgent::new(tx, stopped.clone());

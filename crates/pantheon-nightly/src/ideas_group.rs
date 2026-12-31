@@ -134,6 +134,10 @@ pub mod audit {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
+        // Serialize appends across processes: O_APPEND alone is not guaranteed
+        // atomic on every filesystem, and a torn JSONL line would be dropped
+        // by every reader.
+        let _lock = crate::heal_group::apply::lock_beside(&path)?;
         let mut line = serde_json::to_string(event).map_err(|e| format!("encode event: {e}"))?;
         line.push('\n');
         use std::io::Write;
@@ -523,16 +527,10 @@ pub mod ideas {
         if dry_run {
             return Ok(0);
         }
-        // Daily refresh, first half: unanswered pending ideas older than
-        // PENDING_KEEP_DAYS roll off instead of piling up forever.
+        // Daily refresh: unanswered pending ideas older than PENDING_KEEP_DAYS
+        // roll off instead of piling up forever.
         let cutoff = add_days(today, -PENDING_KEEP_DAYS)
             .ok_or_else(|| err(format!("bad day string '{today}'")))?;
-        store.expire_pending_before(&cutoff)?;
-        // Daily refresh, second half: one batch per day; a second pass the
-        // same day mints nothing.
-        if store.has_day(today)? {
-            return Ok(0);
-        }
 
         let mut candidates: Vec<GeneratedIdea> = Vec::new();
         for report in repairs {
@@ -560,22 +558,10 @@ pub mod ideas {
         }
 
         let day_tag = today.replace('-', "");
-        let mut minted = 0usize;
-        for (i, mut g) in candidates.into_iter().enumerate() {
-            if minted >= MAX_IDEAS_PER_DAY {
-                break;
-            }
-            // Feedback tuning: skip topics the user keeps dismissing, and
-            // never pile up a second pending idea for an unanswered topic.
-            if downranked(&store.topic_signals(&g.topic)?) {
-                continue;
-            }
-            if store.pending_topic_exists(&g.topic)? {
-                continue;
-            }
-            g.id = format!("idea_{day_tag}_{i}");
-            let new = NewIdea {
-                id: g.id.clone(),
+        let new_ideas: Vec<NewIdea> = candidates
+            .into_iter()
+            .map(|g| NewIdea {
+                id: g.id,
                 title: g.title,
                 description: g.description,
                 includes: g.includes,
@@ -583,12 +569,19 @@ pub mod ideas {
                 topic: g.topic,
                 created_day: today.to_string(),
                 schedule: g.schedule,
-            };
-            if store.mint(&new)? {
-                minted += 1;
-            }
-        }
-        Ok(minted)
+            })
+            .collect();
+        // One transaction covers the day check, feedback tuning, pending-topic
+        // check and every mint, so two concurrent passes cannot both mint the
+        // same day's batch.
+        store.mint_daily_batch(
+            today,
+            &cutoff,
+            &day_tag,
+            &new_ideas,
+            MAX_IDEAS_PER_DAY,
+            downranked,
+        )
     }
 }
 
@@ -1783,22 +1776,23 @@ pub mod signals {
         ("light", "light mode"),
     ];
 
-    /// Parse a `memory_write layer=.. ns=.. key=..` RunProgress annotation.
+    /// Parse a `memory_write layer=.. ns=.. key=.. backend=..` RunProgress
+    /// annotation. Fields are located by their fixed `name=` markers rather
+    /// than whitespace-split, so a namespace or key containing spaces is not
+    /// truncated.
     fn parse_memory_write(detail: &str) -> Option<(String, String, String)> {
         let rest = detail.strip_prefix("memory_write ")?;
-        let mut layer = None;
-        let mut ns = None;
-        let mut key = None;
-        for tok in rest.split_whitespace() {
-            let (k, v) = tok.split_once('=')?;
-            match k {
-                "layer" => layer = Some(v.to_string()),
-                "ns" => ns = Some(v.to_string()),
-                "key" => key = Some(v.to_string()),
-                _ => {}
-            }
+        let layer = rest.strip_prefix("layer=")?;
+        let (layer, rest) = layer.split_once(" ns=")?;
+        let (ns, rest) = rest.split_once(" key=")?;
+        let key = match rest.rsplit_once(" backend=") {
+            Some((key, _)) => key,
+            None => rest,
+        };
+        if layer.is_empty() || ns.is_empty() || key.is_empty() {
+            return None;
         }
-        Some((layer?, ns?, key?))
+        Some((layer.to_string(), ns.to_string(), key.to_string()))
     }
 
     /// Map the Debug-format layer name from the RunProgress annotation.

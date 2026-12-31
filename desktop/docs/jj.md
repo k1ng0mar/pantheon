@@ -29,9 +29,9 @@ Basic support for [Jujutsu](https://github.com/jj-vcs/jj) checkouts (issue #36).
 Not yet: bookmarks create/move, push/fetch (`jj git push`), rebase/squash, conflict resolution UI, and
 `jj workspace` checkouts as Pantheon worktrees. The panel needs jj 0.22+ (bookmark template names).
 
-## Wiring
+## Implementation notes (already applied)
 
-These files are outside the jj worker's scope. Apply them to turn the feature on.
+These changes are already in the tree; listed here for reference.
 
 ### `src-tauri/src/lib.rs`
 
@@ -161,7 +161,7 @@ Register them in the main window's `tauri::generate_handler![…]` right after `
 
 ### `playwright.config.ts` (and `playwright.webkit.config.ts`)
 
-Add `'**/jj.spec.ts'` to `testMatch`.
+`playwright.config.ts` and `playwright.webkit.config.ts` list `'**/jj.spec.ts'` in `testMatch`.
 
 ### `styles.css` (optional)
 

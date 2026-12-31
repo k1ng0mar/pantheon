@@ -3878,6 +3878,5 @@ mod tests {
             input.len(),
             elapsed
         );
-        eprintln!("large render: {} chars in {:?}", input.len(), elapsed);
     }
 }

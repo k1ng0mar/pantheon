@@ -154,10 +154,21 @@ fn map_http_err(e: HttpError) -> BrowserError {
 }
 
 fn missing_field(resp: &serde_json::Value, field: &str) -> BrowserError {
+    // Never echo the response body: it can carry a session token or
+    // connectUrl. Top-level key names are enough to debug a shape mismatch.
+    let keys: Vec<&str> = resp
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let shape = if keys.is_empty() {
+        "(none)".to_string()
+    } else {
+        keys.join(", ")
+    };
     BrowserError::Failed {
         argv: Vec::new(),
         exit: None,
-        stderr: format!("browserbase session response missing `{field}`: {resp}"),
+        stderr: format!("browserbase session response missing `{field}` (top-level keys: {shape})"),
     }
 }
 

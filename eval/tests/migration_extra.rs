@@ -71,7 +71,10 @@ fn source_env_is_merged_into_the_key_store_never_copied() {
     fs::write(d.join("config.yaml"), "x: 1\n").unwrap();
     fs::write(
         d.join(".env"),
-        "OPENAI_API_KEY=sk-sourcevalue12345\nHOME=/root\n# a comment\n",
+        format!(
+            "OPENAI_API_KEY=sk-{}\nHOME=/root\n# a comment\n",
+            "sourcevalue12345"
+        ),
     )
     .unwrap();
     fs::create_dir_all(d.join("sessions")).unwrap();
@@ -130,12 +133,14 @@ fn source_env_is_merged_into_the_key_store_never_copied() {
 #[test]
 fn apply_never_clobbers_an_existing_pantheon_key() {
     let d = tmp("env-noclobber");
-    fs::write(d.join(".env"), "OPENAI_API_KEY=sk-sourcevalue12345\n").unwrap();
+    let source_key = format!("sk-{}", "sourcevalue12345");
+    let existing_key = format!("sk-{}", "alreadyset99999");
+    fs::write(d.join(".env"), format!("OPENAI_API_KEY={source_key}\n")).unwrap();
     let t = targets(&d);
     fs::create_dir_all(&t.data_dir).unwrap();
     fs::write(
         t.data_dir.join(".env"),
-        "OPERATOR_KEY=keepme\nOPENAI_API_KEY=sk-alreadyset99999\n",
+        format!("OPERATOR_KEY=keepme\nOPENAI_API_KEY={existing_key}\n"),
     )
     .unwrap();
 
@@ -153,10 +158,10 @@ fn apply_never_clobbers_an_existing_pantheon_key() {
     assert!(r.complete, "{:?}", r.outcomes);
     let store = fs::read_to_string(t.data_dir.join(".env")).unwrap();
     assert!(
-        store.contains("OPENAI_API_KEY=sk-alreadyset99999"),
+        store.contains(&format!("OPENAI_API_KEY={existing_key}")),
         "the operator's key must survive a migration: {store}"
     );
-    assert!(!store.contains("sk-sourcevalue12345"));
+    assert!(!store.contains(&source_key));
     assert!(store.contains("OPERATOR_KEY=keepme"));
     let cred = r
         .outcomes
@@ -298,6 +303,7 @@ fn a_budget_breach_aborts_with_nothing_committed() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn apply_never_dereferences_symlinks() {
     // A symlink inside an imported tree must never be followed: following

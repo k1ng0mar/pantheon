@@ -1,12 +1,13 @@
 /* Release notes for /changelog, read at build time from the repository's releases/X.Y.Z.md
  * (the same files the release runbook publishes). Notes use a small subset of Markdown:
- * an optional "# Heading", paragraphs, "- " bullets (an indented "- " nests one level) with
- * wrapped continuation lines, **bold**, `code` and [links](https://…) (http/https only). The signing boilerplate repeated on every release is dropped here
- * and stated once on the page. */
+ * an optional "# Heading" or "## Heading" title, "## " section headings, paragraphs,
+ * "- " bullets (an indented "- " nests one level) with wrapped continuation lines,
+ * **bold**, `code` and [links](https://…) (http/https only). The signing boilerplate
+ * repeated on every release is dropped here and stated once on the page. */
 import dates from '../data/release-dates.json';
 
 export type Item = { html: string; children: readonly string[] };
-export type Block = { kind: 'paragraph'; html: string } | { kind: 'list'; items: readonly Item[] };
+export type Block = { kind: 'paragraph'; html: string } | { kind: 'list'; items: readonly Item[] } | { kind: 'heading'; html: string };
 export type Release = { version: string; date?: string; title?: string; blocks: readonly Block[] };
 
 const sources = import.meta.glob('../../../releases/*.md', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
@@ -41,8 +42,8 @@ function listItems(chunk: string): Item[] {
 /** Groups lines into blocks: blank lines end a block, and so does the start of a list. */
 export function parse(source: string): { title?: string; blocks: Block[] } {
   const lines = source.replace(/\r\n/g, '\n').trim().split('\n');
-  const heading = lines[0]?.match(/^#\s+(.+)$/)?.[1];
-  const title = heading && !/^Pantheon \d/.test(heading) ? heading : undefined;
+  const heading = lines[0]?.match(/^#{1,2}\s+(.+)$/)?.[1];
+  const title = heading && !/^Pantheon \d/.test(heading) && !/^\d+\.\d+\.\d+/.test(heading) ? heading : undefined;
   // A list may follow its lead-in paragraph without a blank line between them.
   const leadIn = (chunk: string): string[] => {
     const at = chunk.search(/\n- /);
@@ -52,6 +53,15 @@ export function parse(source: string): { title?: string; blocks: Block[] } {
     .map(chunk => chunk.trim()).filter(Boolean).flatMap(leadIn);
   const blocks = chunks.flatMap((chunk): Block[] => {
     if (chunk.startsWith('- ')) return [{ kind: 'list', items: listItems(chunk) }];
+    const section = chunk.split('\n')[0].match(/^##\s+(.+)$/);
+    if (section) {
+      const nl = chunk.indexOf('\n');
+      const rest = nl === -1 ? '' : chunk.slice(nl + 1).trim();
+      const head: Block = { kind: 'heading', html: inline(section[1]) };
+      if (!rest) return [head];
+      if (rest.startsWith('- ')) return [head, { kind: 'list', items: listItems(rest) }];
+      return [head, { kind: 'paragraph', html: inline(rest.replace(/\s*\n\s*/g, ' ')) }];
+    }
     const text = chunk.replace(/\s*\n\s*/g, ' ');
     return BOILERPLATE.test(text) ? [] : [{ kind: 'paragraph', html: inline(text) }];
   });

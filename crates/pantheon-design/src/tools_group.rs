@@ -108,7 +108,7 @@ pub fn tools() -> Vec<(ToolSchema, Capability)> {
                 serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string", "description": "Artboard file name, e.g. \"home\" (\" .html\" is added if missing)."},
+                        "name": {"type": "string", "description": "Artboard file name, e.g. \"home\" (\".html\" is added if missing)."},
                         "studio": {"type": "string", "description": "Studio folder; omit for the default studio."}
                     },
                     "required": ["name"]
@@ -508,6 +508,12 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                         .get("height")
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(800);
+                    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+                        return Err(crate::DesignError::new(
+                            "DESIGN_BAD_ARGS",
+                            "placeholder width and height must be between 1 and 8192",
+                        ));
+                    }
                     Ok(serde_json::json!({
                         "html": assets_group::placeholder(&label, width as u32, height as u32),
                         "slot": assets_group::SLOT,
@@ -588,7 +594,7 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                 }
                 other => Err(crate::DesignError::new(
                     "DESIGN_BAD_ARGS",
-                    format!("unknown action {other}: use search, add, fetch, embed or list"),
+                    format!("unknown action {other}: use search, add, placeholder, preview, fetch, embed or list"),
                 )),
             }
         }
@@ -783,7 +789,7 @@ fn run(opts: &DesignOptions, name: &str, args: &serde_json::Value) -> Result<ser
                         })?;
                     let name = system.name.clone();
                     let dir = bind_system(opts, &studio, &system)?;
-                    let _ = system.save_to_library(&opts.data_dir);
+                    system.save_to_library(&opts.data_dir)?;
                     Ok(serde_json::json!({
                         "bound": name,
                         "folder": dir.display().to_string(),

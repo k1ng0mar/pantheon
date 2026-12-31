@@ -187,7 +187,7 @@ pub mod apply {
         targets: &Targets,
         budgets: &StageBudgets,
     ) -> Result<BackupManifest, PantheonError> {
-        let id = format!("{}", now_ms());
+        let id = format!("{}-{}", now_ms(), crate::unique_suffix());
         let root = targets.backup_root().join(&id);
         let mut usage = BudgetUsage::default();
 
@@ -237,9 +237,14 @@ pub mod apply {
         };
         if !manifest.is_empty() {
             let mpath = targets.backup_root().join(format!("{}.json", manifest.id));
-            std::fs::write(
+            // 0600: the manifest lists every backed-up path, including
+            // credential files; it is not world-readable metadata.
+            crate::write_atomic(
                 &mpath,
-                serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+                serde_json::to_string_pretty(&manifest)
+                    .unwrap_or_default()
+                    .as_bytes(),
+                true,
             )
             .map_err(|e| io("MIGRATE_BACKUP_WRITE", e, mpath.display().to_string()))?;
         }
@@ -452,19 +457,46 @@ pub mod apply {
         Ok(())
     }
 
+    /// Largest pair of files compared byte-for-byte on the unchanged fast
+    /// path. Above this the comparison is skipped (returns false) and the
+    /// caller stages/copies normally, so two huge files cannot exhaust memory.
+    const MAX_EQUAL_COMPARE_BYTES: u64 = 64 * 1024 * 1024;
+
     /// Byte comparison for the unchanged fast path. Sizes differ → not equal;
-    /// otherwise a full read of both sides.
+    /// otherwise compare in fixed chunks, bounded by
+    /// [`MAX_EQUAL_COMPARE_BYTES`].
     fn files_equal(a: &Path, b: &Path) -> bool {
+        use std::io::Read as _;
         let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
             return false;
         };
-        if ma.len() != mb.len() {
+        if ma.len() != mb.len() || ma.len() > MAX_EQUAL_COMPARE_BYTES {
             return false;
         }
-        let (Ok(ra), Ok(rb)) = (std::fs::read(a), std::fs::read(b)) else {
+        let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
             return false;
         };
-        ra == rb
+        let mut ba = [0u8; 64 * 1024];
+        let mut bb = [0u8; 64 * 1024];
+        loop {
+            let na = match fa.read(&mut ba) {
+                Ok(n) => n,
+                Err(_) => return false,
+            };
+            let nb = match fb.read(&mut bb) {
+                Ok(n) => n,
+                Err(_) => return false,
+            };
+            if na != nb {
+                return false;
+            }
+            if na == 0 {
+                return true;
+            }
+            if ba[..na] != bb[..nb] {
+                return false;
+            }
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -592,7 +624,7 @@ pub mod apply {
         budgets: &StageBudgets,
         merge_providers: bool,
     ) -> Result<Staged, PantheonError> {
-        let stage_id = format!("{}-stage", now_ms());
+        let stage_id = format!("{}-stage-{}", now_ms(), crate::unique_suffix());
         let mut usage = BudgetUsage::default();
         let mut staged = Staged {
             id: stage_id.clone(),
@@ -1532,6 +1564,26 @@ pub mod apply {
     // copy helpers
     // ---------------------------------------------------------------------------
 
+    /// Tighten a copied credential file to owner-only. `fs::copy` preserves
+    /// the source mode, and a source `.env` is often 0644.
+    fn restrict_secret_copy(src: &Path, dst: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let secret = name == ".env"
+                || name.starts_with(".env.")
+                || name == "gateway.env"
+                || name == "logins.env"
+                || name == "auth.json";
+            if secret {
+                let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (src, dst);
+    }
+
     fn copy_any(
         src: &Path,
         dst: &Path,
@@ -1554,7 +1606,9 @@ pub mod apply {
                     e,
                     format!("{} -> {}", src.display(), dst.display()),
                 )
-            })
+            })?;
+            restrict_secret_copy(src, dst);
+            Ok(())
         }
     }
 
@@ -1632,6 +1686,7 @@ pub mod apply {
                         format!("{} -> {}", from.display(), to.display()),
                     )
                 })?;
+                restrict_secret_copy(&from, &to);
             }
             // Sockets, fifos, devices: not copied, and not worth a line each.
         }
@@ -4178,10 +4233,12 @@ pub mod providers {
         s.push_str("# endpoint, and records a model here only once you name one.\n\n");
         for p in providers {
             s.push_str(&format!("[custom_providers.{}]\n", toml_key(&p.id)));
-            s.push_str(&format!("base_url = {:?}\n", p.base_url));
-            s.push_str(&format!("api_mode = {:?}\n", p.api_mode));
+            s.push_str(&format!("base_url = {}\n", toml_string(&p.base_url)));
+            s.push_str(&format!("api_mode = {}\n", toml_string(&p.api_mode)));
             match &p.key_env {
-                Some(k) if !k.starts_with('<') => s.push_str(&format!("key_env = {k:?}\n")),
+                Some(k) if !k.starts_with('<') => {
+                    s.push_str(&format!("key_env = {}\n", toml_string(k)))
+                }
                 _ => {
                     s.push_str(
                         "# key_env: the source stored a literal key, not a variable reference.\n",
@@ -4219,6 +4276,12 @@ pub mod providers {
         s
     }
 
+    /// Encode a string as a TOML basic string via the TOML serializer, not
+    /// Rust's `{:?}` (whose `\u{...}` and `\0` escapes are invalid TOML).
+    fn toml_string(s: &str) -> String {
+        toml::Value::String(s.to_string()).to_string()
+    }
+
     /// Bare or quoted TOML key, quoted when it is not a bare key.
     fn toml_key(k: &str) -> String {
         let bare = !k.is_empty()
@@ -4227,7 +4290,7 @@ pub mod providers {
         if bare {
             k.to_string()
         } else {
-            format!("{k:?}")
+            toml_string(k)
         }
     }
 
@@ -4339,10 +4402,10 @@ pub mod providers {
                 continue;
             }
             out.push_str(&format!("\n[custom_providers.{}]\n", toml_key(&p.id)));
-            out.push_str(&format!("base_url = {:?}\n", p.base_url));
-            out.push_str(&format!("api_mode = {:?}\n", p.api_mode));
+            out.push_str(&format!("base_url = {}\n", toml_string(&p.base_url)));
+            out.push_str(&format!("api_mode = {}\n", toml_string(&p.api_mode)));
             if let Some(k) = p.key_env.as_deref().filter(|k| !k.starts_with('<')) {
-                out.push_str(&format!("key_env = {k:?}\n"));
+                out.push_str(&format!("key_env = {}\n", toml_string(k)));
             }
             // See `render_custom_providers`: no harvested model list. A model
             // row appears here only after the operator names one, via
@@ -4372,7 +4435,7 @@ pub mod providers {
         // Pre-image beside the file, so a bad merge is one `mv` from undone.
         if !existing.is_empty() {
             let bak = path.with_extension("toml.pre-migrate");
-            std::fs::write(&bak, &existing).map_err(|e| {
+            crate::write_atomic(&bak, existing.as_bytes(), true).map_err(|e| {
                 PantheonError::new(
                     "MIGRATE_PROV_BACKUP",
                     Layer::Runtime,
@@ -4383,7 +4446,7 @@ pub mod providers {
                 )
             })?;
         }
-        std::fs::write(&path, &merged).map_err(|e| {
+        crate::write_atomic(&path, merged.as_bytes(), false).map_err(|e| {
             PantheonError::new(
                 "MIGRATE_PROV_MERGE",
                 Layer::Runtime,
@@ -4730,10 +4793,23 @@ pub mod session_import {
     /// transcript is normal, not corruption. Consecutive same-role turns
     /// merge, so a chatty exporter does not spray one-message-per-line
     /// across the imported session.
+    /// Cap on a transcript file read into memory for import. Larger files are
+    /// skipped (reported as empty) instead of exhausting memory.
+    const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
+
     pub fn parse_session_transcript(path: &Path) -> (Vec<ImportedTurn>, usize) {
-        let Ok(body) = std::fs::read_to_string(path) else {
+        use std::io::Read as _;
+        let Ok(file) = std::fs::File::open(path) else {
             return (Vec::new(), 0);
         };
+        let mut body = String::new();
+        if std::io::Read::take(file, MAX_TRANSCRIPT_BYTES + 1)
+            .read_to_string(&mut body)
+            .is_err()
+            || body.len() as u64 > MAX_TRANSCRIPT_BYTES
+        {
+            return (Vec::new(), 0);
+        }
         let trimmed = body.trim();
         if trimmed.starts_with('[') || trimmed.starts_with('{') {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -4929,28 +5005,23 @@ pub mod session_import {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        ledger
-            .append(&Event::RunStarted {
-                run_id: run_id.clone(),
-            })
-            .map_err(|e| serr("IMPORT_START", e.to_string()))?;
-        ledger
-            .append(&Event::SessionTitled {
-                run_id: run_id.clone(),
-                title: title.clone(),
-                model: "migration".to_string(),
-                source: "import".to_string(),
-            })
-            .map_err(|e| serr("IMPORT_TITLE", e.to_string()))?;
-        ledger
-        .append(&Event::RunProgress {
+        let mut events: Vec<Event> = Vec::new();
+        events.push(Event::RunStarted {
+            run_id: run_id.clone(),
+        });
+        events.push(Event::SessionTitled {
+            run_id: run_id.clone(),
+            title: title.clone(),
+            model: "migration".to_string(),
+            source: "import".to_string(),
+        });
+        events.push(Event::RunProgress {
             run_id: run_id.clone(),
             detail: format!(
                 "imported from {source} transcript {} original_id={original_id} imported_at_ms={imported_at_ms}",
                 path.display()
             ),
-        })
-        .map_err(|e| serr("IMPORT_PROVENANCE", e.to_string()))?;
+        });
 
         let mut turn_n = 0usize;
         let mut pending_user: Option<String> = None;
@@ -4959,51 +5030,41 @@ pub mod session_import {
         let mut flush = |user: &mut Option<String>,
                          assistant: Option<&ImportedTurn>,
                          reasoning: &[ImportedTurn],
-                         ledger: &Ledger|
+                         events: &mut Vec<Event>|
          -> Result<(), PantheonError> {
             turn_n += 1;
             let turn_id = format!("imported-turn-{turn_n}");
-            ledger
-                .append(&Event::TurnStarted {
-                    run_id: run_id.clone(),
-                    turn_id: turn_id.clone(),
-                })
-                .map_err(|e| serr("IMPORT_TURN", e.to_string()))?;
+            events.push(Event::TurnStarted {
+                run_id: run_id.clone(),
+                turn_id: turn_id.clone(),
+            });
             if let Some(u) = user.take() {
                 report.user_turns += 1;
-                ledger
-                    .append(&Event::AssistantMessage {
-                        run_id: run_id.clone(),
-                        message: Message::user(u),
-                    })
-                    .map_err(|e| serr("IMPORT_USER", e.to_string()))?;
+                events.push(Event::AssistantMessage {
+                    run_id: run_id.clone(),
+                    message: Message::user(u),
+                });
             }
             for r in reasoning {
                 report.reasoning_traces += 1;
-                ledger
-                    .append(&Event::ImportedReasoning {
-                        run_id: run_id.clone(),
-                        turn_id: turn_id.clone(),
-                        text: r.text.clone(),
-                    })
-                    .map_err(|e| serr("IMPORT_REASONING", e.to_string()))?;
+                events.push(Event::ImportedReasoning {
+                    run_id: run_id.clone(),
+                    turn_id: turn_id.clone(),
+                    text: r.text.clone(),
+                });
             }
             if let Some(a) = assistant {
                 report.assistant_turns += 1;
-                ledger
-                    .append(&Event::AssistantMessage {
-                        run_id: run_id.clone(),
-                        message: Message::assistant(a.text.clone()),
-                    })
-                    .map_err(|e| serr("IMPORT_ASSISTANT", e.to_string()))?;
-            }
-            ledger
-                .append(&Event::TurnCompleted {
+                events.push(Event::AssistantMessage {
                     run_id: run_id.clone(),
-                    turn_id,
-                    outcome: "imported".to_string(),
-                })
-                .map_err(|e| serr("IMPORT_TURN_DONE", e.to_string()))?;
+                    message: Message::assistant(a.text.clone()),
+                });
+            }
+            events.push(Event::TurnCompleted {
+                run_id: run_id.clone(),
+                turn_id,
+                outcome: "imported".to_string(),
+            });
             Ok(())
         };
 
@@ -5017,7 +5078,7 @@ pub mod session_import {
                             &mut pending_user,
                             None,
                             &std::mem::take(&mut pending_reasoning),
-                            ledger,
+                            &mut events,
                         )?;
                     }
                     pending_user = Some(match pending_user.take() {
@@ -5031,7 +5092,7 @@ pub mod session_import {
                         &mut pending_user,
                         Some(t),
                         &std::mem::take(&mut pending_reasoning),
-                        ledger,
+                        &mut events,
                     )?;
                 }
             }
@@ -5041,25 +5102,32 @@ pub mod session_import {
                 &mut pending_user,
                 None,
                 &std::mem::take(&mut pending_reasoning),
-                ledger,
+                &mut events,
             )?;
         }
 
         if dropped > 0 {
-            ledger
-            .append(&Event::RunProgress {
+            events.push(Event::RunProgress {
                 run_id: run_id.clone(),
                 detail: format!(
                     "dropped {dropped} non-conversational record(s) at import: foreign tool traffic and system/summary metadata are not replayable as conversation"
                 ),
-            })
-            .map_err(|e| serr("IMPORT_DROPPED", e.to_string()))?;
+            });
         }
-        ledger
-            .append(&Event::RunCompleted {
-                run_id: run_id.clone(),
-            })
-            .map_err(|e| serr("IMPORT_DONE", e.to_string()))?;
+        events.push(Event::RunCompleted {
+            run_id: run_id.clone(),
+        });
+
+        // One transaction: the run-exists check and every event land together,
+        // so a crash partway cannot leave a partial run that a retry then
+        // reports as already imported.
+        let inserted = ledger
+            .append_batch_if_run_absent(&run_id, &events)
+            .map_err(|e| serr("IMPORT_APPEND", e.to_string()))?;
+        if !inserted {
+            report.status = ImportStatus::SkippedExists;
+            return Ok(report);
+        }
 
         report.status = ImportStatus::Imported;
         Ok(report)
@@ -5094,7 +5162,13 @@ pub mod session_import {
             let mut files: Vec<PathBuf> = rd
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && crate::carry::transcript_format(p).is_some())
+                .filter(|p| {
+                    // symlink_metadata: a symlinked transcript is not followed.
+                    std::fs::symlink_metadata(p)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false)
+                        && crate::carry::transcript_format(p).is_some()
+                })
                 .collect();
             files.sort();
             for f in files {
