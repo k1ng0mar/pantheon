@@ -790,37 +790,85 @@ pub mod render {
         }
     }
 
-    pub fn draw_confirm(f: &mut ratatui::Frame, area: Rect, c: &mut Confirm, theme: &Theme) {
-        let y = if c.default_yes { "yes" } else { "no" };
-        let n = if c.default_yes { "no" } else { "yes" };
-        // The widget's own hint, not a hardcoded one: it names the keys
-        // `handle_key` actually honors (y/n/enter/esc). With wizard chrome
-        // it lives in the footer alone; repeating it in the body showed
-        // the same line twice on one screen.
-        let mut lines = vec![
-            Line::from(Span::styled(
-                c.question.clone(),
-                Style::default()
-                    .fg(theme.heading)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
+    fn confirm_lines(c: &Confirm, theme: &Theme, flat: bool) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::from(Span::styled(
+            c.question.clone(),
+            Style::default()
+                .fg(theme.heading)
+                .add_modifier(Modifier::BOLD),
+        ))];
+        if c.rows.is_empty() {
+            let y = if c.default_yes { "yes" } else { "no" };
+            let n = if c.default_yes { "no" } else { "yes" };
+            lines.push(Line::from(Span::styled(
                 format!("{y} / {n}"),
                 Style::default().fg(theme.body),
-            )),
-        ];
-        if c.chrome.is_none() {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                c.hint(),
-                Style::default().fg(theme.dim),
             )));
+            if flat {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    c.hint(),
+                    Style::default().fg(theme.dim),
+                )));
+            }
+            return lines;
         }
+
+        lines.push(Line::from(""));
+        for (label, value) in &c.rows {
+            let value_style = if label == "error" {
+                Style::default().fg(theme.failure)
+            } else {
+                Style::default().fg(theme.body)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {label:<12}"), Style::default().fg(theme.dim)),
+                Span::styled(value.clone(), value_style),
+            ]));
+        }
+        lines
+    }
+
+    fn rendered_line_height(line: &Line, width: usize) -> u16 {
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        wrapped_line_count(&text, width.max(1))
+    }
+
+    fn rendered_lines_height(lines: &[Line], width: usize) -> u16 {
+        lines
+            .iter()
+            .map(|line| rendered_line_height(line, width))
+            .sum()
+    }
+
+    pub fn draw_confirm(f: &mut ratatui::Frame, area: Rect, c: &mut Confirm, theme: &Theme) {
+        // The widget's own hint names the keys `handle_key` actually honors.
+        // Review rows add scrolling without changing Enter/Esc semantics.
         let hint = c.hint();
-        match c.chrome.as_ref() {
+        let chrome = c.chrome.clone();
+        match chrome.as_ref() {
             Some(chrome) => {
                 let (_, body, status, foot) = draw_wizard_frame(f, area, chrome, theme);
-                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+                let lines = confirm_lines(c, theme, false);
+                let mut footer = hint.clone();
+                let paragraph = if c.rows.is_empty() {
+                    Paragraph::new(lines).wrap(Wrap { trim: true })
+                } else {
+                    let total = rendered_lines_height(&lines, body.width as usize);
+                    let max_scroll = total.saturating_sub(body.height) as usize;
+                    c.review_scroll = c.review_scroll.min(max_scroll);
+                    if max_scroll > 0 {
+                        footer = format!("↑↓ scroll · {footer}");
+                    }
+                    Paragraph::new(lines)
+                        .wrap(Wrap { trim: false })
+                        .scroll((c.review_scroll.min(u16::MAX as usize) as u16, 0))
+                };
+                f.render_widget(paragraph, body);
                 if status.height > 0 {
                     f.render_widget(
                         Paragraph::new(Span::styled(
@@ -833,26 +881,59 @@ pub mod render {
                 }
                 f.render_widget(
                     Paragraph::new(Span::styled(
-                        fit_hint(&hint, foot.width as usize),
+                        fit_hint(&footer, foot.width as usize),
                         Style::default().fg(theme.dim),
                     )),
                     foot,
                 );
             }
             None => {
-                // Long questions wrap; the box grows so the y/n hint is
-                // never the line that clips away.
+                // Long questions wrap; Review grows to fit its rows and then
+                // scrolls instead of clipping the cancel instructions away.
                 let question_lines =
                     wrapped_line_count(&c.question, area.width.saturating_sub(2).max(1) as usize);
-                let main_height = (question_lines + 5).min(area.height.saturating_sub(1).max(1));
+                let estimated = confirm_lines(c, theme, true);
+                let content_lines =
+                    rendered_lines_height(&estimated, area.width.saturating_sub(2).max(1) as usize);
+                let main_height = if c.rows.is_empty() {
+                    question_lines + 5
+                } else {
+                    content_lines.saturating_add(2)
+                }
+                .min(area.height.saturating_sub(1).max(1));
                 let [main, foot] =
                     Layout::vertical([Constraint::Length(main_height), Constraint::Length(1)])
                         .areas(area);
                 clear_with_bg(f, area, theme);
                 f.render_widget(frame_box(&c.title, theme), main);
                 let inner = flat_body(main);
-                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-                f.render_widget(Paragraph::new(Span::raw("")), foot);
+                let lines = confirm_lines(c, theme, true);
+                let mut footer = hint.clone();
+                let paragraph = if c.rows.is_empty() {
+                    Paragraph::new(lines).wrap(Wrap { trim: true })
+                } else {
+                    let total = rendered_lines_height(&lines, inner.width as usize);
+                    let max_scroll = total.saturating_sub(inner.height) as usize;
+                    c.review_scroll = c.review_scroll.min(max_scroll);
+                    if max_scroll > 0 {
+                        footer = format!("↑↓ scroll · {footer}");
+                    }
+                    Paragraph::new(lines)
+                        .wrap(Wrap { trim: false })
+                        .scroll((c.review_scroll.min(u16::MAX as usize) as u16, 0))
+                };
+                f.render_widget(paragraph, inner);
+                if c.rows.is_empty() {
+                    f.render_widget(Paragraph::new(Span::raw("")), foot);
+                } else {
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            fit_hint(&footer, foot.width as usize),
+                            Style::default().fg(theme.dim),
+                        )),
+                        foot,
+                    );
+                }
             }
         }
     }
@@ -871,7 +952,11 @@ pub mod render {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "press esc to use the curated list",
+                if c.subtitle.is_empty() {
+                    "press esc to use the curated list".to_string()
+                } else {
+                    c.subtitle.clone()
+                },
                 Style::default().fg(theme.dim),
             )),
         ];
@@ -976,7 +1061,7 @@ pub mod render {
     #[cfg(test)]
     mod compact_select_tests {
         use super::*;
-        use crate::widget::{rows_for, Item, ListState, Select};
+        use crate::widget::{rows_for, Item, KeyResult, ListState, Select, Selection};
         use ratatui::{backend::TestBackend, style::Color, Terminal};
 
         fn line_text(line: &Line<'static>) -> String {
@@ -1354,6 +1439,76 @@ pub mod render {
                 .draw(|f| draw_wait(f, f.area(), &chrome, &theme))
                 .unwrap();
             assert_reset(&terminal, "wait");
+        }
+
+        #[test]
+        fn multi_select_escape_keeps_the_current_toggles() {
+            use crate::widget::Key;
+            let items = vec![Item::new("Local", "direct"), Item::new("SSH", "ssh")];
+            let mut multi =
+                MultiSelect::new("tools", items.clone(), &["direct"]).esc_keeps_selection();
+            multi.list.move_to(0);
+            multi.toggle_current(); // Local off.
+            multi.list.move_to(1);
+            multi.toggle_current(); // SSH on.
+            assert_eq!(
+                multi.handle_key(Key::Esc),
+                KeyResult::Submit(Selection::Many(vec!["ssh".to_string()]))
+            );
+
+            let mut ordinary = MultiSelect::new("tools", items, &["direct"]);
+            assert_eq!(ordinary.handle_key(Key::Esc), KeyResult::Cancel);
+        }
+
+        #[test]
+        fn review_error_rows_use_the_failure_role() {
+            let theme = Theme::pantheon();
+            let review = Confirm::new("Review", "Write this configuration?").rows(vec![
+                ("config".to_string(), "/tmp/config.toml".to_string()),
+                ("error".to_string(), "write failed".to_string()),
+            ]);
+            let lines = confirm_lines(&review, &theme, false);
+            let error = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|span| span.content == "write failed"))
+                .expect("error row");
+            assert_eq!(error.spans[1].style.fg, Some(theme.failure));
+        }
+
+        #[test]
+        fn long_review_scrolls_instead_of_clipping_the_footer() {
+            use crate::widget::Key;
+            let rows = (0..12)
+                .map(|index| {
+                    (
+                        format!("row {index}"),
+                        "a long value that wraps on a narrow terminal".to_string(),
+                    )
+                })
+                .collect();
+            let mut review = Confirm::new("Review", "Write this configuration?")
+                .default_yes(true)
+                .rows(rows)
+                .hint_text("enter write · esc cancel")
+                .chrome(Chrome::part("Review"));
+            let backend = TestBackend::new(40, 10);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| draw_confirm(f, f.area(), &mut review, &Theme::pantheon()))
+                .unwrap();
+            let footer: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(footer.contains("scroll"), "{footer}");
+            assert_eq!(review.handle_key(Key::Down), KeyResult::Redraw);
+            terminal
+                .draw(|f| draw_confirm(f, f.area(), &mut review, &Theme::pantheon()))
+                .unwrap();
+            assert!(review.review_scroll > 0, "Review did not scroll");
         }
     }
 
@@ -2056,6 +2211,9 @@ pub mod widget {
         pub empty_reason: String,
         pub list: ListState,
         checked: Vec<bool>,
+        /// Submit the current checks on Esc instead of cancelling. Used by
+        /// setup's Tools screen, where Esc keeps toggles made on that screen.
+        esc_keeps_selection: bool,
         /// The wizard's panel, answers row and note. `None` everywhere else.
         pub chrome: Option<Chrome>,
     }
@@ -2072,8 +2230,14 @@ pub mod widget {
                 empty_reason: "(nothing to choose from)".into(),
                 list: ListState::new(items),
                 checked,
+                esc_keeps_selection: false,
                 chrome: None,
             }
+        }
+
+        pub fn esc_keeps_selection(mut self) -> Self {
+            self.esc_keeps_selection = true;
+            self
         }
 
         pub fn hint(mut self, h: impl Into<String>) -> Self {
@@ -2152,6 +2316,9 @@ pub mod widget {
                     KeyResult::Redraw
                 }
                 Key::Enter => KeyResult::Submit(Selection::Many(self.checked_values())),
+                Key::Esc if self.esc_keeps_selection => {
+                    KeyResult::Submit(Selection::Many(self.checked_values()))
+                }
                 Key::Esc => KeyResult::Cancel,
                 _ => KeyResult::Ignored,
             }
@@ -2427,6 +2594,12 @@ pub mod widget {
         /// The answer a bare Enter takes. Defaulting to the safe answer means a
         /// reflexive Enter cannot install something irreversible.
         pub default_yes: bool,
+        /// Optional label/value rows for the setup Review. Empty for an
+        /// ordinary yes/no confirmation.
+        pub rows: Vec<(String, String)>,
+        /// First visible line when a long Review needs scrolling.
+        pub(crate) review_scroll: usize,
+        hint_override: Option<String>,
         /// The wizard's panel, answers row and note. `None` everywhere else.
         pub chrome: Option<Chrome>,
     }
@@ -2437,12 +2610,25 @@ pub mod widget {
                 title: title.into(),
                 question: question.into(),
                 default_yes: false,
+                rows: Vec::new(),
+                review_scroll: 0,
+                hint_override: None,
                 chrome: None,
             }
         }
 
         pub fn default_yes(mut self, v: bool) -> Self {
             self.default_yes = v;
+            self
+        }
+
+        pub fn rows(mut self, rows: Vec<(String, String)>) -> Self {
+            self.rows = rows;
+            self
+        }
+
+        pub fn hint_text(mut self, hint: impl Into<String>) -> Self {
+            self.hint_override = Some(hint.into());
             self
         }
 
@@ -2453,6 +2639,9 @@ pub mod widget {
         }
 
         pub fn hint(&self) -> String {
+            if let Some(hint) = &self.hint_override {
+                return hint.clone();
+            }
             if self.default_yes {
                 "y/n · enter = yes · esc = no".into()
             } else {
@@ -2462,6 +2651,14 @@ pub mod widget {
 
         pub fn handle_key(&mut self, key: Key) -> KeyResult {
             match key {
+                Key::Up if !self.rows.is_empty() => {
+                    self.review_scroll = self.review_scroll.saturating_sub(1);
+                    KeyResult::Redraw
+                }
+                Key::Down if !self.rows.is_empty() => {
+                    self.review_scroll = self.review_scroll.saturating_add(1);
+                    KeyResult::Redraw
+                }
                 Key::Char('y') | Key::Char('Y') => KeyResult::Submit(Selection::Bool(true)),
                 Key::Char('n') | Key::Char('N') => KeyResult::Submit(Selection::Bool(false)),
                 Key::Enter => KeyResult::Submit(Selection::Bool(self.default_yes)),

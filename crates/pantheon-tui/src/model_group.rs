@@ -3700,6 +3700,14 @@ pub mod setup_providers {
     //! current behavior, which today means the shared setup path resolves
     //! the recommended default).
 
+    // Provider setup can run inside the TUI wizard or a scripted flow. Route
+    // status through the drawn collector during TUI setup; elsewhere this
+    // preserves the existing normal-screen output.
+    macro_rules! println {
+        ($($arg:tt)*) => {
+            crate::prompt::setup_log(format!($($arg)*))
+        };
+    }
     use crate::widget::Item;
     use pantheon_api::config::ToolGroup;
     use std::collections::HashSet;
@@ -3905,13 +3913,25 @@ pub mod setup_providers {
             })
             .collect();
         items.push(skip_item(title));
-        let chosen = crate::prompt::pick_one(title, subtitle, items);
+        let chosen = crate::prompt::pick_one_with_hint(
+            title,
+            subtitle,
+            items,
+            "↑↓ move · type to filter · enter select · esc keeps the default",
+        );
         let title = title.to_string();
         let ask_title = title.clone();
         pick_from_value(&providers, chosen.as_deref(), |meta| {
             complete_answer(
                 meta,
-                &mut move |label, prefill| crate::prompt::pick_text(&ask_title, label, prefill),
+                &mut move |label, prefill| {
+                    crate::prompt::pick_text_with_hint(
+                        &ask_title,
+                        label,
+                        prefill,
+                        "enter confirm · esc keeps the default",
+                    )
+                },
                 &mut move |label, def| crate::prompt::pick_confirm(&title, label, def),
             )
         })
@@ -3924,6 +3944,10 @@ pub mod setup_providers {
     /// closures `pick_provider` uses. NO picker screen: this is the
     /// "straight to keys" path, so the user only sees the follow-ups
     /// (env var name, instance URL, local detect → install-or-skip).
+    ///
+    /// This is NOT the conservative Recommended setup path: that path keeps
+    /// keyed/cloud groups off explicitly. Do not wire this helper into that
+    /// flow without a per-group conservative classification.
     ///
     /// A non-keyless provider is prefaced with "Set up <name> now?":
     /// No → `Skipped` (the group comes off, no section is written). Note

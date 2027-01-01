@@ -1,13 +1,12 @@
 pub mod setup {
     //! `pantheon setup`: first-run configuration wizard.
     //!
-    //! A fresh install offers "Set up now" or "Set up later". Later writes
-    //! the minimal config and provisions the runtime without configuring an
-    //! agent. Now asks for a provider, a model, and an explicit Direct/SSH
-    //! terminal, then every remaining screen, including Tools and the optional
-    //! gateway tokens. Non-interactive friendly: every step can be preset with
-    //! a flag, so scripted setup never blocks on stdin. A missing terminal
-    //! answer is refused rather than silently defaulted.
+    //! A fresh TUI install offers Recommended setup, Full walk, or Set up
+    //! later. Later writes the minimal config without an agent. The interactive
+    //! spine asks for provider, key, model, and an explicit Direct/SSH terminal;
+    //! Full walk continues through Tools and optional integrations. Scripted
+    //! setup can preset every answer with flags and never blocks on stdin. A
+    //! missing terminal answer is refused rather than silently defaulted.
     //!
     //! Provider-backed groups (web search, browser, STT, TTS, memory)
     //! enumerate the owning crate's registry, so each picker lists every
@@ -29,6 +28,27 @@ pub mod setup {
     use std::io::BufRead;
     use std::io::IsTerminal;
     use std::path::Path;
+
+    // Helpers in this parent module can run while the TUI holds a drawn
+    // frame (notably the commit wait), so their output must use the same
+    // collector as the wizard module. Outside an active TUI setup these
+    // macros preserve the normal scripted stdout/stderr behavior.
+    macro_rules! println {
+        () => {
+            crate::prompt::setup_log("")
+        };
+        ($($arg:tt)*) => {
+            crate::prompt::setup_log(format!($($arg)*))
+        };
+    }
+    macro_rules! eprintln {
+        () => {
+            crate::prompt::setup_error("")
+        };
+        ($($arg:tt)*) => {
+            crate::prompt::setup_error(format!($($arg)*))
+        };
+    }
 
     /// `None` on EOF: a closed stdin must end the prompt, not spin a
     /// required-field loop forever on empty answers (complaint 52).
@@ -72,6 +92,10 @@ pub mod setup {
         pub provider: Option<String>,
         pub model: Option<String>,
         pub api_key_env: Option<String>,
+        /// True only when this wizard run wrote the key to `.env` at key
+        /// entry. Review uses this to avoid claiming a pre-existing
+        /// environment variable was persisted by setup.
+        pub key_written: bool,
         pub fallback_provider: Option<String>,
         pub fallback_model: Option<String>,
         /// Tool groups from the Tools screen. `None` = the screen never ran;
@@ -199,6 +223,64 @@ pub mod setup {
     /// `terminal_backend` answer. A missing terminal answer is refused rather
     /// than defaulted to Direct, so scripts never block or silently widen execution.
     pub fn run_setup(data_dir: &Path, answers: SetupAnswers) -> Config {
+        run_setup_impl(data_dir, answers, None)
+    }
+
+    /// TUI commit path: run quietly on the same thread as the drawn wait and
+    /// return any failure to the drawn Review. Scripted callers keep
+    /// `run_setup`'s output/exit behavior unchanged.
+    pub fn run_setup_wizard(data_dir: &Path, mut answers: SetupAnswers) -> Result<Config, String> {
+        answers.from_wizard = true;
+        let mut error = None;
+        let cfg = run_setup_impl(data_dir, answers, Some(&mut error));
+        match error {
+            Some(message) => Err(message),
+            None => Ok(cfg),
+        }
+    }
+
+    fn run_setup_impl(
+        data_dir: &Path,
+        answers: SetupAnswers,
+        wizard_error: Option<&mut Option<String>>,
+    ) -> Config {
+        let quiet = answers.from_wizard && wizard_error.is_some();
+        // The TUI commit must never print into the held alternate-screen
+        // frame. These function-local macros preserve every scripted call
+        // site while suppressing output only for the drawn wizard commit.
+        macro_rules! println {
+            ($($arg:tt)*) => {
+                if !quiet {
+                    std::println!($($arg)*);
+                }
+            };
+        }
+        macro_rules! eprintln {
+            ($($arg:tt)*) => {
+                if !quiet {
+                    std::eprintln!($($arg)*);
+                }
+            };
+        }
+        // Provider registries are shared with the runtime, but a stale or
+        // hand-edited answer must still fail as a drawn Review error rather
+        // than terminating the whole TUI. Scripted callers retain exit 2.
+        macro_rules! provider_answer {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(answer) => answer,
+                    Err(message) => {
+                        if let Some(slot) = wizard_error {
+                            *slot = Some(message);
+                            return Config::default();
+                        }
+                        eprintln!("setup: {message}");
+                        std::process::exit(2);
+                    }
+                }
+            };
+        }
+
         // Provider and model named (and non-empty) outside the wizard =
         // scripted, non-interactive. The wizard has its own Review
         // screen, so it shares the no-stdin resolution below without
@@ -298,7 +380,7 @@ pub mod setup {
                 .map(|t| t.contains(&g))
                 .unwrap_or(true)
         };
-        let websearch = resolve_provider(
+        let websearch = provider_answer!(resolve_provider(
             non_interactive,
             "web search",
             setup_providers::websearch_providers(),
@@ -306,8 +388,8 @@ pub mod setup {
             group_on(ToolGroup::WebSearch),
             data_dir,
             None,
-        );
-        let browser = resolve_provider(
+        ));
+        let browser = provider_answer!(resolve_provider(
             non_interactive,
             "browser",
             setup_providers::browser_providers(),
@@ -315,7 +397,7 @@ pub mod setup {
             group_on(ToolGroup::Browser),
             data_dir,
             None,
-        );
+        ));
         let (stt, tts) = if group_on(ToolGroup::Voice) {
             // A wizard-skipped backend resolves to nothing - never the
             // recommended default. Without this gate, "STT skipped, TTS
@@ -324,7 +406,7 @@ pub mod setup {
             let stt = if answers.skipped_stt {
                 None
             } else {
-                resolve_provider(
+                provider_answer!(resolve_provider(
                     non_interactive,
                     "STT",
                     setup_providers::stt_providers(),
@@ -332,12 +414,12 @@ pub mod setup {
                     true,
                     data_dir,
                     None,
-                )
+                ))
             };
             let tts = if answers.skipped_tts {
                 None
             } else {
-                resolve_provider(
+                provider_answer!(resolve_provider(
                     non_interactive,
                     "TTS",
                     setup_providers::tts_providers(),
@@ -345,7 +427,7 @@ pub mod setup {
                     true,
                     data_dir,
                     None,
-                )
+                ))
             };
             (stt, tts)
         } else {
@@ -358,11 +440,11 @@ pub mod setup {
         let memory = if !group_on(ToolGroup::Memory) {
             None
         } else if let Some(a) = answers.memory.clone() {
-            Some(validated_answer(
+            Some(provider_answer!(validated_answer(
                 "memory",
                 &setup_providers::memory_providers(data_dir),
                 a,
-            ))
+            )))
         } else if existing.name != "native" {
             Some(ProviderAnswer {
                 id: existing.name.clone(),
@@ -381,7 +463,7 @@ pub mod setup {
         // Computer use: one driver today (cua-driver). A disabled group
         // resolves to nothing: no section is written and the runtime never
         // spawns the driver.
-        let computer = resolve_provider(
+        let computer = provider_answer!(resolve_provider(
             non_interactive,
             "computer use",
             setup_providers::computer_providers(),
@@ -389,7 +471,7 @@ pub mod setup {
             group_on(ToolGroup::ComputerUse),
             data_dir,
             None,
-        );
+        ));
 
         // Skill dependencies: third-party packages the skill library needs.
         // On a terminal the user gets the install-or-skip screen; on a pipe
@@ -573,6 +655,10 @@ pub mod setup {
             Ok(c) => c,
             Err(e) if e.code == "CONFIG_OPEN" => Config::default(),
             Err(e) => {
+                if let Some(slot) = wizard_error {
+                    *slot = Some(format!("{}: {}", e.cause, e.remediation));
+                    return Config::default();
+                }
                 eprintln!("setup: refusing to run: {}", e.cause);
                 eprintln!("setup: fix: {}", e.remediation);
                 std::process::exit(1);
@@ -583,11 +669,21 @@ pub mod setup {
         // any config write; it never supplies a backend for an absent answer.
         if let Some(terminal) = &fresh.terminal {
             if let Err(e) = pantheon_exec::execution::resolve_terminal_section(terminal) {
+                if let Some(slot) = wizard_error {
+                    *slot = Some(format!("{}: {}", e.cause, e.remediation));
+                    return Config::default();
+                }
                 eprintln!("setup: refusing terminal configuration: {}", e.cause);
                 eprintln!("setup: fix: {}", e.remediation);
                 std::process::exit(2);
             }
         } else if fresh_install {
+            if let Some(slot) = wizard_error {
+                *slot = Some(
+                    "a fresh setup requires an explicit Direct or SSH terminal choice".to_string(),
+                );
+                return Config::default();
+            }
             eprintln!("setup: a fresh setup requires an explicit Direct or SSH terminal choice");
             eprintln!(
                 "setup: fix: choose Local or SSH in the wizard, or pass --terminal-backend direct|ssh (with --ssh-host for SSH)"
@@ -726,18 +822,23 @@ pub mod setup {
 
         match cfg.save(data_dir) {
             Ok(()) => {
-                // Keep the memory-backend selection file in sync: it is what
-                // the runtime instantiates from.
-                save_backend_selection(
-                    data_dir,
-                    &pantheon_memory::BackendSelection {
-                        name: memory
-                            .as_ref()
-                            .map(|a| a.id.clone())
-                            .unwrap_or_else(|| "native".to_string()),
-                        options: memory.as_ref().map(memory_options).unwrap_or_default(),
-                    },
-                );
+                // Keep the memory-backend selection file in sync when the
+                // group is on: it is what the runtime instantiates from.
+                // Turning Memory off clears the runtime section, but is not
+                // permission to erase a previously selected backend; leave
+                // that file untouched so re-enabling Memory can reuse it.
+                if group_on(ToolGroup::Memory) {
+                    save_backend_selection(
+                        data_dir,
+                        &pantheon_memory::BackendSelection {
+                            name: memory
+                                .as_ref()
+                                .map(|a| a.id.clone())
+                                .unwrap_or_else(|| "native".to_string()),
+                            options: memory.as_ref().map(memory_options).unwrap_or_default(),
+                        },
+                    );
+                }
                 println!();
                 println!("config written: {}", Config::path(data_dir).display());
                 // The key lands in <data_dir>/.env, never in config.toml, which
@@ -757,6 +858,13 @@ pub mod setup {
                             std::env::set_var(&env_name, key);
                         }
                         Err(e) => {
+                            if let Some(slot) = wizard_error {
+                                *slot = Some(format!(
+                                    "config was written, but the key could not be saved to {}/.env: {e}; export {env_name} manually, then rerun doctor",
+                                    data_dir.display()
+                                ));
+                                return cfg;
+                            }
                             eprintln!(
                                 "setup: config written but the key could not be saved to {}/.env: {e}",
                                 data_dir.display()
@@ -793,6 +901,10 @@ pub mod setup {
                 println!("next: pantheon doctor");
             }
             Err(e) => {
+                if let Some(slot) = wizard_error {
+                    *slot = Some(e.to_string());
+                    return before;
+                }
                 eprintln!("setup: {e}");
                 std::process::exit(1);
             }
@@ -802,19 +914,25 @@ pub mod setup {
 
     /// Validate a pre-set provider answer against the registry. An unknown
     /// id is a hard error: writing it would produce a config the runtime
-    /// rejects at startup.
-    fn validated_answer(what: &str, metas: &[ProviderMeta], a: ProviderAnswer) -> ProviderAnswer {
+    /// rejects at startup. The caller decides whether that error is drawn in
+    /// the wizard or printed before a scripted exit.
+    fn validated_answer(
+        what: &str,
+        metas: &[ProviderMeta],
+        a: ProviderAnswer,
+    ) -> Result<ProviderAnswer, String> {
         if setup_providers::find_provider(metas, &a.id).is_some() {
-            return a;
+            return Ok(a);
         }
         let ids = metas
             .iter()
             .map(|p| p.id.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        eprintln!("setup: unknown {what} provider {:?}", a.id);
-        eprintln!("setup: choose one of: {ids}");
-        std::process::exit(2);
+        Err(format!(
+            "unknown {what} provider {:?}; choose one of: {ids}",
+            a.id
+        ))
     }
 
     /// The non-interactive answer for one provider group: the recommended
@@ -922,12 +1040,12 @@ pub mod setup {
         group_on: bool,
         data_dir: &Path,
         hint: Option<&str>,
-    ) -> Option<ProviderAnswer> {
+    ) -> Result<Option<ProviderAnswer>, String> {
         if !group_on {
-            return None;
+            return Ok(None);
         }
         let resolved = match pre {
-            Some(a) => Some(validated_answer(what, &metas, a)),
+            Some(a) => Some(validated_answer(what, &metas, a)?),
             // Wizard Esc/cancel and scripted runs: recommended row,
             // no stdin re-ask.
             None if non_interactive => recommended_answer(&metas),
@@ -936,7 +1054,7 @@ pub mod setup {
         // A local backend whose binary is missing and install was
         // skipped/failed must not be written as if it works
         // (complaints 54/55): no section, doctor stays honest.
-        resolved.filter(|a| !a.skipped)
+        Ok(resolved.filter(|a| !a.skipped))
     }
 
     /// `[browser]`: the key env and URL route to backend-specific fields;
@@ -1006,11 +1124,16 @@ pub mod setup {
     }
 
     /// `[memory]`: native is the runtime default, so it writes nothing.
-    /// Anything else records the backend plus its URL option.
+    /// Anything else records the backend plus its URL option. The HTTP
+    /// bridge's environment instruction is emitted here exactly once; the
+    /// save path reuses the pure option mapper below.
     fn memory_section(answer: &Option<ProviderAnswer>) -> Option<MemorySection> {
         let a = answer.as_ref()?;
         if a.id == "native" {
             return None;
+        }
+        if let Some(notice) = memory_notice(a) {
+            crate::prompt::setup_log(notice);
         }
         Some(MemorySection {
             backend: a.id.clone(),
@@ -1018,18 +1141,26 @@ pub mod setup {
         })
     }
 
-    /// The option map for a non-native memory backend. The `http` bridge
-    /// reads `PANTHEON_MEMORY_HTTP_URL` from the environment, not
-    /// `options.url`, so a URL answer for it becomes an export instruction
-    /// instead of a config value the runtime would ignore.
+    /// The HTTP bridge reads its URL from the environment, not `options.url`.
+    /// Keep this notice separate from the pure option mapping so building the
+    /// config and saving its selection cannot print the same instruction twice.
+    fn memory_notice(a: &ProviderAnswer) -> Option<String> {
+        if a.id != "http" {
+            return None;
+        }
+        a.url.as_ref().map(|url| {
+            format!(
+                "pantheon: the http memory backend reads its URL from the environment - export PANTHEON_MEMORY_HTTP_URL={url} in your shell"
+            )
+        })
+    }
+
+    /// The option map for a non-native memory backend. HTTP deliberately has
+    /// no `options.url`; its notice above tells the operator the real env var.
     fn memory_options(a: &ProviderAnswer) -> HashMap<String, String> {
         let mut options = HashMap::new();
         if let Some(url) = &a.url {
-            if a.id == "http" {
-                println!(
-                    "pantheon: the http memory backend reads its URL from the environment - export PANTHEON_MEMORY_HTTP_URL={url} in your shell"
-                );
-            } else {
+            if a.id != "http" {
                 options.insert("url".to_string(), url.clone());
             }
         }
@@ -1255,6 +1386,7 @@ pub mod setup {
             provider: flag("provider"),
             model: flag("model"),
             api_key_env: flag("api-key-env"),
+            key_written: false,
             fallback_provider: flag("fallback-provider"),
             fallback_model: flag("fallback-model"),
             tools: None,
@@ -1302,21 +1434,17 @@ pub mod setup_wizard {
     //! than a fixed step count that a skipped screen would make a lie. The
     //! part name comes from one table shared by every screen.
     //!
-    //! Two choices on a fresh install. "Set up later" writes the minimal
-    //! config and opens the app with nothing configured. "Set up now" runs
-    //! the full setup: provider, model, and an explicit Direct/SSH terminal
-    //! first, then the Tools screen pre-ticked, whose answers gate the
-    //! provider screens (STT+TTS when Voice is on). It also has a Gateway
-    //! screen for the optional Telegram/Discord bot tokens; they land in the
-    //! secrets store, never in config.toml. Setup ends with a
-    //! service-install permission screen: the platform's install mechanism is
-    //! shown before the question is asked, and the gateway installs as an
-    //! always-on service only on explicit confirmation.
+    //! Three choices on a fresh install. "Recommended setup" runs Provider →
+    //! Key → Model → explicit Direct/SSH Terminal → one drawn Review with the
+    //! approved minimal local tool set. "Full walk" continues through Tools,
+    //! gated provider screens, optional Gateway tokens, and a service-install
+    //! choice that is acted on only after Review. "Set up later" writes the
+    //! minimal config and opens the app with nothing configured.
     //!
     //! Auxiliary model pins are not asked here: they are managed
-    //! anytime with `pantheon model`, which the done summary mentions.
+    //! anytime with `pantheon model`.
     //!
-    //! Screen 3 (model) merges the catalog's curated entries with the
+    //! The model screen merges the catalog's curated entries with the
     //! provider's live `/models` list for OpenAI-compatible providers,
     //! keyless-first with a graceful curated fallback; each row tags its
     //! context window and per-million-token price when known.
@@ -1326,6 +1454,20 @@ pub mod setup_wizard {
     //! uses and the eval suite covers. A screen that appears without a runtime
     //! consumer behind it is a lie the user finds out about later, so the only
     //! screens offered are ones that write something the runtime reads.
+
+    // Setup status belongs on a drawn screen, not in the alternate-screen
+    // void. These module-local macros route the existing print call sites
+    // through the collector; outside an active TUI setup they print normally.
+    macro_rules! println {
+        ($($arg:tt)*) => {
+            crate::prompt::setup_log(format!($($arg)*))
+        };
+    }
+    macro_rules! eprintln {
+        ($($arg:tt)*) => {
+            crate::prompt::setup_error(format!($($arg)*))
+        };
+    }
 
     use std::collections::HashMap;
     use std::path::Path;
@@ -1340,23 +1482,22 @@ pub mod setup_wizard {
     use pantheon_api::config::{McpServerEntry, ToolGroup, ToolsSection};
 
     /// One screen of the wizard's linear spine. Esc moves to the
-    /// previous screen; Esc on the first screen cancels the wizard.
+    /// previous screen; Esc on Provider returns to the entry screen.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum SetupStep {
         Provider,
+        Key,
         Model,
         Terminal,
     }
 
-    /// Where Esc from `step` goes: `None` on the first screen cancels
-    /// the wizard outright; any later screen steps back one screen.
-    /// Scoped to this wizard: the shared pickers still just return
-    /// `None` on Esc, and only this loop decides what that means; no
-    /// global picker behaviour changes.
+    /// Where Esc from `step` goes. `None` means the entry screen; the
+    /// entry screen's own Esc cancels without writing config.
     fn esc_step(step: SetupStep) -> Option<SetupStep> {
         match step {
             SetupStep::Provider => None,
-            SetupStep::Model => Some(SetupStep::Provider),
+            SetupStep::Key => Some(SetupStep::Provider),
+            SetupStep::Model => Some(SetupStep::Key),
             SetupStep::Terminal => Some(SetupStep::Model),
         }
     }
@@ -1463,14 +1604,21 @@ pub mod setup_wizard {
     /// "Change the model": the provider, key and model screens, then a write
     /// that touches `[model]` (and a typed custom endpoint) and nothing else.
     fn run_model_only(data_dir: &Path) {
+        crate::prompt::set_setup_branch(
+            vec![Section::Provider, Section::Key, Section::Model],
+            false,
+        );
+        crate::prompt::set_setup_section(Section::Provider);
         let Some((provider, custom, note)) = pick_provider() else {
             return;
         };
+        crate::prompt::set_setup_section(Section::Key);
         let key_env = match pick_model_key_env(data_dir, &provider, custom.as_ref()) {
             Some(Some(env)) => env,
             // Keyless provider, or Esc on the key screen: no model change.
             Some(None) | None => return,
         };
+        crate::prompt::set_setup_section(Section::Model);
         let Some(model) = pick_model(&provider, custom.as_ref(), Some(key_env.as_str()), &note)
         else {
             return;
@@ -1541,9 +1689,9 @@ pub mod setup_wizard {
         }
     }
 
-    /// Provision the runtime with no agent: the Blank Slate answers, shared
-    /// by the first-run mode screen and the "Start over" menu entry. Sections
-    /// the wizard does not own are kept by `run_setup`'s merge.
+    /// Provision the runtime with no agent from the configured install's
+    /// "Start over" entry. Sections the wizard does not own are kept by
+    /// `run_setup`'s merge; tool groups are explicitly all-off.
     fn commit_blank(data_dir: &Path) {
         commit(
             data_dir,
@@ -1551,9 +1699,12 @@ pub mod setup_wizard {
                 provider: None,
                 model: None,
                 api_key_env: None,
+                key_written: false,
                 fallback_provider: None,
                 fallback_model: None,
-                tools: None,
+                // Blank Slate is explicitly all-off; absent `[tools]` would
+                // mean all-on at runtime.
+                tools: Some(Vec::new()),
                 websearch: None,
                 browser: None,
                 stt: None,
@@ -1574,6 +1725,8 @@ pub mod setup_wizard {
                 mcp_servers: Vec::new(),
                 from_wizard: false,
             },
+            Mode::Blank,
+            ServiceCommit::None,
         );
     }
 
@@ -1605,10 +1758,9 @@ pub mod setup_wizard {
         // group on, which is the opposite of "nothing is configured yet".
         cfg.tools = ToolsSection::from_enabled(&[]);
         match cfg.save(data_dir) {
-            Ok(()) => println!(
-                "pantheon: set up later; wrote {} (no model, every tool group off)",
-                Config::path(data_dir).display()
-            ),
+            // The session header is the confirmation: no model is configured.
+            // Avoid an extra status screen for a user who chose "later".
+            Ok(()) => {}
             Err(e) => eprintln!("pantheon: could not write the config: {e}"),
         }
     }
@@ -1617,6 +1769,7 @@ pub mod setup_wizard {
     /// screen, then a write of only those two sections. Provider, model and
     /// every section with no screen are carried through unchanged.
     fn run_tools_only(data_dir: &Path) {
+        crate::prompt::set_setup_branch(vec![Section::Tools, Section::Extensions], false);
         let mut cfg = match Config::load(data_dir) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -1625,7 +1778,9 @@ pub mod setup_wizard {
                 return;
             }
         };
+        crate::prompt::set_setup_section(Section::Tools);
         let tools = pick_tools(data_dir);
+        crate::prompt::set_setup_section(Section::Extensions);
         let mcp_servers = pick_extensions(data_dir).unwrap_or_default();
         // The shared setup path resolves every `None` answer to a recommended
         // default, so a tools-only run cannot go through it without seeding
@@ -1648,23 +1803,20 @@ pub mod setup_wizard {
         }
     }
 
-    /// Run the wizard to completion, then write the result.
-    ///
-    /// Esc on the first screen cancels with nothing committed (the
-    /// entry point re-checks usability before opening a session); Esc
-    /// on a later screen steps back one screen instead of aborting the
-    /// run. A cancelled run writes no config; only key values already
-    /// pasted to `.env` persist, as before.
+    /// Run the wizard to completion, then write the result. Entry Esc cancels;
+    /// Provider Esc returns to entry; later spine screens step back one.
     pub fn run_setup_flow(data_dir: &Path) {
         crate::prompt::begin_setup_steps();
         run_setup_flow_inner(data_dir);
+        crate::prompt::finish_setup_steps();
         crate::prompt::end_setup_steps();
     }
 
     fn run_setup_flow_inner(data_dir: &Path) {
-        // An existing install gets its settings first: the wizard is also the
-        // configuration manager, and a rerun that changed something nobody
-        // asked about would make the whole command unsafe to run.
+        crate::prompt::set_setup_section(Section::Entry);
+        // An existing install keeps its configuration-manager entry. Full
+        // reconfiguration goes straight to the Full spine; the other rows
+        // retain their existing narrow write paths.
         if let Some(summary) = current_summary(data_dir) {
             match pick_entry(&summary) {
                 Some(Entry::Model) => {
@@ -1676,109 +1828,137 @@ pub mod setup_wizard {
                     return;
                 }
                 Some(Entry::StartOver) => {
-                    // Blank Slate keeps runtime state and all the sections the
-                    // wizard does not own; it clears the agent setup only.
                     commit_blank(data_dir);
                     return;
                 }
-                Some(Entry::Everything) => {}
+                Some(Entry::Everything) => {
+                    run_spine(data_dir, Mode::Full);
+                    return;
+                }
                 // Keep, or Esc at the menu: nothing is written.
                 _ => return,
             }
         }
-        // A fresh install: ask whether to configure an agent at all, before
-        // any provider screen. "Set up later" writes the minimal config and
-        // returns, so the app opens instead of stranding the operator in a
-        // wizard they declined.
-        match pick_setup_now() {
-            Some(true) => {}
-            Some(false) => {
-                setup_later(data_dir);
-                return;
+
+        loop {
+            crate::prompt::set_setup_section(Section::Entry);
+            match pick_setup_mode() {
+                Some(Mode::Blank) => {
+                    setup_later(data_dir);
+                    return;
+                }
+                Some(mode) => match run_spine(data_dir, mode) {
+                    SpineExit::Entry => continue,
+                    SpineExit::Done => return,
+                },
+                None => return,
             }
-            None => return,
         }
-        // --- Provider → key → model → every remaining question, with back
-        // navigation. There is no mode menu: "Set up now" is the full setup
-        // and "Set up later" (chosen above) is the blank one.
-        //
-        // Order matters: the model step fetches the live `/models` list
-        // *with* the key, so the key env has to be chosen first.
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SpineExit {
+        Entry,
+        Done,
+    }
+
+    /// Provider → Key → Model → explicit Terminal, then the selected branch.
+    /// The model fetch runs after Key so it can use the key just entered.
+    fn run_spine(data_dir: &Path, mode: Mode) -> SpineExit {
+        let answers = Answers {
+            mode: Some(mode),
+            ..Default::default()
+        };
+        crate::prompt::set_setup_branch(sections(&answers), mode == Mode::Recommended);
         let mut step = SetupStep::Provider;
         let mut provider = String::new();
         let mut custom: Option<CustomProviderSpec> = None;
         let mut model_choice: Option<String> = None;
         let mut api_key_env_choice: Option<String> = None;
-        // Set by the terminal screen, the last step before the commit:
-        // the loop cannot reach a commit without an explicit Direct/SSH choice.
-        let terminal: TerminalChoice;
-        // The chosen provider's note (OAuth-only, a missing local runtime).
-        // Shown on the next screen instead of printed: a `println!` between two
-        // screens is wiped by the next draw.
+        let mut key_written = false;
         let mut provider_note = String::new();
         loop {
             match step {
-                SetupStep::Provider => match pick_provider() {
-                    Some((p, c, note)) => {
-                        provider = p;
-                        custom = c;
-                        provider_note = note;
-                        step = SetupStep::Model;
+                SetupStep::Provider => {
+                    crate::prompt::set_setup_section(Section::Provider);
+                    match pick_provider_for_mode(mode) {
+                        Some((p, c, note)) => {
+                            provider = p;
+                            custom = c;
+                            provider_note = note;
+                            step = SetupStep::Key;
+                        }
+                        None => match esc_step(step) {
+                            Some(prev) => step = prev,
+                            None => return SpineExit::Entry,
+                        },
                     }
-                    None => match esc_step(step) {
-                        Some(prev) => step = prev,
-                        None => return,
-                    },
-                },
+                }
+                SetupStep::Key => {
+                    crate::prompt::set_setup_section(Section::Key);
+                    match pick_model_key_env_tracked(data_dir, provider.as_str(), custom.as_ref()) {
+                        Some((env, written)) => {
+                            api_key_env_choice = env;
+                            key_written |= written;
+                            step = SetupStep::Model;
+                        }
+                        None => match esc_step(step) {
+                            Some(prev) => step = prev,
+                            None => return SpineExit::Entry,
+                        },
+                    }
+                }
                 SetupStep::Model => {
-                    let api_key_env =
-                        match pick_model_key_env(data_dir, provider.as_str(), custom.as_ref()) {
-                            Some(env) => env,
-                            // Esc on the key screen goes back one step, the same
-                            // way the model screen's own Esc does.
-                            None => match esc_step(step) {
-                                Some(prev) => {
-                                    step = prev;
-                                    continue;
-                                }
-                                None => return,
-                            },
-                        };
+                    crate::prompt::set_setup_section(Section::Model);
                     match pick_model(
                         provider.as_str(),
                         custom.as_ref(),
-                        api_key_env.as_deref(),
+                        api_key_env_choice.as_deref(),
                         &provider_note,
                     ) {
                         Some(model) => {
                             model_choice = Some(model);
-                            api_key_env_choice = api_key_env;
                             step = SetupStep::Terminal;
                         }
                         None => match esc_step(step) {
                             Some(prev) => step = prev,
-                            None => return,
+                            None => return SpineExit::Entry,
                         },
                     }
                 }
-                SetupStep::Terminal => match pick_terminal(data_dir) {
-                    Some(choice) => {
-                        terminal = choice;
-                        run_full(
-                            data_dir,
-                            provider,
-                            model_choice,
-                            custom,
-                            api_key_env_choice,
-                            terminal,
-                        );
-                        return;
+                SetupStep::Terminal => {
+                    crate::prompt::set_setup_section(Section::Terminal);
+                    match pick_terminal(data_dir) {
+                        Some(terminal) => {
+                            match mode {
+                                Mode::Recommended => run_recommended(
+                                    data_dir,
+                                    provider,
+                                    model_choice,
+                                    custom,
+                                    api_key_env_choice,
+                                    key_written,
+                                    terminal,
+                                ),
+                                Mode::Full => run_full(
+                                    data_dir,
+                                    provider,
+                                    model_choice,
+                                    custom,
+                                    api_key_env_choice,
+                                    key_written,
+                                    terminal,
+                                ),
+                                Mode::Blank => unreachable!("blank exits at entry"),
+                            }
+                            return SpineExit::Done;
+                        }
+                        None => match esc_step(step) {
+                            Some(prev) => step = prev,
+                            None => return SpineExit::Entry,
+                        },
                     }
-                    None => match esc_step(step) {
-                        Some(prev) => step = prev,
-                        None => return,
-                    },
-                },
+                }
             }
         }
     }
@@ -1793,7 +1973,7 @@ pub mod setup_wizard {
     enum KeyEntry {
         /// A key was written to .env and exported in-process.
         Saved,
-        /// Empty submit, an already-set var, or a write error: no key on file.
+        /// Empty submit or an already-set var: no new key was written.
         Skipped,
         /// Esc. The caller decides what that means: back (model key) or
         /// skip-forward (tool-group keys, whose pick flow treats Esc as
@@ -1808,27 +1988,33 @@ pub mod setup_wizard {
         if already_set {
             return KeyEntry::Skipped;
         }
-        let chrome = Chrome::part("Agent")
-            .question(format!("{label} API key"))
-            .answer("part", "key")
-            .answer("env", name)
-            .status("saved to .env (owner-only), never to config.toml");
-        let Some(value) = crate::prompt::secret_with(chrome, "paste the key", esc_hint) else {
-            return KeyEntry::Back;
-        };
-        let value = value.trim();
-        if value.is_empty() {
-            return KeyEntry::Skipped;
-        }
-        match crate::dotenv::upsert_dotenv(data_dir, name, value) {
-            Ok(()) => {
-                std::env::set_var(name, value);
-                KeyEntry::Saved
+        let mut error: Option<String> = None;
+        loop {
+            let status = error
+                .clone()
+                .unwrap_or_else(|| "saved to .env (owner-only), never to config.toml".to_string());
+            let chrome = Chrome::part("Agent")
+                .question(format!("{label} API key"))
+                .answer("part", "key")
+                .answer("env", name)
+                .status(status);
+            let Some(value) = crate::prompt::secret_with(chrome, "paste the key", esc_hint) else {
+                return KeyEntry::Back;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                return KeyEntry::Skipped;
             }
-            Err(e) => {
-                eprintln!("setup: could not save the key to .env: {e}");
-                eprintln!("setup: export {name}=... yourself before the fetch can use it");
-                KeyEntry::Skipped
+            match crate::dotenv::upsert_dotenv(data_dir, name, value) {
+                Ok(()) => {
+                    std::env::set_var(name, value);
+                    return KeyEntry::Saved;
+                }
+                Err(e) => {
+                    error = Some(format!(
+                        "could not save the key to .env: {e}; export {name} manually before the fetch, or try again"
+                    ));
+                }
             }
         }
     }
@@ -1843,7 +2029,7 @@ pub mod setup_wizard {
             // Tool-group keys keep their flow's Esc semantics (cancel-to-
             // default), so Esc here skips the key and the flow moves on.
             // The hint says that instead of promising a back that never comes.
-            let _ = ensure_key_value(data_dir, env, label, "esc skips the key");
+            let _ = ensure_key_value(data_dir, env, label, "esc keeps the default");
         }
     }
 
@@ -1876,10 +2062,19 @@ pub mod setup_wizard {
         provider: &str,
         custom: Option<&CustomProviderSpec>,
     ) -> Option<Option<String>> {
+        pick_model_key_env_tracked(data_dir, provider, custom).map(|(env, _)| env)
+    }
+
+    /// The env answer plus whether this run actually wrote `.env`.
+    fn pick_model_key_env_tracked(
+        data_dir: &Path,
+        provider: &str,
+        custom: Option<&CustomProviderSpec>,
+    ) -> Option<(Option<String>, bool)> {
         // Outer None is Esc on the key screen: back to the provider step.
         // Inner None is "no key needed" (local, or a keyless endpoint).
         if provider == "local" {
-            return Some(None);
+            return Some((None, false));
         }
         // The env var name: a custom endpoint already named its key env on
         // its own screen; a catalog provider is asked here.
@@ -1907,15 +2102,111 @@ pub mod setup_wizard {
                 // still configurable through the custom-endpoint path.
                 let name = meta.map(|m| m.key_env.clone()).unwrap_or_default();
                 if name.trim().is_empty() {
-                    return Some(None);
+                    return Some((None, false));
                 }
                 (name, label)
             }
         };
         match ensure_key_value(data_dir, &name, &label, "esc back") {
             KeyEntry::Back => None,
-            _ => Some(Some(name)),
+            KeyEntry::Saved => Some((Some(name), true)),
+            KeyEntry::Skipped => Some((Some(name), false)),
         }
+    }
+
+    /// The owner-approved Recommended default: Terminal, Files, native
+    /// Memory, Skills, Tasks, and Ask User. Every other group is written off
+    /// explicitly; absent `[tools]` would mean all-on at runtime and is never
+    /// used for this path.
+    fn conservative_tools() -> Vec<ToolGroup> {
+        vec![
+            ToolGroup::Terminal,
+            ToolGroup::Files,
+            ToolGroup::Memory,
+            ToolGroup::Skills,
+            ToolGroup::Tasks,
+            ToolGroup::AskUser,
+        ]
+    }
+
+    fn conservative_skipped() -> Vec<ToolGroup> {
+        let enabled = conservative_tools();
+        ToolGroup::all()
+            .iter()
+            .copied()
+            .filter(|group| !enabled.contains(group))
+            .collect()
+    }
+
+    /// Read-only dependency detection for Recommended. Missing packages are
+    /// recorded as skipped; nothing is installed. If the wait itself fails,
+    /// fail closed and say so on Review rather than claiming a clean check.
+    fn detect_recommended_skill_deps() -> Vec<String> {
+        let chrome = Chrome::part("Review")
+            .status("checking skill dependencies…")
+            .subtitle("read-only detection · no packages are installed");
+        crate::prompt::with_drawn_wait(chrome, || {
+            pantheon_doctor::skill_deps::detect_all_skipped(&crate::setup_providers::detect_binary)
+        })
+        .unwrap_or_else(|| {
+            crate::prompt::setup_error(
+                "dependency check did not finish; every dependency is recorded as skipped",
+            );
+            pantheon_doctor::skill_deps::skill_deps()
+                .iter()
+                .map(|dep| dep.id.to_string())
+                .collect()
+        })
+    }
+
+    /// Recommended's short spine ends at Terminal. Apply the conservative
+    /// set directly, disclose it on Review, and decline the gateway service
+    /// unless the user explicitly installs it later with `pantheon init`.
+    fn run_recommended(
+        data_dir: &Path,
+        provider: String,
+        model: Option<String>,
+        custom: Option<CustomProviderSpec>,
+        api_key_env: Option<String>,
+        key_written: bool,
+        terminal: TerminalChoice,
+    ) {
+        crate::prompt::set_setup_section(Section::Review);
+        let skill_deps_skipped = detect_recommended_skill_deps();
+        commit(
+            data_dir,
+            SetupAnswers {
+                provider: Some(provider),
+                model,
+                api_key_env,
+                key_written,
+                fallback_provider: None,
+                fallback_model: None,
+                tools: Some(conservative_tools()),
+                websearch: None,
+                browser: None,
+                stt: None,
+                tts: None,
+                memory: Some(setup_providers::ProviderAnswer {
+                    id: "native".to_string(),
+                    ..Default::default()
+                }),
+                computer: None,
+                key: None,
+                custom_provider: custom,
+                terminal_backend: Some(terminal.backend.as_str().to_string()),
+                terminal_ssh_host: terminal.ssh_host,
+                terminal_ssh_port: terminal.ssh_port,
+                skipped_tools: conservative_skipped(),
+                skipped_stt: false,
+                skipped_tts: false,
+                skill_deps_skipped,
+                mcp_servers: Vec::new(),
+                from_wizard: false,
+            },
+            Mode::Recommended,
+            ServiceCommit::Decline,
+        );
     }
 
     /// Full Setup: everything, skipping anything that does not apply. The
@@ -1928,6 +2219,7 @@ pub mod setup_wizard {
         model: Option<String>,
         custom: Option<CustomProviderSpec>,
         api_key_env: Option<String>,
+        key_written: bool,
         terminal: TerminalChoice,
     ) {
         // The branch is computed, not assumed. After the Tools screen it is
@@ -1946,9 +2238,11 @@ pub mod setup_wizard {
         // its normal operations, and there is no permissions screen. Session
         // search is default-on and hidden from the options.
         let tools = if wants(Section::Tools) {
+            crate::prompt::set_setup_section(Section::Tools);
             pick_tools(data_dir)
         } else {
-            ToolGroup::all().to_vec()
+            // No branch may fall back to all-on behind the user's back.
+            conservative_tools()
         };
         // Skip is per screen: a skipped group comes off `tools`, so the
         // shared setup path writes no section for it and the runtime never
@@ -1966,6 +2260,7 @@ pub mod setup_wizard {
         // power-user surface and stay out of Recommended entirely.
         answers.gateways_enabled = true;
         let branch: Vec<Section> = sections(&answers);
+        crate::prompt::set_setup_branch(branch.clone(), false);
         let wants = |s: Section| branch.contains(&s);
 
         // Skill dependencies: third-party packages the skill library needs.
@@ -1974,12 +2269,14 @@ pub mod setup_wizard {
         // are recorded in `[skill_deps]` so `pantheon doctor` surfaces the
         // gap on a later run.
         let skill_deps_skipped = if wants(Section::SkillDeps) {
+            crate::prompt::set_setup_section(Section::SkillDeps);
             run_skill_deps_screen_tui()
         } else {
             Vec::new()
         };
 
         let browser = if wants(Section::Browser) {
+            crate::prompt::set_setup_section(Section::Browser);
             let pick = setup_providers::pick_provider(
                 "Browser",
                 "Choose the backend behind the browser tools",
@@ -1992,6 +2289,7 @@ pub mod setup_wizard {
         };
 
         let websearch = if wants(Section::WebSearch) {
+            crate::prompt::set_setup_section(Section::WebSearch);
             let pick = setup_providers::pick_provider(
                 "Web search",
                 "Choose the provider behind the `web_search` tool. Esc does not skip: it leaves this group on the recommended default (TinyFish) with no key, so `web_search` stays unregistered until a key is set - use the Skip row to leave it unconfigured instead",
@@ -2008,6 +2306,7 @@ pub mod setup_wizard {
         // off when both are skipped. A cancelled pick falls back to the recommended
         // default.
         let voice = if wants(Section::Tts) {
+            crate::prompt::set_setup_section(Section::Tts);
             let stt_pick = setup_providers::pick_provider(
                 "Speech to text",
                 "Choose the STT backend",
@@ -2026,6 +2325,7 @@ pub mod setup_wizard {
         };
 
         let memory = if wants(Section::Memory) {
+            crate::prompt::set_setup_section(Section::Memory);
             let pick = setup_providers::pick_provider(
                 "Memory",
                 "Choose a memory backend \u{2014} bring your own: pantheon memory backend scaffold NAME [http|stdio]",
@@ -2040,6 +2340,7 @@ pub mod setup_wizard {
         // Computer use: the only driver is the CUA driver; the screen
         // detects it, offers the verified install, or skips.
         let computer = if wants(Section::ComputerUse) {
+            crate::prompt::set_setup_section(Section::ComputerUse);
             let pick = setup_providers::pick_provider(
                 "Computer use",
                 "Choose the driver behind desktop control",
@@ -2055,6 +2356,7 @@ pub mod setup_wizard {
         // other provider screen: intentionally unconfigured means the
         // group comes off the enabled set and nothing is written.
         let mcp_servers = if wants(Section::Extensions) {
+            crate::prompt::set_setup_section(Section::Extensions);
             match pick_extensions(data_dir) {
                 Some(servers) => servers,
                 None => {
@@ -2070,6 +2372,7 @@ pub mod setup_wizard {
         // Both optional; the screen writes them straight to the secrets
         // store, never to config.toml.
         if wants(Section::Gateways) {
+            crate::prompt::set_setup_section(Section::Gateways);
             pick_gateways(data_dir);
         }
 
@@ -2077,7 +2380,12 @@ pub mod setup_wizard {
         // Setup, after every other screen. Declining is clean and never
         // re-asked; confirming installs via the shared `pantheon init`
         // plumbing.
-        pick_gateway_service_install(data_dir);
+        let service = if wants(Section::ServiceInstall) {
+            crate::prompt::set_setup_section(Section::ServiceInstall);
+            pick_gateway_service_install(data_dir)
+        } else {
+            ServiceCommit::None
+        };
 
         commit(
             data_dir,
@@ -2085,6 +2393,7 @@ pub mod setup_wizard {
                 provider: Some(provider),
                 model,
                 api_key_env,
+                key_written,
                 // Fallback chains live under `pantheon fallback`, never in
                 // setup: these stay None so `run_setup` writes no fallback.
                 fallback_provider: None,
@@ -2111,6 +2420,8 @@ pub mod setup_wizard {
                 mcp_servers,
                 from_wizard: false,
             },
+            Mode::Full,
+            service,
         );
     }
 
@@ -2129,39 +2440,220 @@ pub mod setup_wizard {
         )
     }
 
-    /// Write the answers through the shared setup path.
-    fn commit(data_dir: &Path, mut answers: SetupAnswers) {
-        answers.from_wizard = true;
-        let skipped: Vec<&str> = answers.skipped_tools.iter().map(|g| g.key()).collect();
-        let deps_skipped = answers.skill_deps_skipped.clone();
-        let cfg = crate::setup::run_setup(data_dir, answers);
-        println!("pantheon: wrote {}", data_dir.join("config.toml").display());
-        // The config is the record. Printing the model makes a first run legible
-        // without asking the user to go read a TOML file.
-        if let Some(m) = &cfg.model {
-            println!("pantheon: model is {}/{}", m.provider, m.model);
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ServiceCommit {
+        None,
+        Decline,
+        Install,
+    }
+
+    fn tool_names(groups: &[ToolGroup]) -> String {
+        groups
+            .iter()
+            .map(|group| group.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn review_key_status(answers: &SetupAnswers) -> String {
+        if answers.key_written {
+            return "written to .env at key entry — Enter here writes config.toml, not .env"
+                .to_string();
         }
-        if let Some(terminal) = &cfg.terminal {
-            match terminal.backend.as_deref() {
-                Some("ssh") => println!(
-                    "pantheon: terminal: ssh ({})",
-                    terminal.ssh_host.as_deref().unwrap_or("host required")
-                ),
-                Some(backend) => println!("pantheon: terminal: {backend}"),
-                None => println!("pantheon: terminal: unconfigured"),
+        match answers.api_key_env.as_deref() {
+            Some(env)
+                if std::env::var(env)
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false) =>
+            {
+                format!("already available as {env}; Enter here writes config.toml, not .env")
             }
+            Some(env) => {
+                format!("no key value saved for {env}; Enter here writes config.toml, not .env")
+            }
+            None => "no API key needed; Enter here writes config.toml, not .env".to_string(),
         }
-        // Auxiliary model pins are not asked in the wizard: they are managed
-        // anytime with `pantheon model`.
-        println!("pantheon: manage auxiliary models anytime with `pantheon model`");
-        // The tools the user left unconfigured. Empty → omit.
-        if !skipped.is_empty() {
-            println!("pantheon: skipped: {}", skipped.join(", "));
+    }
+
+    fn review_rows(
+        data_dir: &Path,
+        answers: &SetupAnswers,
+        mode: Mode,
+        service: ServiceCommit,
+    ) -> Vec<(String, String)> {
+        let model = match (&answers.provider, &answers.model) {
+            (Some(provider), Some(model)) if !model.trim().is_empty() => {
+                format!("{provider} / {model}")
+            }
+            (Some(provider), _) => format!("{provider} / no model selected"),
+            _ => "none".to_string(),
+        };
+        let terminal = if let Some(backend) = answers.terminal_backend.as_deref() {
+            if backend == "ssh" {
+                format!(
+                    "ssh ({})",
+                    answers
+                        .terminal_ssh_host
+                        .as_deref()
+                        .unwrap_or("host required")
+                )
+            } else {
+                backend.to_string()
+            }
+        } else {
+            Config::load(data_dir)
+                .ok()
+                .and_then(|cfg| cfg.terminal)
+                .and_then(|terminal| terminal.backend)
+                .unwrap_or_else(|| "unconfigured".to_string())
+        };
+        let enabled = answers.tools.clone().unwrap_or_default();
+        let tools = match mode {
+            Mode::Recommended => {
+                "terminal, files, native memory, skills, tasks, ask user on; everything else off until enabled"
+                    .to_string()
+            }
+            Mode::Full => format!("{} groups on; per-call approvals", enabled.len()),
+            Mode::Blank => "all off".to_string(),
+        };
+        let mut skipped: Vec<String> = answers
+            .skipped_tools
+            .iter()
+            .map(|group| group.label().to_string())
+            .collect();
+        if !answers.skill_deps_skipped.is_empty() {
+            skipped.push(format!(
+                "skill deps: {}",
+                answers.skill_deps_skipped.join(", ")
+            ));
         }
-        // Same for skill dependencies: recorded in `[skill_deps]`, and
-        // `pantheon doctor` reports the gap on later runs.
-        if !deps_skipped.is_empty() {
-            println!("pantheon: skill deps skipped: {}", deps_skipped.join(", "));
+        let mut rows = vec![
+            (
+                "config".to_string(),
+                Config::path(data_dir).display().to_string(),
+            ),
+            ("model".to_string(), model),
+            ("key status".to_string(), review_key_status(answers)),
+            ("terminal".to_string(), terminal),
+            ("tools".to_string(), tools),
+            (
+                "tools on".to_string(),
+                if enabled.is_empty() {
+                    "none".to_string()
+                } else {
+                    tool_names(&enabled)
+                },
+            ),
+            (
+                "skipped".to_string(),
+                if skipped.is_empty() {
+                    "none".to_string()
+                } else {
+                    skipped.join(" · ")
+                },
+            ),
+        ];
+        match service {
+            ServiceCommit::Install => rows.push((
+                "service".to_string(),
+                "install after the config write".to_string(),
+            )),
+            ServiceCommit::Decline => rows.push((
+                "service".to_string(),
+                "decline recorded on Enter · `pantheon init` installs later".to_string(),
+            )),
+            ServiceCommit::None => {}
+        }
+        rows
+    }
+
+    fn review_hint(answers: &SetupAnswers, mode: Mode, failed: bool) -> String {
+        if failed {
+            return "enter retries · esc closes setup; config may already be written".to_string();
+        }
+        match mode {
+            Mode::Full => {
+                "enter writes config.toml · esc cancels; earlier keys, tokens, and installs remain"
+                    .to_string()
+            }
+            Mode::Recommended if answers.key_written => {
+                "enter writes config.toml · esc cancels; keys already written to .env remain"
+                    .to_string()
+            }
+            _ => "enter writes config.toml · esc cancels the write".to_string(),
+        }
+    }
+
+    /// One drawn Review, then a drawn local write. Success falls straight
+    /// into the session unless a helper left a non-routine notice, which gets
+    /// the existing drawn Setup status screen first. Failure returns to this
+    /// same Review with an error row. No success summary is printed between
+    /// alternate-screen draws.
+    fn commit(data_dir: &Path, mut answers: SetupAnswers, mode: Mode, service: ServiceCommit) {
+        answers.from_wizard = true;
+        // Start over enters commit directly rather than through run_spine;
+        // give its drawn Review the same graph as the other commit paths.
+        if mode == Mode::Blank {
+            let graph_answers = Answers {
+                mode: Some(mode),
+                ..Default::default()
+            };
+            crate::prompt::set_setup_branch(sections(&graph_answers), false);
+        }
+        let mut error: Option<String> = None;
+        loop {
+            crate::prompt::set_setup_section(Section::Review);
+            let mut rows = review_rows(data_dir, &answers, mode, service);
+            if let Some(message) = &error {
+                rows.push(("error".to_string(), message.clone()));
+            }
+            let hint = review_hint(&answers, mode, error.is_some());
+            let approved = crate::prompt::review_with(
+                Chrome::part("Review"),
+                "Write this configuration?",
+                rows,
+                &hint,
+            )
+            .unwrap_or(false);
+            if !approved {
+                crate::prompt::clear_setup_log();
+                return;
+            }
+
+            let status = if service == ServiceCommit::Install {
+                "writing config.toml and installing the service…"
+            } else {
+                "writing config.toml…"
+            };
+            let wait = Chrome::part("Review")
+                .status(status)
+                .subtitle("local work · keep this window open until it finishes");
+            let result = crate::prompt::with_drawn_wait(wait, || {
+                crate::setup::run_setup_wizard(data_dir, answers.clone()).and_then(|cfg| {
+                    match service {
+                        ServiceCommit::Install => install_gateway_service(data_dir).map(|_| cfg),
+                        ServiceCommit::Decline => {
+                            record_service_install_declined(data_dir);
+                            Ok(cfg)
+                        }
+                        ServiceCommit::None => Ok(cfg),
+                    }
+                })
+            });
+            match result {
+                Some(Ok(_)) => {
+                    // Quiet mode suppresses routine write output. Preserve
+                    // any real helper notice (for example the HTTP memory
+                    // export) on a drawn screen before clearing the collector.
+                    crate::prompt::finish_setup_steps();
+                    crate::prompt::clear_setup_log();
+                    return;
+                }
+                Some(Err(message)) => error = Some(message),
+                None => {
+                    error = Some("the write did not finish; no success was reported".to_string())
+                }
+            }
         }
     }
 
@@ -2169,20 +2661,29 @@ pub mod setup_wizard {
     // screens
     // ---------------------------------------------------------------------------
 
-    /// The first screen of a fresh install: configure an agent now, or defer.
-    ///
-    /// `None` is Esc: the operator left the wizard, so nothing is written
-    /// and the entry point reports that setup did not finish.
-    fn pick_setup_now() -> Option<bool> {
-        let items = vec![
-            Item::new("Set up now", "now"),
-            Item::new("Set up later", "later"),
-        ];
+    fn setup_mode_items() -> Vec<Item> {
+        vec![
+            Item::new("Recommended setup", "recommended")
+                .desc("provider, key, model, terminal; conservative tool default"),
+            Item::new("Full walk", "full").desc("every screen, one by one"),
+            Item::new("Set up later", "later").desc("no model, every tool group off"),
+        ]
+    }
+
+    /// The first screen of a fresh install. Recommended is first and therefore
+    /// preselected; Esc cancels without writing config.
+    fn pick_setup_mode() -> Option<Mode> {
+        let items = setup_mode_items();
         let chrome = Chrome::part("Setup")
-            .question("Set up Pantheon now?")
-            .status("Set up later writes no model and leaves every tool group off");
-        crate::prompt::pick_with_hint(chrome, items, "↑↓ move · enter select · esc cancel")
-            .map(|v| v == "now")
+            .question("How should Pantheon be set up?")
+            .status("Recommended keeps keyed and cloud tool groups off until you enable them");
+        crate::prompt::pick_with_hint(chrome, items, "↑↓ move · enter select · esc cancel").map(
+            |value| match value.as_str() {
+                "full" => Mode::Full,
+                "later" => Mode::Blank,
+                _ => Mode::Recommended,
+            },
+        )
     }
 
     /// The wizard's terminal screen answer. There is deliberately no
@@ -2587,14 +3088,23 @@ pub mod setup_wizard {
     /// The first screen is a shortlist with a "Show all providers..." row, so a
     /// first-run user doesn't face 35 rows. `router` is filtered out of the full list
     /// as a dev endpoint.
-    /// The provider step: a shortlist first, then either that provider's base
-    /// URL field, the full list, or the custom-endpoint form.
+    /// The provider step: a shortlist first, then the full list or custom
+    /// endpoint form. Full walk adds the catalog Base URL field; Recommended
+    /// keeps the catalog default and skips that field.
     ///
     /// Returns the provider id, the custom endpoint spec when one was typed,
     /// and a note to show on the next screen. Esc on the shortlist leaves the
     /// step; Esc on the base-URL field or in the full list comes back here, so
     /// a wrong turn never costs the answer already given.
     fn pick_provider() -> Option<(String, Option<CustomProviderSpec>, String)> {
+        pick_provider_for_mode(Mode::Full)
+    }
+
+    fn skip_catalog_base_url(mode: Mode) -> bool {
+        mode == Mode::Recommended
+    }
+
+    fn pick_provider_for_mode(mode: Mode) -> Option<(String, Option<CustomProviderSpec>, String)> {
         loop {
             let mut items: Vec<Item> = provider_shortlist()
                 .iter()
@@ -2610,10 +3120,10 @@ pub mod setup_wizard {
             let chosen = crate::prompt::pick_with_hint(
                 chrome,
                 items,
-                "↑↓ move · type to filter · enter select · esc leaves setup",
+                "↑↓ move · type to filter · enter select · esc back",
             )?;
             if chosen == "__show_all__" {
-                match pick_provider_full() {
+                match pick_provider_full(mode) {
                     Some(pair) => return Some(pair),
                     None => continue,
                 }
@@ -2637,79 +3147,90 @@ pub mod setup_wizard {
                         .to_string(),
                 );
             }
-            // The endpoint, shown for every provider: Enter keeps the catalog
-            // URL, typing replaces it. An edit becomes an override row
-            // shadowing the builtin (visible in `pantheon model`, removable)
-            // instead of a silent fork the user cannot see.
-            let meta = pantheon_providers::catalog::provider(id);
-            let base = meta
-                .as_ref()
-                .map(|m| m.base_url.clone())
-                .unwrap_or_default();
-            let Some(typed) = crate::prompt::text_with(
-                Chrome::part("Agent")
-                    .answer("provider", id)
-                    .status(notes.join("  ·  ")),
-                &format!("Base URL for {id} (Enter keeps {base})"),
-            ) else {
-                continue;
-            };
-            let typed = typed.trim();
-            let url = if typed.is_empty() {
-                base.clone()
-            } else {
-                crate::model::normalize_base_url(typed)
-            };
-            if url != base && !base.is_empty() {
-                let mode = meta
-                    .as_ref()
-                    .map(|m| m.api_mode)
-                    .unwrap_or(pantheon_providers::catalog::ApiMode::OpenAi);
-                let api_mode = match mode {
-                    pantheon_providers::catalog::ApiMode::Anthropic => "anthropic",
-                    _ => "openai",
-                }
-                .to_string();
-                let spec = CustomProviderSpec {
-                    name: id.to_string(),
-                    label: format!("{id} (override)"),
-                    base_url: url,
-                    api_mode,
-                    key_env: None,
-                };
-                pantheon_providers::catalog::register_custom_provider(
-                    pantheon_providers::catalog::ProviderMeta {
-                        id: id.into(),
-                        label: format!("{id} (override)"),
-                        base_url: spec.base_url.clone(),
-                        api_mode: mode,
-                        base_env: String::new(),
-                        key_env: String::new(),
-                        key_header: String::new(),
-                        models: Vec::new(),
-                        prominent: false,
-                        recommended: false,
-                        dev: false,
-                        tag: "override".into(),
-                        auth_command: None,
-                        auth_refresh_ms: None,
-                        reserved: false,
-                        allowed_params: vec![],
-                        oauth_apps: vec![],
-                        sigv4: false,
-                        reasoning_map: Default::default(),
-                    },
-                );
-                return Some((id.to_string(), Some(spec), notes.join("  ·  ")));
+            // Recommended uses the catalog default and never draws this
+            // screen. Custom endpoints took their URL form above instead.
+            if skip_catalog_base_url(mode) {
+                return Some((id.to_string(), None, notes.join("  ·  ")));
             }
-            return Some((id.to_string(), None, notes.join("  ·  ")));
+            if let Some(pair) = pick_provider_base_url(id, notes.join("  ·  ")) {
+                return Some(pair);
+            }
+            continue;
         }
+    }
+
+    /// Full-walk Base URL field shared by the shortlist and full list. An
+    /// edit becomes a visible override row, never a silent fork.
+    fn pick_provider_base_url(
+        id: &str,
+        note: String,
+    ) -> Option<(String, Option<CustomProviderSpec>, String)> {
+        let meta = pantheon_providers::catalog::provider(id);
+        let base = meta
+            .as_ref()
+            .map(|m| m.base_url.clone())
+            .unwrap_or_default();
+        let typed = crate::prompt::text_with(
+            Chrome::part("Agent")
+                .answer("provider", id)
+                .status(note.clone()),
+            &format!("Base URL for {id} (Enter keeps {base})"),
+        )?;
+        let typed = typed.trim();
+        let url = if typed.is_empty() {
+            base.clone()
+        } else {
+            crate::model::normalize_base_url(typed)
+        };
+        if url == base || base.is_empty() {
+            return Some((id.to_string(), None, note));
+        }
+        let api = meta
+            .as_ref()
+            .map(|m| m.api_mode)
+            .unwrap_or(pantheon_providers::catalog::ApiMode::OpenAi);
+        let api_mode = match api {
+            pantheon_providers::catalog::ApiMode::Anthropic => "anthropic",
+            _ => "openai",
+        }
+        .to_string();
+        let spec = CustomProviderSpec {
+            name: id.to_string(),
+            label: format!("{id} (override)"),
+            base_url: url,
+            api_mode,
+            key_env: None,
+        };
+        pantheon_providers::catalog::register_custom_provider(
+            pantheon_providers::catalog::ProviderMeta {
+                id: id.into(),
+                label: format!("{id} (override)"),
+                base_url: spec.base_url.clone(),
+                api_mode: api,
+                base_env: String::new(),
+                key_env: String::new(),
+                key_header: String::new(),
+                models: Vec::new(),
+                prominent: false,
+                recommended: false,
+                dev: false,
+                tag: "override".into(),
+                auth_command: None,
+                auth_refresh_ms: None,
+                reserved: false,
+                allowed_params: vec![],
+                oauth_apps: vec![],
+                sigv4: false,
+                reasoning_map: Default::default(),
+            },
+        );
+        Some((id.to_string(), Some(spec), note))
     }
 
     /// The expanded provider list: every selectable provider, grouped
     /// with headers, plus Custom endpoint at the end. Esc returns to
     /// the shortlist. Typing filters the flat list, headers hidden.
-    fn pick_provider_full() -> Option<(String, Option<CustomProviderSpec>, String)> {
+    fn pick_provider_full(mode: Mode) -> Option<(String, Option<CustomProviderSpec>, String)> {
         let providers = pantheon_providers::catalog::selectable_providers();
         let items = provider_group_items(&providers);
         let chrome = Chrome::part("Agent")
@@ -2722,8 +3243,21 @@ pub mod setup_wizard {
         // Nous honesty: the Portal primarily uses OAuth, so a static key may
         // not be the whole auth story. The note is shown on the next screen,
         // where a `println!` between screens would be wiped.
-        let note = provider_note(&chosen).unwrap_or_default().to_string();
-        Some((chosen, None, note))
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(note) = provider_note(&chosen) {
+            notes.push(note.to_string());
+        }
+        if chosen == "local" && !crate::setup_providers::detect_binary("command -v ollama") {
+            notes.push(
+                "Ollama was not found on PATH: install it, run `ollama serve`, then `ollama pull <model>`"
+                    .to_string(),
+            );
+        }
+        let note = notes.join("  ·  ");
+        if skip_catalog_base_url(mode) {
+            return Some((chosen, None, note));
+        }
+        pick_provider_base_url(&chosen, note)
     }
 
     /// First free custom id: `custom`, then `custom-2`, .... Picking an unused id keeps
@@ -3054,10 +3588,10 @@ pub mod setup_wizard {
         })
     }
 
-    /// The Tools screen: one multi-select over the 15 supported tool
-    /// groups. Everything is pre-selected (absent = enabled); session
-    /// search stays on and is not listed. Esc keeps every tool on; a
-    /// confirmed empty selection turns them all off.
+    /// The Tools screen: one multi-select over the supported tool groups.
+    /// Esc keeps the selection exactly as edited on this screen; a confirmed
+    /// empty selection turns every group off. Session search stays on and is
+    /// not listed.
     fn pick_tools(data_dir: &Path) -> Vec<ToolGroup> {
         let items: Vec<Item> = ToolGroup::all()
             .iter()
@@ -3068,14 +3602,15 @@ pub mod setup_wizard {
         // no `[tools]` section the first run keeps the wizard's own default -
         // everything on but Extensions (MCP/plugin servers), which would force
         // an MCP screen into a first run.
-        let preselected: Vec<ToolGroup> = enabled_tools(data_dir);
-        let preselected: Vec<&str> = preselected.iter().map(|g| g.key()).collect();
+        let initial: Vec<ToolGroup> = enabled_tools(data_dir);
+        let preselected: Vec<&str> = initial.iter().map(|g| g.key()).collect();
         let chrome = Chrome::part("Tools").status(
             "space toggles  ·  enter confirms  ·  session search stays on and is not listed",
         );
         match crate::prompt::pick_many_with(chrome, items, &preselected) {
             Some(checked) => checked.iter().filter_map(|k| ToolGroup::parse(k)).collect(),
-            None => ToolGroup::all().to_vec(),
+            // A terminal error is not permission to reset unticks to all-on.
+            None => initial,
         }
     }
 
@@ -3154,8 +3689,13 @@ pub mod setup_wizard {
                 Item::new("Skip", setup_providers::SKIP_VALUE)
                     .desc("no chat surfaces - continue without them"),
             ];
-            match crate::prompt::pick_one("Gateway", "chat surfaces for `gateway run`", items)
-                .as_deref()
+            match crate::prompt::pick_one_with_hint(
+                "Gateway",
+                "chat surfaces for `gateway run`",
+                items,
+                "↑↓ move · enter select · esc keeps the default",
+            )
+            .as_deref()
             {
                 None | Some("done") => break,
                 Some(v) if v == setup_providers::SKIP_VALUE => break,
@@ -3210,25 +3750,18 @@ pub mod setup_wizard {
         }
     }
 
-    /// Masked single-line entry: the value is never echoed on screen.
-    /// `prompt` has no secret variant and the token fields are the only
-    /// callers, so this stays local to the wizard.
+    /// Masked single-line entry with the same progress and drawn-status
+    /// chrome as every other setup screen.
     fn pick_secret(title: &str, subtitle: &str, placeholder: &str) -> Option<String> {
-        let widget = crate::widget::TextInput::new(title)
-            .label(subtitle.to_string())
-            .secret()
-            .hint("enter confirm  esc back".to_string())
-            .placeholder(placeholder.to_string());
-        let mut app = crate::app::TuiApp::configured();
-        app.push(crate::app::Screen::text(subtitle, widget));
-        if app.run().is_err() {
-            return None;
-        }
-        app.take_value().and_then(|s| s.text().map(String::from))
+        crate::prompt::secret_with(
+            Chrome::part(title).question(subtitle),
+            placeholder,
+            "esc keeps the default",
+        )
     }
 
     // ---------------------------------------------------------------------------
-    // Gateway service install screen (Full and Recommended, last screen)
+    // Gateway service install choice (Full walk; Recommended declines)
     // ---------------------------------------------------------------------------
 
     /// Marker file recording a declined service install. The file's presence
@@ -3280,64 +3813,48 @@ pub mod setup_wizard {
         }
     }
 
-    /// Run the install through the shared `pantheon init` plumbing and
-    /// report the outcome honestly. A failed install prints its error and
-    /// never reads as success.
-    fn install_gateway_service(data_dir: &Path) {
-        let exe = match pantheon_gateway::self_exe() {
-            Some(e) => e,
-            None => {
-                println!(
-                    "pantheon: could not resolve the pantheon binary path; service install skipped"
-                );
-                return;
-            }
-        };
+    /// Run the install through the shared `pantheon init` plumbing after
+    /// Review approval. The outcome returns to the drawn Review; nothing is
+    /// printed between alternate-screen draws.
+    fn install_gateway_service(data_dir: &Path) -> Result<String, String> {
+        let exe = pantheon_gateway::self_exe().ok_or_else(|| {
+            "could not resolve the pantheon binary path; service install skipped".to_string()
+        })?;
         match pantheon_gateway::install_service(data_dir, &exe) {
             pantheon_gateway::InstallOutcome::Installed { mechanism, changed } => {
                 if changed {
-                    println!(
-                        "pantheon: gateway service installed via {}.",
+                    Ok(format!(
+                        "gateway service installed via {}.",
                         mechanism.as_str()
-                    );
+                    ))
                 } else {
-                    println!(
-                        "pantheon: gateway service already installed via {}; ensured running.",
+                    Ok(format!(
+                        "gateway service already installed via {}; ensured running.",
                         mechanism.as_str()
-                    );
+                    ))
                 }
-                println!("      status: pantheon gateway status");
             }
-            pantheon_gateway::InstallOutcome::Unavailable { note } => {
-                println!("pantheon: {note}");
-            }
-            pantheon_gateway::InstallOutcome::Failed { mechanism, error } => {
-                println!(
-                    "pantheon: service install via {} failed: {error}",
-                    mechanism.as_str()
-                );
-            }
+            pantheon_gateway::InstallOutcome::Unavailable { note } => Err(note),
+            pantheon_gateway::InstallOutcome::Failed { mechanism, error } => Err(format!(
+                "service install via {} failed: {error}",
+                mechanism.as_str()
+            )),
         }
     }
 
-    /// The final setup screen: install the gateway as an always-on
-    /// background service.
-    ///
-    /// The platform's mechanism is shown BEFORE the question is asked, and
-    /// the install runs only on explicit confirmation. Declining is clean
-    /// no partial install - and records the marker so the question never
-    /// comes back. Skips silently when there is no service manager, when a
-    /// decline was recorded, or when the service is already installed.
-    fn pick_gateway_service_install(data_dir: &Path) {
+    /// Collect the service choice without installing or recording it yet.
+    /// The worker acts only after Review approval, so Esc on Review cannot
+    /// leave behind a service or decline marker the user never approved.
+    fn pick_gateway_service_install(data_dir: &Path) -> ServiceCommit {
         let status = pantheon_gateway::service_status();
         if status.detected == pantheon_gateway::ServiceMechanism::None {
-            return;
+            return ServiceCommit::None;
         }
         if service_install_declined(data_dir) {
-            return;
+            return ServiceCommit::None;
         }
         if status.installed.is_some() {
-            return;
+            return ServiceCommit::None;
         }
         let question = format!(
             "Install the Pantheon gateway as an always-on background service (a {})? It starts on login and keeps scheduled tasks running. Saying no is fine: `pantheon init` installs it anytime.",
@@ -3348,13 +3865,8 @@ pub mod setup_wizard {
             &question,
             false,
         )) {
-            ServiceInstallChoice::Install => install_gateway_service(data_dir),
-            ServiceInstallChoice::Decline => {
-                record_service_install_declined(data_dir);
-                println!(
-                    "pantheon: gateway service install declined; `pantheon init` installs it anytime"
-                );
-            }
+            ServiceInstallChoice::Install => ServiceCommit::Install,
+            ServiceInstallChoice::Decline => ServiceCommit::Decline,
         }
     }
 
@@ -3398,7 +3910,14 @@ pub mod setup_wizard {
                 Item::new("Skip", setup_providers::SKIP_VALUE)
                     .desc("leave extensions unconfigured \u{2014} continue setup without them"),
             ];
-            match crate::prompt::pick_one("Extensions", &subtitle, items).as_deref() {
+            match crate::prompt::pick_one_with_hint(
+                "Extensions",
+                &subtitle,
+                items,
+                "↑↓ move · enter select · esc keeps the default",
+            )
+            .as_deref()
+            {
                 None | Some("done") => return Some(servers),
                 Some(v) if v == setup_providers::SKIP_VALUE => return None,
                 Some("add") => {
@@ -3464,10 +3983,11 @@ pub mod setup_wizard {
     /// vars. Returns `None` on cancel or failed validation - the screen
     /// loop then continues without recording anything half-configured.
     fn add_mcp_server(existing: &[(String, McpServerEntry)]) -> Option<(String, McpServerEntry)> {
-        let name = crate::prompt::pick_text(
+        let name = crate::prompt::pick_text_with_hint(
             "Extensions",
             "Server name \u{2014} becomes [mcp.servers.<name>]",
             "my-server",
+            "enter confirm · esc keeps the default",
         )?;
         let name = name.trim().to_string();
         if let Some(reason) = validate_server_name(&name, existing) {
@@ -3479,7 +3999,12 @@ pub mod setup_wizard {
             Item::new("sse", "sse").desc("server-sent events endpoint"),
             Item::new("http", "http").desc("streamable HTTP endpoint"),
         ];
-        let transport = crate::prompt::pick_one("Extensions", "Transport", transports)?;
+        let transport = crate::prompt::pick_one_with_hint(
+            "Extensions",
+            "Transport",
+            transports,
+            "↑↓ move · enter select · esc keeps the default",
+        )?;
         let mut entry = McpServerEntry {
             transport: transport.clone(),
             command: None,
@@ -3497,25 +4022,32 @@ pub mod setup_wizard {
         };
         match transport.as_str() {
             "stdio" => {
-                let cmd = crate::prompt::pick_text(
+                let cmd = crate::prompt::pick_text_with_hint(
                     "Extensions",
                     "Command to spawn (on PATH, or a full path)",
                     "",
+                    "enter confirm · esc keeps the default",
                 )?;
                 let cmd = cmd.trim().to_string();
                 if cmd.is_empty() {
                     return None;
                 }
                 entry.command = Some(cmd);
-                let args = crate::prompt::pick_text(
+                let args = crate::prompt::pick_text_with_hint(
                     "Extensions",
                     "Arguments (space-separated, empty = none)",
                     "",
+                    "enter confirm · esc keeps the default",
                 )?;
                 entry.args = split_args(&args);
             }
             "sse" | "http" => {
-                let url = crate::prompt::pick_text("Extensions", "Endpoint URL", "https://")?;
+                let url = crate::prompt::pick_text_with_hint(
+                    "Extensions",
+                    "Endpoint URL",
+                    "https://",
+                    "enter confirm · esc keeps the default",
+                )?;
                 let url = url.trim().to_string();
                 if url.is_empty() {
                     return None;
@@ -3527,10 +4059,11 @@ pub mod setup_wizard {
             // rejects at startup.
             _ => return None,
         }
-        let env = crate::prompt::pick_text(
+        let env = crate::prompt::pick_text_with_hint(
             "Extensions",
             "Env vars, KEY=value comma-separated (a value of env:NAME reads $NAME at spawn; empty = none)",
             "",
+            "enter confirm · esc keeps the default",
         )?;
         entry.env = parse_env_spec(&env);
         let problems = validate_mcp_server(&name, &entry);
@@ -3724,26 +4257,155 @@ pub mod setup_wizard {
             assert!(validate_server_name("my-server", &existing).is_some());
         }
 
-        // --- wizard Esc: cancel on the first screen, back a step after --
+        // --- wizard Esc: entry, then back one spine screen at a time --
 
         #[test]
-        fn wizard_esc_cancels_first_and_steps_back_later() {
+        fn wizard_esc_returns_to_entry_then_steps_back() {
             use super::{esc_step, SetupStep};
             assert_eq!(esc_step(SetupStep::Provider), None);
-            assert_eq!(esc_step(SetupStep::Model), Some(SetupStep::Provider));
+            assert_eq!(esc_step(SetupStep::Key), Some(SetupStep::Provider));
+            assert_eq!(esc_step(SetupStep::Model), Some(SetupStep::Key));
             assert_eq!(esc_step(SetupStep::Terminal), Some(SetupStep::Model));
         }
 
         #[test]
         fn wizard_starts_on_the_provider_screen() {
-            // "Set up now" is the full setup, so the wizard's spine begins
-            // at the provider: there is no mode step to begin on.
+            // Entry chooses the branch; the spine itself begins at Provider.
             use super::SetupStep;
-            let first = [SetupStep::Provider, SetupStep::Model, SetupStep::Terminal]
-                .into_iter()
-                .find(|step| super::esc_step(*step).is_none())
-                .expect("some screen must be the first one");
+            let first = [
+                SetupStep::Provider,
+                SetupStep::Key,
+                SetupStep::Model,
+                SetupStep::Terminal,
+            ]
+            .into_iter()
+            .find(|step| super::esc_step(*step).is_none())
+            .expect("some screen must be the first one");
             assert_eq!(first, SetupStep::Provider);
+        }
+
+        #[test]
+        fn entry_has_exactly_three_rows_with_recommended_first() {
+            let items = super::setup_mode_items();
+            let rows: Vec<(&str, &str)> = items
+                .iter()
+                .map(|item| (item.label.as_str(), item.value.as_str()))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    ("Recommended setup", "recommended"),
+                    ("Full walk", "full"),
+                    ("Set up later", "later"),
+                ]
+            );
+        }
+
+        #[test]
+        fn recommended_tools_are_the_approved_minimal_local_set() {
+            use pantheon_api::config::ToolGroup;
+            let enabled = super::conservative_tools();
+            assert_eq!(
+                enabled,
+                vec![
+                    ToolGroup::Terminal,
+                    ToolGroup::Files,
+                    ToolGroup::Memory,
+                    ToolGroup::Skills,
+                    ToolGroup::Tasks,
+                    ToolGroup::AskUser,
+                ]
+            );
+            let skipped = super::conservative_skipped();
+            assert_eq!(enabled.len() + skipped.len(), ToolGroup::all().len());
+            assert!(skipped.iter().all(|group| !enabled.contains(group)));
+            for group in [
+                ToolGroup::WebSearch,
+                ToolGroup::Browser,
+                ToolGroup::Delegation,
+                ToolGroup::Vault,
+                ToolGroup::Voice,
+                ToolGroup::Vision,
+                ToolGroup::VideoAnalysis,
+                ToolGroup::ComputerUse,
+                ToolGroup::Plugins,
+                ToolGroup::CodeIntel,
+                ToolGroup::Design,
+            ] {
+                assert!(skipped.contains(&group), "{group:?} must stay off");
+            }
+        }
+
+        #[test]
+        fn recommended_graph_is_the_fixed_spine_and_indicator_is_derived() {
+            use crate::setup_graph::{indicator, sections, Answers, Mode, Section};
+            let answers = Answers {
+                mode: Some(Mode::Recommended),
+                ..Default::default()
+            };
+            assert_eq!(
+                sections(&answers),
+                vec![
+                    Section::Entry,
+                    Section::Provider,
+                    Section::Key,
+                    Section::Model,
+                    Section::Terminal,
+                    Section::Review,
+                ]
+            );
+            assert_eq!(indicator(Section::Key, Some((2, 5))), "SETUP · KEY 2 of 5");
+            assert_eq!(indicator(Section::Tools, None), "SETUP · TOOLS");
+        }
+
+        #[test]
+        fn full_graph_matches_the_drawn_screen_order_and_blank_start_over_reviews() {
+            use crate::setup_graph::{sections, Answers, Mode, Section};
+            let full = Answers {
+                mode: Some(Mode::Full),
+                browser_enabled: true,
+                web_search_enabled: true,
+                tts_enabled: true,
+                memory_enabled: true,
+                computer_use_enabled: true,
+                gateways_enabled: true,
+                extensions_enabled: true,
+                skills_enabled: true,
+            };
+            assert_eq!(
+                sections(&full),
+                vec![
+                    Section::Entry,
+                    Section::Provider,
+                    Section::Key,
+                    Section::Model,
+                    Section::Terminal,
+                    Section::Tools,
+                    Section::SkillDeps,
+                    Section::Browser,
+                    Section::WebSearch,
+                    Section::Tts,
+                    Section::Memory,
+                    Section::ComputerUse,
+                    Section::Extensions,
+                    Section::Gateways,
+                    Section::ServiceInstall,
+                    Section::Review,
+                ]
+            );
+
+            let blank = Answers {
+                mode: Some(Mode::Blank),
+                ..Default::default()
+            };
+            assert_eq!(sections(&blank), vec![Section::Entry, Section::Review]);
+        }
+
+        #[test]
+        fn catalog_base_url_is_skipped_only_in_recommended() {
+            use crate::setup_graph::Mode;
+            assert!(super::skip_catalog_base_url(Mode::Recommended));
+            assert!(!super::skip_catalog_base_url(Mode::Full));
         }
 
         #[test]
@@ -3843,6 +4505,7 @@ pub mod setup_wizard {
                 provider: Some("local".into()),
                 model: Some("default".into()),
                 api_key_env: Some("PANTHEON_KEY_LOCAL".into()),
+                key_written: false,
                 fallback_provider: None,
                 fallback_model: None,
                 // No tool groups on: no provider screens run, no prompts.
@@ -3865,6 +4528,180 @@ pub mod setup_wizard {
                 mcp_servers: Vec::new(),
                 from_wizard: false,
             }
+        }
+
+        #[test]
+        fn review_key_status_distinguishes_written_existing_and_missing() {
+            let mut written = terminal_answers(Some("direct"));
+            written.key_written = true;
+            assert!(super::review_key_status(&written).contains("written to .env at key entry"));
+
+            let existing_env = "PANTHEON_TEST_REVIEW_EXISTING";
+            std::env::set_var(existing_env, "already-here");
+            let mut existing = terminal_answers(Some("direct"));
+            existing.api_key_env = Some(existing_env.to_string());
+            assert!(super::review_key_status(&existing).contains("already available"));
+            std::env::remove_var(existing_env);
+
+            let mut missing = terminal_answers(Some("direct"));
+            missing.api_key_env = Some("PANTHEON_TEST_REVIEW_MISSING".to_string());
+            std::env::remove_var("PANTHEON_TEST_REVIEW_MISSING");
+            assert!(super::review_key_status(&missing).contains("no key value saved"));
+        }
+
+        #[test]
+        fn recommended_review_discloses_the_exact_set_and_skips() {
+            use crate::setup_graph::Mode;
+            let dir = test_data_dir("review-rows");
+            let mut answers = terminal_answers(Some("direct"));
+            answers.tools = Some(super::conservative_tools());
+            answers.skipped_tools = super::conservative_skipped();
+            let rows = super::review_rows(
+                &dir,
+                &answers,
+                Mode::Recommended,
+                super::ServiceCommit::Decline,
+            );
+            let value = |label: &str| {
+                rows.iter()
+                    .find(|(name, _)| name == label)
+                    .map(|(_, value)| value.as_str())
+                    .unwrap_or_else(|| panic!("missing {label} row"))
+            };
+            assert!(value("config").contains("config.toml"));
+            assert_eq!(
+                value("tools"),
+                "terminal, files, native memory, skills, tasks, ask user on; everything else off until enabled"
+            );
+            assert_eq!(
+                value("tools on"),
+                super::tool_names(&super::conservative_tools())
+            );
+            assert!(value("skipped").contains("Browser"));
+            assert!(value("service").contains("decline recorded on Enter"));
+            assert!(!rows.iter().any(|(label, _)| label == "auth"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn wizard_commit_writes_explicit_conservative_tools() {
+            use pantheon_api::config::ToolGroup;
+            let dir = test_data_dir("recommended-write");
+            let mut answers = terminal_answers(Some("direct"));
+            answers.api_key_env = None;
+            answers.tools = Some(super::conservative_tools());
+            answers.skipped_tools = super::conservative_skipped();
+            answers.memory = Some(crate::setup_providers::ProviderAnswer {
+                id: "native".to_string(),
+                ..Default::default()
+            });
+            let cfg = crate::setup::run_setup_wizard(&dir, answers)
+                .expect("conservative wizard write succeeds");
+            let tools = cfg.tools.as_ref().expect("explicit [tools] section");
+            for group in ToolGroup::all() {
+                assert_eq!(
+                    tools.is_enabled(group),
+                    super::conservative_tools().contains(&group),
+                    "unexpected enablement for {group:?}"
+                );
+            }
+            assert!(cfg.websearch.is_none());
+            assert!(cfg.browser.is_none());
+            assert!(cfg.stt.is_none());
+            assert!(cfg.tts.is_none());
+            assert!(cfg.computer_use.is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn wizard_commit_returns_validation_errors_instead_of_exiting() {
+            let dir = test_data_dir("wizard-validation-error");
+            let mut answers = terminal_answers(Some("ssh"));
+            answers.terminal_ssh_host = None;
+            let result = crate::setup::run_setup_wizard(&dir, answers);
+            assert!(result.is_err(), "invalid SSH must return a drawn error");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn wizard_unknown_provider_returns_an_error_without_writing() {
+            use pantheon_api::config::ToolGroup;
+            let dir = test_data_dir("wizard-unknown-provider");
+            let mut answers = terminal_answers(Some("direct"));
+            answers.tools = Some(vec![ToolGroup::WebSearch]);
+            answers.websearch = Some(crate::setup_providers::ProviderAnswer {
+                id: "not-a-registered-provider".to_string(),
+                ..Default::default()
+            });
+            let result = crate::setup::run_setup_wizard(&dir, answers);
+            let Err(message) = result else {
+                panic!("an unknown provider must not be written");
+            };
+            assert!(message.contains("unknown web search provider"), "{message}");
+            assert!(!crate::config::Config::path(&dir).exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn http_memory_guidance_is_collected_for_the_next_draw() {
+            use pantheon_api::config::ToolGroup;
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    crate::prompt::end_setup_steps();
+                }
+            }
+            let _reset = Reset;
+            crate::prompt::begin_setup_steps();
+            let dir = test_data_dir("wizard-memory-log");
+            let mut answers = terminal_answers(Some("direct"));
+            answers.tools = Some(vec![ToolGroup::Memory]);
+            answers.memory = Some(crate::setup_providers::ProviderAnswer {
+                id: "http".to_string(),
+                url: Some("http://127.0.0.1:8080".to_string()),
+                ..Default::default()
+            });
+            let result = crate::setup::run_setup_wizard(&dir, answers);
+            let logs = crate::prompt::take_setup_log_for_test();
+            assert!(result.is_ok(), "memory write failed: {result:?}");
+            assert_eq!(
+                logs.iter()
+                    .filter(|line| line
+                        .contains("export PANTHEON_MEMORY_HTTP_URL=http://127.0.0.1:8080"))
+                    .count(),
+                1,
+                "helper output must reach the drawn collector exactly once: {logs:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn memory_off_preserves_the_existing_backend_selection_file() {
+            let dir = test_data_dir("wizard-memory-off-preserves-selection");
+            let selection = pantheon_memory::BackendSelection {
+                name: "http".to_string(),
+                options: std::collections::HashMap::from([(
+                    "url".to_string(),
+                    "http://127.0.0.1:8080".to_string(),
+                )]),
+            };
+            std::fs::write(
+                dir.join("memory-backend.toml"),
+                toml::to_string_pretty(&selection).expect("selection serializes"),
+            )
+            .expect("selection seeds");
+            let mut answers = terminal_answers(Some("direct"));
+            answers.tools = Some(Vec::new());
+            let cfg =
+                crate::setup::run_setup_wizard(&dir, answers).expect("Memory-off write succeeds");
+            assert!(cfg.memory.is_none());
+            let saved: pantheon_memory::BackendSelection = toml::from_str(
+                &std::fs::read_to_string(dir.join("memory-backend.toml"))
+                    .expect("selection remains readable"),
+            )
+            .expect("selection remains valid TOML");
+            assert_eq!(saved, selection);
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -4192,16 +5029,13 @@ pub mod setup_graph {
     pub enum Section {
         Entry,
         Provider,
+        Key,
         Model,
-        Reasoning,
-        Workspace,
         Terminal,
-        Gateways,
         Tools,
-        /// The skill-dependencies screen: every third-party package the
-        /// skill library needs, detected with install-or-skip per missing
-        /// item. Skills are mode-independent, so this screen runs in both
-        /// Recommended and Full.
+        /// The Full-walk skill-dependencies screen: detect each third-party
+        /// package and offer install-or-skip. Recommended only detects and
+        /// records missing packages; it never installs them.
         SkillDeps,
         Browser,
         WebSearch,
@@ -4209,6 +5043,7 @@ pub mod setup_graph {
         Memory,
         ComputerUse,
         Extensions,
+        Gateways,
         ServiceInstall,
         Review,
         Provision,
@@ -4220,12 +5055,10 @@ pub mod setup_graph {
         pub fn label(self) -> &'static str {
             match self {
                 Section::Entry => "entry",
-                Section::Provider => "model",
+                Section::Provider => "provider",
+                Section::Key => "key",
                 Section::Model => "model",
-                Section::Reasoning => "reasoning",
-                Section::Workspace => "workspace",
                 Section::Terminal => "terminal",
-                Section::Gateways => "gateways",
                 Section::Tools => "tools",
                 Section::SkillDeps => "skill-deps",
                 Section::Browser => "browser",
@@ -4234,6 +5067,7 @@ pub mod setup_graph {
                 Section::Memory => "memory",
                 Section::ComputerUse => "computer",
                 Section::Extensions => "extensions",
+                Section::Gateways => "gateways",
                 Section::ServiceInstall => "service",
                 Section::Review => "review",
                 Section::Provision => "install",
@@ -4246,7 +5080,7 @@ pub mod setup_graph {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Mode {
         /// Minimum decisions: pick provider+model and an explicit Direct/SSH
-        /// terminal; everything else gets recommended defaults.
+        /// terminal; the conservative tool set is committed explicitly.
         Recommended,
         /// Complete runtime, skipping irrelevant sections automatically.
         Full,
@@ -4271,8 +5105,6 @@ pub mod setup_graph {
         /// the skill library drives) follows the tick like every other
         /// group screen - unticking Skills skips it entirely.
         pub skills_enabled: bool,
-        /// True when the selected model declares reasoning support.
-        pub model_supports_reasoning: bool,
     }
 
     /// Resolve the ordered section list for the current answers.
@@ -4287,39 +5119,23 @@ pub mod setup_graph {
 
         match mode {
             Mode::Blank => {
-                // No agent configuration at all. Runtime and workspace only;
-                // a deferred install also leaves the terminal unconfigured.
-                out.extend([
-                    Section::Workspace,
-                    Section::Review,
-                    Section::Provision,
-                    Section::Done,
-                ]);
+                // Fresh "Set up later" bypasses this graph and opens the
+                // session directly. Configured "Start over" uses commit and
+                // therefore draws one Review before writing the all-off config.
+                out.push(Section::Review);
                 return out;
             }
             Mode::Recommended => {
-                // Fixed provider screens, no Tools screen: the recommended
-                // toolset is every group except Voice (STT/TTS are skipped
-                // entirely), and the provider screens are driven by it, not
-                // by tool answers. Memory native is keyless, so its screen
-                // records silently.
+                // Fixed R2 spine. Base URL is folded into Provider only for
+                // custom endpoints; catalog defaults do not draw it. The
+                // conservative tool default is committed explicitly and
+                // disclosed on Review rather than behind more screens.
                 out.extend([
                     Section::Provider,
+                    Section::Key,
                     Section::Model,
                     Section::Terminal,
-                    Section::WebSearch,
-                    Section::Browser,
-                    Section::Memory,
-                    Section::ComputerUse,
-                    // Skills work the same in every mode, so their
-                    // third-party packages are resolved here too.
-                    Section::SkillDeps,
-                    // The service-install permission screen: one question,
-                    // after every other screen, in both agent modes.
-                    Section::ServiceInstall,
                     Section::Review,
-                    Section::Provision,
-                    Section::Done,
                 ]);
                 return out;
             }
@@ -4327,17 +5143,9 @@ pub mod setup_graph {
         }
 
         out.push(Section::Provider);
+        out.push(Section::Key);
         out.push(Section::Model);
-        // Reasoning is offered only for a model that declares it, so the screen
-        // cannot promise a setting the request pipeline will not honor.
-        if a.model_supports_reasoning {
-            out.push(Section::Reasoning);
-        }
-        out.push(Section::Workspace);
         out.push(Section::Terminal);
-        if a.gateways_enabled {
-            out.push(Section::Gateways);
-        }
         // The Tools screen always runs in Full: it is the one place the user
         // sees every capability, and its answers gate the provider screens
         // below and decide the policy - there is no permissions screen.
@@ -4367,26 +5175,25 @@ pub mod setup_graph {
         if a.extensions_enabled {
             out.push(Section::Extensions);
         }
+        if a.gateways_enabled {
+            out.push(Section::Gateways);
+        }
         // The service-install permission screen: the last real screen in
         // Full, after every provider screen.
         out.push(Section::ServiceInstall);
-        out.extend([Section::Review, Section::Provision, Section::Done]);
+        out.push(Section::Review);
         out
     }
 
-    /// `SETUP · TOOLS`, uppercased for the indicator.
-    pub fn indicator(s: Section) -> String {
-        format!("SETUP · {}", s.label().to_uppercase())
-    }
-
-    /// `Tools    6 of 9`, where both numbers come from the resolved branch.
-    pub fn progress(s: Section, list: &[Section]) -> String {
-        let idx = list
-            .iter()
-            .position(|x| *x == s)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        format!("{}  {} of {}", s.label(), idx, list.len())
+    /// One indicator for every setup screen. Fixed branches supply the
+    /// furthest reached position and the resolved total; dynamic branches
+    /// supply `None` and deliberately show no denominator.
+    pub fn indicator(s: Section, position: Option<(usize, usize)>) -> String {
+        let section = s.label().to_uppercase();
+        match position {
+            Some((current, total)) => format!("SETUP · {section} {current} of {total}"),
+            None => format!("SETUP · {section}"),
+        }
     }
 
     /// What a provisioning step can do when it fails.

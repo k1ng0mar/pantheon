@@ -2237,52 +2237,220 @@ pub mod prompt {
     //! the failure shows up later as an agent that talks to the wrong provider.
 
     use crate::app::{Screen, TuiApp};
+    use crate::setup_graph::Section;
     use crate::widget::{Chrome, Confirm, Item, MultiSelect, Select, TextInput};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
-    thread_local! {
-        /// Screens presented by the active setup run. There is deliberately
-        /// no denominator: provider, terminal, tool and follow-up branches
-        /// change how many screens exist, so a fixed total would lie.
-        static SETUP_STEP: Cell<Option<usize>> = const { Cell::new(None) };
+    #[derive(Debug)]
+    struct SetupProgress {
+        branch: Vec<Section>,
+        current: Option<Section>,
+        fixed: bool,
+        furthest: usize,
     }
 
+    thread_local! {
+        static SETUP_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static SETUP_PROGRESS: RefCell<Option<SetupProgress>> = const { RefCell::new(None) };
+        static SETUP_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn setup_active() -> bool {
+        SETUP_ACTIVE.with(Cell::get)
+    }
+
+    /// Start one setup run. Progress comes from the resolved section branch,
+    /// never from counting draws; status produced between screens is carried
+    /// into the next drawn screen instead of being printed into the void.
     pub fn begin_setup_steps() {
-        SETUP_STEP.with(|step| step.set(Some(0)));
+        SETUP_ACTIVE.with(|active| active.set(true));
+        SETUP_PROGRESS.with(|progress| *progress.borrow_mut() = None);
+        SETUP_LOG.with(|log| log.borrow_mut().clear());
     }
 
     pub fn end_setup_steps() {
-        SETUP_STEP.with(|step| step.set(None));
+        SETUP_ACTIVE.with(|active| active.set(false));
+        SETUP_PROGRESS.with(|progress| *progress.borrow_mut() = None);
+        SETUP_LOG.with(|log| log.borrow_mut().clear());
     }
 
-    fn next_setup_step() -> Option<usize> {
-        SETUP_STEP.with(|step| {
-            let next = step.get().map(|n| n + 1)?;
-            step.set(Some(next));
-            Some(next)
-        })
-    }
-
-    fn stepped_title(title: &str) -> String {
-        match next_setup_step() {
-            Some(step) => format!("{title} · step {step}"),
-            None => title.to_string(),
+    /// Route a setup status line to the next draw. Outside an active TUI
+    /// setup, preserve the old normal-screen behavior for scripted callers.
+    pub fn setup_log(line: impl AsRef<str>) {
+        if setup_active() {
+            SETUP_LOG.with(|log| log.borrow_mut().push(line.as_ref().to_string()));
+        } else {
+            println!("{}", line.as_ref());
         }
     }
 
+    pub fn setup_error(line: impl AsRef<str>) {
+        if setup_active() {
+            SETUP_LOG.with(|log| log.borrow_mut().push(line.as_ref().to_string()));
+        } else {
+            eprintln!("{}", line.as_ref());
+        }
+    }
+
+    /// Set the resolved branch. Entry and post-commit placeholders are not
+    /// screens and never count toward the denominator. A changed branch drops
+    /// the denominator rather than renumbering screens underneath the user.
+    pub fn set_setup_branch(branch: Vec<Section>, fixed: bool) {
+        if !setup_active() {
+            return;
+        }
+        let branch: Vec<Section> = branch
+            .into_iter()
+            .filter(|section| {
+                !matches!(section, Section::Entry | Section::Provision | Section::Done)
+            })
+            .collect();
+        SETUP_PROGRESS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            match slot.as_mut() {
+                Some(state) if state.branch.is_empty() => {
+                    // Entry is selected before the mode exists. The first real
+                    // branch is initialization, not a mid-flow branch change.
+                    state.branch = branch;
+                    state.fixed = fixed;
+                    state.furthest = 0;
+                }
+                Some(state) if state.branch == branch => state.fixed = fixed,
+                Some(state) => {
+                    *state = SetupProgress {
+                        branch,
+                        current: state.current,
+                        fixed: false,
+                        furthest: 0,
+                    };
+                }
+                None => {
+                    *slot = Some(SetupProgress {
+                        branch,
+                        current: None,
+                        fixed,
+                        furthest: 0,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn set_setup_section(section: Section) {
+        if !setup_active() {
+            return;
+        }
+        SETUP_PROGRESS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let state = slot.get_or_insert_with(|| SetupProgress {
+                branch: Vec::new(),
+                current: None,
+                fixed: false,
+                furthest: 0,
+            });
+            state.current = Some(section);
+            if state.fixed && section != Section::Entry {
+                if let Some(index) = state.branch.iter().position(|item| *item == section) {
+                    // Back navigation must not move the indicator backward.
+                    state.furthest = state.furthest.max(index + 1);
+                } else {
+                    state.fixed = false;
+                }
+            }
+        });
+    }
+
+    fn setup_indicator(fallback: &str) -> Option<String> {
+        if !setup_active() {
+            return None;
+        }
+        let indicator = SETUP_PROGRESS.with(|slot| {
+            let state = slot.borrow();
+            let state = state.as_ref()?;
+            let section = state.current?;
+            if section != Section::Entry && state.fixed && state.furthest > 0 {
+                Some(crate::setup_graph::indicator(
+                    section,
+                    Some((state.furthest, state.branch.len())),
+                ))
+            } else {
+                Some(crate::setup_graph::indicator(section, None))
+            }
+        });
+        Some(indicator.unwrap_or_else(|| format!("SETUP · {}", fallback.to_uppercase())))
+    }
+
+    fn take_setup_log() -> Vec<String> {
+        SETUP_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_setup_log_for_test() -> Vec<String> {
+        take_setup_log()
+    }
+
+    pub fn clear_setup_log() {
+        SETUP_LOG.with(|log| log.borrow_mut().clear());
+    }
+
+    /// Last-chance drawn output for narrow setup paths and non-routine helper
+    /// notices left by a commit. Empty logs add no screen; routine successful
+    /// commits suppress their output and therefore return without one.
+    pub fn finish_setup_steps() {
+        let lines = take_setup_log();
+        if lines.is_empty() {
+            return;
+        }
+        let _ = review_with(
+            Chrome::part("Setup"),
+            "Setup status",
+            vec![("status".to_string(), lines.join("\n"))],
+            "enter continue · esc closes",
+        );
+    }
+
     fn stepped_chrome(mut chrome: Chrome) -> Chrome {
-        if let Some(step) = next_setup_step() {
-            chrome.part = format!("{} · step {step}", chrome.part);
+        if !setup_active() {
+            return chrome;
+        }
+        for line in take_setup_log() {
+            if !chrome.status.is_empty() {
+                chrome.status.push('\n');
+            }
+            chrome.status.push_str(&line);
+        }
+        let fallback = chrome.part.clone();
+        if let Some(indicator) = setup_indicator(&fallback) {
+            chrome.part = indicator;
         }
         chrome
     }
 
+    /// Flat pickers used inside setup get the same drawn status and progress
+    /// chrome as the wizard pickers. Outside setup they remain unchanged.
+    fn flat_setup_chrome(title: &str, question: &str) -> Option<Chrome> {
+        if !setup_active() {
+            return None;
+        }
+        let mut chrome = Chrome::part(title);
+        if !question.is_empty() {
+            chrome = chrome.question(question);
+        }
+        Some(stepped_chrome(chrome))
+    }
+
     /// Draw and run a `Select` until the user chooses. `None` means cancelled.
-    pub fn pick_one(title: &str, subtitle: &str, items: Vec<Item>) -> Option<String> {
-        let title = stepped_title(title);
-        let widget = Select::new(title, items).hint(format!(
-            "up/down navigate  type to filter  enter select  esc back  ({subtitle})"
-        ));
+    /// The explicit footer lets each setup screen state what Esc actually does.
+    pub fn pick_one_with_hint(
+        title: &str,
+        subtitle: &str,
+        items: Vec<Item>,
+        hint: &str,
+    ) -> Option<String> {
+        let mut widget = Select::new(title, items).hint(hint.to_string());
+        if let Some(chrome) = flat_setup_chrome(title, subtitle) {
+            widget = widget.chrome(chrome);
+        }
         let mut app = TuiApp::configured();
         app.push(Screen::select(subtitle, widget));
         if app.run().is_err() {
@@ -2293,11 +2461,22 @@ pub mod prompt {
 
     /// Draw and run a `TextInput`. `None` means cancelled.
     pub fn pick_text(title: &str, subtitle: &str, placeholder: &str) -> Option<String> {
-        let title = stepped_title(title);
-        let widget = TextInput::new(title)
+        pick_text_with_hint(title, subtitle, placeholder, "enter confirm  esc back")
+    }
+
+    pub fn pick_text_with_hint(
+        title: &str,
+        subtitle: &str,
+        placeholder: &str,
+        hint: &str,
+    ) -> Option<String> {
+        let mut widget = TextInput::new(title)
             .label(subtitle.to_string())
-            .hint("enter confirm  esc back".to_string())
+            .hint(hint.to_string())
             .placeholder(placeholder.to_string());
+        if let Some(chrome) = flat_setup_chrome(title, "") {
+            widget = widget.chrome(chrome);
+        }
         let mut app = TuiApp::configured();
         app.push(Screen::text(subtitle, widget));
         if app.run().is_err() {
@@ -2309,10 +2488,35 @@ pub mod prompt {
     /// Draw and run a `Confirm`. `None` means the run errored; esc submits
     /// `false`, so cancelling is always the safe answer.
     pub fn pick_confirm(title: &str, question: &str, default_yes: bool) -> Option<bool> {
-        let title = stepped_title(title);
-        let widget = Confirm::new(title, question).default_yes(default_yes);
+        let mut widget = Confirm::new(title, question).default_yes(default_yes);
+        if let Some(chrome) = flat_setup_chrome(title, "") {
+            widget = widget.chrome(chrome);
+        }
         let mut app = TuiApp::configured();
         app.push(Screen::confirm(question, widget));
+        if app.run().is_err() {
+            return None;
+        }
+        app.take_value().and_then(|s| s.flag())
+    }
+
+    /// The one drawn setup Review. Enter accepts the write; Esc declines it.
+    /// Label/value rows and any error stay on this screen instead of being
+    /// printed between alternate-screen draws.
+    pub fn review_with(
+        chrome: Chrome,
+        question: &str,
+        rows: Vec<(String, String)>,
+        hint: &str,
+    ) -> Option<bool> {
+        let chrome = stepped_chrome(chrome);
+        let widget = Confirm::new(chrome.part.clone(), question)
+            .default_yes(true)
+            .rows(rows)
+            .hint_text(hint)
+            .chrome(chrome);
+        let mut app = TuiApp::configured();
+        app.push(Screen::confirm("review", widget));
         if app.run().is_err() {
             return None;
         }
@@ -2388,7 +2592,8 @@ pub mod prompt {
     ) -> Option<Vec<String>> {
         let chrome = stepped_chrome(chrome);
         let widget = MultiSelect::new(chrome.part.clone(), items, preselected)
-            .hint("↑↓ move · space toggle · enter confirm · esc back")
+            .hint("↑↓ move · space toggle · enter confirm · esc keeps selection")
+            .esc_keeps_selection()
             .chrome(chrome);
         let mut app = TuiApp::configured();
         app.push(Screen::multi("setup", widget));
@@ -2402,7 +2607,7 @@ pub mod prompt {
     pub fn text_with(chrome: Chrome, placeholder: &str) -> Option<String> {
         let chrome = stepped_chrome(chrome);
         let widget = TextInput::new(chrome.part.clone())
-            .hint("enter confirm · esc back one field".to_string())
+            .hint("enter confirm · esc back".to_string())
             .placeholder(placeholder.to_string())
             .chrome(chrome);
         let mut app = TuiApp::configured();
@@ -2431,17 +2636,15 @@ pub mod prompt {
     }
 
     /// The wizard's waiting screen: the panel with its note, drawn until `rx`
-    /// answers or the user presses Esc.
-    ///
-    /// The one step that is not a question is a network fetch, and a fetch with
-    /// no screen looks like a hung terminal. `None` is Esc (or a broken
-    /// terminal), which the caller treats as "use the fallback".
+    /// answers or the user presses Esc. Model fetches use this to fall back to
+    /// the curated list.
     pub fn wait_with<T: Send + 'static>(
         chrome: Chrome,
         rx: std::sync::mpsc::Receiver<T>,
     ) -> Option<T> {
         use crate::app::{configured_theme, next_event, Input, TerminalSession};
         use crate::widget::Key;
+        let chrome = stepped_chrome(chrome);
         let mut term = TerminalSession::enter().ok()?;
         let theme = configured_theme();
         loop {
@@ -2462,6 +2665,109 @@ pub mod prompt {
                 Ok(_) => {}
                 Err(_) => return None,
             }
+        }
+    }
+
+    /// Draw one waiting frame, then run short local work on this same thread
+    /// while the frame is held. No events are accepted mid-write, and setup
+    /// status stays on the same thread-local collector instead of leaking
+    /// output from a worker thread.
+    pub fn with_drawn_wait<T>(chrome: Chrome, work: impl FnOnce() -> T) -> Option<T> {
+        use crate::app::{configured_theme, TerminalSession};
+        let chrome = stepped_chrome(chrome);
+        let mut term = TerminalSession::enter().ok()?;
+        let theme = configured_theme();
+        term.terminal()
+            .draw(|f| crate::render::draw_wait(f, f.area(), &chrome, &theme))
+            .ok()?;
+        let result = work();
+        drop(term);
+        Some(result)
+    }
+
+    #[cfg(test)]
+    mod setup_progress_tests {
+        use super::*;
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                end_setup_steps();
+            }
+        }
+
+        fn reset() -> Reset {
+            begin_setup_steps();
+            Reset
+        }
+
+        #[test]
+        fn fixed_progress_never_moves_backward_and_changed_branches_drop_the_total() {
+            let _reset = reset();
+            set_setup_section(Section::Entry);
+            assert_eq!(setup_indicator("Setup").as_deref(), Some("SETUP · ENTRY"));
+            set_setup_branch(
+                vec![
+                    Section::Entry,
+                    Section::Provider,
+                    Section::Key,
+                    Section::Model,
+                    Section::Terminal,
+                    Section::Review,
+                ],
+                true,
+            );
+            set_setup_section(Section::Provider);
+            assert_eq!(
+                setup_indicator("Agent").as_deref(),
+                Some("SETUP · PROVIDER 1 of 5")
+            );
+            set_setup_section(Section::Key);
+            assert_eq!(
+                setup_indicator("Agent").as_deref(),
+                Some("SETUP · KEY 2 of 5")
+            );
+            set_setup_section(Section::Provider);
+            assert_eq!(
+                setup_indicator("Agent").as_deref(),
+                Some("SETUP · PROVIDER 2 of 5"),
+                "back navigation must not decrement the indicator"
+            );
+            set_setup_section(Section::Entry);
+            assert_eq!(setup_indicator("Setup").as_deref(), Some("SETUP · ENTRY"));
+            set_setup_section(Section::Provider);
+            assert_eq!(
+                setup_indicator("Agent").as_deref(),
+                Some("SETUP · PROVIDER 2 of 5"),
+                "returning through Entry must not change the branch"
+            );
+
+            set_setup_branch(
+                vec![
+                    Section::Provider,
+                    Section::Key,
+                    Section::Model,
+                    Section::Terminal,
+                    Section::Tools,
+                    Section::Review,
+                ],
+                false,
+            );
+            set_setup_section(Section::Tools);
+            assert_eq!(setup_indicator("Tools").as_deref(), Some("SETUP · TOOLS"));
+        }
+
+        #[test]
+        fn status_is_carried_into_the_next_draw_once() {
+            let _reset = reset();
+            setup_log("first");
+            setup_error("second");
+            let chrome = stepped_chrome(Chrome::part("Agent"));
+            assert!(chrome.status.contains("first\nsecond"), "{}", chrome.status);
+            assert!(
+                take_setup_log().is_empty(),
+                "status must not repeat forever"
+            );
         }
     }
 }
