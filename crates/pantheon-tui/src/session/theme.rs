@@ -340,6 +340,75 @@ mod tests {
     }
 
     #[test]
+    fn wizard_hint_text_meets_aa_on_dark_builtin_surfaces() {
+        for theme in [
+            Theme::pantheon(),
+            Theme::dark(),
+            Theme::sepia(),
+            Theme::slate(),
+        ] {
+            for (surface_name, surface) in [
+                ("bg", theme.bg),
+                ("panel", theme.panel),
+                ("raised", theme.tab_active_bg),
+            ] {
+                let ratio = contrast(theme.dim, surface).expect("rgb hint and surface");
+                assert!(
+                    ratio >= 4.5,
+                    "{}: dim on {surface_name} contrast {ratio:.2} below AA",
+                    theme.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn light_hint_text_keeps_aa_on_the_background() {
+        let theme = Theme::light();
+        let ratio = contrast(theme.dim, theme.bg).expect("rgb hint and background");
+        assert!(ratio >= 4.5, "light dim on bg contrast {ratio:.2} below AA");
+        // The existing #64748B token measures about 4.00:1 on panel and
+        // 3.84:1 on the raised surface. Changing those light-theme tokens is
+        // deliberately separate from this renderer/role fix.
+    }
+
+    #[test]
+    fn wizard_accent_roles_meet_their_contrast_floors() {
+        let mut primary_checks = 0;
+        let mut input_checks = 0;
+        for theme in [
+            Theme::pantheon(),
+            Theme::dark(),
+            Theme::light(),
+            Theme::sepia(),
+            Theme::slate(),
+        ] {
+            for (surface_name, surface) in [("bg", theme.bg), ("panel", theme.panel)] {
+                // Named ANSI colors inherit the terminal palette and cannot
+                // be measured here; skip them rather than unwrapping None.
+                if let Some(ratio) = contrast(theme.primary, surface) {
+                    primary_checks += 1;
+                    assert!(
+                        ratio >= 4.5,
+                        "{}: primary on {surface_name} contrast {ratio:.2} below AA",
+                        theme.name
+                    );
+                }
+                if let Some(ratio) = contrast(theme.input_accent, surface) {
+                    input_checks += 1;
+                    assert!(
+                        ratio >= 3.0,
+                        "{}: input border on {surface_name} contrast {ratio:.2} below 3:1",
+                        theme.name
+                    );
+                }
+            }
+        }
+        assert!(primary_checks > 0, "no RGB primary pairs were checked");
+        assert!(input_checks > 0, "no RGB input-accent pairs were checked");
+    }
+
+    #[test]
     fn every_registered_name_parses_back_to_its_theme() {
         for name in Theme::all_names() {
             let theme = Theme::from_name(name).expect("registered theme");

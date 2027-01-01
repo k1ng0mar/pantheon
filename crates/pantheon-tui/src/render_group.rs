@@ -10,40 +10,54 @@ pub mod render {
     //! whatever it is.
 
     use ratatui::layout::{Constraint, Layout, Rect};
-    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::style::{Modifier, Style};
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
+    use crate::session::theme::Theme;
     use crate::widget::{Chrome, Confirm, MultiSelect, Row, Select, TextInput};
 
-    /// The session view's primary (theme `pantheon`): the setup wizard is
-    /// the same product as the TUI it opens into, so its accent is the
-    /// brand purple family, not ANSI magenta. #7223FF itself is 3.4:1 on
-    /// black; this lightened step is 5.3:1 and matches the composer.
-    const ACCENT: Color = Color::Rgb(147, 95, 255);
-
-    fn frame_box(title: &str) -> Block<'static> {
-        Block::default()
-            .title(format!(" {} ", title))
-            .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+    fn frame_box(title: &str, theme: &Theme) -> Block<'static> {
+        Block::default().title(format!(" {} ", title)).title_style(
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        )
     }
 
-    /// The wizard's panel: a bordered frame with the part name in its title.
-    /// Only the setup screens ask for it; every other prompt keeps the flat,
-    /// title-led surface [`frame_box`] draws.
-    fn wizard_box(part: &str) -> Block<'static> {
+    /// Panel geometry, shared by drawing and `wizard_body_rect` so styling
+    /// can never change the rows the widget thinks are visible.
+    fn wizard_panel(part: &str) -> Block<'static> {
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT))
             .title(format!(" {part} "))
-            .title_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+    }
+
+    /// The wizard's bordered frame. Only setup screens ask for it; every
+    /// other prompt keeps the flat, title-led surface [`frame_box`] draws.
+    fn wizard_box(part: &str, theme: &Theme) -> Block<'static> {
+        wizard_panel(part)
+            .border_style(Style::default().fg(theme.primary))
+            .title_style(
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )
+    }
+
+    /// Clear the previous frame, then paint the theme's background. The paint
+    /// must follow `Clear`: clearing afterwards would reset the cells to the
+    /// terminal default and make contrast depend on the user's terminal.
+    fn clear_with_bg(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
+        f.render_widget(Clear, area);
+        f.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
     }
 
     /// The answers row under the wizard's title: `openai · gpt-4o · Ask first`.
     /// Empty when nothing has been answered yet, so the wizard's first screen
     /// does not open on a blank labelled line.
-    fn answers_line(c: &Chrome) -> Line<'static> {
-        let dim = Style::default().fg(Color::DarkGray);
+    fn answers_line(c: &Chrome, theme: &Theme) -> Line<'static> {
+        let dim = Style::default().fg(theme.dim);
         let mut spans: Vec<Span<'static>> = Vec::new();
         for (i, (label, value)) in c.answers.iter().enumerate() {
             if i > 0 {
@@ -52,7 +66,10 @@ pub mod render {
             if !label.is_empty() {
                 spans.push(Span::styled(format!("{label} "), dim));
             }
-            spans.push(Span::styled(value.clone(), Style::default().fg(ACCENT)));
+            spans.push(Span::styled(
+                value.clone(),
+                Style::default().fg(theme.primary),
+            ));
         }
         Line::from(spans)
     }
@@ -207,9 +224,10 @@ pub mod render {
         f: &mut ratatui::Frame,
         area: Rect,
         c: &Chrome,
+        theme: &Theme,
     ) -> (Rect, Rect, Rect, Rect) {
-        f.render_widget(Clear, area);
-        let panel = wizard_box(&c.part);
+        clear_with_bg(f, area, theme);
+        let panel = wizard_box(&c.part, theme);
         let inner = panel.inner(area).inner(ratatui::layout::Margin::new(1, 0));
         f.render_widget(panel, area);
         let question_lines = question_block_height(c, inner.width);
@@ -221,16 +239,18 @@ pub mod render {
             Constraint::Length(1),
         ])
         .areas(inner);
-        f.render_widget(Paragraph::new(answers_line(c)), head);
+        f.render_widget(Paragraph::new(answers_line(c, theme)), head);
         if question_lines > 0 {
             let lines = vec![
                 Line::from(Span::styled(
                     c.question.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.heading)
+                        .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
                     c.subtitle.clone(),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.dim),
                 )),
             ];
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), question);
@@ -242,7 +262,7 @@ pub mod render {
     /// [`draw_wizard_frame`] lays out. Matching the two is what keeps
     /// `set_visible_rows` from asking for rows the draw will clip.
     fn wizard_body_rect(area: Rect, c: &Chrome) -> Rect {
-        let inner = wizard_box(&c.part)
+        let inner = wizard_panel(&c.part)
             .inner(area)
             .inner(ratatui::layout::Margin::new(1, 0));
         let question_lines = question_block_height(c, inner.width);
@@ -280,7 +300,7 @@ pub mod render {
     /// lines on a narrow terminal and one on a wide one.
     #[cfg(test)]
     fn row_line(r: &Row, label_width: usize) -> Line<'static> {
-        row_lines_at_width(r, label_width, usize::MAX)
+        row_lines_at_width(r, label_width, usize::MAX, &Theme::pantheon())
             .into_iter()
             .next()
             .unwrap_or_else(|| Line::from(""))
@@ -291,38 +311,47 @@ pub mod render {
     /// When even label + tag + meta cannot share a phone-width line,
     /// meta moves to its own indented line instead of wrapping alone
     /// against the border.
-    fn row_lines_at_width(r: &Row, label_width: usize, width: usize) -> Vec<Line<'static>> {
+    fn row_lines_at_width(
+        r: &Row,
+        label_width: usize,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
         if r.header {
             return vec![Line::from(Span::styled(
                 clip_ellipsis(&format!("─ {} ─", r.label), width),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.dim).add_modifier(Modifier::BOLD),
             ))];
         }
-        let dim = Style::default().fg(Color::DarkGray);
+        let dim = Style::default().fg(theme.dim);
+        let marker = Style::default().fg(theme.body);
         let mut prefix: Vec<Span<'static>> = Vec::new();
         if !r.marker.is_empty() {
-            prefix.push(Span::raw(format!("{} ", r.marker)));
+            prefix.push(Span::styled(format!("{} ", r.marker), marker));
         }
         match r.radio {
             Some(active) => {
-                prefix.push(Span::raw(if r.selected { "› " } else { "  " }));
-                prefix.push(Span::raw(if active { "(●) " } else { "(○) " }));
+                prefix.push(Span::styled(if r.selected { "› " } else { "  " }, marker));
+                prefix.push(Span::styled(if active { "(●) " } else { "(○) " }, marker));
             }
             None => {
-                prefix.push(Span::raw(if r.selected {
-                    "● ".to_string()
-                } else {
-                    "  ".to_string()
-                }));
+                prefix.push(Span::styled(
+                    if r.selected {
+                        "● ".to_string()
+                    } else {
+                        "  ".to_string()
+                    },
+                    marker,
+                ));
             }
         }
         let prefix_len: usize = prefix.iter().map(|s| s.content.chars().count()).sum();
         let label_style = if r.selected {
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-        } else {
             Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.body)
         };
         let tag_part = if r.tag.is_empty() {
             String::new()
@@ -395,7 +424,10 @@ pub mod render {
                 spans.push(Span::styled(format!("  {desc}"), dim));
             }
             if !tag_part.is_empty() {
-                spans.push(Span::styled(tag_part.clone(), Style::default().fg(ACCENT)));
+                spans.push(Span::styled(
+                    tag_part.clone(),
+                    Style::default().fg(theme.primary),
+                ));
             }
             if !meta.is_empty() {
                 spans.push(Span::styled(format!("  {meta}"), dim));
@@ -452,17 +484,18 @@ pub mod render {
         empty_reason: &str,
         rows: &[Row],
         note: &str,
+        theme: &Theme,
     ) {
         let (body, status, foot) = match chrome {
             Some(c) => {
-                let (_, body, status, foot) = draw_wizard_frame(f, area, c);
+                let (_, body, status, foot) = draw_wizard_frame(f, area, c, theme);
                 (body, status, foot)
             }
             None => {
                 let [main, foot] =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-                f.render_widget(Clear, area);
-                f.render_widget(frame_box(title), main);
+                clear_with_bg(f, area, theme);
+                f.render_widget(frame_box(title, theme), main);
                 (flat_body(main), Rect::new(0, 0, 0, 0), foot)
             }
         };
@@ -475,7 +508,7 @@ pub mod render {
                 "no matches for that filter"
             };
             f.render_widget(
-                Paragraph::new(Span::styled(why, Style::default().fg(Color::DarkGray))),
+                Paragraph::new(Span::styled(why, Style::default().fg(theme.dim))),
                 body,
             );
         } else {
@@ -492,7 +525,7 @@ pub mod render {
                 .min(body.width.saturating_sub(20).max(8) as usize);
             let lines: Vec<Line> = rows
                 .iter()
-                .flat_map(|r| row_lines_at_width(r, label_width, body.width as usize))
+                .flat_map(|r| row_lines_at_width(r, label_width, body.width as usize, theme))
                 .collect();
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
         }
@@ -500,7 +533,7 @@ pub mod render {
             f.render_widget(
                 Paragraph::new(Span::styled(
                     note.to_string(),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.dim),
                 ))
                 .wrap(Wrap { trim: true }),
                 status,
@@ -517,7 +550,7 @@ pub mod render {
             )
         };
         f.render_widget(
-            Paragraph::new(Span::styled(footer, Style::default().fg(Color::DarkGray))),
+            Paragraph::new(Span::styled(footer, Style::default().fg(theme.dim))),
             foot,
         );
     }
@@ -545,7 +578,7 @@ pub mod render {
     /// `body_width` columns. A row's wrapped line count is the ceiling of
     /// its rendered width over the body width, so a long description on a
     /// phone costs two lines and the modal grows instead of clipping.
-    fn compact_rows_height(rows: &[Row], body_width: u16) -> u16 {
+    fn compact_rows_height(rows: &[Row], body_width: u16, theme: &Theme) -> u16 {
         if rows.is_empty() {
             return 1;
         }
@@ -559,11 +592,11 @@ pub mod render {
             .min(28)
             .min(body_width.saturating_sub(20).max(8) as usize);
         rows.iter()
-            .map(|r| row_lines_at_width(r, label_width, width).len() as u16)
+            .map(|r| row_lines_at_width(r, label_width, width, theme).len() as u16)
             .sum()
     }
 
-    pub fn draw_select(f: &mut ratatui::Frame, area: Rect, s: &mut Select) {
+    pub fn draw_select(f: &mut ratatui::Frame, area: Rect, s: &mut Select, theme: &Theme) {
         // A compact screen draws its panel as a modal sized tightly to its
         // rows, not stretched over the whole terminal: the modal rect is
         // computed from the rows first, then the list is drawn into it.
@@ -578,11 +611,11 @@ pub mod render {
                 };
                 let body_width = width.saturating_sub(4);
                 let rows = crate::widget::select_rows(s);
-                let rows_height = compact_rows_height(&rows, body_width);
+                let rows_height = compact_rows_height(&rows, body_width, theme);
                 let question_lines = question_block_height(chrome, body_width);
                 let status_lines = status_lines(&chrome.status, body_width);
                 let content_height = 2 + 1 + question_lines + rows_height + status_lines + 1;
-                f.render_widget(Clear, area);
+                clear_with_bg(f, area, theme);
                 compact_modal_rect(area, content_height)
             }
             _ => area,
@@ -606,10 +639,11 @@ pub mod render {
             &s.empty_reason,
             &rows,
             &note,
+            theme,
         );
     }
 
-    pub fn draw_multi(f: &mut ratatui::Frame, area: Rect, m: &mut MultiSelect) {
+    pub fn draw_multi(f: &mut ratatui::Frame, area: Rect, m: &mut MultiSelect, theme: &Theme) {
         let body = body_rect(area, m.chrome.as_ref());
         m.list.set_visible_rows(body.height.max(1) as usize);
         let rows = crate::widget::multi_rows(m);
@@ -629,10 +663,11 @@ pub mod render {
             &m.empty_reason,
             &rows,
             &note,
+            theme,
         );
     }
 
-    pub fn draw_text(f: &mut ratatui::Frame, area: Rect, t: &mut TextInput) {
+    pub fn draw_text(f: &mut ratatui::Frame, area: Rect, t: &mut TextInput, theme: &Theme) {
         // The field label is part of the screen, not metadata: without it
         // a required field with an empty default rendered blank and the
         // operator typed blind (complaint 51).
@@ -640,19 +675,21 @@ pub mod render {
         if !t.label.trim().is_empty() {
             lines.push(Line::from(Span::styled(
                 t.label.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.heading)
+                    .add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(""));
         }
         if t.is_empty() && !t.placeholder.is_empty() {
             lines.push(Line::from(Span::styled(
                 t.placeholder.clone(),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.dim),
             )));
         } else {
             lines.push(Line::from(Span::styled(
                 t.display(),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.body).add_modifier(Modifier::BOLD),
             )));
         }
         let hint = t.drawn_hint();
@@ -677,8 +714,8 @@ pub mod render {
                     + status_lines(&c.status, inner_width)
                     + 1; // footer hint
                 let target = compact_modal_rect(area, content_height);
-                f.render_widget(Clear, area);
-                let (_, body, status, foot) = draw_wizard_frame(f, target, c);
+                clear_with_bg(f, area, theme);
+                let (_, body, status, foot) = draw_wizard_frame(f, target, c, theme);
                 if body.height >= 3 {
                     // Label above a bordered input box: the field reads as a
                     // field, not as bare text floating on the panel.
@@ -688,23 +725,26 @@ pub mod render {
                         f.render_widget(
                             Paragraph::new(Line::from(Span::styled(
                                 t.label.clone(),
-                                Style::default().add_modifier(Modifier::BOLD),
+                                Style::default()
+                                    .fg(theme.heading)
+                                    .add_modifier(Modifier::BOLD),
                             ))),
                             label_area,
                         );
                     }
-                    let block = Block::bordered().border_style(Style::default().fg(ACCENT));
+                    let block =
+                        Block::bordered().border_style(Style::default().fg(theme.input_accent));
                     let inner = block.inner(box_area);
                     f.render_widget(block, box_area);
                     let input = if t.is_empty() && !t.placeholder.is_empty() {
                         Line::from(Span::styled(
                             t.placeholder.clone(),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(theme.dim),
                         ))
                     } else {
                         Line::from(Span::styled(
                             t.display(),
-                            Style::default().add_modifier(Modifier::BOLD),
+                            Style::default().fg(theme.body).add_modifier(Modifier::BOLD),
                         ))
                     };
                     f.render_widget(Paragraph::new(input), inner);
@@ -716,7 +756,7 @@ pub mod render {
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             c.status.clone(),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(theme.dim),
                         ))
                         .wrap(Wrap { trim: true }),
                         status,
@@ -725,7 +765,7 @@ pub mod render {
                 f.render_widget(
                     Paragraph::new(Span::styled(
                         fit_hint(&hint, foot.width as usize),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.dim),
                     )),
                     foot,
                 );
@@ -735,14 +775,14 @@ pub mod render {
                 // 1-row inner rect, clipping the label/placeholder lines.
                 let [main, foot] =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-                f.render_widget(Clear, area);
-                f.render_widget(frame_box(&t.title), main);
+                clear_with_bg(f, area, theme);
+                f.render_widget(frame_box(&t.title, theme), main);
                 let inner = flat_body(main);
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
                 f.render_widget(
                     Paragraph::new(Span::styled(
                         fit_hint(&hint, foot.width as usize),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.dim),
                     )),
                     foot,
                 );
@@ -750,7 +790,7 @@ pub mod render {
         }
     }
 
-    pub fn draw_confirm(f: &mut ratatui::Frame, area: Rect, c: &mut Confirm) {
+    pub fn draw_confirm(f: &mut ratatui::Frame, area: Rect, c: &mut Confirm, theme: &Theme) {
         let y = if c.default_yes { "yes" } else { "no" };
         let n = if c.default_yes { "no" } else { "yes" };
         // The widget's own hint, not a hardcoded one: it names the keys
@@ -760,27 +800,32 @@ pub mod render {
         let mut lines = vec![
             Line::from(Span::styled(
                 c.question.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.heading)
+                    .add_modifier(Modifier::BOLD),
             )),
-            Line::from(format!("{y} / {n}")),
+            Line::from(Span::styled(
+                format!("{y} / {n}"),
+                Style::default().fg(theme.body),
+            )),
         ];
         if c.chrome.is_none() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 c.hint(),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.dim),
             )));
         }
         let hint = c.hint();
         match c.chrome.as_ref() {
             Some(chrome) => {
-                let (_, body, status, foot) = draw_wizard_frame(f, area, chrome);
+                let (_, body, status, foot) = draw_wizard_frame(f, area, chrome, theme);
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
                 if status.height > 0 {
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             chrome.status.clone(),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(theme.dim),
                         ))
                         .wrap(Wrap { trim: true }),
                         status,
@@ -789,7 +834,7 @@ pub mod render {
                 f.render_widget(
                     Paragraph::new(Span::styled(
                         fit_hint(&hint, foot.width as usize),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.dim),
                     )),
                     foot,
                 );
@@ -803,8 +848,8 @@ pub mod render {
                 let [main, foot] =
                     Layout::vertical([Constraint::Length(main_height), Constraint::Length(1)])
                         .areas(area);
-                f.render_widget(Clear, area);
-                f.render_widget(frame_box(&c.title), main);
+                clear_with_bg(f, area, theme);
+                f.render_widget(frame_box(&c.title, theme), main);
                 let inner = flat_body(main);
                 f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
                 f.render_widget(Paragraph::new(Span::raw("")), foot);
@@ -815,17 +860,19 @@ pub mod render {
     /// A screen that waits rather than asks: the wizard's panel with its
     /// answers row and one note, for the single step that is a network fetch.
     /// Esc is the way out, so the note says so.
-    pub fn draw_wait(f: &mut ratatui::Frame, area: Rect, c: &Chrome) {
-        let (_, body, _status, foot) = draw_wizard_frame(f, area, c);
+    pub fn draw_wait(f: &mut ratatui::Frame, area: Rect, c: &Chrome, theme: &Theme) {
+        let (_, body, _status, foot) = draw_wizard_frame(f, area, c, theme);
         let lines = vec![
             Line::from(Span::styled(
                 c.status.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.heading)
+                    .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 "press esc to use the curated list",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.dim),
             )),
         ];
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
@@ -845,7 +892,8 @@ pub mod render {
             let mut input = TextInput::new("Text to speech")
                 .label("Kokoro command binary")
                 .hint("enter confirm  esc back");
-            term.draw(|f| draw_text(f, f.area(), &mut input)).unwrap();
+            term.draw(|f| draw_text(f, f.area(), &mut input, &Theme::pantheon()))
+                .unwrap();
             let text: String = term
                 .backend()
                 .buffer()
@@ -929,7 +977,7 @@ pub mod render {
     mod compact_select_tests {
         use super::*;
         use crate::widget::{rows_for, Item, ListState, Select};
-        use ratatui::{backend::TestBackend, Terminal};
+        use ratatui::{backend::TestBackend, style::Color, Terminal};
 
         fn line_text(line: &Line<'static>) -> String {
             line.spans
@@ -986,7 +1034,20 @@ pub mod render {
             let backend = TestBackend::new(40, 8);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
-                .draw(|f| draw_list(f, f.area(), None, "Pick", "hint", "", "none", &rows, ""))
+                .draw(|f| {
+                    draw_list(
+                        f,
+                        f.area(),
+                        None,
+                        "Pick",
+                        "hint",
+                        "",
+                        "none",
+                        &rows,
+                        "",
+                        &Theme::pantheon(),
+                    )
+                })
                 .unwrap();
             let buf = terminal.backend().buffer().clone();
             let text: Vec<String> = (0..8)
@@ -1052,16 +1113,21 @@ pub mod render {
         #[test]
         fn compact_rows_height_wraps_on_narrow_terminals() {
             let rows = backend_rows();
-            let desktop = compact_rows_height(&rows, 66);
-            let phone = compact_rows_height(&rows, 36);
+            let theme = Theme::pantheon();
+            let desktop = compact_rows_height(&rows, 66, &theme);
+            let phone = compact_rows_height(&rows, 36, &theme);
             assert_eq!(phone, desktop, "phone {phone} vs desktop {desktop}");
             assert_eq!(desktop, 2, "one line per row on a desktop: {desktop}");
-            let phone_row = row_lines_at_width(&rows[1], 10, 36);
+            let phone_row = row_lines_at_width(&rows[1], 10, 36, &theme);
             assert_eq!(phone_row.len(), 1);
             let text = line_text(&phone_row[0]);
             assert!(text.contains("SSH"), "{text}");
             assert!(text.chars().count() <= 36, "{text}");
-            assert_eq!(compact_rows_height(&[], 40), 1, "empty list is one line");
+            assert_eq!(
+                compact_rows_height(&[], 40, &theme),
+                1,
+                "empty list is one line"
+            );
         }
 
         /// A long subtitle wraps instead of clipping: the whole probe
@@ -1089,7 +1155,7 @@ pub mod render {
             .chrome(chrome)
             .compact();
             terminal
-                .draw(|f| draw_select(f, f.area(), &mut select))
+                .draw(|f| draw_select(f, f.area(), &mut select, &Theme::pantheon()))
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
             let mut lines: Vec<String> = Vec::new();
@@ -1147,7 +1213,7 @@ pub mod render {
                 .chrome(chrome)
                 .compact();
                 terminal
-                    .draw(|f| draw_select(f, f.area(), &mut select))
+                    .draw(|f| draw_select(f, f.area(), &mut select, &Theme::pantheon()))
                     .unwrap();
                 let buffer = terminal.backend().buffer().clone();
                 let mut lines: Vec<String> = Vec::new();
@@ -1189,6 +1255,105 @@ pub mod render {
                     "SSH row missing"
                 );
             }
+        }
+
+        #[test]
+        fn compact_modal_paints_the_theme_background_across_the_frame() {
+            let theme = Theme::pantheon();
+            let backend = TestBackend::new(100, 30);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let chrome = Chrome::part("Terminal")
+                .answer("Agent", "local")
+                .question("Select terminal backend")
+                .subtitle("Choose explicitly; no backend is assumed.")
+                .status("probe complete");
+            let mut select = Select::new(
+                "setup",
+                vec![
+                    Item::new("Local", "direct")
+                        .desc("Run commands here")
+                        .radio(false),
+                    Item::new("SSH", "ssh")
+                        .desc("Run commands remotely")
+                        .radio(false),
+                ],
+            )
+            .chrome(chrome)
+            .compact();
+            terminal
+                .draw(|f| draw_select(f, f.area(), &mut select, &theme))
+                .unwrap();
+
+            // Clear alone would leave Reset cells around the modal, making
+            // contrast depend on the terminal's default background.
+            for (index, cell) in terminal.backend().buffer().content().iter().enumerate() {
+                assert_eq!(
+                    cell.bg, theme.bg,
+                    "cell {index} kept the terminal background"
+                );
+            }
+        }
+
+        #[test]
+        fn no_color_theme_emits_only_reset_cells_on_every_prompt_surface() {
+            let theme = Theme::no_color();
+            let chrome = Chrome::part("Setup")
+                .answer("Agent", "local")
+                .question("Choose a backend")
+                .subtitle("You can change this later.")
+                .status("probe complete");
+            let items = || {
+                vec![
+                    Item::new("Local", "direct")
+                        .desc("Run commands here")
+                        .radio(false),
+                    Item::new("SSH", "ssh")
+                        .desc("Run commands remotely")
+                        .radio(false),
+                ]
+            };
+            let assert_reset = |terminal: &Terminal<TestBackend>, surface: &str| {
+                for (index, cell) in terminal.backend().buffer().content().iter().enumerate() {
+                    assert_eq!(cell.fg, Color::Reset, "{surface}: cell {index} foreground");
+                    assert_eq!(cell.bg, Color::Reset, "{surface}: cell {index} background");
+                }
+            };
+            let backend = TestBackend::new(90, 26);
+            let mut terminal = Terminal::new(backend).unwrap();
+
+            let mut select = Select::new("setup", items())
+                .chrome(chrome.clone())
+                .compact();
+            terminal
+                .draw(|f| draw_select(f, f.area(), &mut select, &theme))
+                .unwrap();
+            assert_reset(&terminal, "compact select");
+
+            let mut multi = MultiSelect::new("tools", items(), &["direct"]);
+            terminal
+                .draw(|f| draw_multi(f, f.area(), &mut multi, &theme))
+                .unwrap();
+            assert_reset(&terminal, "flat multi-select");
+
+            let mut text = TextInput::new("API key")
+                .label("Google AI Studio")
+                .placeholder("paste key")
+                .chrome(chrome.clone());
+            terminal
+                .draw(|f| draw_text(f, f.area(), &mut text, &theme))
+                .unwrap();
+            assert_reset(&terminal, "wizard text input");
+
+            let mut confirm = Confirm::new("Install", "Install the helper?");
+            terminal
+                .draw(|f| draw_confirm(f, f.area(), &mut confirm, &theme))
+                .unwrap();
+            assert_reset(&terminal, "flat confirm");
+
+            terminal
+                .draw(|f| draw_wait(f, f.area(), &chrome, &theme))
+                .unwrap();
+            assert_reset(&terminal, "wait");
         }
     }
 
@@ -8556,7 +8721,16 @@ pub mod app {
         MouseEventKind,
     };
 
+    use crate::session::theme::{load_theme_name, Theme};
     use crate::widget::{Key, KeyResult, Selection};
+
+    /// The theme shared by the session and every prompt it opens. Loading it
+    /// here (rather than in each widget) keeps setup, pickers, and confirms on
+    /// the same palette; `Theme::from_name` applies `NO_COLOR` last.
+    pub fn configured_theme() -> Theme {
+        let name = load_theme_name(&crate::terminal::data_dir());
+        Theme::from_name(&name).unwrap_or_else(Theme::pantheon)
+    }
 
     /// What a screen produced when it finished.
     #[derive(Debug, Clone, PartialEq)]
@@ -8679,6 +8853,9 @@ pub mod app {
     /// The app: the screen stack plus the global key bindings.
     pub struct TuiApp {
         stack: Vec<Screen>,
+        /// Palette for every screen on the stack. Prompts use the same roles
+        /// as the session instead of maintaining a second set of raw colors.
+        theme: Theme,
         /// Set when the loop should stop.
         pub running: bool,
         /// The reason the app ended, for the exit path and the test assertions.
@@ -8697,9 +8874,21 @@ pub mod app {
     }
 
     impl TuiApp {
+        /// Deterministic default for tests and embedders that want the brand
+        /// palette regardless of the user's config.
         pub fn new() -> Self {
+            Self::with_theme(Theme::pantheon())
+        }
+
+        /// Production prompts: honor `[tui] theme` and the `NO_COLOR` env var.
+        pub fn configured() -> Self {
+            Self::with_theme(configured_theme())
+        }
+
+        fn with_theme(theme: Theme) -> Self {
             Self {
                 stack: Vec::new(),
+                theme,
                 running: true,
                 exit: None,
                 last: None,
@@ -8836,6 +9025,7 @@ pub mod app {
             // The base screen fills the frame. Anything above it is an overlay and
             // draws over that, centered and narrower.
             let mut first = true;
+            let theme = &self.theme;
             for screen in self.stack.iter_mut() {
                 let target = if first {
                     first = false;
@@ -8844,10 +9034,10 @@ pub mod app {
                     centered(area, 72, 80)
                 };
                 match &mut screen.widget {
-                    ScreenWidget::Select(w) => crate::render::draw_select(f, target, w),
-                    ScreenWidget::MultiSelect(w) => crate::render::draw_multi(f, target, w),
-                    ScreenWidget::TextInput(w) => crate::render::draw_text(f, target, w),
-                    ScreenWidget::Confirm(w) => crate::render::draw_confirm(f, target, w),
+                    ScreenWidget::Select(w) => crate::render::draw_select(f, target, w, theme),
+                    ScreenWidget::MultiSelect(w) => crate::render::draw_multi(f, target, w, theme),
+                    ScreenWidget::TextInput(w) => crate::render::draw_text(f, target, w, theme),
+                    ScreenWidget::Confirm(w) => crate::render::draw_confirm(f, target, w, theme),
                 }
             }
         }

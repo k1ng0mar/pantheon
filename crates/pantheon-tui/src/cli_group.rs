@@ -2283,7 +2283,7 @@ pub mod prompt {
         let widget = Select::new(title, items).hint(format!(
             "up/down navigate  type to filter  enter select  esc back  ({subtitle})"
         ));
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::select(subtitle, widget));
         if app.run().is_err() {
             return None;
@@ -2298,7 +2298,7 @@ pub mod prompt {
             .label(subtitle.to_string())
             .hint("enter confirm  esc back".to_string())
             .placeholder(placeholder.to_string());
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::text(subtitle, widget));
         if app.run().is_err() {
             return None;
@@ -2311,7 +2311,7 @@ pub mod prompt {
     pub fn pick_confirm(title: &str, question: &str, default_yes: bool) -> Option<bool> {
         let title = stepped_title(title);
         let widget = Confirm::new(title, question).default_yes(default_yes);
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::confirm(question, widget));
         if app.run().is_err() {
             return None;
@@ -2347,7 +2347,7 @@ pub mod prompt {
         if compact {
             widget = widget.compact();
         }
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::select("setup", widget));
         if app.run().is_err() {
             return None;
@@ -2372,7 +2372,7 @@ pub mod prompt {
             .chrome(chrome)
             .compact();
         widget.list.move_to(initial);
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::select("setup", widget));
         if app.run().is_err() {
             return None;
@@ -2390,7 +2390,7 @@ pub mod prompt {
         let widget = MultiSelect::new(chrome.part.clone(), items, preselected)
             .hint("↑↓ move · space toggle · enter confirm · esc back")
             .chrome(chrome);
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::multi("setup", widget));
         if app.run().is_err() {
             return None;
@@ -2405,7 +2405,7 @@ pub mod prompt {
             .hint("enter confirm · esc back one field".to_string())
             .placeholder(placeholder.to_string())
             .chrome(chrome);
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::text("setup", widget));
         if app.run().is_err() {
             return None;
@@ -2422,7 +2422,7 @@ pub mod prompt {
             .esc_hint(esc_hint)
             .secret()
             .chrome(chrome);
-        let mut app = TuiApp::new();
+        let mut app = TuiApp::configured();
         app.push(Screen::text("setup", widget));
         if app.run().is_err() {
             return None;
@@ -2440,13 +2440,14 @@ pub mod prompt {
         chrome: Chrome,
         rx: std::sync::mpsc::Receiver<T>,
     ) -> Option<T> {
-        use crate::app::{next_event, Input, TerminalSession};
+        use crate::app::{configured_theme, next_event, Input, TerminalSession};
         use crate::widget::Key;
         let mut term = TerminalSession::enter().ok()?;
+        let theme = configured_theme();
         loop {
             if term
                 .terminal()
-                .draw(|f| crate::render::draw_wait(f, f.area(), &chrome))
+                .draw(|f| crate::render::draw_wait(f, f.area(), &chrome, &theme))
                 .is_err()
             {
                 return None;

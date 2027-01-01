@@ -3219,7 +3219,7 @@ pub mod setup_wizard {
             .secret()
             .hint("enter confirm  esc back".to_string())
             .placeholder(placeholder.to_string());
-        let mut app = crate::app::TuiApp::new();
+        let mut app = crate::app::TuiApp::configured();
         app.push(crate::app::Screen::text(subtitle, widget));
         if app.run().is_err() {
             return None;
